@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 8d4a74f94..57a781419 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -928,7 +928,7 @@ impl Inner {
+                 return Delivery::Held;
+             };
+             // Here, before it takes a slot.
+-            if run && !batch.holds_run() {
++            if run && batch.is_idle() {
+                 return Delivery::Held;
+             }
+             if fallback_only

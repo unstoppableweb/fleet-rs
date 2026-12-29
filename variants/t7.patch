@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 31eb33b3b..ef1d1eb85 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1121,7 +1121,7 @@ impl Notices {
+     /// Whether an open run must hear something of this. A turn for a line about a lost message would
+     /// take the place of the answer of the run.
+     pub(super) fn holds_run(&self) -> bool {
+-        let lost = |e: &NoticeEntry| matches!(e.told, Some((_, true)));
++        let lost = |e: &NoticeEntry| e.told.is_some();
+         !self.steered.is_empty() || !self.entries.iter().all(lost)
+     }
+ 

@@ -1,0 +1,26 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 8d4a74f94..57a781419 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -928,7 +928,7 @@ impl Inner {
+                 return Delivery::Held;
+             };
+             // Here, before it takes a slot.
+-            if run && !batch.holds_run() {
++            if run && batch.is_idle() {
+                 return Delivery::Held;
+             }
+             if fallback_only
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 60f2063bf..91735fd94 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1117,7 +1117,7 @@ impl Inner {
+             || st
+                 .notices
+                 .get(&parent)
+-                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
++                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+             || st.kids_of(parent) != 0
+             || st.runs.get(&parent).is_some_and(person);
+         (own, others)

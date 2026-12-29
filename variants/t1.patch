@@ -1,0 +1,125 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 8d4a74f94..c38f1d5e1 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -133,7 +133,7 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
+ 
+ /// One notice as a line of text.
+ fn line(e: &NoticeEntry) -> String {
+-    if let Some((told, _)) = &e.told {
++    if let Some(told) = &e.told {
+         return told.clone();
+     }
+     let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
+@@ -923,14 +923,9 @@ impl Inner {
+             {
+                 return Delivery::Later;
+             }
+-            let run = st.runs.contains_key(&parent);
+             let Some(batch) = st.notices_in(parent, life) else {
+                 return Delivery::Held;
+             };
+-            // Here, before it takes a slot.
+-            if run && !batch.holds_run() {
+-                return Delivery::Held;
+-            }
+             if fallback_only
+                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
+                 && now < batch.deadline(limits.notice_quiet, limits.notice_cap)
+@@ -2661,7 +2656,7 @@ mod tests {
+             "{text}"
+         );
+         let mut own = entry("", DelegationStatus::Failed, 1);
+-        own.told = Some(("a line of Fleet.".into(), false));
++        own.told = Some("a line of Fleet.".into());
+         let text = notice_text(&[cut, own]);
+         assert!(text.starts_with("2 updates from Fleet:\n- "), "{text}");
+         assert!(
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 60f2063bf..4b389dedd 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1005,7 +1005,7 @@ impl Inner {
+             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
+             busy_steer_at: None,
+             hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+-            told: Some((text, lost)),
++            told: Some(text),
+         };
+         let now = tokio::time::Instant::now().into_std();
+         st.notices_of(to, now).add(entry, now);
+@@ -1117,7 +1117,7 @@ impl Inner {
+             || st
+                 .notices
+                 .get(&parent)
+-                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
++                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+             || st.kids_of(parent) != 0
+             || st.runs.get(&parent).is_some_and(person);
+         (own, others)
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 31eb33b3b..af24b634a 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -866,9 +866,8 @@ pub(crate) struct NoticeEntry {
+     pub(crate) busy_steer_at: Option<Instant>,
+     /// Whether it may be a notice turn of its own (see [`Hold`]).
+     pub(crate) hold: Hold,
+-    /// A line of Fleet's own, not a report: the store does not have it. True: it is about a lost
+-    /// message.
+-    pub(super) told: Option<(String, bool)>,
++    /// A line of Fleet's own, not a report: the store does not have it.
++    pub(super) told: Option<String>,
+ }
+ 
+ /// Read-only timing for a report, independent of delivery ownership.
+@@ -1118,13 +1117,6 @@ impl Notices {
+         self.entries.is_empty()
+     }
+ 
+-    /// Whether an open run must hear something of this. A turn for a line about a lost message would
+-    /// take the place of the answer of the run.
+-    pub(super) fn holds_run(&self) -> bool {
+-        let lost = |e: &NoticeEntry| matches!(e.told, Some((_, true)));
+-        !self.steered.is_empty() || !self.entries.iter().all(lost)
+-    }
+-
+     pub(super) fn has_reports(&self) -> bool {
+         self.entries.iter().any(|e| e.told.is_none())
+     }
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index ff64f3ac2..b4ad7b429 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -11209,17 +11209,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+       compaction is a turn that ran, and lets it. In one tab, lines start at
+       most one turn more than all others together. With more than 32 waiting
+       reports and lines, a line can wait for a later turn, or start one turn
+-      more.
++      more, also in the next run of a delegate.
+     - The store writer looks at the live row again before it accepts a turn that
+       only lines about lost messages start. If the tab changed, the turn is
+       refused, and the lines stay.
+     - *Delegates.* A delegate with an open run does not hear of a lost message:
+       only its transcript has the notice. A turn for it would replace the answer
+-      that the parent waits for. A line that waits already when a run begins does
+-      not keep the run open and starts no turn in it (`Notices::holds_run`), also
+-      after a reopen. It goes with the next turn that starts for another reason.
+-      If no such turn comes, or a stop or a restart comes first, the agent never
+-      reads it: only its transcript has the notice.
++      that the parent waits for.
+     - `delegate_not_started` is the answer to a call, so it starts a turn as a
+       report does, also in plan mode and in an open run. A parked delegate with
+       an open run is opened for it.
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index 176be146a..1e01309dc 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -352,7 +352,6 @@ the notice. Do not wait for an answer: look at the state of the other agent with
+ A line about a delegate that did not start comes as a completion notice does.
+ 
+ With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
+-In an open run of a delegate, a line about a lost message starts no turn.
+ 
+ Fleet retries a delegate's open when the permission check moves, but only
+ before a launch, a native request or a durable ACP reservation. If your level
