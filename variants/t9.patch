@@ -1,0 +1,38 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -443,6 +443,7 @@
+ struct PendingReportSteer {
+     identity: steer::Identity,
+     acceptance: Acceptance,
++    deadline: Option<Instant>,
+     reply: Reply<ReportSteerOutcome>,
+ }
+ 
+@@ -1970,6 +1971,9 @@
+                         grace.at = Instant::now() + Duration::from_secs(1);
+                     }
+                 }
++                () = sleep_until_opt(self.report_steer.as_ref().and_then(|steer| steer.deadline)) => {
++                    Box::pin(self.finish_report_steer(false)).await;
++                }
+                 () = sleep_until_opt(self.model_report_retry.as_ref().map(|retry| retry.at)) => {
+                     if let Some(retry) = self.model_report_retry.take()
+                         && self.stream.current_model_revision(retry.revision)
+@@ -6407,6 +6411,8 @@
+                             input: request.input,
+                             reports: request.reports,
+                         },
++                        deadline: (request.method == steer::Method::NativeWait)
++                            .then(|| Instant::now() + Duration::from_secs(15)),
+                         reply,
+                     }));
+                     return;
+@@ -6444,6 +6450,7 @@
+             identity,
+             acceptance,
+             reply,
++            ..
+         } = *pending;
+         let reports = acceptance.reports.clone();
+         let write = self.env.deps.store.write(steer_write(steer::Write::Echo {

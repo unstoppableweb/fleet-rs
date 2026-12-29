@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10394,7 +10394,9 @@
+                 .as_ref()
+                 .is_some_and(|pending| pending.identity.turn() == turn)
+         {
+-            let ended = source == TurnEndSource::Provider && self.closing.is_none();
++            let ended = source == TurnEndSource::Provider
++                && outcome == TurnOutcome::Completed
++                && self.closing.is_none();
+             Box::pin(self.finish_report_steer(ended)).await;
+         }
+         // The model the stopped turn ran on, before the turn closes (the
