@@ -1,0 +1,84 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index bd764ff75..59d1362f1 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1064,9 +1064,7 @@ impl Inner {
+                     return Delivery::Held;
+                 }
+             } else {
+-                if self.delivery.get().is_none() {
+-                    st.drop_reports(parent, entries);
+-                }
++                st.drop_reports(parent, entries);
+                 return Delivery::Held;
+             }
+             wake_attempt
+@@ -1316,9 +1314,11 @@ impl Inner {
+             }
+             ReportSteerOutcome::HeldForProviderEnd
+             | ReportSteerOutcome::Resolved(steer::Resolution::Released) => {
+-                // After a reopen the store decides. It had this release before the reopen read it.
+-                if let Some(batch) = self.state.lock().notices_in(parent, life) {
++                let mut st = self.state.lock();
++                if let Some(batch) = st.notices_in(parent, life) {
+                     batch.restore(entries);
++                } else {
++                    st.drop_reports(parent, entries);
+                 }
+                 if result == ReportSteerOutcome::HeldForProviderEnd {
+                     Delivery::Later
+@@ -2299,7 +2299,7 @@ impl Claim {
+                 if remove {
+                     st.notices.remove(&self.session);
+                 }
+-                if stale && inner.delivery.get().is_none() {
++                if stale {
+                     st.drop_reports(self.session, entries.iter().cloned());
+                 }
+                 if inner.delivery.get().is_some()
+@@ -2479,7 +2479,6 @@ impl TurnClaim for Claim {
+                     Err(ServiceError::conflict("report input was not accepted").not_sent())
+                 }
+                 cutover::InputCommit::Refused(reason) => {
+-                    tracing::warn!(session = %parent, %reason, reports = self.entries.len(), "the store refused a turn; its reports wait again");
+                     #[cfg(test)]
+                     self.inner
+                         .gates
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 7eaacf1a9..2cff4f822 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1262,10 +1262,6 @@ impl Notices {
+     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
+         self.read_revision += 1;
+         self.unwatch(delivered);
+-        // A read during the send can have queued them again.
+-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+-        self.entries.retain(|e| !gone.contains(&e.key()));
+-        self.keys.retain(|k| !gone.contains(k));
+         if let Some(seen) = &mut self.loaded_away {
+             seen.extend(delivered.iter().map(NoticeEntry::key));
+         }
+@@ -1374,6 +1370,9 @@ impl Notices {
+     /// went out after all: the reopen loaded the same reports again).
+     pub(crate) fn forget(&mut self, delivered: &[NoticeEntry]) {
+         self.delivered(delivered);
++        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
++        self.entries.retain(|e| !gone.contains(&e.key()));
++        self.keys.retain(|k| !gone.contains(k));
+     }
+ 
+     fn unwatch(&mut self, delivered: &[NoticeEntry]) {
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 11f97a729..58a80a053 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -11292,7 +11292,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     | Wake and repair | On first activation, page committed unread IDs and reconcile one wake per eligible parent life under the broker lock. Hidden or person-held reports remain held. Resume durable `repair_pending` entries by exact generation with a bounded recovery budget. After repair commits, reconcile from committed unread IDs without making the imported result runnable. Exclude accepted and fenced IDs from wake candidates. | Repeat the unread scan after restart, including after a repair commit that preceded wake registration. Resume only pending repairs; do not recreate accepted results. |
+     | Steer recovery | Before a steer, commit a fence with operation, parent life, turn, one-use steer ID and exact report IDs. Only a matching committed echo accepts them on the original turn. Release requires proof of non-submission or the turn end below. A long command can delay an echo. Log once at 45 seconds, and once at the verdict, with the report IDs. Keep the steer pending until echo or turn end. Queue other reports behind it. Never close a turn for a missing echo. | Resolve the fence before seeding a wake. Exclude unresolved IDs from acceptance and retry. Show them in `fleet_delegates` and `fleet session delegates` as **delivery unresolved; not retried**. |
+     | Unresolved wait | A steer is unresolved after a Stop, a shutdown or an unconfirmed exit. A missing echo closes no turn: a native wait ends when the agent's own helpers end, by an interrupt, a Stop or the exit. Keep all unresolved IDs and allow unrelated reports. A resumable Codex session with a native thread ID parks on an unconfirmed exit without an error. Release the slot only on confirmed process exit. Preserve exit errors. | Bind each steer to its generation. Restart recovery settles an interrupted wait as `resume_failed` with all unresolved IDs. It does not reopen the wait. |
+-    | Turn end without echo | Each end that the provider confirms releases the submitted batch for one more delivery: a completion, an interrupt, a failure, a limit or the exit of the process. A local end is no proof. Skip results the parent read for that child and generation. Warn that the parent may have seen the report. A duplicate is better than a lost result. The repeat goes in a turn, never inside a steer: the released steer keeps its report rows, each unread read marks these reports as repeats, and the store refuses a second steer for them. The store accepts the repeat before the dispatch, so no end of that turn gives a third copy. After a reopen the store decides: what an earlier life of the batch still holds is not put back. The reopen has read each report that was unread, because the store has the release of a steer that was not sent before the session can open again. Only the release after a turn end can come later, so the broker reads the store again then: an accepted report does not come back, and an unread one waits for the next turn that takes reports. A successful send also removes the copies of its reports that a read during the send queued again. When the store refuses a turn, the log has the session, the reason and the number of reports. At a usage limit the repeat waits, as other reports do; the last look before the claim checks a delegate's live limit for a turn that the notice starts. After a Stop it starts nothing. The kept rows go when the parent or the child session is deleted. | Before release, recovery fences the submission. After release, the report is unread and the wake rules above apply; it keeps the warning and does not go into a steer. The read filter is in memory only. An older build takes a kept row for a fence: it does not deliver the report, and lists it as unread. |
++    | Turn end without echo | Each end that the provider confirms releases the submitted batch for one more delivery: a completion, an interrupt, a failure, a limit or the exit of the process. A local end is no proof. Skip results the parent read for that child and generation. Warn that the parent may have seen the report. A duplicate is better than a lost result. The repeat goes in a turn, never inside a steer: the released steer keeps its report rows, each unread read marks these reports as repeats, and the store refuses a second steer for them. The store accepts the repeat before the dispatch, so no end of that turn gives a third copy. A release that the broker handles after a Stop and a reopen reads the store again: an accepted report does not come back, and an unread one waits for the next turn of somebody else. At a usage limit the repeat waits, as other reports do; the last look before the claim checks a delegate's live limit for a turn that the notice starts. After a Stop it starts nothing. The kept rows go when the parent or the child session is deleted. | Before release, recovery fences the submission. After release, the report is unread and the wake rules above apply; it keeps the warning and does not go into a steer. The read filter is in memory only. An older build takes a kept row for a fence: it does not deliver the report, and lists it as unread. |
+     | Restart after activation | Settle interrupted new-schema active generations with bounded `daemon_restarted` recovery where needed. Repair an incomplete projection from its receipt. Use the durable verdict and wake rules above before serving. | Repeat recovery by generation and operation ID. In-memory claims, timers and reservations were volatile; durable submission fences survive. |
+     | Rollback | Before the schema fence commits there is no persistent cutover to undo. After it commits, recover forward only: no downgrade, marker reset, or fallback to legacy delivery, even if delegation is disabled. | Retry with a compatible daemon from the persisted phase. |
+     | Refusal | Bound fence, page, writer and verdict waits. An import or activation refusal stops startup before readiness. Report the phase, safe reason, and available import-class counts to the owner through the startup error and logs, without report text. Do not discard unknown rows or treat a failed read as empty. If a generation cannot settle, record `storage_error` separately from its settlement or quarantine. Expose the exact generation in delivery inspection, exclude it from active queries and waits, and let unrelated trees proceed. | Retry the same durable phase after the owner resolves a startup refusal. A committed storage outcome suppresses further automatic settlement of that generation. If storage refuses even the outcome, log the exact generation and continue the bounded per-generation scan. |

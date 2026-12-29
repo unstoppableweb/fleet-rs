@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index bd764ff..5fe91cb 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2299,7 +2299,7 @@ impl Claim {
+                 if remove {
+                     st.notices.remove(&self.session);
+                 }
+-                if stale && inner.delivery.get().is_none() {
++                if stale {
+                     st.drop_reports(self.session, entries.iter().cloned());
+                 }
+                 if inner.delivery.get().is_some()

@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index bd764ff..610161e 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1064,9 +1064,7 @@ impl Inner {
+                     return Delivery::Held;
+                 }
+             } else {
+-                if self.delivery.get().is_none() {
+-                    st.drop_reports(parent, entries);
+-                }
++                st.drop_reports(parent, entries);
+                 return Delivery::Held;
+             }
+             wake_attempt
