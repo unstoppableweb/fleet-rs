@@ -2636,6 +2636,19 @@ impl Env {
         .map(drop)
     }
 
+    /// Compares in the close itself. After a refusal the next round compares again and says why.
+    pub(super) fn recheck(self: &Arc<Self>, auth: &CallerAuthority, live: &Arc<Live>) -> ParkGuard {
+        let all = Arc::new((Arc::clone(self), auth.clone(), Arc::clone(live)));
+        let reach: Option<SendGuard> = Some(Arc::new(move || {
+            let all = Arc::clone(&all);
+            Box::pin(async move { check_target(&all.0, &all.1, all.2.id, Some(&all.2)).await })
+        }));
+        ParkGuard {
+            reach,
+            dispatch_fence: None,
+        }
+    }
+
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.

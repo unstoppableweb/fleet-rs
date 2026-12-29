@@ -1154,7 +1154,7 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   An agent cannot force `wt rm`, `wt recycle`, `wt new --reuse` or `wt detach` when a session of that
   worktree has a higher permission mode than its own, also a parked, stopped or closed one. The answer
   names the session. Nothing changes, unless the answer says that the worktree stays and gives a
-  number of stopped sessions: then waiting peer messages are gone, too. Ask the person. Your own delegates do not count. When the
+  number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. Ask the person. Your own delegates do not count. When the
   answer says that a session is starting there, try again. The person is not compared.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make

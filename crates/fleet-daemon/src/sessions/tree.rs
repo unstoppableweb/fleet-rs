@@ -101,7 +101,14 @@ impl Env {
         let Some((reach, caller)) = admission else {
             return Ok(None);
         };
-        let auth = reach.authority(caller).await;
+        self.check_ids(reach.authority(caller).await, ids).await
+    }
+
+    async fn check_ids(
+        &self,
+        auth: CallerAuthority,
+        ids: &[SessionId],
+    ) -> ServiceResult<Option<CallerAuthority>> {
         if auth.floor == Some(fleet_core::model::PermissionMode::FullAccess) {
             return Ok(None);
         }
@@ -266,7 +273,6 @@ impl SessionManager {
         let (env, Some((reach, caller))) = (&self.env, admission) else {
             return Ok(None);
         };
-        let auth = reach.authority(caller).await;
         let read = move |conn: &_| sessions::in_worktree(conn, worktree);
         let mut ids = env.store().read(read).await?;
         // A new session has a lease before it has a row that can be compared.
@@ -277,17 +283,20 @@ impl SessionManager {
             return Err(ServiceError::conflict(text));
         }
         let mut own = HashSet::new();
-        if let Some(me) = caller.session().filter(|id| auth.tree.contains(id)) {
+        if let Some(me) = caller.session() {
             // Without this list each session is compared.
             let below = env.subtree(*me).await.unwrap_or_default();
             own.extend(below.iter().map(|node| node.id));
         }
+        // After the reads, and one time for the whole compare.
+        let auth = reach.authority(caller).await;
+        own.retain(|_| caller.session().is_some_and(|me| auth.tree.contains(me)));
         ids.retain(|id| !own.contains(id));
-        env.check_targets(admission, &ids).await?;
+        let auth = env.check_ids(auth, &ids).await?;
         #[cfg(feature = "test-support")]
         if let Some(me) = caller.session() {
             env.close_pauses.tree_stop.pause(*me).await;
         }
-        Ok(Some((auth, own)))
+        Ok(auth.map(|auth| (auth, own)))
     }
 }

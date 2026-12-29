@@ -123,8 +123,12 @@ impl Env {
             }
             self.index.cancel_holds_in(worktree);
             self.jobs.stop_in_worktree(worktree).await;
-            futures::stream::iter(&targets)
-                .for_each_concurrent(SHUTDOWN_CONCURRENCY, |live| async move {
+            let compared = &compared;
+            let closed: Vec<_> = futures::stream::iter(targets)
+                .map(|live| async move {
+                    let compared = compared.as_ref().filter(|(_, own)| !own.contains(&live.id));
+                    #[cfg(feature = "test-support")]
+                    self.close_pauses.forced_close.pause(live.id).await;
                     let closed = live
                         .call(|reply| {
                             Command::Close(Box::new(CloseCmd {
@@ -134,16 +138,19 @@ impl Env {
                                 ancestor: false,
                                 tree_stop: None,
                                 accepted: None,
-                                guard: None,
+                                guard: compared.map(|(auth, _)| self.recheck(auth, &live)),
                             }))
                         })
                         .await;
-                    if let Err(e) = closed {
+                    if let Err(e) = &closed {
                         tracing::warn!(session = %live.id, error = ?e, "stopping session failed");
                     }
+                    closed.ok().map(|()| live.id)
                 })
+                .buffer_unordered(SHUTDOWN_CONCURRENCY)
+                .collect()
                 .await;
-            stopped.extend(targets.iter().map(|l| l.id));
+            stopped.extend(closed.into_iter().flatten());
 
             // The lease count is the authority (it also covers a lease whose
             // hold is not registered yet).
