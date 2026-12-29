@@ -4,6 +4,7 @@
 //! (`fleet ... | head`) is an ordinary error that `main` treats as success
 //! instead of a panic.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 
@@ -102,24 +103,53 @@ pub(crate) fn escape_controls(json: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Whether a terminal acts on `c`: a control code, or a mark that turns the direction of text.
+fn acts(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// `text` with a `?` for each character that a terminal acts on, but the characters of `keep` as
+/// they are. A clean text is not copied.
+pub(crate) fn safe<'a>(text: &'a str, keep: &str) -> Cow<'a, str> {
+    let bad = |c: char| acts(c) && !keep.contains(c);
+    if !text.contains(bad) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").replace(bad, "?"))
+}
+
+/// What [`line`], [`raw`] and [`note`] keep of the characters that a terminal acts on.
+const KEEP: &str = "\n\t";
+
 /// Writes `text` followed by a newline.
 pub(crate) fn line(text: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    out.write_all(text.as_bytes())?;
+    out.write_all(safe(text, KEEP).as_bytes())?;
     out.write_all(b"\n")
 }
 
-/// Writes `text` as is and flushes (for streaming output).
+/// Writes `text` without a newline and flushes (for streaming output).
 pub(crate) fn raw(text: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    out.write_all(text.as_bytes())?;
+    out.write_all(safe(text, KEEP).as_bytes())?;
     out.flush()
 }
 
 /// Writes a line to stderr (diagnostics and progress).
 pub(crate) fn note(text: &str) {
     let mut err = io::stderr().lock();
-    let _ = err.write_all(text.as_bytes());
+    let _ = err.write_all(safe(text, KEEP).as_bytes());
+    let _ = err.write_all(b"\n");
+}
+
+/// Writes a line of JSON to stderr, with the rule of [`json`]: every value stays.
+pub(crate) fn json_note(json: &str) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(escape_controls(json).as_bytes());
     let _ = err.write_all(b"\n");
 }
 
@@ -162,7 +192,8 @@ impl Table {
                 if i > 0 {
                     text.push_str("  ");
                 }
-                text.push_str(cell);
+                let cell = safe(cell, "");
+                text.push_str(&cell);
                 let pad = widths[i].saturating_sub(cell.chars().count());
                 text.extend(std::iter::repeat_n(' ', pad));
             }
@@ -223,6 +254,24 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each piece of a stream is safe alone, also if a code is cut between two pieces.
+    #[test]
+    fn a_terminal_acts_on_no_piece_of_a_text() {
+        let codes = "a\u{1b}[2J\u{9b}1m\u{7}\u{8}\u{7f}\r\u{61c}\u{200e}\u{202e}\u{2069}b\n\tc";
+        let shown = "a?[2J?1m????????b\n\tc";
+        for (at, _) in codes.char_indices() {
+            let (first, rest) = codes.split_at(at);
+            let pieces = [first, rest].map(|piece| super::safe(piece, super::KEEP));
+            assert_eq!(pieces.concat(), shown, "{at}");
+        }
+        assert_eq!(super::safe("a\r\nb", super::KEEP), "a\nb");
+        assert_eq!(super::safe("a\n\tb", ""), "a??b");
+        // Joined emoji and other alphabets stay, and a clean text is not copied.
+        let clean = "é שלום 👩\u{200d}💻 \u{26a0}\u{fe0f}\n\t|";
+        let kept = super::safe(clean, super::KEEP);
+        assert!(matches!(kept, std::borrow::Cow::Borrowed(text) if text == clean));
+    }
+
     /// DEL and C1 controls in a string never reach the terminal raw, and the
     /// value reads back the same.
     /// The streamed escape gives the same text as the whole-string one,

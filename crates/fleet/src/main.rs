@@ -142,7 +142,12 @@ async fn main() -> ExitCode {
         Err(error) => {
             let (code, text) = report(&error, as_json, extended_delivery);
             if let Some(text) = text {
-                out::note(&text);
+                // A text error starts with "fleet: ".
+                if as_json && text.starts_with('{') {
+                    out::json_note(&text);
+                } else {
+                    out::note(&text);
+                }
             }
             ExitCode::from(code)
         }
@@ -223,10 +228,7 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
         && let Some((code, refusal)) = refusal(e, delivery)
     {
         let text = if as_json {
-            serde_json::to_string(&refusal).map_or_else(
-                |_| plain(error),
-                |text| out::escape_controls(&text).into_owned(),
-            )
+            serde_json::to_string(&refusal).unwrap_or_else(|_| plain(error))
         } else if let (Some(holder), Some(delay)) = (refusal.holder, refusal.retry_after_ms) {
             safe_lines(&format!(
                 "fleet: {error:#}; holder: {holder}; retry after {delay} ms"

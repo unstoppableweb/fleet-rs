@@ -670,7 +670,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
-  Human tables are for humans and change freely.
+  Human tables are for humans and change freely. Text output, also in a pipe or a file, shows `?` for
+  control codes and direction marks; `--json` keeps every character.
 - Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`

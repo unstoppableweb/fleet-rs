@@ -1957,6 +1957,8 @@ fn show(s: &Session, background_command: bool) -> std::io::Result<()> {
     }
     let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     for (key, value) in rows {
+        // The next lines of a value stand under it, so that no text makes a row of its own.
+        let value = value.replace('\n', &format!("\n{:width$}  ", ""));
         line(&format!("{key:<width$}  {value}"))?;
     }
 
@@ -2403,7 +2405,7 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
                 None => "unknown",
             }
         }
-        format!(
+        render::terminal_safe(&format!(
             "input={} cache_read={} cache_write={} output={} reasoning={} model={} effort={} context={} window={} input_includes_cache={} output_includes_reasoning={}",
             count(u.input_tokens),
             count(u.cache_read_tokens),
@@ -2416,7 +2418,8 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
             count(u.context_window),
             flag(u.input_includes_cache),
             flag(u.output_includes_reasoning)
-        )
+        ))
+        .into_owned()
     }
     let Some(usage) = usage else {
         return Ok(line("Tokens: unavailable (daemon has no usage method)")?);

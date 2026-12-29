@@ -59,7 +59,9 @@ pub(crate) async fn run(ctx: &Ctx, args: WatchArgs) -> Result<ExitCode> {
             continue;
         }
         match item {
-            SubscriptionItem::Event(envelope) => line(&render::event(&envelope))?,
+            SubscriptionItem::Event(envelope) => {
+                line(&render::terminal_safe(&render::event(&envelope)))?;
+            }
             SubscriptionItem::Deltas(batch) => line(&render::deltas(&batch))?,
             SubscriptionItem::SnapshotRequired(reason) => note(&format!(
                 "-- snapshot required ({}): re-list to resync",

@@ -14042,7 +14042,9 @@ controller code over the stub relay.
 
 ## 11. Interfaces
 
-- **CLI `fleet`**: thin client; human and `--json` output. After the fact, a
+- **CLI `fleet`**: thin client; human and `--json` output. `out.rs` writes all
+  text, also to a pipe or a file, with `?` for control codes and direction marks
+  (line breaks and tabs stay); `--json` keeps every character. After the fact, a
   turn that failed or was interrupted reads in `session transcript` as `turn
   failed: <message>` / `turn interrupted` (and an error notice as `error:
   <message>`), in `session show` as a `last turn` row, and in `session list` as

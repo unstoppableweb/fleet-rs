@@ -316,12 +316,12 @@ pub(crate) async fn attach(
         }
     } else {
         let model = opened.model();
-        note(&format!(
+        note(&render::terminal_safe(&format!(
             "session {} ({}) {}",
             model.session().id,
             render::session_state(&model.session().state),
             model.session().title
-        ));
+        )));
         if model.has_older() {
             note("older items omitted; `fleet session transcript --all` prints everything");
         }
