@@ -1,0 +1,30 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index ea7b62378..4f2909376 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -34533,7 +34533,7 @@ async fn background_timeout_keeps_session_with_or_without_tasks() {
+         let rig = Rig::new().await;
+         *rig.inner().background_wait_limit.lock() = Duration::from_secs(1);
+         let root = rig.root().await;
+-        let child = start_background(&rig, root).await;
++        let child = start_background(&rig, root).await; hold_the_end(&rig, child);
+         if clear {
+             clear_background(&rig, child).await;
+         }
+@@ -34571,6 +34571,16 @@ async fn background_timeout_keeps_session_with_or_without_tasks() {
+     }
+ }
+ 
++/// TRIAL: the store of the end stands still for five seconds.
++fn hold_the_end(rig: &Rig, child: SessionId) {
++    let (held, release) = rig.inner().persist.before_settle.arm(child);
++    tokio::spawn(async move {
++        held.await.unwrap();
++        tokio::time::sleep(Duration::from_secs(5)).await;
++        let _ = release.send(());
++    });
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn background_stale_expiry_cannot_stop_followup_or_later_generation() {
+     let rig = Rig::new().await;
