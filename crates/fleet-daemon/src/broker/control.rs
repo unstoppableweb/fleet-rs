@@ -10,6 +10,7 @@ use fleet_core::model::{
     Delegation, DelegationPhase, DelegationStatus, DelegationWait, PermissionMode, Session,
     SessionState,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
@@ -29,7 +30,7 @@ use super::error::ToolError;
 use super::notice::mail_input;
 use super::settle::Outcome;
 use super::spawn::launch_ctx;
-use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
+use super::state::{Caps, Followup, Job, Mail, ResumeJob, Run, State};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 #[cfg(test)]
@@ -605,15 +606,32 @@ impl Inner {
     /// A stop of `child` takes the messages that wait behind its run and in
     /// the queue of its tree, so that nothing starts a run with them later,
     /// and tells the senders. Whether one waited in the queue.
-    pub(super) fn drop_waiting_messages(&self, st: &mut State, child: SessionId) -> bool {
-        if let Some((_, _, Some(authority))) = st.take_followup(child) {
+    pub(super) fn drop_waiting_messages(
+        self: &Arc<Self>,
+        st: &mut State,
+        child: SessionId,
+    ) -> bool {
+        if let Some(lost @ (_, _, Some(authority))) = &st.take_followup(child) {
             self.report_unsent(st, child, &authority.followups);
+            self.tell_lost(st, child, lost);
         }
         let queued = st.take_queued_message(child);
-        if let Some(job) = &queued {
-            self.report_unsent(st, child, job.followups());
+        if let Some(lost @ (_, _, Some(authority))) = &queued {
+            self.report_unsent(st, child, &authority.followups);
+            self.tell_lost(st, child, lost);
         }
         queued.is_some()
+    }
+
+    /// Its agent reads that `child` did not get the text of a sender. No harness has the text. A
+    /// parent that stops `child` itself has it in the answer of that call.
+    pub(super) fn tell_lost(self: &Arc<Self>, st: &State, child: SessionId, lost: &Followup) {
+        if st.intents.get(&child).is_none_or(|stop| !stop.silent) {
+            let (sender, words) = (lost.0, &lost.1[..cut_end(&lost.1, 80)]);
+            let line = format!("Follow-up to {child} ({words}) was not sent.");
+            let inner = Arc::clone(self);
+            tokio::spawn(async move { inner.told(sender, line, true) });
+        }
     }
 
     /// Tells the senders of `followups` that `child` does not get them, and
