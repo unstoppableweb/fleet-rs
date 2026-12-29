@@ -257,6 +257,8 @@ pub(crate) struct Inner {
     /// Queued texts of the person that have no saved notice yet. `None`: in its start, or a task
     /// has the line.
     unsent: Mutex<BTreeMap<(SessionId, TurnId), Option<String>>>,
+    /// Lost messages of agents while Fleet stops: the lines for each sender and code.
+    left_mail: Mutex<BTreeMap<(SessionId, &'static str), Vec<String>>>,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -1200,6 +1202,7 @@ impl Broker {
             state: Mutex::new(State::starting()),
             send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             unsent: Mutex::default(),
+            left_mail: Mutex::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
@@ -1484,7 +1487,9 @@ impl Broker {
     /// record changes before the writer closes. Call after session shutdown.
     pub async fn shutdown(&self) {
         self.end_queued_texts();
+        let until = tokio::time::Instant::now() + UNSENT_LIMIT / 2;
         self.save_unsent(true).await;
+        self.inner.tell_left_mail(until).await;
         let (ack, drained) = oneshot::channel();
         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
             let _ = drained.await;

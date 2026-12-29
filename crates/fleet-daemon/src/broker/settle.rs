@@ -916,9 +916,16 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
+            let lost = [MAIL_LOST, "Fleet stopped"][usize::from(self.closing())];
+            let why = [lost, "No answer came"][usize::from(may_have)];
             let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
             let message = format!("Message to {to} ({words}): {end} {why}. {next}");
+            if self.closing() {
+                // The chat of the sender closes now. `Broker::shutdown` writes the line after that.
+                let mut left = self.left_mail.lock();
+                left.entry((mail.from, code)).or_default().push(message);
+                continue;
+            }
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
@@ -937,6 +944,28 @@ impl Inner {
         }
         self.tell_senders(session, mail);
         self.interest_changed(st, session);
+    }
+
+    /// Mail is in memory only: what still waits when the chats have closed ends here. Each sender
+    /// gets one notice for each code. Only the wait has a limit.
+    pub(super) async fn tell_left_mail(self: &Arc<Self>, until: tokio::time::Instant) {
+        let waiting: Vec<_> = self.state.lock().mail.keys().copied().collect();
+        for id in waiting {
+            // A chat that did not close in time can still send a claimed message.
+            let open = self.sessions.has_slot(id);
+            self.close_mail(&mut self.state.lock(), id, open);
+        }
+        let inner = Arc::clone(self);
+        let tell = tokio::spawn(async move {
+            let next = || inner.left_mail.lock().pop_first();
+            while let Some(((sender, code), lines)) = next() {
+                inner.capacity_notice(sender, code, lines.join("\n")).await;
+            }
+        });
+        if tokio::time::timeout_at(until, tell).await.is_err() {
+            let senders = self.left_mail.lock().len();
+            tracing::warn!(senders, "lost messages have no notice at the stop");
+        }
     }
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
