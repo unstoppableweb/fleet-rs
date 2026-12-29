@@ -12705,8 +12705,8 @@ it was read. Run it again.” A successful snapshot needs no such warning.
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under
-the selection lock. Project take-back also removes unpublished copies in
-the same transaction. The count includes copies published before that
+the selection lock. Project take-back also removes pending copies in
+the same transaction. The count includes copies ready before that
 transaction. Removals do not create notices.
 
 New sessions, forks and delegated children copy only valid project approvals
