@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index a8338e7..83ac0d3 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1448,7 +1448,7 @@ impl Env {
+         let saved_row = session.clone();
+         let current = super::replay::family(&session.harness);
+         let id = session.id;
+-        let stopped = !session.state.is_live() && session.state != SessionState::Parked;
++        let stopped = session.state == SessionState::Stopped;
+         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
+             handoff.applying.is_some()
+                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))

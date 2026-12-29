@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 7491e83..ea3bdb9 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -825,7 +825,7 @@ impl Env {
+         let ours = |label: &str| label.ends_with(&id.to_string());
+         let earlier = supervisor.orphan_registry();
+         if supervisor.children().iter().any(|child| ours(&child.label))
+-            || earlier.is_some_and(|l| l.has_unproven_inherited_matching(|r| ours(&r.label)))
++            || false && earlier.is_some_and(|l| l.has_unproven_inherited_matching(|r| ours(&r.label)))
+         {
+             return Err(ServiceError::conflict(format!(
+                 "The agent program of session {id} may still run. Wait until it ends, then resume \
