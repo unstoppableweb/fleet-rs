@@ -10693,6 +10693,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     turn, whose end settles it only when no background work or delegates remain.
     The deadline for each idle wait for a background follow-up is one hour.
     An owned follow-up cancels the timer. A native turn can delay expiry.
+    If a job is still listed or a question is open after a turn that the agent started
+    itself, and that turn completed with an answer, the hour starts again after the
+    five seconds.
+    Output of a job, a change of the job list, and a turn that failed or was
+    interrupted do not start it again. So an agent that ends such a turn at least
+    once an hour keeps the run open with no limit. A stop ends it.
     The session actor keeps a delegate awaiting this follow-up non-parkable
     even after its live task set clears, so eviction cannot lose the wake-up.
     Set the guard at turn end before broker processing. Release it at turn start,
@@ -10703,14 +10709,43 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
     or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
-    over and which item is the last complete answer (`WAIT_OVER`), and how to read
-    it. The first line says "may be not final" when a job was listed at the end of
-    that turn, or at expiry if the turn ended before it. So the mark belongs to the
-    answer that the result names: a turn that completes after expiry and before the
-    settlement gives a newer answer with its own mark. `fleet_delegate_output` gives
-    the line as `note`. It is stored with the result, so it does not change when the
-    job ends later. Without such an answer, and after a restart of Fleet, the result
-    has only the reason.
+    over, which item is the last complete answer (`WAIT_OVER`) and that it may be
+    not final; and how to read it. The first line always says "may be not final":
+    most often something is still open at the hour (see below). But the hour can also
+    run out during the last own turn, or after a turn that failed.
+    `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
+    restart of Fleet, the result has only the reason.
+    *The close after an own turn.* A turn that the agent starts itself has no slot
+    and no owned end. When it ends, Fleet waits five seconds (`OWN_TURN_QUIET`),
+    because a next one can start at once and nothing tells Fleet before. Then the
+    answer of that turn closes the run, if no later turn ended and nothing is open.
+    Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
+    open is over, the end of the turn that follows looks again. One function has the
+    list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
+    for a listed job and for the work of others, but not for an open question. This is
+    open:
+    - a job that the live row lists;
+    - an active delegate;
+    - a report that the agent did not get;
+    - a message: one of the person or a follow-up of the parent that is held, waits
+      for a slot or is on its way, and mail that can start a turn now;
+    - an open question of the agent;
+    - a usage limit, and each other turn that failed, was interrupted or gave no
+      answer: then the last turn has no answer (`Run::answer`).
+
+    The row of the session reads idle before the hook gives the answer of a next turn.
+    So the look first asks the actor (`actor_step`) and waits for its word.
+    If the store refuses the end because a next own turn runs, it says so
+    (`SettlementCommit::OwnTurn`). The run waits again at once, and its hour starts at
+    this refusal. The end is not repeated: only the look after that turn closes the run,
+    with the answer of that turn. If that turn fails, is interrupted or gives no answer,
+    the run stays open for the rest of the hour. An end that the store refuses for
+    another reason, a failed end and a stop are repeated.
+    At the close, the session is released from its wait for a next turn, so it can park.
+    The look at stuck runs and this close never end one run two times. A run that only
+    waits is not stuck, and both act under the state lock, only if no end has begun.
+    A turn that the agent starts after the close belongs to no run. Its text is only
+    in the transcript of the delegate, and the parent hears nothing of it.
     A parked session stays parked. Resume adds no second result.
     The actor accepts and settles a native turn that starts while the release-only
     marker from `FailReleasedWait` is present.
@@ -10734,7 +10769,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Timers are cancelled on settlement and reject stale generation/wait epochs.
     The periodic idle scan protects up to eight timed waits across the daemon.
     The protection applies only to the exact wait and its live session actor.
-    The expiry attempt uses the original one-hour deadline.
+    The expiry attempt uses the deadline of the last start of the hour.
     The protection does not apply to capacity eviction or explicit Park.
     A person send without steering returns `Conflict` while a protected delegate
     runs a native turn.
