@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index afab16d..3af0868 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1789,7 +1789,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+         let text = blocks.find_map(|(at, block)| match block {
+             ContentBlock::Text { text } => text
+                 .get(input.meta.authored_start(at)?..)
+-                .filter(|text| !text.trim().is_empty()),
++                .filter(|_| true),
+             _ => None,
+         });
+         let text = text.map(|text| &text[..cut_end(text, text.len().min(80))]);

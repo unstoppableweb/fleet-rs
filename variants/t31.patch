@@ -1,0 +1,19 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index afab16d..db865b8 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -2806,14 +2806,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+         }
+ 
+         // A prompt the CLI began has the end of its turn to show for it.
+-        for input in std::mem::take(&mut self.unproven) {
+-            if input.steer || input.state == "queued" {
+-                let said = "Not known whether the agent took it before it ended:";
+-                let said = format!("{said} {}", input.words);
+-                self.note_message("delivery_unknown", said).await;
+-            }
+-        }
+-
+         // stdin: ask the writer to stop; abort it if it is stuck on a pipe
+         // nobody reads.
+         let _ = self.out_tx.try_send(Out::Close);

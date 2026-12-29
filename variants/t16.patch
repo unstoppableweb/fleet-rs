@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/follow.rs b/crates/fleet/src/follow.rs
+index 6709c06..25621ae 100644
+--- a/crates/fleet/src/follow.rs
++++ b/crates/fleet/src/follow.rs
+@@ -533,7 +533,7 @@ impl View {
+                 }
+                 // What became of a message has no event of its own.
+                 ItemBody::Notice(notice)
+-                    if matches!(notice.code.as_str(), "steer_dropped" | "delivery_unknown") =>
++                    if !notice.code.is_empty() =>
+                 {
+                     self.event(EventKind::Notice { notice }, false, ended)?;
+                 }

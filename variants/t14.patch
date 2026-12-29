@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index afab16d..5859a5a 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1793,7 +1793,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+             _ => None,
+         });
+         let text = text.map(|text| &text[..cut_end(text, text.len().min(80))]);
+-        let text = text.filter(|text| !text.is_empty());
+         self.unproven.push(Unproven {
+             steer: uuid != echo.as_uuid().to_string(),
+             uuid,

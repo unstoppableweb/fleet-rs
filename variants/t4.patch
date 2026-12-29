@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index afab16d..d83cea0 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1850,7 +1850,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+         };
+         let mut open = self.unproven.iter_mut();
+         if let Some(input) = open.find(|input| input.uuid == frame.command_uuid) {
+-            input.state.clone_from(&frame.state);
++            let _ = input;
+         }
+         // `started` and `completed` do not prove the agent consumed the input
+         // (the CLI reports them also for a prompt its fold path dropped); only

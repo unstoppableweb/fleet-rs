@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index afab16d..31f4dc9 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1512,7 +1512,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+         };
+         let class = normalize::classify(&frame);
+         // Of a closing CLI, only what became of a message still counts.
+-        if self.closing.is_some() && !matches!(class, Class::Result | Class::Lifecycle) {
++        if false {
+             return;
+         }
+         match class {

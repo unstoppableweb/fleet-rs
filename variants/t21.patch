@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index 2a09308..d2116fd 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1454,7 +1454,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+         // Best effort: make the CLI abandon the turn instead of finishing it
+         // after EOF, and drop what waits there, also with no turn running (at
+         // a Stop always: the CLI's own task notices can start a turn, too).
+-        if running || mode == CloseMode::Stop || !self.unproven.is_empty() {
++        if running || mode == CloseMode::Stop || !self.steers.is_empty() {
+             let id = self.next_request_id();
+             self.write(request_line(
+                 &id,

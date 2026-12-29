@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index afab16d..ef00fcf 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1438,7 +1438,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+         // after the abort: the person who interrupts wants it to stop. With
+         // none, do not ask: the flag also drops the CLI's own task notices.
+         let mut open = self.unproven.iter();
+-        let cancel_queued = open.any(|input| input.steer && input.state != "completed");
++        let cancel_queued = open.any(|input| input.state != "completed");
+         self.send_ctl(
+             OutRequest::Interrupt { cancel_queued },
+             PendingKind::Interrupt,
