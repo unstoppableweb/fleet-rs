@@ -4145,6 +4145,8 @@ struct Probe {
     accepted_close_gate: Option<Arc<Gate>>,
     driver_shutdown: Option<Arc<tokio::sync::Semaphore>>,
     close_error: Option<String>,
+    /// The next close is refused, and the agent stays.
+    close_refused: std::sync::atomic::AtomicBool,
     parks_enabled: std::sync::atomic::AtomicBool,
     dispatch_entry: std::sync::Mutex<Option<Arc<Gate>>>,
     hang_start_turn: std::sync::atomic::AtomicBool,
@@ -5119,6 +5121,9 @@ impl HarnessSession for ProbeSession {
     async fn close(&self, _mode: CloseMode) -> Result<NativeRef, HarnessError> {
         let index = self.probe.closes.fetch_add(1, Ordering::Relaxed);
         self.probe.close_observed.notify_one();
+        if self.probe.close_refused.swap(false, Ordering::Relaxed) {
+            return Err(HarnessError::Unavailable("synthetic close refusal".into()));
+        }
         if let Some(gate) = &self.probe.accepted_close_gate {
             let gate = Arc::clone(gate);
             let sink = self.probe.sink(self.session);
@@ -14801,21 +14806,26 @@ async fn a_fork_ends_without_its_requester_and_on_a_stop() {
 
 #[tokio::test]
 async fn a_refused_fork_that_cannot_be_stopped_is_named() {
-    let probe = Arc::new(Probe {
-        acp: true,
-        close_error: Some("synthetic close refusal".into()),
-        ..Probe::default()
-    });
-    let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, false)).await;
-    let text = format!("session {} did not stop", fork.id);
-    assert!(error.message.contains(&text), "{error:?}");
-    assert!(
-        error.message.contains("synthetic close refusal"),
-        "{error:?}"
-    );
-    assert_eq!(fork.permission_mode, PermissionMode::Plan);
-    assert!(matches!(fork.state, SessionState::Failed { .. }));
-    rig.kernel.shutdown().await;
+    // The agent exits with an error, or it refuses the stop and stays.
+    for stays in [false, true] {
+        let why = "synthetic close refusal";
+        let probe = Arc::new(Probe {
+            acp: true,
+            close_error: (!stays).then(|| why.into()),
+            close_refused: stays.into(),
+            ..Probe::default()
+        });
+        let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, stays)).await;
+        let text = format!("session {} did not stop", fork.id);
+        assert!(error.message.contains(&text), "{error:?}");
+        assert!(error.message.contains(why), "{error:?}");
+        assert_eq!(fork.permission_mode, PermissionMode::Plan);
+        let ended = matches!(fork.state, SessionState::Failed { .. });
+        assert!(ended, "stays={stays}: {:?}", fork.state);
+        let live = || rig.kernel.sessions.counters().live;
+        wait_for("only the source", async || (live() == 1).then_some(())).await;
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]

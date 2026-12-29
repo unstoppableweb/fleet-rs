@@ -33175,12 +33175,23 @@ async fn input_to_a_new_session(case: &str) {
                 ..SessionFilter::default()
             };
             let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
-            queue(page.items[0].id).await;
+            let tab = page.items[0].id;
+            queue(tab).await;
             if case == "a removed checkout" {
+                let (closing, close) = sessions.removed_gate().arm(tab);
                 assert_ne!(sessions.cancel_worktree_holds(rig.worktree), 0);
+                open.send(()).unwrap();
+                short_step("the close", closing).await.unwrap();
+                // The actor answers, so its start is complete. The close is not on its way yet.
+                rig.actor_idle(tab).await;
+                let taken = rig.inner().state.lock().mail_claims.contains_key(&tab);
+                assert!(!taken, "a message goes to a folder that goes away");
+                assert_eq!(mail_queue(&rig, tab), [WORDS]);
+                close.send(()).unwrap();
+                return tab;
             }
             open.send(()).unwrap();
-            return page.items[0].id;
+            return tab;
         }
         open.send(()).unwrap();
         // The source is read before the copy, before the fork has a row, and before it is ready.
