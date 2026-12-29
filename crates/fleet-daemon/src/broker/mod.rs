@@ -1051,6 +1051,13 @@ impl SessionHooks for Hooks {
     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
         if let Some(inner) = self.0.upgrade() {
             inner.release_idle_grant(session, life);
+            inner.recheck_hour(session);
+        }
+    }
+
+    fn claim_released(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.recheck_hour(session);
         }
     }
 

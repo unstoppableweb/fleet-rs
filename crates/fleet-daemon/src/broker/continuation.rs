@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::state::{Continuation, ExpiryPhase, WakeUndo};
+use super::state::{Continuation, WakeUndo};
 use super::{Inner, ResumeAttempt};
 use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
 
@@ -483,7 +483,6 @@ impl Inner {
             if let Some(wait) = run.background_wait.as_mut()
                 && wait.epoch == run.background_epoch
                 && wait.proof == Some(previous)
-                && (wait.phase == ExpiryPhase::Armed || previous.key.life == end.key.life)
             {
                 wait.proof = Some(*end);
                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
