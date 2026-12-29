@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index c2a42d3..382f1f6 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -7370,7 +7370,6 @@ impl Actor {
+                 | SessionUpdate::ToolCall(_)
+                 | SessionUpdate::ToolCallUpdate(_)
+                 | SessionUpdate::Plan(_) => {
+-                    self.note_prompt_work();
+                     *progress = true;
+                 }
+                 SessionUpdate::AvailableCommandsUpdate(u) => {

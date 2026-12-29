@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index c2a42d3..c120ffc 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8617,7 +8617,7 @@ impl Actor {
+         // Only the response to this sequence can settle this input.
+         let lost = prompt_transport_lost(&result);
+         // An error after the agent worked on the prompt is no refusal.
+-        let mut taken = result.is_ok();
++        let mut taken = true;
+         if sequence == first_sequence {
+             let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
+             let mut turns = self.shared.turns.lock();

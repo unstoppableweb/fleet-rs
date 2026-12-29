@@ -1,0 +1,75 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index c2a42d39a..5e21fe2bd 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8616,8 +8616,6 @@ impl Actor {
+     ) -> Flow {
+         // Only the response to this sequence can settle this input.
+         let lost = prompt_transport_lost(&result);
+-        // An error after the agent worked on the prompt is no refusal.
+-        let mut taken = result.is_ok();
+         if sequence == first_sequence {
+             let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
+             let mut turns = self.shared.turns.lock();
+@@ -8633,7 +8631,6 @@ impl Actor {
+                 };
+                 let id = active.id;
+                 turns.record_start(id, verdict);
+-                taken |= turns.start_verdict == Some((id, StartVerdict::Taken));
+             }
+         }
+         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
+@@ -8662,7 +8659,7 @@ impl Actor {
+             } else {
+                 HarnessEvent::InputSettled {
+                     echo,
+-                    item: taken.then_some(echo),
++                    item: result.is_ok().then_some(echo),
+                 }
+             };
+             if self.sink.send(receipt).await.is_err() {
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index 67d801727..1e275411f 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -194,9 +194,9 @@ pub enum HarnessEvent {
+     /// (`TurnInput::meta`), sent only on the harness protocol's own proof:
+     /// it took exactly that input (`item`: its own user item for it), or
+     /// said it did not (`None`: refused, cancelled before delivery, or an
+-    /// error answer before any work on it). Order, queueing or timing are
+-    /// never proof. Only a proven, taken input enters fleet's send record,
+-    /// the user side a harness handoff replays.
++    /// error answer). Order, queueing or timing are never proof. Only a
++    /// proven, taken input enters fleet's send record, the user side a
++    /// harness handoff replays.
+     InputSettled {
+         /// The echo id the daemon gave the input.
+         echo: fleet_core::ItemId,
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 15b589632..6f8abeea3 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -3218,9 +3218,8 @@ that harness is gone or at its usage limit and costs no model call.
+   written only on the harness protocol's proof that it took exactly that
+   input (`HarnessEvent::InputSettled`: Codex's echo of the
+   `clientUserMessageId` fleet sent, Claude's `result` listing the input's
+-  uuid, ACP's response to that prompt unless cancelled, or an ACP error after
+-  the agent worked on it), naming the harness's own user item for it;
+-  without proof (refused, cancelled,
++  uuid, ACP's response to that prompt unless cancelled), naming the
++  harness's own user item for it; without proof (refused, cancelled,
+   failed, suppressed, or none within 30 minutes) nothing is recorded. A row holds
+   each block's origin
+   (`TurnInput::origins`, set inside the daemon on every send path and never
+@@ -11020,10 +11019,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     an adapter refuses before it submits. ACP keeps the mail
+     prefix claimed after local enqueue, including mail riding another turn.
+     The matching provider receipt consumes the prefix on acceptance or releases
+-    it in queue order on refusal. An error answer is a refusal only when the agent
+-    showed no work on that prompt before it (text, a tool, a plan, a permission
+-    request or a question). After work the message counts as delivered, as on
+-    Claude and Codex. A refusal holds the queue through automatic
++    it in queue order on refusal. A refusal holds the queue through automatic
+     idle wakes until new mail arrives or a person starts a turn. Transport loss,
+     exit without a receipt, and a cancelled prompt (including an error in
+     reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
