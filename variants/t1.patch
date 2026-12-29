@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -899,7 +899,7 @@
+         // At a usage limit the turn fails, and what it carries is used up. It stays news.
+         let limit = fleet_core::model::InterruptionCause::UsageLimit;
+         let stop = row.interrupted.as_ref().map(|stop| stop.cause);
+-        let limited = row.state == SessionState::Idle && self.sessions.limited(parent);
++        let limited = row.hidden && self.sessions.limited(parent);
+         if limited || stop == Some(limit) && !self.waits_for_notices(parent) {
+             return Delivery::Held;
+         }
