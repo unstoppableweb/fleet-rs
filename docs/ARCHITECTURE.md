@@ -13673,6 +13673,7 @@ import before it accepts a Slack message or checks a session's root mark for a l
 read. The active thread map comes from the imported data.
 
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
+If the worktree index is incomplete and lacks the requested worktree, Fleet answers `Unconfirmed` for any chat ID from an admitted sender.
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
 Hosted message IDs must be non-blank, free of control characters, and at most 256 UTF-8 bytes (`valid_hosted_message_id`).
