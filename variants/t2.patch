@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/orphan.rs	2026-12-29 03:18:05
++++ b/crates/fleet-proc/src/orphan.rs	2026-12-29 03:18:05
+@@ -624,7 +624,7 @@
+         return ProcessLook::Unknown;
+     }
+     let mut record = OrphanRecord::for_pid(pid, pid, "");
+-    (record.start_time, record.job_owned) = (Some(start_time), cfg!(windows));
++    (record.start_time, record.job_owned) = (process_start_time(pid).or(Some(start_time)), cfg!(windows));
+     match discover(&record, &Os) {
+         Discovery::Stale => ProcessLook::Gone,
+         Discovery::Survivor(running) => running

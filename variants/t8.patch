@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/orphan.rs	2026-12-29 03:17:22
++++ b/crates/fleet-proc/src/orphan.rs	2026-12-29 03:17:22
+@@ -682,7 +682,7 @@
+ /// A process that ends during the check may have started another one that no
+ /// list shows. Then this looks again at once: some callers ask only one time.
+ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+-    let mut looks = (0..3).map(|_| look_once(rec, os));
++    let mut looks = (0..1).map(|_| look_once(rec, os));
+     looks.find(|found| *found != ENDED).unwrap_or(ENDED)
+ }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-28 21:05:46
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-28 21:05:46
+@@ -2004,7 +2004,7 @@
+                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
+                 () = sleep_until_opt(exit_deadline) => {
+                     tracing::warn!(session = %self.id, "harness did not report exit after close");
+-                    let gone = Box::pin(self.program_is_gone()).await;
++                    let gone = false && Box::pin(self.program_is_gone()).await;
+                     let error = (!gone).then(|| "harness did not confirm exit after close".into());
+                     Box::pin(self.finish_exit(error, gone, !gone)).await;
+                 }

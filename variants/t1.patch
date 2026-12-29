@@ -1,0 +1,263 @@
+diff --git a/crates/fleet-daemon/src/broker/legacy_recovery.rs b/crates/fleet-daemon/src/broker/legacy_recovery.rs
+index 01d9436f0..073226f82 100644
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs
+@@ -2,7 +2,7 @@ use std::collections::HashSet;
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+-use fleet_core::model::{DelegationPhase, DelegationResult, DelegationStatus};
++use fleet_core::model::{DelegationPhase, DelegationResult, DelegationStatus, HarnessKind};
+ use fleet_core::{SessionId, Timestamp, TurnId};
+ use fleet_proc::ProcessLook;
+ use fleet_protocol::error::ErrorCode;
+@@ -29,8 +29,8 @@ pub(crate) async fn look_at_process(pid: u32, start_time: u64) -> ProcessLook {
+     }
+ }
+ 
+-/// Those of `processes` that the system proves gone, one for each open turn. It asks
+-/// for 5 s. When one question hangs, the start goes on after 6 s, and all count as running.
++/// Those of `processes` that the system proves gone, one for each open turn. The
++/// start waits for it, so what has no answer after 5 s counts as running.
+ pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<TransportProcess> {
+     let (turns, began) = (processes.len(), Instant::now());
+     if turns == 0 {
+@@ -49,7 +49,12 @@ pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<Tran
+         _ => Vec::new(),
+     };
+     let (ended, waited) = (gone.len(), began.elapsed());
+-    tracing::info!(turns, ended, ?waited, "the start looked at open turns");
++    tracing::info!(
++        turns,
++        ended,
++        ?waited,
++        "the start looked at turns without an end"
++    );
+     gone
+ }
+ 
+@@ -60,30 +65,25 @@ impl Inner {
+         session: SessionId,
+         owner: OwnerSnapshot,
+     ) -> ServiceResult<Option<ServiceError>> {
+-        use fleet_core::model::{HarnessKind, SessionState};
+-
+         let store = &self.deps.store;
+         let read = store.read(move |conn| cutover::owner_process(conn, session, owner));
+-        let Some(leader) = read.await? else {
++        let Some(process) = read.await? else {
+             return Ok(None);
+         };
+-        let look = look_at_process(leader.pid, leader.start_time).await;
+-        let row = self.sessions.get(session).await?;
+-        let pid = match look {
+-            // Codex sessions share a process: it can run without this turn.
+-            ProcessLook::Runs(pid) if row.harness.kind != HarnessKind::Codex => pid,
+-            _ => return Ok(None),
+-        };
+-        let agent = fleet_core::handoff::harness_name(&row.harness);
+-        let by = if pid == leader.pid { "" } else { "started by " };
+-        let (state, next) = match row.state {
+-            SessionState::Failed { .. } => ("has failed", "start a new one to go on"),
+-            _ => ("is stopped", "send your message"),
++        let look = look_at_process(process.pid, process.start_time).await;
++        let harness = self.sessions.get(session).await?.harness;
++        let ProcessLook::Runs(pid) = look else {
++            return Ok(None);
+         };
++        // Codex sessions share a process: it can run without this turn.
++        if harness.kind == HarnessKind::Codex {
++            return Ok(None);
++        }
++        let program = fleet_core::handoff::harness_name(&harness);
+         Ok(Some(ServiceError::conflict(format!(
+-            "The session {state}. A program of its last turn still runs ({by}{agent}, process \
++            "The session is stopped. The program of its last turn still runs ({program}, process \
+              {pid}). It can still work in this conversation. Wait until it ends, or end that \
+-             program yourself. Then stop this session again, and {next}."
++             program yourself. Then stop this session again, and send your message."
+         ))))
+     }
+ 
+diff --git a/crates/fleet-proc/src/orphan.rs b/crates/fleet-proc/src/orphan.rs
+index a4c8497c8..789ec429c 100644
+--- a/crates/fleet-proc/src/orphan.rs
++++ b/crates/fleet-proc/src/orphan.rs
+@@ -35,7 +35,7 @@
+ //! - leader gone, but members of its group that started at or after the
+ //!   recorded leader start time remain (grandchildren such as MCP servers):
+ //!   a survivor;
+-//! - otherwise: stale, if nothing of it ran at the start of the check.
++//! - otherwise: stale.
+ //!
+ //! `sweep` keeps the survivor records and replaces exact gone records with
+ //! their cessation proofs. A crash before owner recovery commits does not
+@@ -623,8 +623,15 @@ pub fn look_at_process(pid: u32, start_time: StartTime) -> ProcessLook {
+     if sys::is_own_group(pid) {
+         return ProcessLook::Unknown;
+     }
+-    let mut record = OrphanRecord::for_pid(pid, pid, "");
+-    (record.start_time, record.job_owned) = (Some(start_time), cfg!(windows));
++    let record = OrphanRecord {
++        pid,
++        pgid: pid,
++        start_time: Some(start_time),
++        label: String::new(),
++        program: String::new(),
++        spawned_at: 0,
++        job_owned: cfg!(windows),
++    };
+     match discover(&record, &Os) {
+         Discovery::Stale => ProcessLook::Gone,
+         Discovery::Survivor(running) => running
+@@ -679,23 +686,14 @@ impl Reads for Os {
+ /// that now names a process with another start time is gone for the record.
+ /// A process is a survivor only when the same identity is read before and
+ /// after the group listings and its state reads as not a zombie.
+-/// A process that ends during the check may have started another one that no
+-/// list shows. Then this looks again at once: some callers ask only one time.
+ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+-    let mut looks = (0..3).map(|_| look_once(rec, os));
+-    looks.find(|found| *found != ENDED).unwrap_or(ENDED)
+-}
+-
+-const ENDED: Discovery = Discovery::Unknown("a process of it ended during the check");
+-
+-fn look_once(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+     let own_group = rec.pgid == rec.pid && !rec.job_owned;
+     let Some(recorded) = rec.start_time else {
+         // Without a start time the leader's identity cannot be proven; only
+         // proof that nothing of it can still exist makes it stale.
+         let leader_gone = os.exists(rec.pid) == Some(false);
+         // Nothing of the group may run: proven by the same two-pass check.
+-        let group_empty = !own_group || group_running(rec, 0, os) == Some((Vec::new(), false));
++        let group_empty = !own_group || group_running(rec, 0, os).is_some_and(|r| r.is_empty());
+         return if leader_gone && group_empty {
+             Discovery::Stale
+         } else {
+@@ -715,12 +713,12 @@ fn look_once(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+             _ => return Discovery::Unknown("the leader's state cannot be read"),
+         },
+     };
+-    let (mut running, mut ran) = (Vec::new(), leader_runs);
++    let mut running = Vec::new();
+     if own_group {
+         // A launcher's real program runs in its group and may outlive it,
+         // so callers that wait (the Codex quarantine) must know each one.
+         match group_running(rec, recorded, os) {
+-            Some((members, any)) => (running, ran) = (members, ran || any),
++            Some(members) => running = members,
+             None => return Discovery::Unknown("its group's members cannot be read"),
+         }
+     }
+@@ -732,9 +730,7 @@ fn look_once(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+             _ => return Discovery::Unknown("the leader changed during the check"),
+         }
+     }
+-    if running.is_empty() && ran {
+-        ENDED
+-    } else if running.is_empty() {
++    if running.is_empty() {
+         Discovery::Stale
+     } else {
+         Discovery::Survivor(running)
+@@ -747,12 +743,12 @@ fn look_once(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+ /// reads the same (pid, start time) pair as the first, and the first read
+ /// its state as not a zombie. `None` when the list is incomplete: the group
+ /// cannot be enumerated, a member that still exists cannot be read, or the
+-/// second pass finds a pair the first did not. Also whether any ran at all.
++/// second pass finds a pair the first did not.
+ fn group_running(
+     rec: &OrphanRecord,
+     leader_start: StartTime,
+     os: &impl Reads,
+-) -> Option<(Vec<(u32, StartTime)>, bool)> {
++) -> Option<Vec<(u32, StartTime)>> {
+     let own_pid = std::process::id();
+     // Every member seen in the first pass: its pid, its start time, and
+     // whether it runs as a descendant of the leader.
+@@ -771,7 +767,6 @@ fn group_running(
+             None => return None,
+         }
+     }
+-    let mut ran = seen.iter().any(|&(_, _, runs)| runs);
+     let mut running = Vec::new();
+     for member in os.group_members(rec.pgid)? {
+         if member == own_pid || member == rec.pid {
+@@ -788,11 +783,11 @@ fn group_running(
+                     running.push((member, started));
+                 }
+             }
+-            None if os.exists(member) == Some(false) => ran = true,
++            None if os.exists(member) == Some(false) => {}
+             None => return None,
+         }
+     }
+-    Some((running, ran))
++    Some(running)
+ }
+ 
+ /// Whether `pid` runs: `Some(true)` when it reads as not a zombie,
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 2868ee278..d70d04f6d 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -18,10 +18,10 @@ use crate::{Cursor, Page, Paged, Result, Store, StoreError, WriteCmd};
+ mod recovery;
+ pub use recovery::RestartFence;
+ pub use recovery::{
+-    SettlementCommit, StuckRun, commit_broker_settlement, commit_settlement, process_recovery_page,
+-    process_recovery_write, recover_generations, recover_generations_after_restart, stuck_run,
++    SettlementCommit, StuckRun, commit_broker_settlement, commit_settlement, open_turn_processes,
++    owner_process, process_recovery_page, process_recovery_write, recover_generations,
++    recover_generations_after_restart, stuck_run,
+ };
+-pub use recovery::{open_turn_processes, owner_process};
+ 
+ const PAGE_SIZE: u32 = 256;
+ const OPERATION_BUDGET: Duration = Duration::from_secs(30);
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index 99c8e4507..a76fff468 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -451,19 +451,22 @@ pub fn owner_process(
+     })
+ }
+ 
+-/// The recorded process of each turn without an end, but not that of an expiring wait.
++/// The process of each turn without an end, if one was recorded.
+ pub fn open_turn_processes(conn: &Connection) -> Result<Vec<TransportProcess>> {
+     let mut processes = Vec::new();
+-    let mut page = process_recovery_page(conn, None)?;
+-    while let Some(&last) = page.last() {
++    let mut after = None;
++    loop {
++        let page = process_recovery_page(conn, after)?;
++        let Some(last) = page.last() else {
++            return Ok(processes);
++        };
++        after = Some(*last);
+         for session in page {
+             if let Some(owner) = owner_snapshot(conn, session)? {
+                 processes.extend(owner_process(conn, session, owner)?);
+             }
+         }
+-        page = process_recovery_page(conn, Some(last))?;
+     }
+-    Ok(processes)
+ }
+ 
+ /// Page the owners which can depend on orphan process evidence.
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 9b1bb14d6..bb4b91aad 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -11685,7 +11685,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     | Upgrade and first activation (i25) | `0028` seeds a fresh incarnation at revision zero for every existing session, without inventing a life, turn or grant. For each unambiguous legacy active generation, capture `legacy_harness_session` once: harness family and agent, endpoint ID, and native session ID. Never copy a URL, credential, or provider extra data. The snapshot is immutable. A generation-bound `recovery_only` owner must have it; a missing native ID is not proof. Treat a `session_history_pending` checkpoint that can represent submitted work as potentially executing, even if the session row is `Idle` and there is no open turn. Bind potentially executing admitted work by exact child, parent and active generation, never by an admission-history grant. Preserve its charge when one was held. Keep orphan refusals and refuse ambiguous ownership such as multiple active generations for one child. | Retire legacy work for inspection and reconcile each parent's wait. Do not replay prompts or import runnable legacy reports. An owner without a potentially executing legacy turn stays idle. Ordinary turns and compactions without a generation stay uncharged in `recovery_only` and have no generation snapshot. An ordinary `recovery_only` owner may block resume or automatic restart continuation until exact proof or a person Stop. After activation, rebuild from durable owners, not from legacy rows. |
+     | Restart or recovery (i23, i25) | Acquire the instance fence; use the stored incarnation, `K`, `T`, attempt and receipts. Reconcile journal-only grants and both reserved-owner windows below before admitting work. `input_committed` without a submission claim proves no enqueue. `submitting` proves only that it might have enqueued. Receipt read failure proves neither. Match cessation **per turn**: the submission journal records the process `(pid, start_time)` or explicit in-process execution. The read-only orphan sweep returns the set of proven-gone identities. Keep each proved-gone identity durable until recovery commits for every matching owner and provider fence that needs it; a crash between sweep and recovery must not erase that evidence. A later sweep recheck feeds exact recovery as well as leftover status. Compare only, never signal. Only the turn's own identity in this set proves process cessation; an unrelated survivor fences no other turn. For an explicitly in-process turn, the instance fence proves the old execution ended. The registry write window after spawn and an empty or missing registry after power loss can leave children unrecorded; absence is not proof. For a legacy owner, provider-confirmed cessation must match the exact stored harness session, incarnation, generation, revision and null turn stamp. | Resume import before activation. Resolve `input_committed` as definitely unsent, preserving accepted reports and handoff debt. Never resend `submitting`. With exact cessation proof, settle an ordinary interrupted delegate once as `Stopped/daemon_restarted`. Settle an unresolved report wait once as `Failed/resume_failed` with every exact unresolved report ID. A surviving child or missing identity leaves its turn fenced without changing any charge. Witness unresolved-wait recovery with actual sweep evidence; a surviving or mismatched identity must not release the wait or drop its exact IDs. Show stale owners in session detail and let unrelated work proceed. Rebuild charges and reconcile pending effects before admitting work, then seed wakes from committed eligible unread IDs. |
+     | Restart of a reserved owner before input commitment | Use the exact owner, phase and journal receipts after the instance fence, not a missing read. Window A: a launch or `StartOwned` committed but there is no input commitment or submission; CAS `SettleUnused` for the exact unused reservation. Window B: a charged `ClaimWake` committed but its input did not; CAS `UndoWake` for that exact claim and its recorded predecessor `T` and `wait_id`. A committed input or unknown verdict does not qualify. | In A settle only the unused reservation and return its charge once. In B return only the wake charge and restore the predecessor waiting phase, `T`, `wait_id` and exact unread report eligibility; rerun wait reconciliation without the old charge. Witness both crash windows. |
+-    | Stale fenced owner, later proof, or person Stop | Reevaluate a stale owner after later exact proof using its current `K`, and applicable `T`, attempt or provider fence. The existing Stop request can override lack of proof only for an authenticated person stopping the named stale owner, charged or uncharged. CAS the exact fence and audit who released it and why in the same transaction. Agent and internal stops cannot override it. Before a person Stop releases the fence, the broker asks the system for the exact process that the submission recorded (its pid, its start time and its process group). While that process is seen running, the Stop is refused: the text names the program and its pid. If it is gone, or if there is no answer within 2 s, the Stop releases the fence. The sessions of Codex share a process, so there it refuses nothing. Fleet signals nothing here. A process that ends during such a check proves nothing about the ones that it started: Fleet looks again at once, at most three times, and then counts it as not proven. A start asks in the same way for the process of each turn without an end (not for an expiring wait of an older version). It asks for 5 s and goes on after 6 s at the latest: one that is gone counts as swept, also when no list of children names it. | Show the stale state even with no charge. A mismatched proof or replay cannot release a successor; a successful release clears only the matching fence and returns any charge once. An audited override is not evidence that input was unsent and cannot authorize a resend. |
++    | Stale fenced owner, later proof, or person Stop | Reevaluate a stale owner after later exact proof using its current `K`, and applicable `T`, attempt or provider fence. The existing Stop request can override lack of proof only for an authenticated person stopping the named stale owner, charged or uncharged. CAS the exact fence and audit who released it and why in the same transaction. Agent and internal stops cannot override it. Before a person Stop releases the fence, the broker asks the system for the exact process that the submission recorded (its pid, its start time and its process group). While that process is seen running, the Stop is refused: the text names the program and its pid. If it is gone, or if there is no answer within 2 s, the Stop releases the fence. The sessions of Codex share a process, so there it refuses nothing. Fleet signals nothing here. A start asks in the same way for the process of each turn without an end, for at most 5 s: one that is gone counts as swept, also when no list of children names it. | Show the stale state even with no charge. A mismatched proof or replay cannot release a successor; a successful release clears only the matching fence and returns any charge once. An audited override is not evidence that input was unsent and cannot authorize a resend. |
+     | Terminal delegation inspection and lifetime count | Listing and output resolve the same committed terminal projection, including retired legacy dispositions. Count terminal descendants by the original root lineage independently of parent visibility. | Never promise a completion notice for retired work. Listing and output are read-only; deletion of a middle parent does not reduce the original root’s lifetime count. |
+ 
+     **Dispatch and shutdown.** A lost submitting acknowledgement is not a

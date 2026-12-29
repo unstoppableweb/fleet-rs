@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-29 03:18:05
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-29 03:18:05
+@@ -33,9 +33,6 @@
+ /// for 5 s. When one question hangs, the start goes on after 6 s, and all count as running.
+ pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<TransportProcess> {
+     let (turns, began) = (processes.len(), Instant::now());
+-    if turns == 0 {
+-        return processes;
+-    }
+     let look = tokio::task::spawn_blocking(move || {
+         let mut gone = processes;
+         gone.retain(|process| {

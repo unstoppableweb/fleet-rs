@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-29 03:18:05
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-29 03:18:05
+@@ -71,7 +71,7 @@
+         let row = self.sessions.get(session).await?;
+         let pid = match look {
+             // Codex sessions share a process: it can run without this turn.
+-            ProcessLook::Runs(pid) if row.harness.kind != HarnessKind::Codex => pid,
++            ProcessLook::Runs(pid) if row.harness.kind != HarnessKind::Codex || pid > 0 => pid,
+             _ => return Ok(None),
+         };
+         let agent = fleet_core::handoff::harness_name(&row.harness);

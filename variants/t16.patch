@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/continuation.rs	2026-12-28 21:05:46
++++ b/crates/fleet-daemon/src/broker/continuation.rs	2026-12-28 21:05:46
+@@ -181,7 +181,6 @@
+                 let mut error = continuation_error(error);
+                 if error.message == "receiver_busy" {
+                     let turn = earlier_turn(expected);
+-                    error.message = crate::sessions::earlier_turn_message(turn);
+                     error = error.unsent(UnsentCause::EarlierTurn(turn));
+                 }
+                 return Err(error);

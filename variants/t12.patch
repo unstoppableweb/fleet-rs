@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-29 03:17:22
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-29 03:17:22
+@@ -75,7 +75,7 @@
+             _ => return Ok(None),
+         };
+         let agent = fleet_core::handoff::harness_name(&row.harness);
+-        let by = if pid == leader.pid { "" } else { "started by " };
++        let by = if pid == leader.pid || pid > 0 { "" } else { "started by " };
+         let (state, next) = match row.state {
+             SessionState::Failed { .. } => ("has failed", "start a new one to go on"),
+             _ => ("is stopped", "send your message"),

@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/orphan.rs	2026-12-29 03:17:22
++++ b/crates/fleet-proc/src/orphan.rs	2026-12-29 03:17:22
+@@ -715,7 +715,7 @@
+             _ => return Discovery::Unknown("the leader's state cannot be read"),
+         },
+     };
+-    let (mut running, mut ran) = (Vec::new(), leader_runs);
++    let (mut running, mut ran) = (Vec::new(), leader_runs && false);
+     if own_group {
+         // A launcher's real program runs in its group and may outlive it,
+         // so callers that wait (the Codex quarantine) must know each one.

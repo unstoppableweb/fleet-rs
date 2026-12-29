@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/orphan.rs	2026-12-29 03:17:22
++++ b/crates/fleet-proc/src/orphan.rs	2026-12-29 03:17:22
+@@ -695,7 +695,7 @@
+         // proof that nothing of it can still exist makes it stale.
+         let leader_gone = os.exists(rec.pid) == Some(false);
+         // Nothing of the group may run: proven by the same two-pass check.
+-        let group_empty = !own_group || group_running(rec, 0, os) == Some((Vec::new(), false));
++        let group_empty = !own_group || group_running(rec, 0, os).is_some_and(|(r, _)| r.is_empty());
+         return if leader_gone && group_empty {
+             Discovery::Stale
+         } else {
