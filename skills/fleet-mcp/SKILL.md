@@ -681,7 +681,8 @@ with tasks listed, they are cleared and the transcript gets a `background_work_e
 For delegates, a completed turn with background work keeps the same generation
 running and delays the finished notice until a follow-up turn ends with no work left.
 The deadline for the wait is one hour. Stop can end the wait sooner. An owned follow-up
-cancels the timer. A native turn can delay expiry. The periodic idle scan protects up to
+cancels the timer. A native turn can delay expiry. The hour starts again when the agent completes
+a turn of its own with an answer and a job is still listed. The periodic idle scan protects up to
 eight timed waits across the daemon.
 Capacity eviction and explicit Park can still close the session. Only the wait fails with `background_wait_timeout`.
 If the same tasks stay listed for five minutes from expiry, Fleet stops the session
