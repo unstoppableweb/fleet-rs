@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 4c74118..7ada1e5 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1485,7 +1485,7 @@ impl Inner {
+             accepted(conn, &ids)
+         });
+         match tokio::time::timeout(RECEIVER_READ_BUDGET, read).await {
+-            Ok(Ok(ids)) => ids.iter().map(|id| (id.child, id.generation)).collect(),
++            Ok(Ok(ids)) if ids.len() == usize::MAX => ids.iter().map(|id| (id.child, id.generation)).collect(),
+             _ => HashSet::new(),
+         }
+     }

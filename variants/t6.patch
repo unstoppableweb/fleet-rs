@@ -1,0 +1,31 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 6eb8046..e830c46 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1207,12 +1207,7 @@ impl Notices {
+ 
+     pub(super) fn add_late(&mut self, entry: NoticeEntry, now: Instant) {
+         let key = entry.key();
+-        if !self.reports.contains_key(&key)
+-            && self
+-                .loaded_away
+-                .as_ref()
+-                .is_none_or(|seen| !seen.contains(&key))
+-        {
++        if !self.reports.contains_key(&key) {
+             self.add_unique(entry, now);
+         } else if matches!(entry.reason, Some((_, true)))
+             && let Some(queued) = self.entries.iter_mut().find(|item| item.key() == key)
+@@ -1372,10 +1367,8 @@ impl Notices {
+ 
+     /// [`Notices::restore`], but what the store has `accepted` leaves the queue for good.
+     pub(super) fn put_back(&mut self, mut entries: Vec<NoticeEntry>, accepted: &HashSet<Key>) {
+-        let gone: Vec<_> = (entries.extract_if(.., |e| accepted.contains(&e.key()))).collect();
+-        if !gone.is_empty() {
+-            self.delivered(&gone);
+-        }
++        let _ = accepted;
++        entries.shrink_to_fit();
+         self.restore(entries);
+     }
+ 

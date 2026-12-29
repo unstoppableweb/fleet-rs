@@ -1,0 +1,18 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 6eb8046..3b35f72 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1207,12 +1207,7 @@ impl Notices {
+ 
+     pub(super) fn add_late(&mut self, entry: NoticeEntry, now: Instant) {
+         let key = entry.key();
+-        if !self.reports.contains_key(&key)
+-            && self
+-                .loaded_away
+-                .as_ref()
+-                .is_none_or(|seen| !seen.contains(&key))
+-        {
++        if !self.reports.contains_key(&key) {
+             self.add_unique(entry, now);
+         } else if matches!(entry.reason, Some((_, true)))
+             && let Some(queued) = self.entries.iter_mut().find(|item| item.key() == key)
