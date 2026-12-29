@@ -611,7 +611,7 @@ impl Supervisor {
 
         let mut set = JoinSet::new();
         for victim in victims {
-            set.spawn(async move { victim.shutdown(ladder).await });
+            set.spawn(async move { victim.shutdown(ladder, || ()).await });
         }
         while let Some(joined) = set.join_next().await {
             match joined {

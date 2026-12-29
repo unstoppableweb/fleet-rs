@@ -2664,6 +2664,49 @@ async fn archive_ack_releases_the_thread_without_confirming_process_exit() {
 }
 
 #[tokio::test]
+async fn a_lost_route_that_cannot_be_logged_does_not_stop_a_busy_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(CodexConfig {
+        quarantine_log: Some(dir.path().join("missing").join("log.json")),
+        ..test_config()
+    });
+    let mut server = None;
+    let mut lost = rig.open(&mut server, spec(), "th-1").await;
+    let mut peer = rig.open(&mut server, spec(), "th-2").await;
+    let server = server.as_mut().unwrap();
+    let (turn, _) = start_turn(&peer, server, "other").await;
+    let handle = super::test_registry::handle_of(&lost.session);
+    handle.conn.drop_route("th-1");
+    let unsubscribe = server.expect("thread/unsubscribe").await;
+    server.reply(&unsubscribe, json!({})).await;
+    assert!(matches!(
+        next(&mut lost.events).await,
+        HarnessEvent::UnconfirmedExit { error: Some(_) }
+    ));
+    let stats = rig.driver.pool().stats();
+    assert_eq!((stats.quarantined, stats.processes), (1, 1));
+    let end = turn_notice("turn/completed", "th-2", "completed");
+    server.send(end).await;
+    let end = turn_end_of(&mut peer.events, turn).await;
+    assert_eq!(end, TurnOutcome::Completed);
+}
+
+#[tokio::test]
+async fn a_thread_that_codex_closed_is_not_quarantined() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let mut o = rig.open(&mut server, spec(), "th-1").await;
+    let _sibling = rig.open(&mut server, spec(), "th-2").await;
+    let closed = thread_notice("thread/closed", "th-1", json!({}));
+    server.as_mut().unwrap().send(closed).await;
+    assert!(matches!(
+        next(&mut o.events).await,
+        HarnessEvent::Exited { error: Some(_) }
+    ));
+    assert_eq!(rig.driver.pool().stats().quarantined, 0);
+}
+
+#[tokio::test]
 async fn failed_park_unload_quarantines_the_thread_and_exits_cleanly() {
     let mut rig = rig(test_config());
     let mut server = None;

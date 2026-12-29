@@ -689,7 +689,7 @@ async fn close_after_prompt_permit_before_registration_is_not_dispatched() {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_prompt_error_is_uncertain_before_and_after_the_local_end() {
-    for late in [false, true] {
+    for (answered, late) in [(false, false), (false, true), (true, false)] {
         let (session, mut events, mut peer) = prompt_fixture().await;
         let echo = ItemId::new();
         let mut input = TurnInput::text("mail");
@@ -698,6 +698,17 @@ async fn cancelled_prompt_error_is_uncertain_before_and_after_the_local_end() {
         session.start_turn(turn, input).await.unwrap();
         let prompt = peer.recv().await;
         assert_eq!(prompt["method"], "session/prompt");
+        let error = json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32603,"message":"cancelled"}});
+        if answered {
+            // Nobody reads the events, so the actor stays in the start and the error waits.
+            while session.tx.capacity() != SESSION_INBOX {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            peer.send(error.clone()).await;
+            while session.tx.capacity() == SESSION_INBOX {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         session.interrupt().await.unwrap();
         assert_eq!(peer.recv().await["method"], "session/cancel");
         let next = if late {
@@ -719,7 +730,9 @@ async fn cancelled_prompt_error_is_uncertain_before_and_after_the_local_end() {
         } else {
             None
         };
-        peer.send(json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32603,"message":"cancelled"}})).await;
+        if !answered {
+            peer.send(error).await;
+        }
         loop {
             let event = tokio::time::timeout(STALL, events.recv())
                 .await
@@ -753,11 +766,68 @@ async fn cancelled_prompt_error_is_uncertain_before_and_after_the_local_end() {
                 }
             }
         } else {
+            assert_eq!(session.start_verdict(turn), StartVerdict::Unknown);
             assert!(matches!(
                 tokio::time::timeout(STALL, events.recv()).await.unwrap(),
                 Some(HarnessEvent::Event(EventKind::TurnEnded { turn: ended, outcome: TurnOutcome::Interrupted, .. })) if ended == turn
             ));
         }
+    }
+}
+
+/// No output names its prompt, so before an error it proves nothing.
+#[tokio::test(start_paused = true)]
+async fn only_a_good_answer_proves_that_a_prompt_was_taken() {
+    use StartVerdict::{Refused, Taken, Unknown};
+    let update = |update: Value| {
+        Some(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"synthetic-session","update":update}}))
+    };
+    let usage = json!({"sessionUpdate":"usage_update","used":1,"size":2});
+    let text =
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}});
+    let ask = json!({"jsonrpc":"2.0","id":91,"method":"session/request_permission",
+        "params":{"sessionId":"synthetic-session","toolCall":{"toolCallId":"call","title":"run"},
+            "options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}});
+    let not_offered = json!({"jsonrpc":"2.0","id":92,"method":"elicitation/create",
+        "params":{"sessionId":"synthetic-session"}});
+    for (output, code, verdict) in [
+        (None, -32603, Refused),
+        (None, -32000, Refused),
+        (update(usage), -32603, Refused),
+        (update(text.clone()), -32603, Unknown),
+        (update(text.clone()), -32000, Unknown),
+        (Some(ask), -32603, Unknown),
+        (Some(not_offered), -32603, Unknown),
+        (update(text), 0, Taken),
+    ] {
+        let case = format!("{output:?} {code}");
+        let (session, mut events, mut peer) = prompt_fixture().await;
+        let (turn, sent) = (TurnId::new(), ItemId::new());
+        let mut input = TurnInput::text("mail");
+        input.meta.set_echo(sent);
+        session.start_turn(turn, input).await.unwrap();
+        let mut answer = json!({"jsonrpc":"2.0","id":peer.recv().await["id"]});
+        if code == 0 {
+            answer["result"] = json!({"stopReason":"end_turn"});
+        } else {
+            answer["error"] = json!({"code":code,"message":"failed"});
+        }
+        if let Some(output) = output {
+            peer.send(output).await;
+        }
+        peer.send(answer).await;
+        let receipt = loop {
+            let event = tokio::time::timeout(STALL, events.recv()).await.unwrap();
+            match event.unwrap() {
+                HarnessEvent::InputSettled { echo, item: None } if echo == sent => break Refused,
+                HarnessEvent::InputSettled { echo, .. } if echo == sent => break Taken,
+                HarnessEvent::InputDeliveryUnknown { .. } => break Unknown,
+                _ => {}
+            }
+        };
+        let got = (receipt, session.start_verdict(turn));
+        assert_eq!(got, (verdict, verdict), "{case}");
     }
 }
 

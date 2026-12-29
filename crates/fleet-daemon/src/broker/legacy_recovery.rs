@@ -77,6 +77,7 @@ impl Inner {
         let agent = fleet_core::handoff::harness_name(&row.harness);
         let by = if pid == leader.pid { "" } else { "started by " };
         let (state, next) = match row.state {
+            SessionState::Failed { .. } if row.native.id.is_some() => ("has failed", "resume it"),
             SessionState::Failed { .. } => ("has failed", "start a new one to go on"),
             _ => ("is stopped", "send your message"),
         };

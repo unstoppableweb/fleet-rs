@@ -16,6 +16,8 @@
 //! | [`SessionHooks::session_resumed`] | a `stopped` session is being reopened, or a `parked` one opened without a turn; awaited, so what was held for it is in place before the call that reopened it returns |
 //! | [`SessionHooks::settle_stopped_reopen`] | before publishing a stopped session's reopened row or actor; awaited so the old run can settle first |
 //! | [`SessionHooks::reopen_ended`] | that reopen is over (it succeeded, failed, or its caller went away) |
+//! | [`SessionHooks::claim_released`] | an open is over and its actor is ready, or an open failed, or the edit of a cold session is over |
+//! | [`SessionHooks::check_begins_again`] | before an actor ends the wait of its session: did an event meet the check of the hour? |
 //! | [`SessionHooks::prepare_turn`] | before a turn is sent to a session: may prepend held input |
 //! | [`SessionHooks::tree_stopping`] | a tree stop found its subtree, before anything is stopped |
 //! | [`SessionHooks::user_echoed`] | the running turn's harness echoed a user message (a steer it took, or the turn's own input) |
@@ -550,6 +552,14 @@ pub trait SessionHooks: Send + Sync + 'static {
     }
 
     fn actor_unregistered(&self, _session: SessionId, _writer_life: (i64, i64)) {}
+
+    /// An open is over, or the edit of a session that is not live.
+    fn claim_released(&self, _session: SessionId) {}
+
+    /// Whether an event met the check of the hour of `session`, so that it has to begin again.
+    fn check_begins_again(&self, _session: SessionId) -> bool {
+        false
+    }
 
     /// Whether `session` is a delegate with an active delegation run: a
     /// turn of it that fails is reported to the parent, so the session gets

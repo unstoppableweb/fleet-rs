@@ -7341,18 +7341,6 @@ impl Actor {
         }
     }
 
-    fn note_prompt_work(&mut self) {
-        if !self.noted_prompt_work
-            && let Some(turn) = self.norm.turn()
-        {
-            let mut turns = self.shared.turns.lock();
-            if turns.active.as_ref().map(|active| active.id) == Some(turn) {
-                turns.record_start(turn, StartVerdict::Taken);
-                self.noted_prompt_work = true;
-            }
-        }
-    }
-
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
         if let Ok(mut update) = SessionUpdate::deserialize(raw) {
             // The text of a routed agent can hold data of its endpoint.
@@ -7373,7 +7361,7 @@ impl Actor {
                 | SessionUpdate::ToolCall(_)
                 | SessionUpdate::ToolCallUpdate(_)
                 | SessionUpdate::Plan(_) => {
-                    self.note_prompt_work();
+                    self.noted_prompt_work = true;
                     *progress = true;
                 }
                 SessionUpdate::AvailableCommandsUpdate(u) => {
@@ -8009,7 +7997,6 @@ impl Actor {
             self.account_refusal(refusal);
         }
         if refused.without_details > 0 {
-            self.note_prompt_work();
             self.norm.note_other_output();
             Self::count_permissions(
                 &mut self.shared.turns.lock(),
@@ -8102,7 +8089,6 @@ impl Actor {
         if self.norm.turn().is_none() {
             return false;
         }
-        self.note_prompt_work();
         self.norm.note_other_output();
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
@@ -8539,7 +8525,7 @@ impl Actor {
             return self.then_flush().await;
         }
         {
-            let mut turns = self.shared.turns.lock();
+            let turns = self.shared.turns.lock();
             let Some(active) = turns
                 .active
                 .as_ref()
@@ -8559,7 +8545,6 @@ impl Actor {
                 charge,
                 prompt,
             ) {
-                turns.record_start(turn, StartVerdict::Taken);
                 self.norm.flush_text(&mut self.out);
                 self.out.push(EventKind::ApprovalRequested { request });
             } else {
@@ -8619,21 +8604,26 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
+        let mut unknown = lost;
         if sequence == first_sequence {
             let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
+            // No ACP output names its prompt: before an error it proves nothing.
+            let claims = &self.shared.conn.permission_claims;
+            let asked = claims.asked(&self.shared.acp_id.0);
             let mut turns = self.shared.turns.lock();
             if let Some(active) = &turns.active
                 && active.first_sequence == first_sequence
             {
-                let verdict = if lost {
-                    StartVerdict::Unknown
-                } else if result.is_ok() || (active.cancelled && !auth) {
+                let verdict = if result.is_ok() {
                     StartVerdict::Taken
+                } else if lost || asked || self.noted_prompt_work || (active.cancelled && !auth) {
+                    StartVerdict::Unknown
                 } else {
                     StartVerdict::Refused
                 };
                 let id = active.id;
                 turns.record_start(id, verdict);
+                unknown |= verdict == StartVerdict::Unknown;
             }
         }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
@@ -8657,7 +8647,7 @@ impl Actor {
                 }
                 Err(_) => false,
             };
-            let receipt = if lost || cancelled {
+            let receipt = if unknown || cancelled {
                 HarnessEvent::InputDeliveryUnknown { echo, cancelled }
             } else {
                 HarnessEvent::InputSettled {

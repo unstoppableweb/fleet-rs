@@ -50,8 +50,13 @@ struct ResultLine<'a> {
     turn: TurnId,
     outcome: &'a TurnOutcome,
     /// Requests still waiting once the turn ended (a plan it proposed).
-    #[serde(skip_serializing_if = "<[ApprovalRequest]>::is_empty")]
-    pending_approvals: &'a [ApprovalRequest],
+    #[serde(skip_serializing_if = "approvals_empty")]
+    pending_approvals: Option<Vec<ApprovalRequest>>,
+}
+
+#[expect(clippy::ref_option, reason = "signature required by Serde")]
+fn approvals_empty(approvals: &Option<Vec<ApprovalRequest>>) -> bool {
+    approvals.as_ref().is_some_and(Vec::is_empty)
 }
 
 #[derive(Serialize)]
@@ -135,6 +140,7 @@ async fn follow_submission(
     let mut view = View::new();
     let mut turn: Option<TurnId> = None;
     let mut gap = None;
+    let mut approvals_read = Ok(());
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
@@ -167,6 +173,7 @@ async fn follow_submission(
             Ok(None)
         };
         tokio::select! {
+            biased;
             sent = &mut send, if turn.is_none() => {
                 let submission = sent?;
                 if !matches!(submission, TurnSubmission::Started(_) | TurnSubmission::Replayed(_, TurnReplay::Running)) {
@@ -188,16 +195,16 @@ async fn follow_submission(
                     }
                 };
                 turn = Some(accepted);
-                if steering && gap.is_none() {
+                if steering && gap.is_none() && !ended.contains_key(&accepted) {
                     // An existing turn's approval may predate this subscription.
                     // Events after the snapshot remain queued in `events`.
-                    let pending: Vec<_> = client.get_session_detail(session).await
-                        .context("read pending approvals after steering")?
-                        .pending_approvals.into_iter()
+                    let detail = client.get_session_detail(session).await;
+                    let pending: Vec<_> = detail.iter().flat_map(|detail| &detail.pending_approvals)
                         .filter(|request| request.turn == accepted
                             && request.subject.blocks_turn()
                             && !view.offered.contains(&request.id))
-                        .collect();
+                        .cloned().collect();
+                    approvals_read = detail.map(drop).context("read pending approvals after steering");
                     if as_json && !pending.is_empty() {
                         json(&PendingApprovalsLine {
                             r#type: "pending_approvals",
@@ -219,6 +226,10 @@ async fn follow_submission(
                         .map_or_else(|| "the subscription ended".into(), |r| r.to_string())),
                 };
             }
+            // Last: an event that already arrived can be the turn's end.
+            () = std::future::ready(()), if approvals_read.is_err() => {
+                return approvals_read.map(|()| ExitCode::FAILURE);
+            }
         }
     };
     view.finish(as_json)?;
@@ -226,13 +237,12 @@ async fn follow_submission(
     // A plan the turn proposed is published right after its end, which this
     // loop does not wait for; the daemon knows of it by then, so it is read
     // from the session (as the MCP server does). Only this turn's.
-    let waiting: Vec<ApprovalRequest> = client
-        .get_session_detail(session)
-        .await
-        .map(|d| d.pending_approvals)
-        .unwrap_or_default()
-        .into_iter()
+    let detail = client.get_session_detail(session).await;
+    let waiting: Vec<_> = detail
+        .iter()
+        .flat_map(|detail| &detail.pending_approvals)
         .filter(|r| r.subject.plan().is_some() && turn.is_some_and(|t| t == r.turn))
+        .cloned()
         .collect();
     if !as_json {
         for request in waiting.iter().filter(|r| !view.offered.contains(&r.id)) {
@@ -248,16 +258,24 @@ async fn follow_submission(
             session,
             turn,
             outcome: &outcome,
-            pending_approvals: &waiting,
+            pending_approvals: detail.is_ok().then_some(waiting),
         })?;
     }
-    if matches!(outcome, TurnOutcome::Completed) {
-        Ok(ExitCode::SUCCESS)
+    let code = if matches!(outcome, TurnOutcome::Completed) {
+        ExitCode::SUCCESS
     } else {
         let text = format!("turn {turn} {}", render::outcome(&outcome));
         note(&render::terminal_safe(&text));
-        Ok(ExitCode::FAILURE)
+        ExitCode::FAILURE
+    };
+    // An older daemon has no such read, so nothing failed.
+    if matches!(detail, Err(fleet_client::ClientError::Unsupported { .. })) {
+        return Ok(code);
     }
+    detail.with_context(|| {
+        format!("Cannot read pending approvals. Check `fleet session show {session}`")
+    })?;
+    Ok(code)
 }
 
 pub(crate) fn held(session: SessionId, turn: TurnId, as_json: bool) -> Result<()> {
