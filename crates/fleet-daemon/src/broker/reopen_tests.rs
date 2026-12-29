@@ -6192,8 +6192,23 @@ async fn the_worktree_goes(way: &str) {
         row.state = fleet_core::model::WorktreeState::Removing { op };
         let write = fleet_store::WriteCmd::UpsertWorktree(row);
         rig.kernel.deps.store.write(write).await.unwrap();
-        Box::pin(rig.restart()).await;
+        Box::pin(rig.kernel.shutdown()).await;
+        let probe = Arc::clone(&rig.probe);
+        let open = Kernel::open_with_deferred_worktrees(
+            Paths::new(&rig.home),
+            DaemonConfig {
+                limits: rig.limits.into(),
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new().with(probe),
+            Supervisor::new(),
+            Arc::default(),
+        );
+        rig.kernel = Box::pin(open).await.unwrap();
+        // The recovery begins with `start`, so it always finds the lock taken.
         let (order, waits) = rig.kernel.worktrees.hold_order(project).await;
+        rig.kernel.worktrees.start();
         wait_for("the recovery", async || waits().then_some(())).await;
         guarded_mail(&rig, to, sender, "held note");
         drop(order);
