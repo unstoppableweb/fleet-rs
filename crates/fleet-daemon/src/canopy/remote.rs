@@ -136,6 +136,7 @@ impl crate::Kernel {
         });
         let (tree, project) = (request.worktree, request.project);
         let index = self.worktrees.clone();
+        index.wait_ready().await.map_err(|_| Unconfirmed)?;
         let verified = index.verify_checkout(tree).await.ok_or(Missing)?;
         let check = authorize.clone();
         let closed = self.sessions.tab_closed(id);
@@ -763,6 +764,7 @@ impl RemoteService {
             return Err(DENY);
         }
         let trees = sessions.worktrees();
+        trees.wait_ready().await.map_err(|_| DENY)?;
         let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
         let Some(row) = get().await? else {
             return Ok((missing(), Arc::new(enabled)));

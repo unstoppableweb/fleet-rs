@@ -16892,10 +16892,33 @@ mod leases {
         drop(stmt);
         drop(db);
 
-        // Restart fleetd and read again.
-        web.rig.kernel = reopen_slack(&web.rig.kernel, steering_drivers()).await;
+        web.rig.kernel.shutdown().await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        web.rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
+            (*web.rig.kernel.deps.paths).clone(),
+            (*web.rig.kernel.deps.config).clone(),
+            steering_drivers(),
+            Supervisor::new(),
+            waiting.clone(),
+        ))
+        .await
+        .unwrap();
         web.source = Web::connect(&web.rig.kernel).await;
         check_reads(&web.rig.kernel, chat, prompt_id).await;
+        let mut retry = Box::pin(web.send());
+        tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                result = &mut retry => panic!("reply before the worktree index was ready: {result:?}"),
+                () = waiting.notified() => (),
+            }
+        })
+        .await
+        .unwrap();
+        web.rig.kernel.worktrees.start();
+        assert_eq!(
+            tokio::time::timeout(WAIT, retry).await.unwrap(),
+            Ok(Replay(turn))
+        );
         assert_eq!(web.send().await, Ok(Replay(turn)));
 
         // A fork keeps normal Fleet item IDs without the original chat's hosted alias.
@@ -17172,18 +17195,32 @@ mod leases {
         let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
         assert_eq!(retry.await.unwrap()["outcome"], "already_applied");
         tab(false).await.unwrap();
-        let reopened = Box::pin(reopen_slack(&kernel, slack_drivers())).await;
-        wait_for("Slack checkout", || async {
-            reopened
-                .worktrees
-                .observe_checkout(rig.worktree, || {})
-                .await
-                .then_some(())
-        })
-        .await;
+        kernel.shutdown().await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let reopened = Box::pin(Kernel::open_with_deferred_worktrees(
+            (*kernel.deps.paths).clone(),
+            (*kernel.deps.config).clone(),
+            slack_drivers(),
+            Supervisor::new(),
+            waiting.clone(),
+        ))
+        .await
+        .unwrap();
         let remote = reopened.remote_control();
-        let status = remote.read_slack(None, "thread", "msg", || true);
-        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        let read = || remote.read_slack(None, "thread", "msg", || true);
+        let mut status = Box::pin(read());
+        tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                result = &mut status => panic!("status before the worktree index was ready: {:?}", result.err()),
+                () = waiting.notified() => (),
+            }
+        })
+        .await
+        .unwrap();
+        reopened.worktrees.start();
+        let (reply, _) = tokio::time::timeout(WAIT, status).await.unwrap().unwrap();
+        assert_eq!(reply.to_json()["state"], "completed");
+        assert_eq!(read().await.unwrap().0.to_json()["state"], "completed");
         let status = remote.read_slack(None, "other", "next", || true);
         assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
         reopened.shutdown().await;
