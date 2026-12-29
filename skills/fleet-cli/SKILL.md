@@ -183,7 +183,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   and native work have stopped. `session show` displays the repair receipt.
   Other checkpoints stay untouched. Repair parks a teardown-only failure
   only with no other blocking checkpoint; sends then resume under normal rules.
-  A failed session is `parked` after it, so an agent can open it again.
+  If the repair parks a failed session, an agent can open it again. After a Stop, the
+  repair leaves it `failed`.
   Until an adapter proves native history agreement, forks require
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
@@ -1876,7 +1877,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but
+  `fleet session interrupted resume` can.
 
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every

@@ -1007,7 +1007,9 @@ fn with_next_step(mut error: ServiceError) -> ServiceError {
         }
         _ => "The transcript stays readable. To go on, start a new session",
     };
-    error.message = format!("{}. {next}.", error.message.trim_end_matches('.'));
+    // The refusal of an open native close already ends with this step.
+    let said = (error.message).trim_end_matches("Stop this session, then resume it.");
+    error.message = format!("{}. {next}.", said.trim_end_matches(['.', ' ']));
     error
 }
 

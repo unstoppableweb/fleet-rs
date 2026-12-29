@@ -13424,10 +13424,17 @@ async fn cutover_reserved_restart_ignores_an_unrelated_cold_permission_lowering(
         let text = "restart during permission change";
         let send = retry_person_send_input(&rig, receiver, text);
         parking.await.unwrap();
-        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The edit waits for earlier writes, so the writer stops after the read.
+        let (loaded, apply) = crate::sessions::BEFORE_RESTORE_APPLY.arm(other);
         let lowering = sessions.update_settings(other, Keep, Keep, Some(PermissionMode::Ask), None);
         tokio::pin!(lowering);
+        tokio::select! {
+            result = &mut lowering => panic!("the cold edit missed the gate: {result:?}"),
+            result = loaded => result.unwrap(),
+        }
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        apply.send(()).unwrap();
         let credentials = &rig.kernel.deps.credentials;
         tokio::select! {
             result = &mut lowering => panic!("cold edit did not wait for the writer: {result:?}"),

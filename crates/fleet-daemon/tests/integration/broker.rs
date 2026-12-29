@@ -2893,13 +2893,20 @@ async fn interrupted_resume_without_continuation_keeps_mid_turn_antigravity_dele
 }
 
 #[tokio::test]
-async fn restart_recovery_keeps_idle_antigravity_delegate_parked_when_parent_is_stopped() {
+async fn restart_recovery_opens_no_idle_antigravity_delegate_below_an_ended_session() {
     let config = DaemonConfig::default();
     let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));
     let rig = rig_with_drivers(config.clone(), registry()).await;
     let mut cases = Vec::new();
-    for stopped in [true, false] {
-        let parent = rig.root(FAST).await.id;
+    for case in ["live", "stopped", "failed", "failed above"] {
+        let top = rig.root(FAST).await.id;
+        let mut parent = top;
+        if case == "failed above" {
+            let (_, row) = rig.delegate_row(top, json!({"prompt": FAST})).await;
+            parent = row.id;
+            rig.reported(top, parent).await;
+            rig.wait_idle(parent).await;
+        }
         let (_, child) = rig
             .delegate_row(
                 parent,
@@ -2909,10 +2916,18 @@ async fn restart_recovery_keeps_idle_antigravity_delegate_parked_when_parent_is_
         rig.reported(parent, child.id).await;
         rig.wait_idle(child.id).await;
         rig.wait_idle(parent).await;
-        if stopped {
-            rig.kernel.sessions.stop(parent).await.unwrap();
+        rig.wait_idle(top).await;
+        if case == "stopped" {
+            rig.kernel.sessions.stop(top).await.unwrap();
+        } else if case != "live" {
+            rig.kernel.sessions.park(top).await.unwrap();
+            let mut row = rig.session(top).await;
+            let reason = "boom".into();
+            row.state = SessionState::Failed { reason };
+            let write = fleet_store::WriteCmd::UpsertSession(row);
+            rig.kernel.deps.store.write(write).await.unwrap();
         }
-        cases.push((parent, child.id, stopped));
+        cases.push((child.id, case));
     }
     rig.kernel.shutdown().await;
     drop(rig.kernel);
@@ -2922,7 +2937,7 @@ async fn restart_recovery_keeps_idle_antigravity_delegate_parked_when_parent_is_
         .await
         .unwrap();
     let sessions = &kernel.sessions;
-    for &(_, id, _) in &cases {
+    for &(id, _) in &cases {
         let row = sessions.get(id).await.unwrap();
         assert_eq!(row.state, SessionState::Parked);
         assert!(!row.interrupted.unwrap().mid_turn);
@@ -2932,22 +2947,24 @@ async fn restart_recovery_keeps_idle_antigravity_delegate_parked_when_parent_is_
         .resume_interrupted(&ctx, &kernel.broker, vec![], true, true, true)
         .await
         .unwrap();
-    for (parent, id, stopped) in cases {
-        assert_eq!(sessions.is_live(id), !stopped);
+    for (id, case) in cases {
+        assert_eq!(sessions.is_live(id), case == "live", "{case}");
         let row = sessions.get(id).await.unwrap();
-        if stopped {
-            let reason = "This Antigravity delegate stays parked because a session above it \
-                          in the delegation chain is stopped or missing.";
-            assert_eq!(
-                sessions.get(parent).await.unwrap().state,
-                SessionState::Stopped
-            );
-            assert_eq!(row.state, SessionState::Parked);
-            let interruption = row.interrupted.unwrap();
-            assert_eq!(interruption.resume_error.as_deref(), Some(reason));
-        } else {
+        if case == "live" {
             assert!(row.interrupted.is_none());
+            continue;
         }
+        let reason = "This Antigravity delegate stays parked because a session above it \
+                      in the delegation chain is stopped, failed or missing.";
+        assert_eq!(row.state, SessionState::Parked, "{case}");
+        let interruption = row.interrupted.unwrap();
+        assert_eq!(interruption.resume_error.as_deref(), Some(reason), "{case}");
+        // A request opens it below a failed session, but not below a stopped one.
+        sessions
+            .resume_interrupted(&ctx, &kernel.broker, vec![id], false, true, false)
+            .await
+            .unwrap();
+        assert_eq!(sessions.is_live(id), case != "stopped", "{case}");
     }
     kernel.shutdown().await;
 }

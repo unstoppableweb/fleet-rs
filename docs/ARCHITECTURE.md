@@ -645,9 +645,11 @@ daemon restart without a persisted counter or deleted-child records.
     agent is unavailable, or the reopen only restores a parked row, recovery
     keeps the interruption and records the reason. Recovery opens the harness
     for idle Antigravity delegates when the guard permits it, unless an
-    ancestor is stopped or missing. Roots that wait for a saved model choice
-    stay parked and keep the interruption. Usage-limit retries check
-    availability before recovery schedules or dispatches them.
+    ancestor is stopped or missing. Automatic recovery also opens none below
+    a failed ancestor; a request of a person or an agent still can. Roots
+    that wait for a saved model choice stay parked and keep the interruption.
+    Usage-limit retries check availability before recovery schedules or
+    dispatches them.
     Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
