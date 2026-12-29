@@ -1208,6 +1208,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(row.id).await;
         if empty {
             // No worktrees left: stop watching so the mirror can be deleted
             // (a live watcher would recreate its `worktrees/` directory).

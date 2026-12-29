@@ -5639,6 +5639,8 @@ updates instead:
   fails. Draining also fences new broker
   mail. Without force, held mail refuses removal. With force, the kernel
   discards held mail and releases its queue charge before stopping sessions.
+  When the row of a worktree has left the index, by any way, Fleet ends the mail
+  that still waits for its sessions and tells each sender (`end_mail`).
   Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
@@ -10396,7 +10398,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a start that fails, a closed tab, a report wait
-  that ends without a confirmation, and a forced worktree removal. Each end of
+  that ends without a confirmation, and a worktree that goes away (a forced or
+  recovered removal, a reuse, a detach). Each end of
   a session goes through one function (`Inner::close_mail`). The claim of a message decides if it may go
   again: only when it was never submitted, or when the harness refused it. This
   holds also when the save of the refusal fails: the message then waits until the

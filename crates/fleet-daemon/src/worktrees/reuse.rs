@@ -619,6 +619,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(old.id).await;
         self.reset_reuse(&project, row, &intent, &mut op).await
     }
 
