@@ -10763,8 +10763,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     because a next one can start at once and nothing tells Fleet before. Then the
     answer of that turn closes the run, if no later turn ended and nothing is open.
     Else the hour goes on. A stop also goes first. The run keeps the answer that needs a
-    look (`Run::owed`), and one look runs for it. Only a look that decides takes it away: it
-    closes the run, or it starts the hour again for a job or a question of the agent. If
+    look (`Run::owed`), and one look runs for it. A look that decides takes it away: it
+    closes the run, or it starts the hour again for a job or a question of the agent. A next
+    turn that is cut takes it away, too: its answer is not the last word any more. If
     something else is open, the next event that can end it asks again. One function has the
     list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
     for a listed job and for the work of others, but not for an open question. This is
@@ -10802,15 +10803,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     goes first.
     A run takes an answer only when it had a turn, or when the turn that ends used its
     slot: a turn that ends while the next run is still queued belongs to no run.
-    If a next own turn started after the end began, the store refuses the end, also when
-    that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
-    order of the version 7 IDs, which holds inside one process. An old mark with an ID
+    If a next own turn started or ended after the end got its ID, the store refuses the end, also
+    when that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+    order of the version 7 IDs, which holds inside one process. The look makes the ID before it
+    asks the actor (`Outcome::since`), and an end that is repeated keeps it. So no turn can
+    come between the answer and the end without a refusal. An old mark with an ID
     from the future does not count: the clock was set back while Fleet was off.
     The run waits again at once, and its hour starts at this refusal. The end is not
     repeated: only the look after that turn closes the run, with the answer of that turn.
     If that turn fails, is interrupted or gives no answer, the run stays open for the rest
-    of the hour. An end that the store refuses for another reason, a failed end and a stop
-    are repeated.
+    of the hour. If the session has ended, nothing looks at it: the run ends as the session did.
+    An end that the store refuses for another reason, a failed end and a stop are repeated. A
+    reopen meanwhile keeps the turn of the run, so a refusal after it still gets its look.
     When a run has ended and no follow-up continues it, its session no longer stays for a
     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
     when a release of an earlier end arrives late, and while the end is on its way and the

@@ -191,7 +191,7 @@ impl Persister {
         next: Option<Delegation>,
     ) -> oneshot::Receiver<bool> {
         let (ack, done) = oneshot::channel();
-        self.submit_settlement(record, next, None, SettlementReply::Legacy(ack));
+        self.submit_settlement(None, record, next, None, SettlementReply::Legacy(ack));
         done
     }
 
@@ -199,10 +199,12 @@ impl Persister {
         &self,
         record: Delegation,
         proof: Option<SettlementProof>,
+        operation: Option<Uuid>,
     ) -> SettlementTicket {
         let (ack, done) = oneshot::channel();
         let activation_checked = Arc::new(AtomicBool::new(false));
         let operation = self.submit_settlement(
+            operation,
             record,
             None,
             proof,
@@ -216,12 +218,13 @@ impl Persister {
 
     fn submit_settlement(
         &self,
+        operation: Option<Uuid>,
         record: Delegation,
         next: Option<Delegation>,
         proof: Option<SettlementProof>,
         ack: SettlementReply,
     ) -> Uuid {
-        let operation = Uuid::now_v7();
+        let operation = operation.unwrap_or_else(Uuid::now_v7);
         let settlement = Settlement {
             operation,
             record,
