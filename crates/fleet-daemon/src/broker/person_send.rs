@@ -622,7 +622,7 @@ impl Broker {
             return Ok(None);
         }
         options.validate().map_err(ServiceError::invalid)?;
-        let attempt = {
+        let (attempt, _works) = {
             let mut state = inner.state.lock();
             let Some(record) = waiting(&state, child) else {
                 return Ok(None);
@@ -638,13 +638,14 @@ impl Broker {
             let Some(run) = state.runs.get_mut(&child) else {
                 return Ok(None);
             };
-            let reservation = run.reserve_slot(issuer).id();
+            let (slot, works) = run.reserve_slot(issuer);
+            let reservation = slot.id();
             let attempt = ResumeAttempt {
                 key: (&run.rec).into(),
                 reservation,
             };
             state.trees.entry(root).or_default().running += 1;
-            attempt
+            (attempt, works)
         };
         Arc::clone(inner)
             .send_person(
