@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/open.rs b/crates/fleet-daemon/src/sessions/open.rs
+index 1fa10db..c7fa5d0 100644
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -1599,9 +1599,6 @@ async fn open_session_inner(
+     #[cfg(test)]
+     super::BEFORE_OPEN_ENDS.pause(live.id).await;
+     // The hour that ran out during this open looks at the live session, whoever still waits for it.
+-    if let Some(hooks) = env.hooks() {
+-        hooks.claim_released(live.id);
+-    }
+     Ok(Opened {
+         live,
+         first_turn,

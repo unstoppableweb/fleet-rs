@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 36c6e18..ca6ac5a 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -661,7 +661,7 @@ impl Run {
+         let end = self.owned_wait?;
+         // An end that is on its way can still be refused.
+         let Some(wait) = self.background_wait.as_ref() else {
+-            return self.settling.then_some(WaitView::Open(end.key));
++            return None;
+         };
+         let mut proof = wait.proof?;
+         if wait.phase == ExpiryPhase::Armed

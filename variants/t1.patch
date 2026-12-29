@@ -1,0 +1,443 @@
+diff --git a/crates/fleet-daemon/src/broker/continuation.rs b/crates/fleet-daemon/src/broker/continuation.rs
+index 70282bc0c..78d184299 100644
+--- a/crates/fleet-daemon/src/broker/continuation.rs
++++ b/crates/fleet-daemon/src/broker/continuation.rs
+@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
+ use tokio_util::sync::CancellationToken;
+ use uuid::Uuid;
+ 
+-use super::state::{Continuation, WakeUndo};
++use super::state::{Continuation, ExpiryPhase, WakeUndo};
+ use super::{Inner, ResumeAttempt};
+ use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
+ 
+@@ -95,7 +95,6 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>)
+     let Some(inner) = broker.upgrade() else {
+         return;
+     };
+-    inner.recheck_hour(session);
+     let mut state = inner.state.lock();
+     let Some(run) = state.runs.get_mut(&session) else {
+         return;
+@@ -160,8 +159,7 @@ impl Inner {
+         };
+         let inner = Arc::clone(self);
+         tokio::spawn(async move {
+-            let retry_broker = Arc::downgrade(&inner);
+-            {
++            let retry_broker = {
+                 let mut state = inner.state.lock();
+                 if expected.phase == OwnerPhase::Waiting
+                     && let Some(run) = state.runs.get_mut(&session)
+@@ -174,8 +172,11 @@ impl Inner {
+                         return Err(stale());
+                     }
+                     retry.reopening = true;
++                    Arc::downgrade(&inner)
++                } else {
++                    Weak::new()
+                 }
+-            }
++            };
+             if let Err(error) = inner
+                 .deps
+                 .store
+@@ -452,6 +453,7 @@ impl Inner {
+         #[cfg(all(test, feature = "test-support"))]
+         self.gates.wake_restored.pause_bounded(session).await;
+         let mut state = self.state.lock();
++        let mut check = None;
+         let mut settlement = None;
+         if let Some(run) = state.runs.get_mut(&session)
+             && run.matches_owner(owner)
+@@ -488,9 +490,11 @@ impl Inner {
+             if let Some(wait) = run.background_wait.as_mut()
+                 && wait.epoch == run.background_epoch
+                 && wait.proof == Some(previous)
++                && (wait.phase == ExpiryPhase::Armed || previous.key.life == end.key.life)
+             {
+                 wait.proof = Some(*end);
+                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
++                check = wait.notify_expiry();
+                 if let Some(grant) = state.idle_wait_grants.get_mut(&session)
+                     && *grant == old_grant
+                 {
+@@ -502,7 +506,9 @@ impl Inner {
+             self.begin_durable_settlement_with(&mut state, session, *outcome, Some(proof));
+         }
+         drop(state);
+-        self.recheck_hour(session);
++        if let Some((proof, epoch)) = check {
++            self.spawn_due(session, epoch, Some(proof));
++        }
+         Ok(())
+     }
+ 
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 52d92934f..8fbd56a3a 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -777,7 +777,7 @@ impl SessionHooks for Hooks {
+                 inner.spawn_mail(session, true);
+             }
+             inner.resume_held(session);
+-            let _ = inner.state.lock().runs.get_mut(&session).and_then(|run| {
++            let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                 // A run that is queued and had no turn does not take the answer of another one.
+                 run.answer = answer.filter(|_| run.turn.is_some());
+                 inner.own_turn_ended(session, answer);
+@@ -789,26 +789,28 @@ impl SessionHooks for Hooks {
+                     inner.reconcile_retry(session);
+                 }
+                 let wait = run.background_wait.as_mut()?;
+-                if wait.phase != state::ExpiryPhase::Armed {
+-                    wait.over = run.answer.is_some();
+-                }
+                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                 if same_life && open {
+                     wait.proof = Some(proof);
+                 }
++                if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
++                    return None;
++                }
+                 let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
+                 if armed || wait.phase == state::ExpiryPhase::Deferred {
+                     // The look decides first. As an armed wait it outlives a park and a reopen.
+-                    wait.over = run.answer.is_some();
++                    wait.over = answer.is_some();
+                     wait.phase = if wait.over {
+                         state::ExpiryPhase::Armed
+                     } else {
+                         state::ExpiryPhase::Deferred
+                     };
+                 }
+-                Some(())
++                wait.notify_expiry()
+             });
+-            inner.recheck_hour(session);
++            if let Some((proof, epoch)) = check {
++                inner.spawn_due(session, epoch, Some(proof));
++            }
+         }
+     }
+ 
+@@ -1049,24 +1051,9 @@ impl SessionHooks for Hooks {
+     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
+         if let Some(inner) = self.0.upgrade() {
+             inner.release_idle_grant(session, life);
+-            inner.recheck_hour(session);
+-        }
+-    }
+-
+-    fn claim_released(&self, session: SessionId) {
+-        if let Some(inner) = self.0.upgrade() {
+-            inner.recheck_hour(session);
+         }
+     }
+ 
+-    fn check_begins_again(&self, session: SessionId) -> bool {
+-        self.0.upgrade().is_some_and(|inner| {
+-            let state = inner.state.lock();
+-            let wait = (state.runs.get(&session)).and_then(|run| run.background_wait.as_ref());
+-            wait.is_some_and(|wait| wait.phase == state::ExpiryPhase::CheckingAgain)
+-        })
+-    }
+-
+     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {
+         // Awaited by the call that reopened the session (never on an actor's
+         // task): the notices are held before it can be given a turn.
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 33c939aea..6124ca110 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -5,7 +5,6 @@
+ //! advances) the run under the state lock, and a second attempt finds nothing
+ //! to settle. Callers that must read the answer first (a turn end) mark the
+ //! run `settling` so that no other path settles it in between.
+-//! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
+ 
+ use std::collections::HashSet;
+ use std::ops::Bound::{Excluded, Unbounded};
+@@ -1229,7 +1228,8 @@ impl Inner {
+     }
+ 
+     async fn expire_owned_wait(self: &Arc<Self>, child: SessionId, epoch: u64, proof: OwnedEnd) {
+-        let operation = Uuid::now_v7();
++        let mut proof = proof;
++        let mut operation = Uuid::now_v7();
+         let mut refusal = None;
+         let store = &self.deps.store;
+         let mut delay = REPORT_READ_RETRY_MIN;
+@@ -1254,7 +1254,7 @@ impl Inner {
+                 .await;
+             #[cfg(all(test, feature = "test-support"))]
+             self.gates.background_observed.pause_bounded(child).await;
+-            let phase = 'observe: {
++            let (current, native) = 'observe: {
+                 match observation {
+                     Ok((Some(current), parked))
+                         if current.turn == Some(proof.turn) && current.wait == Some(wait) =>
+@@ -1279,7 +1279,8 @@ impl Inner {
+                         let ready = waiting && !fenced && refusal.is_none();
+                         let parked = ready && parked && !self.sessions.has_slot(child);
+                         if !(live && (expiring || ready) || parked) {
+-                            break 'observe Some(current.phase);
++                            let native = live && waiting && (fenced || refusal == Some(true));
++                            break 'observe ((live && available).then_some(current), native);
+                         }
+                         #[cfg(test)]
+                         self.gates.background_expiring.pause(child).await;
+@@ -1343,7 +1344,7 @@ impl Inner {
+                             break 'check expired;
+                         }
+                     }
+-                    Ok(_) => break 'observe None,
++                    Ok(_) => break 'observe (None, false),
+                     Err(error) => {
+                         tracing::warn!(session = %child, %error, "retrying expired background owner lookup");
+                     }
+@@ -1355,10 +1356,14 @@ impl Inner {
+                 delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
+                 continue 'check;
+             };
+-            if self.retire_expiry_probe(child, epoch, phase) == Some(true) {
+-                self.recheck_hour(child);
++            let Some(next) = self.retire_expiry_probe(child, epoch, proof, current, native) else {
++                return;
++            };
++            if next != proof {
++                operation = Uuid::now_v7();
++                proof = next;
+             }
+-            return;
++            refusal = None;
+         };
+         let mut state = self.state.lock();
+         if let Some(run) = state.runs.get_mut(&child).filter(|run| {
+@@ -1399,8 +1404,6 @@ impl Inner {
+                 let mut st = inner.state.lock();
+                 let row = inner.sessions.live_row(child);
+                 let (own, _) = Self::open_work(&st, child, row.as_ref());
+-                let met = st.away.contains_key(&child)
+-                    || inner.sessions.activity(child) == Activity::Settling;
+                 if asked.is_ok()
+                     && inner.waking_mail(&st, child).is_none()
+                     && row
+@@ -1432,10 +1435,6 @@ impl Inner {
+                     let (generation, epoch) = (run.rec.generation, wait.epoch);
+                     drop(st);
+                     inner.background_expired(child, generation, epoch);
+-                    if met {
+-                        // An open or a close met this look: that check begins again.
+-                        inner.recheck_hour(child);
+-                    }
+                 }
+             }
+             #[cfg(test)]
+@@ -1443,43 +1442,47 @@ impl Inner {
+         });
+     }
+ 
+-    /// The check cannot end the wait now. While the store has the wait, the hour stays, and the end
+-    /// of what is in the way asks again. True: an event met this check, so it begins again.
+     fn retire_expiry_probe(
+         &self,
+         child: SessionId,
+         epoch: u64,
+-        phase: Option<OwnerPhase>,
+-    ) -> Option<bool> {
++        proof: OwnedEnd,
++        current: Option<OwnerSnapshot>,
++        native: bool,
++    ) -> Option<OwnedEnd> {
+         let mut state = self.state.lock();
+         let run = state.runs.get_mut(&child)?;
+         let wait = run
+             .background_wait
+             .as_mut()
+             .filter(|wait| wait.epoch == epoch)?;
+-        let again = wait.phase == ExpiryPhase::CheckingAgain;
+-        wait.phase = ExpiryPhase::Deferred;
+-        let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
+-        run.background_wait.take_if(|_| !waits);
+-        Some(again)
+-    }
+-
+-    /// The one question for an hour that met an event: the look goes first, else the check.
+-    pub(super) fn recheck_hour(self: &Arc<Self>, child: SessionId) {
+-        let mut st = self.state.lock();
+-        if let Some(run) = (st.runs.get_mut(&child)).filter(|run| run.pending_end.is_none())
+-            && let Some(wait) = &mut run.background_wait
+-            && wait.notify_expiry().is_some()
++        if wait.phase == ExpiryPhase::CheckingAgain
++            && let Some(next) = wait.proof.filter(|next| run.owned_wait == Some(*next))
+         {
+-            wait.phase = ExpiryPhase::Armed;
+-            let (generation, epoch) = (run.rec.generation, wait.epoch);
+-            let answer = run.answer.filter(|_| wait.over);
+-            drop(st);
+-            if answer.is_some() {
+-                return self.own_turn_ended(child, answer);
++            wait.phase = ExpiryPhase::Checking;
++            return Some(next);
++        }
++        let waking = current
++            .zip(run.reservation.as_ref())
++            .is_some_and(|(owner, wake)| {
++                let mut key = proof.key;
++                let (advance, reservation) = match (owner.phase, owner.slot_held) {
++                    (OwnerPhase::Reserved, true) => (1, Some(wake.id())),
++                    (OwnerPhase::Waiting, false) => (2, key.reservation),
++                    _ => return false,
++                };
++                key.reservation = reservation;
++                key.revision = key.revision.saturating_add(advance);
++                owner.key == key
++            });
++        if wait.proof == Some(proof) && wait.phase != ExpiryPhase::Armed {
++            if run.owned_wait == Some(proof) && (native || waking) {
++                wait.phase = ExpiryPhase::Deferred;
++            } else {
++                run.background_wait = None;
+             }
+-            self.background_expired(child, generation, epoch);
+         }
++        None
+     }
+ 
+     /// The start of the answer item `item` of `session`, bounded.
+@@ -1511,6 +1514,13 @@ impl Inner {
+         });
+         if let Some(run) = state.runs.get_mut(&session) {
+             run.notify_wake_undo();
++            if let Some(wait) = &run.background_wait
++                && let Some(proof) = wait.proof
++                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
++                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
++            {
++                run.background_wait = None;
++            }
+         }
+     }
+ 
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 36c6e1813..683bf56db 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -659,10 +659,7 @@ impl Run {
+             return Some(WaitView::Installing(end.key));
+         }
+         let end = self.owned_wait?;
+-        // An end that is on its way can still be refused.
+-        let Some(wait) = self.background_wait.as_ref() else {
+-            return self.settling.then_some(WaitView::Open(end.key));
+-        };
++        let wait = self.background_wait.as_ref()?;
+         let mut proof = wait.proof?;
+         if wait.phase == ExpiryPhase::Armed
+             && end.key.life == Some(end.key.revision)
+diff --git a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+index 3831a73a6..93712e9ab 100644
+--- a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
++++ b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+@@ -96,8 +96,7 @@ impl Actor {
+             let _ = reply.send(Err(ServiceError::conflict("background_wait_stale").into()));
+             return;
+         }
+-        let again = (self.env.hooks()).is_some_and(|hooks| hooks.check_begins_again(self.id));
+-        if !confirming && (again || self.provider_turn.is_some()) {
++        if !confirming && self.provider_turn.is_some() {
+             let _ = reply.send(Err(ServiceError::conflict("background_wait_blocked").into()));
+             return;
+         }
+diff --git a/crates/fleet-daemon/src/sessions/env.rs b/crates/fleet-daemon/src/sessions/env.rs
+index d90b85333..462104a06 100644
+--- a/crates/fleet-daemon/src/sessions/env.rs
++++ b/crates/fleet-daemon/src/sessions/env.rs
+@@ -904,9 +904,6 @@ impl Drop for Claim {
+             // A reopen dropped while it waited did not take its entry back.
+             self.env.queued_opens.lock().remove(&self.id);
+             self.env.index.release_opening(self.id, &self.generation);
+-            if let Some(hooks) = self.env.hooks() {
+-                hooks.claim_released(self.id);
+-            }
+         }
+     }
+ }
+diff --git a/crates/fleet-daemon/src/sessions/hooks.rs b/crates/fleet-daemon/src/sessions/hooks.rs
+index 577c53c43..92735cb51 100644
+--- a/crates/fleet-daemon/src/sessions/hooks.rs
++++ b/crates/fleet-daemon/src/sessions/hooks.rs
+@@ -16,8 +16,6 @@
+ //! | [`SessionHooks::session_resumed`] | a `stopped` session is being reopened, or a `parked` one opened without a turn; awaited, so what was held for it is in place before the call that reopened it returns |
+ //! | [`SessionHooks::settle_stopped_reopen`] | before publishing a stopped session's reopened row or actor; awaited so the old run can settle first |
+ //! | [`SessionHooks::reopen_ended`] | that reopen is over (it succeeded, failed, or its caller went away) |
+-//! | [`SessionHooks::claim_released`] | an open is over and its actor is ready, or an open failed, or the edit of a cold session is over |
+-//! | [`SessionHooks::check_begins_again`] | before an actor ends the wait of its session: did an event meet the check of the hour? |
+ //! | [`SessionHooks::prepare_turn`] | before a turn is sent to a session: may prepend held input |
+ //! | [`SessionHooks::tree_stopping`] | a tree stop found its subtree, before anything is stopped |
+ //! | [`SessionHooks::user_echoed`] | the running turn's harness echoed a user message (a steer it took, or the turn's own input) |
+@@ -553,14 +551,6 @@ pub trait SessionHooks: Send + Sync + 'static {
+ 
+     fn actor_unregistered(&self, _session: SessionId, _writer_life: (i64, i64)) {}
+ 
+-    /// An open is over, or the edit of a session that is not live.
+-    fn claim_released(&self, _session: SessionId) {}
+-
+-    /// Whether an event met the check of the hour of `session`, so that it has to begin again.
+-    fn check_begins_again(&self, _session: SessionId) -> bool {
+-        false
+-    }
+-
+     /// Whether `session` is a delegate with an active delegation run: a
+     /// turn of it that fails is reported to the parent, so the session gets
+     /// no usage-limit resume of its own. A lookup; it must not block.
+diff --git a/crates/fleet-daemon/src/sessions/open.rs b/crates/fleet-daemon/src/sessions/open.rs
+index 1fa10db09..6eef8d10a 100644
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -1598,10 +1598,6 @@ async fn open_session_inner(
+     }
+     #[cfg(test)]
+     super::BEFORE_OPEN_ENDS.pause(live.id).await;
+-    // The hour that ran out during this open looks at the live session, whoever still waits for it.
+-    if let Some(hooks) = env.hooks() {
+-        hooks.claim_released(live.id);
+-    }
+     Ok(Opened {
+         live,
+         first_turn,
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index bd3dff92e..38cfaa909 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10742,19 +10742,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     look goes first. If the run is still open after it and got no new hour, the wait fails.
+     The wait keeps that its hour is over (`BackgroundWait::over`), also when the session
+     parks or opens again before the look. The look waits until a reopen or a close is over.
+-    The hour can also run out while the session closes or opens, or while a turn starts.
+-    Then the check of the hour cannot end the wait, and it leaves the wait as `Deferred`.
+-    The end of the turn, of the close (`actor_unregistered`) or the undo of the start asks
+-    again. So does the end of an open, when the actor is ready, and the end of a claim
+-    (`claim_released`): an edit of a parked session, for example its title, takes its slot
+-    for a moment. An open can also fail before the session has its new life. Then the store
+-    still has the mark of the reopen when the claim ends, so the undo of that mark asks, too
+-    (`retry_reopened`). There is one question (`recheck_hour`): if the hour was over before
+-    the last own turn ended with an answer, the look goes first, else the check. An event that
+-    meets a running check makes it begin again with this question. The session asks for that
+-    before it ends the wait (`check_begins_again`), and a look that acts inside an open begins
+-    again, too. It is the same wait if it has the same turn and wait ID, also when a reopen
+-    gave it a new owner. The end of a cut turn goes first.
+     A run takes an answer only when it had a turn, or when the turn that ends used its
+     slot: a turn that ends while the next run is still queued belongs to no run.
+     If a next own turn started after the end began, the store refuses the end, also when
+@@ -10768,8 +10755,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     are repeated.
+     When a run has ended and no follow-up continues it, its session no longer stays for a
+     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
+-    when a release of an earlier end arrives late, and while the end is on its way and the
+-    store can still refuse it. A wait for a delegate only, or for a retry, has no hold.
++    when a release of an earlier end arrives late.
+     The look at stuck runs and this close never end one run two times. A run that only
+     waits is not stuck, and both act under the state lock, only if no end has begun.
+     A turn that the agent starts after the close belongs to no run. Its text is only

@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+index 3831a73..93712e9 100644
+--- a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
++++ b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+@@ -96,8 +96,7 @@ impl Actor {
+             let _ = reply.send(Err(ServiceError::conflict("background_wait_stale").into()));
+             return;
+         }
+-        let again = (self.env.hooks()).is_some_and(|hooks| hooks.check_begins_again(self.id));
+-        if !confirming && (again || self.provider_turn.is_some()) {
++        if !confirming && self.provider_turn.is_some() {
+             let _ = reply.send(Err(ServiceError::conflict("background_wait_blocked").into()));
+             return;
+         }

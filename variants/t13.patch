@@ -1,0 +1,21 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 52d9293..e6053a1 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -789,13 +789,13 @@ impl SessionHooks for Hooks {
+                     inner.reconcile_retry(session);
+                 }
+                 let wait = run.background_wait.as_mut()?;
+-                if wait.phase != state::ExpiryPhase::Armed {
+-                    wait.over = run.answer.is_some();
+-                }
+                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                 if same_life && open {
+                     wait.proof = Some(proof);
+                 }
++                if !same_life {
++                    return None;
++                }
+                 let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
+                 if armed || wait.phase == state::ExpiryPhase::Deferred {
+                     // The look decides first. As an armed wait it outlives a park and a reopen.

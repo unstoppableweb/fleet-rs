@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 33c939a..63dd6e3 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1432,10 +1432,7 @@ impl Inner {
+                     let (generation, epoch) = (run.rec.generation, wait.epoch);
+                     drop(st);
+                     inner.background_expired(child, generation, epoch);
+-                    if met {
+-                        // An open or a close met this look: that check begins again.
+-                        inner.recheck_hour(child);
+-                    }
++                    tracing::trace!(met, "no second look");
+                 }
+             }
+             #[cfg(test)]

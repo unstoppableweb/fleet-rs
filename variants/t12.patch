@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 33c939a..8fba98b 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1473,11 +1473,7 @@ impl Inner {
+         {
+             wait.phase = ExpiryPhase::Armed;
+             let (generation, epoch) = (run.rec.generation, wait.epoch);
+-            let answer = run.answer.filter(|_| wait.over);
+             drop(st);
+-            if answer.is_some() {
+-                return self.own_turn_ended(child, answer);
+-            }
+             self.background_expired(child, generation, epoch);
+         }
+     }

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/continuation.rs b/crates/fleet-daemon/src/broker/continuation.rs
+index 70282bc..fb5f189 100644
+--- a/crates/fleet-daemon/src/broker/continuation.rs
++++ b/crates/fleet-daemon/src/broker/continuation.rs
+@@ -502,7 +502,6 @@ impl Inner {
+             self.begin_durable_settlement_with(&mut state, session, *outcome, Some(proof));
+         }
+         drop(state);
+-        self.recheck_hour(session);
+         Ok(())
+     }
+ 

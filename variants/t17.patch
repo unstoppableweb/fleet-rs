@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 33c939a..f25b2f1 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1467,7 +1467,7 @@ impl Inner {
+     /// The one question for an hour that met an event: the look goes first, else the check.
+     pub(super) fn recheck_hour(self: &Arc<Self>, child: SessionId) {
+         let mut st = self.state.lock();
+-        if let Some(run) = (st.runs.get_mut(&child)).filter(|run| run.pending_end.is_none())
++        if let Some(run) = st.runs.get_mut(&child)
+             && let Some(wait) = &mut run.background_wait
+             && wait.notify_expiry().is_some()
+         {
