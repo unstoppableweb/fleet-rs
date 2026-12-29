@@ -18992,21 +18992,104 @@ mod leases {
         }
 
         #[tokio::test]
+        async fn bg_linked_directory_forced_removal() {
+            let (_home, rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
+            let link = rig.tmp.path().join("link");
+            std::os::unix::fs::symlink(&rig.path, &link).unwrap();
+            let session = directory_job(&rig, &link).await;
+            rig.kernel.sessions.park(session).await.unwrap();
+            assert_eq!(rig.leases(), 1);
+            tokio::time::timeout(WAIT, rig.remove(true))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!rig.worktree_exists());
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_attached_directory_requires_complete_index() {
+            for failed in [false, true] {
+                let (_home, mut rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
+                let ctx = RequestCtx::internal();
+                let cwd = rig.tmp.path().join("src");
+                let kernel = &rig.kernel;
+                kernel
+                    .worktrees
+                    .attach(&ctx, rig.project, cwd.clone(), None)
+                    .await
+                    .unwrap();
+                kernel.shutdown().await;
+                rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
+                    (*kernel.deps.paths).clone(),
+                    (*kernel.deps.config).clone(),
+                    fake(FakeConfig::default()),
+                    Supervisor::new(),
+                    Arc::default(),
+                ))
+                .await
+                .unwrap();
+                let session = resume_directory(&rig, &cwd).await;
+                let kernel = &rig.kernel;
+                let start = || kernel.handle(&ctx, pwd_job(session));
+                let empty = async || {
+                    assert_eq!(
+                        kernel.handle(&ctx, list_jobs(session)).await.unwrap(),
+                        ResponseBody::BackgroundJobs(vec![])
+                    );
+                };
+                if failed {
+                    let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+                    db.execute_batch(
+                        "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'other', '', '{}', 0)",
+                    ).unwrap();
+                } else {
+                    tokio::time::pause();
+                    let before = tokio::time::Instant::now();
+                    let error = tokio::time::timeout(Duration::from_secs(6), start())
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Unavailable);
+                    assert!(before.elapsed() >= Duration::from_secs(5));
+                    tokio::time::resume();
+                    empty().await;
+                }
+                kernel.worktrees.start();
+                let error = start().await.unwrap_err();
+                if failed {
+                    assert_eq!(error.code, ErrorCode::Unavailable);
+                    assert!(error.message.contains("Restart Fleet"));
+                } else {
+                    assert_eq!(error.code, ErrorCode::InvalidRequest);
+                }
+                empty().await;
+                kernel.shutdown().await;
+            }
+        }
+
+        fn pwd_job(session: SessionId) -> RequestBody {
+            RequestBody::BackgroundJob {
+                session,
+                action: Start {
+                    argv: vec!["pwd".to_owned()],
+                },
+            }
+        }
+
+        #[tokio::test]
         async fn bg_unassigned_directory() {
             let (_home, rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
             let cwd = rig.path.with_file_name("unassigned");
             std::fs::create_dir(&cwd).unwrap();
             let session = resume_directory(&rig, &cwd).await;
-            let request = RequestBody::BackgroundJob {
-                session,
-                action: Start {
-                    argv: vec!["pwd".to_owned()],
-                },
-            };
+            let request = pwd_job(session);
             let ctx = RequestCtx::internal();
             let error = rig.kernel.handle(&ctx, request).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidRequest);
-            assert!(error.message.contains("worktree"));
+            assert!(error.message.contains(&cwd.display().to_string()));
+            assert!(error.message.contains("outside"));
+            assert!(error.message.contains("in a worktree"));
             rig.kernel.shutdown().await;
         }
 
