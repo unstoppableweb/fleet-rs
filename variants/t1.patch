@@ -1,0 +1,23 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1414,6 +1414,10 @@
+                     // Something else is open: the hour goes on.
+                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
+                         run.background_wait = run.background_wait.take().or(timer);
++                    } else {
++                        // The run ends, so the session need not stay for a turn after its job.
++                        let end = Arc::clone(&inner);
++                        tokio::spawn(async move { end.sessions.release_wait_install(child).await });
+                     }
+                 }
+                 // The hour ran out in that turn, and the run is still open: now the hour counts.
+@@ -2884,9 +2888,6 @@
+                 st.released_waits.truncate(255);
+                 st.released_waits.push_front((parent, child, generation));
+             }
+-            // The run has ended, so its session need not stay for a turn after the last job.
+-            let inner = Arc::clone(self);
+-            tokio::spawn(async move { inner.sessions.release_wait_install(child).await });
+             st.settlement_epoch += 1;
+             if away == Some(Away::Stopped) && st.kids_of(parent) == 0 {
+                 st.away.remove(&parent);
