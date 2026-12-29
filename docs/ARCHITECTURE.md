@@ -4251,7 +4251,9 @@ that harness is gone or at its usage limit and costs no model call.
     same pid and start time in both passes and read as not a zombie), proven
     gone (absent, a zombie, or the pid now names another
     process, or is now this daemon's own pid, and a second listing of its
-    group shows only the (pid, start time) pairs of the first), or unknown
+    group shows only the (pid, start time) pairs of the first; Windows
+    `job_owned` records are judged by their leader only, because the
+    kill-on-close job ends the tree with its owner), or unknown
     (an unreadable leader or member, or a state that cannot be read, a
     failed group listing, a leader or member that joined, or whose pid named
     another process, during the check, a record that names
@@ -14646,7 +14648,9 @@ per-daemon outer Job Object (`Local\fleet-agents-v1-<pid>-<start_time>`), and
 agents Job Objects. A child is created suspended and resumes
 after job assignment. If the supervisor ends between creation and
 assignment, the suspended child stays suspended and runs no user code.
-Windows does not recover named jobs after a supervisor restart. Daemon IPC
+Windows does not recover named jobs after a supervisor restart; Windows
+orphan records set `job_owned` so startup sweeps judge them by their
+leader only. Daemon IPC
 uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
