@@ -1137,15 +1137,13 @@ impl Registry {
             .filter(|(_, output)| !output.agent)
             .map(|(key, output)| (key, Lookup::Complete(output)));
         // A worker can still appear here after its admission slot returns.
-        let running_limit = limit.map_or(usize::MAX, |limit| {
-            limit.saturating_sub(ended.clone().count())
+        let result_limit = limit.map_or(usize::MAX, |limit| {
+            limit.saturating_sub(running.clone().count())
         });
         let owner = (!self.closed()).then_some(self.owner);
         running
-            .take(running_limit)
-            .chain(ended)
+            .chain(ended.rev().take(result_limit))
             .filter(move |(key, _)| Some(key.owner) == owner)
-            .take(limit.unwrap_or(usize::MAX))
     }
 
     fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
