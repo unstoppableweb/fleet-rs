@@ -455,6 +455,7 @@ enum AcpFixtureResume {
     Steer,
     LoadOnly,
     Unsupported,
+    WithoutClose,
 }
 
 async fn acp_lifecycle_rig(resume: AcpFixtureResume) -> Rig {
@@ -606,7 +607,9 @@ fn acp_lifecycle_drivers(
                     if [ -f "$2/select" ]; then printf P >> "$2/order"; fi
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
-                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
+                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do
+                        [ ! -f "$2/crash" ] || exit 1; /bin/sleep 0.01
+                    done
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
             esac
         done
@@ -621,6 +624,7 @@ fn acp_lifecycle_drivers(
         }
         AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
         AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
+        AcpFixtureResume::WithoutClose => r#"{"sessionCapabilities":{"resume":{}}}"#,
     };
     let supervisor = Supervisor::new();
     let mut known = KnownAgentCaps::default();
@@ -2793,6 +2797,39 @@ async fn acp_fresh_reopen_with_no_saved_id_commits_or_keeps_the_row() {
     rig.kernel.sessions.park(id).await.unwrap();
     rig.kernel.sessions.resume(&ctx, id, scope).await.unwrap();
     assert_eq!(rig.get(id).await.native.id, row.native.id);
+    rig.kernel.shutdown().await;
+}
+
+/// Without its own conversation nothing starts: no empty one under the old name.
+#[tokio::test]
+async fn a_failed_acp_session_opens_only_its_own_conversation() {
+    use fleet_core::acp_lifecycle::NAMESPACE_FIELD;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut row = rig.get(id).await;
+    row.harness = acp_fixture_harness();
+    let reason = "boom".into();
+    row.state = SessionState::Failed { reason };
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Person;
+    let foreign = NativeRef {
+        id: Some("other-1".into()),
+        extra: serde_json::json!({NAMESPACE_FIELD: {"agent": "other", "store": "primary"}}),
+    };
+    let opened = rig.kernel.sessions.stats().resumes;
+    for native in [NativeRef::default(), foreign] {
+        row.native = native;
+        let write = fleet_store::WriteCmd::UpsertSession(row.clone());
+        rig.kernel.deps.store.write(write).await.unwrap();
+        let scope = fleet_protocol::StopScope::Session;
+        let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+        let text = rig.kernel.handle(&ctx, resume).await.unwrap_err();
+        assert!(text.message.ends_with("start a new session."), "{text:?}");
+        assert_eq!(rig.get(id).await, row);
+        assert_eq!(rig.kernel.sessions.stats().resumes, opened);
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -8682,4 +8719,56 @@ async fn a_task_without_a_run_never_carries_the_force() {
     let row = rig.get(s.id).await;
     assert_eq!(row.harness, FAKE, "not handed off");
     assert_eq!(row.background.len(), 1, "the new task still runs");
+}
+
+/// The real ACP adapter: its program crashes in a turn while a Stop is taken.
+#[tokio::test]
+async fn a_person_resumes_a_failed_session_in_its_conversation_without_a_second_turn() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::WithoutClose).await;
+    let file = |name| rig.cwd.path().join(name);
+    std::fs::write(file("block-prompt"), []).unwrap();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+    let row = sessions.create(&ctx, request).await.unwrap();
+    let id = row.id;
+    let sent = sessions.send_turn(&ctx, id, TurnInput::text("crash")).await;
+    sent.unwrap();
+    let start = Instant::now();
+    let until = async |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(start.elapsed() < WAIT, "the agent program");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    until(&|| file("prompt-was-sent").exists()).await;
+    let (accepted, read) = sessions.close_pauses().job_closing.arm(id);
+    let _ = tokio::join!(sessions.stop(id), async {
+        accepted.await.unwrap();
+        std::fs::write(file("crash"), []).unwrap();
+        until(&|| rig.kernel.deps.supervisor.live_count() == 0).await;
+        read.send(()).unwrap();
+    });
+    assert!(matches!(
+        rig.get(id).await.state,
+        SessionState::Failed { .. }
+    ));
+
+    std::fs::remove_file(file("crash")).unwrap();
+    let scope = fleet_protocol::request::StopScope::Session;
+    let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+    let mut ctx = ctx;
+    ctx.caller = Caller::Person;
+    rig.kernel.handle(&ctx, resume).await.unwrap();
+    let open = rig.get(id).await;
+    assert_eq!(
+        (open.state, open.native.id),
+        (SessionState::Idle, row.native.id)
+    );
+    let prompts = || std::fs::read_to_string(file("prompt-requests")).unwrap();
+    assert_eq!(prompts().lines().count(), 1, "no turn runs again");
+    std::fs::remove_file(file("block-prompt")).unwrap();
+    rig.turn(id, "go on").await.unwrap();
+    assert_eq!(prompts().lines().count(), 2);
+    rig.kernel.shutdown().await;
 }

@@ -62,7 +62,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - Session states: `starting`, `idle`, `running`, `awaiting-approval`, `parked`,
   `stopped`, `failed`. `parked` = agent process released, resumable by the next send.
   `stopped` = agent ended; `fleet session send` or `fleet session resume` brings it back
-  (see "Lifecycle").
+  (see "Lifecycle"). `failed` = ended with an error. Only a person's
+  `fleet session resume <ses>` brings it back, when its old program is gone. It sends
+  nothing: an approved plan that had not started is offered again. A message, a scheduled
+  send and an agent's resume do not open it. A person's `--tree` opens the failed session
+  that it names, but no failed session below it.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal

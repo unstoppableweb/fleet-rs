@@ -1362,3 +1362,104 @@ async fn shutdown_counts_approvals_that_arrive_after_the_first_snapshot() {
         );
     }
 }
+
+fn person() -> RequestCtx {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    ctx
+}
+
+async fn person_resumes(
+    kernel: &Kernel,
+    id: SessionId,
+) -> Result<(), fleet_daemon::error::ServiceError> {
+    let scope = StopScope::Session;
+    let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+    kernel.handle(&person(), resume).await.map(drop)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_resumes_a_session_that_failed_in_an_earlier_version() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let state = SessionState::Failed {
+        reason: "boom".into(),
+    };
+    let row = |native| legacy(cwd.path(), None, native, None, state.clone());
+    let [known, unknown, left] = [Some("f"), None, Some("l")].map(row);
+    let ids = [known.id, unknown.id, left.id];
+    seed(home.path(), &[known, unknown, left]).await;
+
+    let sleep = |label| {
+        fleet_proc::SpawnSpec::new("sleep")
+            .args(["60"])
+            .label(label)
+    };
+    // Only the list of an earlier Fleet run names the third program.
+    let (before, path) = (Supervisor::new(), home.path().join("list"));
+    let older = before.spawn(sleep("older".to_owned())).unwrap();
+    let label = format!("claude:{}", ids[2]);
+    let record = fleet_proc::OrphanRecord::for_pid(older.pid(), older.pid(), label);
+    let list = fleet_proc::OrphanRegistry::open(&path).unwrap();
+    list.record(record);
+    assert!(list.flush_now());
+    let list = fleet_proc::OrphanRegistry::open(&path).unwrap();
+    let supervisor = Supervisor::with_config(fleet_proc::SupervisorConfig {
+        orphans: Some(list.clone()),
+        ..Default::default()
+    });
+    let (paths, config) = (Paths::new(home.path()), DaemonConfig::default());
+    let kernel = fleet_daemon::test_support::open(paths, config, fake_drivers(), supervisor);
+    let kernel = kernel.await.unwrap();
+    let old = sleep(format!("claude:{}", ids[0]));
+    let old = kernel.deps.supervisor.spawn(old).unwrap();
+    let wait = "Wait until it ends";
+    for (id, next) in ids.into_iter().zip([wait, "start a new session.", wait]) {
+        let text = person_resumes(&kernel, id).await.unwrap_err();
+        assert!(text.message.contains(next), "{text:?}");
+        assert_eq!(kernel.sessions.get(id).await.unwrap().state, state);
+    }
+    for program in [old, older] {
+        program.kill_tree().unwrap();
+        program.wait().await.unwrap();
+    }
+    list.recheck();
+    person_resumes(&kernel, ids[2]).await.unwrap();
+
+    let ctx = RequestCtx::internal();
+    let send = || {
+        kernel
+            .sessions
+            .send_turn(&ctx, ids[0], TurnInput::text("x"))
+    };
+    let text = send().await.unwrap_err();
+    assert!(text.message.contains("A person can resume it"), "{text:?}");
+    person_resumes(&kernel, ids[0]).await.unwrap();
+    let state = kernel.sessions.get(ids[0]).await.unwrap().state;
+    assert_eq!(state, SessionState::Idle);
+    send().await.unwrap();
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_turn_holds_a_failed_session_until_the_person_stops_it() {
+    let rig = Rig::new(fake_drivers()).await;
+    let id = rig.idle_session(None).await.id;
+    rig.send(id, "!unconfirmed-exit").await;
+    rig.wait_state(id, "ended", |s| !s.is_live()).await;
+    crate::wait::wait_for("the actor has left", || async {
+        (!rig.kernel.sessions.is_live(id)).then_some(())
+    })
+    .await;
+    let mut row = rig.kernel.sessions.get(id).await.unwrap();
+    let reason = "boom".into();
+    row.state = SessionState::Failed { reason };
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
+    let text = person_resumes(&rig.kernel, id).await.unwrap_err();
+    assert!(text.message.contains("stop this session"), "{text:?}");
+    let scope = StopScope::Session;
+    let stop = fleet_protocol::RequestBody::StopSession { id, scope };
+    rig.kernel.handle(&person(), stop).await.unwrap();
+    person_resumes(&rig.kernel, id).await.unwrap();
+}

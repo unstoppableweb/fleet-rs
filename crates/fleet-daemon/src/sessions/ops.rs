@@ -1122,7 +1122,7 @@ impl Env {
             }
             SessionState::Failed { reason } => {
                 return Err(refuse(ServiceError::conflict(format!(
-                    "session {id} failed: {reason}"
+                    "session {id} failed: {reason}. Not sent. A person can resume it, then send"
                 ))));
             }
             // A parent's follow-up takes the held reports, too. A retry only repeats
@@ -1464,7 +1464,7 @@ impl Env {
         let saved_row = session.clone();
         let current = super::replay::family(&session.harness);
         let id = session.id;
-        let stopped = matches!(session.state, SessionState::Stopped);
+        let stopped = !session.state.is_live() && session.state != SessionState::Parked;
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
@@ -2102,12 +2102,12 @@ impl Env {
                             "session {id} was stopped"
                         ))));
                     }
-                    // A failed session cannot be resumed: no open can end
+                    // Only a person's Resume opens a failed session: no open can end
                     // the attempt, so the answer does not wait for one
                     //.
                     SessionState::Failed { reason } => {
                         return Err(failed(ServiceError::conflict(format!(
-                            "session {id} failed ({reason}); a failed session cannot be resumed"
+                            "session {id} failed ({reason}); only a person can resume it"
                         ))));
                     }
                     _ => {}

@@ -295,6 +295,12 @@ pub fn render_header_shots(dir: &Path) -> Result<Vec<PathBuf>> {
 
     fork_shots(&mut app, id, dir, &mut written)?;
     stopped_shots(&mut app, id, dir, &mut written)?;
+    let reason = "harness exited unexpectedly".into();
+    app.set_session_state(id, SessionState::Failed { reason });
+    for _ in 0..2 {
+        shot(&mut app, dir, "session-failed", &mut written)?;
+        app.toggle_theme();
+    }
     plain_shots(&mut app, dir, &mut written)?;
     narrow_shots(dir, &mut written)?;
     Ok(written)
