@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 6e71b94..c07869c 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -885,9 +885,6 @@ impl TurnState {
+     /// Only the answer proves `Taken`, and it wins. Else the first record stays: output
+     /// is `Unknown`, because no ACP output names its prompt (it can be an older one's).
+     fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) -> StartVerdict {
+-        if verdict == StartVerdict::Taken {
+-            self.start_verdict = None;
+-        }
+         self.start_verdict.get_or_insert((turn, verdict)).1
+     }
+ 

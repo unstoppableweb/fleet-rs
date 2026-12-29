@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 6e71b94..3ecc715 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8564,7 +8564,7 @@ impl Actor {
+                 charge,
+                 prompt,
+             ) {
+-                turns.record_start(turn, StartVerdict::Unknown);
++                turns.record_start(turn, StartVerdict::Taken);
+                 self.norm.flush_text(&mut self.out);
+                 self.out.push(EventKind::ApprovalRequested { request });
+             } else {

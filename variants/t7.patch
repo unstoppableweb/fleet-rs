@@ -1,0 +1,26 @@
+diff --git a/crates/fleet-daemon/src/scheduled.rs b/crates/fleet-daemon/src/scheduled.rs
+index 8b47142..3b49581 100644
+--- a/crates/fleet-daemon/src/scheduled.rs
++++ b/crates/fleet-daemon/src/scheduled.rs
+@@ -111,7 +111,7 @@ pub(crate) const QUEUED_NOT_SENT: &str = "queued_send_not_sent";
+ /// What the sender of a lost message can do; the second when the agent may have it.
+ pub(crate) const NEXT_STEP: [&str; 2] = [
+     "You can send it again.",
+-    "Look into its chat, then send it again if needed.",
++    "Look at its chat first.",
+ ];
+ const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
+ 
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index a61b981..9ff3ef5 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -916,7 +916,7 @@ impl Inner {
+                 ("delivery_unknown", "The agent may have it."),
+             ][usize::from(may_have)];
+             let words = &mail.text[..cut_end(&mail.text, 80)];
+-            let why = [MAIL_LOST, "It did not confirm it"][usize::from(may_have)];
++            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
+             let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
+             let message = format!("Message to {to} ({words}): {end} {why}. {next}");
+             let inner = Arc::clone(self);

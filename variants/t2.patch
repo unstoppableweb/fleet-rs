@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 6e71b94..41a8db0 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -7352,7 +7352,7 @@ impl Actor {
+         {
+             let mut turns = self.shared.turns.lock();
+             if turns.active.as_ref().map(|active| active.id) == Some(turn) {
+-                turns.record_start(turn, StartVerdict::Unknown);
++                turns.record_start(turn, StartVerdict::Taken);
+                 self.noted_prompt_work = true;
+             }
+         }

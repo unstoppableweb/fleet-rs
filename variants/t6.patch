@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 6e71b94..f58c682 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8636,7 +8636,7 @@ impl Actor {
+                 } else if result.is_ok() || (active.cancelled && !auth) {
+                     StartVerdict::Taken
+                 } else {
+-                    StartVerdict::Refused
++                    StartVerdict::Unknown
+                 };
+                 let id = active.id;
+                 unknown |= turns.record_start(id, verdict) == StartVerdict::Unknown;
