@@ -418,9 +418,7 @@ async fn an_open_git_operation_stays_until_its_owner_ends_it() -> TestResult {
     Ok(())
 }
 
-/// A program saves files when Fleet stops it: the reset does not start. After
-/// that, a retry without force keeps all work and stops no process.
-/// Also for the person: the answer names the folder that it would have taken.
+/// Also for the person. The answer names the folder that it would have taken.
 #[tokio::test]
 async fn a_forced_reuse_without_a_name_is_refused() -> TestResult {
     let env = Env::new(false, false).await?;
@@ -444,6 +442,8 @@ async fn a_forced_reuse_without_a_name_is_refused() -> TestResult {
     Ok(())
 }
 
+/// A program saves files when Fleet stops it: the reset does not start. After
+/// that, a retry without force keeps all work and stops no process.
 #[tokio::test]
 async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     let env = Env::new(false, false).await?;

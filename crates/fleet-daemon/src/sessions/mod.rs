@@ -2729,7 +2729,7 @@ impl SessionManager {
     /// Covers every stage: sessions still queued for admission are cancelled,
     /// sessions whose harness is opening are stopped as soon as the open
     /// returns, live ones are closed. Returns how many live sessions were
-    /// closed. A caller in `by` is compared again directly before each close.
+    /// closed. A caller in `by` is compared again before each round of closes.
     ///
     /// # Errors
     ///

@@ -5714,15 +5714,15 @@ updates instead:
   the draining mark is cleared. `RemoveProject` is refused while sessions are
   live in the project.
   A forced removal, recycle, reuse or detach that an agent asks for first compares
-  the agent with each session of the worktree, in any state and also when it was
-  started by directory (`check_worktree`): with the mode that a live harness runs,
+  the agent with each session of the worktree, in any state, found by its worktree ID
+  or by its stored checkout (`check_worktree`): with the mode that a live harness runs,
   else with the mode of the row. The agent's own delegates are free, as with
-  `fleet_delegate_stop`. The compare runs before the drain, so a refusal changes
-  nothing, and again after it, when no session can come in. A lease without a row
-  is a session that starts: the agent is told to try again. Directly before each
-  close a live session is compared once more, because no lock holds its mode. If
-  that refuses, the worktree stays, and the answer counts the sessions that are
-  stopped by then. The person and fleetd are not compared. Without force no session
+  `fleet_delegate_stop`. The compare runs before the drain and again after it, when no
+  session can come in. A refusal there changes nothing. A lease without a row
+  is a session that starts: the agent is told to try again. Before
+  each round of closes the live sessions are compared once more, because no lock
+  holds their mode. If that refuses, the worktree stays, but waiting peer messages
+  have ended, and the answer counts the sessions that Fleet closed before. The person and fleetd are not compared. Without force no session
   is stopped, and no compare runs.
   `CreateWorktree` with the name of an existing branch that has no checkout
   reattaches it (`worktree add <path> <branch>`).
