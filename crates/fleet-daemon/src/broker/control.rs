@@ -1223,6 +1223,7 @@ impl Inner {
                         Some(Arc::clone(&guard)),
                         None,
                         wake,
+                        Some(crate::sessions::Waits(None)),
                     )
                     .await
                 {

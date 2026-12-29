@@ -1,5 +1,5 @@
 //! Starts and supervises extension workers (ARCHITECTURE, "Standalone extension
-//! worker"). There is no client entry point yet.
+//! worker"). The daemon dispatches approved probe calls from the local socket.
 //!
 //! One exchange runs at a time, and its reply must have the id of its request. An
 //! uncertain order always ends the worker.

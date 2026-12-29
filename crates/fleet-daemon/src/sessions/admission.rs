@@ -363,6 +363,14 @@ impl Env {
         }
     }
 
+    /// Returns when a stop of `id`, or of Fleet, waits for the actor.
+    pub(super) async fn stop_waits(&self, id: SessionId) {
+        let none = |line: &ReopenLine| line.stops == 0;
+        while !self.is_closing() && self.reopen_lines.lock().get(&id).is_none_or(none) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Runs the waits of a reopen that holds the claim of `id`. A stop of the
     /// session ends them ([`Env::cancel_queued_open`]) instead of finding the
     /// session "starting", and wins over a wait that ends at the same time.

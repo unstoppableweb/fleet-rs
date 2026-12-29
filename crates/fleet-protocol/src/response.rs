@@ -52,6 +52,12 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub status: JobStatus,
+}
+
 /// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
@@ -918,6 +924,7 @@ impl From<PluginSelection> for ProjectPluginsReply {
 pub enum ResponseBody {
     /// Answer to `background_job`.
     BackgroundJob(BackgroundJob),
+    BackgroundJobs(Vec<JobSummary>),
     /// Answer to `ping`.
     Pong,
     /// Generic success with no payload.
@@ -1555,6 +1562,9 @@ pub struct SessionDetail {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_turn_hosted_message_id: Option<String>,
+    /// Whether an authorized CLI read found a command that blocks automatic park.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_command: bool,
 }
 
 /// A repair receipt without the local principal or confirmation challenge.

@@ -48,7 +48,7 @@ mod skill_drift;
 mod steer_agent;
 
 use daemon_guard::ChildGuard;
-use fleet::{Fleet, bench, fleetd_bin, metric};
+use fleet::{Fleet, bench, fleetd_bin, metric, own_daemon};
 #[cfg(unix)]
 use steer_agent::install_steering_fixture;
 
@@ -1416,6 +1416,8 @@ fn status_json_starts_the_daemon_and_reports_it() {
     std::fs::write(&record_path, &record).unwrap();
     let marker_path = run.join("shared-session.unknown");
     std::fs::write(&marker_path, "unknown leader\n").unwrap();
+    // This daemon refuses a stop request, so the test owns it.
+    let _selected_daemon = own_daemon(Command::new(fleetd_bin()), selected.home.path());
     let status = fleet.json(&args);
     assert_eq!(status["shared_sessions"]["recorded"], 1);
     assert_eq!(status["shared_sessions"]["unknown"], true);
@@ -1453,6 +1455,8 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_how_to_recover() {
         .create(&run)
         .unwrap();
     std::fs::write(run.join("children.json"), b"{not json").unwrap();
+    // This daemon refuses a stop request, so the test owns it.
+    let _daemon = own_daemon(Command::new(fleetd_bin()), fleet.home.path());
 
     let status = fleet.json(&["status"]);
     assert_eq!(status["outside_callers_limited"], true, "{status}");
@@ -2620,6 +2624,14 @@ fn unknown_names_fail_with_a_pointed_message() {
     let out = fleet.output(&["session", "show", "not-an-id"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid session id"));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let id = fleet_core::SessionId::new().to_string();
+        let out = fleet.output(&["bg", &id, "--list"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no such session"));
+    }
 }
 
 #[test]
@@ -2645,6 +2657,44 @@ fn session_new_wait_streams_the_reply_and_exits_zero() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(stdout, "echo: hi\n");
+}
+
+/// A script that reads exit 1 finds the session on stdout, and on stderr what to do with it.
+#[test]
+fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
+    let (fleet, cwd) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let cwd = cwd.path().to_str().unwrap();
+    let took = fleet_core::plan::IMPLEMENT_PROMPT; // The agent takes it; its answer is lost.
+    for (agent, prompt) in [
+        ("fake:preflight_compact=1", "/compact"),
+        ("fake:ambiguous_implement=2", took),
+    ] {
+        let starts = usize::from(prompt == took);
+        let words = ["prompt was not started: ", "Fleet does not know yet"][starts];
+        for option in ["--no-plugins", "--json", "--wait"] {
+            let mut args = vec!["session", "new", "--harness", "fake", "--agent", agent];
+            args.extend(["--cwd", cwd, "--prompt", prompt, option]);
+            let out = fleet.output(&args);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{option}: {stdout}\n{stderr}");
+            let id = stderr.split("Session ").nth(1).expect(&stderr);
+            let id = id.split(' ').next().unwrap();
+            let next = format!(
+                ". Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id} --all` shows the whole chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt.\n"
+            );
+            assert!(stderr.contains(words), "{option}: {stderr}");
+            assert!(stderr.ends_with(&next), "{option}: {stderr}");
+            assert!(option == "--wait" || stdout.contains(id), "{stdout}");
+            let chat = || fleet.ok(&["session", "transcript", id]);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while starts == 1 && !chat().contains("assistant: echo: ") {
+                assert!(Instant::now() < deadline, "no reply: {}", chat());
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(chat().matches("user: ").count(), starts, "{}", chat());
+        }
+    }
 }
 
 #[test]
@@ -3721,7 +3771,11 @@ async fn session_send_replayed_turn() {
                         let state = if matches!(status, "end_unknown" | "running") { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status,"message":"bad\u{1b}[2J\u{7}","retryable":false}}) };
                         json!({"type":"turn_replayed","data":{"turn":turn,"state":state}})
                     }
-                    RequestBody::GetSessionDetail { .. } => json!({"type":"ok"}),
+                    RequestBody::GetSessionDetail { id } => json!({"type":"session_detail","data":{"session":{
+                        "id":id,"root":id,"depth":0,"cwd":".","harness":{"kind":"fake"},
+                        "permission_mode":"ask","title":"Replay","state":{"state":"idle"},
+                        "native":{},"created_at":0,"last_active_at":0
+                    }}}),
                     RequestBody::Unsubscribe { .. } => break,
                     _ => panic!("unexpected request"),
                 };
@@ -3901,6 +3955,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     "dispatch_blocked": reason,
                     "dispatch_unconfirmed": turn,
                     "dispatch_repair": repair,
+                    "background_command": true,
                 }}}),
             ),
             (
@@ -3941,15 +3996,27 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         let text = String::from_utf8(output.stdout).unwrap();
         if json {
             let response: Value = serde_json::from_str(&text).unwrap();
+            let _: fleet_core::model::Session = serde_json::from_str(&text).unwrap();
             assert_eq!(response["state"]["state"], "stopped");
             assert_eq!(response["dispatch_blocked"], reason);
             assert_eq!(response["dispatch_unconfirmed"], turn.to_string());
             assert_eq!(response["dispatch_repair"], repair);
+            assert_eq!(
+                response["background"],
+                serde_json::json!([{
+                    "kind": "other", "id": "", "description": "background-cmd", "started_at": 0
+                }])
+            );
             let turns = &response["usage"]["turns"]["items"];
             assert_eq!(turns[0]["outcome"]["outcome"], "completed");
             assert_eq!(turns[1]["outcome"], failure);
             assert!(turns[2].get("outcome").is_none(), "{turns}");
         } else {
+            assert!(
+                text.lines().any(|line| line.starts_with("background ")
+                    && line.split_whitespace().last() == Some("background-cmd")),
+                "{text}"
+            );
             for (turn, word) in [
                 (completed, "completed"),
                 (failed, "failed"),
@@ -4012,6 +4079,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         assert_eq!(body["dispatch_blocked"], reason);
         assert_eq!(body["dispatch_unconfirmed"], turn.to_string());
         assert!(body.get("dispatch_repair").is_none(), "{body}");
+        assert!(body.get("background").is_none(), "{body}");
         drop(input);
         assert!(child.wait().await.unwrap().success());
     };
@@ -4079,22 +4147,97 @@ async fn run_with_contract_daemon<T>(
 }
 
 #[cfg(unix)]
-async fn run_with_scripted_daemon<T>(
+#[tokio::test]
+async fn broken_pipe_at_handshake_is_a_connection_error() {
+    for args in [["session", "list"], ["remote", "--json"]] {
+        let output = run_with_socket(
+            &args,
+            async |mut cmd| cmd.output().await.unwrap(),
+            async |stream, _| drop(stream),
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        if args[0] == "remote" {
+            let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("daemon"));
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("daemon"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn disconnect_after_handshake_keeps_failure_with_closed_stdout() {
+    use fleet_protocol::{ClientMessage, Manifest, RequestBody};
+    use futures::StreamExt as _;
+
+    for closed in [false, true] {
+        let output = run_with_scripted_daemon(
+            &["remote", "--json"],
+            Manifest::current(),
+            async |mut cmd| {
+                if closed {
+                    let (reader, writer) = std::io::pipe().unwrap();
+                    drop(reader);
+                    cmd.stdout(Stdio::from(writer));
+                }
+                cmd.spawn().unwrap().wait_with_output().await.unwrap()
+            },
+            async |mut peer, _| {
+                assert!(
+                    matches!(peer.next().await, Some(Ok(Ok(ClientMessage::Request(request))))
+                    if request.body == RequestBody::GetRemoteControl)
+                );
+            },
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "closed={closed}: {output:?}");
+        if closed {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("disconnect"));
+        } else {
+            let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("disconnect"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broken_pipe_after_head_is_success() {
+    let row =
+        serde_json::json!({"kind": "acp", "capabilities": fleet_core::Capabilities::default()});
+    let reply = serde_json::json!({"ok": {"type": "harnesses", "data": vec![row; 4096]}});
+    let output = run_with_contract_daemon(
+        &["harnesses"],
+        fleet_protocol::Manifest::current(),
+        [(fleet_protocol::RequestBody::ListHarnesses, reply)],
+        async |mut cmd| {
+            let mut child = cmd.spawn().unwrap();
+            let reader: Stdio = child.stdout.take().unwrap().try_into().unwrap();
+            let first = tokio::process::Command::new("head")
+                .args(["-n", "1"])
+                .stdin(reader)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(first.stdout.starts_with(b"HARNESS"), "{first:?}");
+            child.wait_with_output().await.unwrap()
+        },
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+}
+
+#[cfg(unix)]
+async fn run_with_socket<T>(
     args: &[&str],
-    manifest: fleet_protocol::Manifest,
     run: impl AsyncFnOnce(tokio::process::Command) -> T,
-    script: impl AsyncFnOnce(
-        tokio_util::codec::Framed<tokio::net::UnixStream, fleet_protocol::ServerCodec>,
-        fleet_protocol::Codec,
-    ),
+    serve: impl AsyncFnOnce(tokio::net::UnixStream, &[u8]),
 ) -> T {
     use fleet_core::Timestamp;
-    use fleet_protocol::{
-        Challenge, ClientMessage, Codec, DaemonInfo, Epoch, Nonce, ProtocolRange, ServerCodec,
-        ServerMessage, Welcome,
-    };
-    use futures::{SinkExt as _, StreamExt as _};
-    use tokio_util::codec::Framed;
+    use fleet_protocol::ProtocolRange;
 
     let home = tempfile::Builder::new()
         .prefix("fl")
@@ -4135,6 +4278,39 @@ async fn run_with_scripted_daemon<T>(
         .kill_on_drop(true);
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
+        Box::pin(serve(stream, token)).await;
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run(cmd), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    output
+}
+
+#[cfg(unix)]
+async fn run_with_scripted_daemon<T>(
+    args: &[&str],
+    manifest: fleet_protocol::Manifest,
+    run: impl AsyncFnOnce(tokio::process::Command) -> T,
+    script: impl AsyncFnOnce(
+        tokio_util::codec::Framed<tokio::net::UnixStream, fleet_protocol::ServerCodec>,
+        fleet_protocol::Codec,
+    ),
+) -> T {
+    use fleet_core::Timestamp;
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, DaemonInfo, Epoch, Nonce, ProtocolRange, ServerCodec,
+        ServerMessage, Welcome,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    run_with_socket(args, run, async move |stream, token| {
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
             panic!("expected hello");
@@ -4173,17 +4349,8 @@ async fn run_with_scripted_daemon<T>(
         .await
         .unwrap();
         script(peer, hello.codec).await;
-    };
-    let (output, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(run(cmd), serve)
     })
     .await
-    .unwrap();
-    assert_eq!(
-        listener.into_std().unwrap().accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    output
 }
 
 /// The daemon is a fake with this test's own pid, so it never exits.
@@ -4201,23 +4368,85 @@ async fn a_restart_that_runs_out_of_time_names_the_command_that_starts_fleet() {
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_prints_fast_output_without_replay() {
-    session_new_wait_wire(false).await;
+    session_new_wait_wire(None, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_uses_two_steps_with_an_old_daemon() {
-    session_new_wait_wire(true).await;
+    session_new_wait_wire(Some("create_session_with_turn"), false).await;
+}
+
+#[tokio::test]
+async fn session_new_wait_keeps_result_when_approval_read_disconnects() {
+    session_new_wait_wire(None, true).await;
+}
+
+#[tokio::test]
+async fn session_new_wait_succeeds_when_daemon_has_no_approval_read() {
+    session_new_wait_wire(Some("get_session_detail"), false).await;
+}
+
+#[tokio::test]
+async fn session_send_steer_wait_keeps_an_outcome_it_received() {
+    use fleet_protocol::{ClientMessage, Manifest, RequestBody, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let id = &fleet_core::SessionId::new().to_string();
+    let turn = fleet_core::TurnId::new();
+    let args = ["--json", "session", "send", id, "hi", "--steer", "--wait"];
+    // The turn ends before the send's reply (only the last read runs), or during the first read.
+    for (ended_first, expected_reads) in [(true, 1), (false, 2)] {
+        let printed = tokio::sync::Notify::new();
+        let run = async |mut command: tokio::process::Command| {
+            let mut child = command.spawn().unwrap();
+            let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let mut text = String::new();
+            stdout.read_line(&mut text).await.unwrap();
+            printed.notify_one();
+            stdout.read_to_string(&mut text).await.unwrap();
+            (child.wait().await.unwrap().code(), text)
+        };
+        let (code, stdout) = run_with_scripted_daemon(&args, Manifest::current(), run, async |mut peer, _| {
+            let end: ServerMessage = serde_json::from_value(json!({"type":"event","data":{"sub":1,"cursor":{"epoch":1,"seq":1},"body":{"type":"session","data":{"event":{
+                "session":id,"seq":1,"at":0,"kind":{"type":"turn_ended","turn":turn,"outcome":{"outcome":"completed"}}}}}}})).unwrap();
+            let mut reads = 0;
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                let result = match request.body {
+                    RequestBody::Subscribe { .. } => json!({"ok":{"type":"subscribed","data":{"sub":1,"cursor":{"epoch":1,"seq":0}}}}),
+                    RequestBody::SendTurn { .. } => {
+                        if ended_first {
+                            peer.send(end.clone()).await.unwrap();
+                            printed.notified().await;
+                        }
+                        json!({"ok":{"type":"turn_started","data":{"turn":turn}}})
+                    }
+                    RequestBody::GetSessionDetail { .. } => {
+                        reads += 1;
+                        peer.send(end.clone()).await.unwrap();
+                        json!({"err":{"code":"unavailable","message":"test"}})
+                    }
+                    _ => break,
+                };
+                peer.send(serde_json::from_value(json!({"type":"response","data":{"id":request.id,"result":result}})).unwrap()).await.unwrap();
+            }
+            assert_eq!(reads, expected_reads);
+        }).await;
+        let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        let outcome = &result["outcome"]["outcome"];
+        assert_eq!((code, outcome), (Some(1), &json!("completed")));
+    }
 }
 
 #[cfg(unix)]
-async fn session_new_wait_wire(legacy: bool) {
+async fn session_new_wait_wire(missing: Option<&str>, disconnect: bool) {
     use fleet_core::event::{Delta, EventKind, SessionEvent, TurnOutcome};
     use fleet_core::{ItemId, SessionId, Timestamp, TurnId};
     use fleet_protocol::event::DeltaEntry;
     use fleet_protocol::{
         ClientMessage, CreateSubscriptionReady, Cursor, DeltaBatch, Epoch, EventBody,
-        EventEnvelope, Manifest, ProtoError, RequestBody, Response, ResponseBody, ServerMessage,
+        EventEnvelope, Manifest, RequestBody, Response, ResponseBody, ServerMessage,
         SnapshotReason, SubscriptionId,
     };
     use futures::{SinkExt as _, StreamExt as _};
@@ -4225,11 +4454,9 @@ async fn session_new_wait_wire(legacy: bool) {
     use tokio::io::AsyncBufReadExt as _;
 
     let mut manifest = Manifest::current();
-    if legacy {
-        manifest
-            .methods
-            .retain(|method| !method.starts_with("create_session_with_turn"));
-    }
+    let legacy = missing == Some("create_session_with_turn");
+    let gone = |method: &str| missing.is_some_and(|name| method.starts_with(name));
+    manifest.methods.retain(|method| !gone(method));
     let args = [
         "session",
         "new",
@@ -4280,7 +4507,7 @@ async fn session_new_wait_wire(legacy: bool) {
             };
             assert!(create.initial_prompt.is_none());
             assert_eq!(create.title.as_deref(), Some("hello"));
-            let row = serde_json::from_value(row).unwrap();
+            let row = serde_json::from_value(row.clone()).unwrap();
             peer.send(ServerMessage::Response(Response::ok(first.id, ResponseBody::Session(row))))
                 .await.unwrap();
             let Some(Ok(Ok(ClientMessage::Request(watch)))) = peer.next().await else {
@@ -4355,7 +4582,13 @@ async fn session_new_wait_wire(legacy: bool) {
         peer.send(ServerMessage::Response(response)).await.unwrap();
         while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
             let response = match request.body {
-                RequestBody::GetSessionDetail { id } if id == session => Response::err(request.id, ProtoError::not_found("test session detail")),
+                RequestBody::GetSessionDetail { id } if id == session => {
+                    if disconnect {
+                        break;
+                    }
+                    let detail = serde_json::from_value(json!({"session": row})).unwrap();
+                    Response::ok(request.id, ResponseBody::SessionDetail(Box::new(detail)))
+                }
                 RequestBody::Unsubscribe { .. } => break,
                 _ => panic!("unexpected request after the fast turn"),
             };
@@ -4363,10 +4596,11 @@ async fn session_new_wait_wire(legacy: bool) {
         }
     }).await;
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        output.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(disconnect)),
+        "{stdout}\n{stderr}"
     );
     assert!(
         stdout.contains("first chunk ") && stdout.contains("last chunk"),
@@ -4374,6 +4608,14 @@ async fn session_new_wait_wire(legacy: bool) {
     );
     let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(result["type"], "result", "{stdout}");
+    assert_eq!(result["outcome"]["outcome"], "completed");
+    assert_eq!(
+        result.get("pending_approvals"),
+        (disconnect || missing == Some("get_session_detail")).then_some(&Value::Null)
+    );
+    if disconnect {
+        assert!(stderr.contains("Cannot read pending approvals"), "{stderr}");
+    }
 }
 
 #[test]
@@ -4485,10 +4727,13 @@ fn approvals_are_displayed_and_answered_from_another_command() {
         .skip(1)
         .collect();
     assert_eq!(words[..2], ["session", "approve"], "{command}");
+    let notice = std::fs::read_to_string(&err_file).unwrap();
+    assert!(notice.contains("\n  | echo step"), "{notice}");
     let shown = fleet.json(&["session", "show", words[2]]);
     assert_eq!(shown["pending_approvals"][0]["id"], words[3], "{shown}");
     let text = fleet.ok(&["session", "show", words[2]]);
     assert!(text.contains(words[3]), "{text}");
+    assert!(text.contains("\n  | echo step"), "{text}");
     fleet.ok(&words);
 
     let status = waiter.wait().unwrap();
@@ -5001,6 +5246,66 @@ fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
         assert_eq!(last["data"]["body"]["type"], "session_upserted");
         assert_eq!(last["data"]["body"]["data"]["id"], id);
         assert_eq!(last["data"]["body"]["data"]["state"]["state"], state);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_ctrl_c_during_a_request_exits_without_an_answer() {
+    use fleet_core::{RequestId, SessionId, TurnId};
+    use fleet_protocol::{ClientMessage, Manifest, ServerCodec, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    use rustix::process::{Pid, Signal, kill_process};
+    use serde_json::{from_value, json};
+    use tokio_util::codec::Framed;
+
+    for (flag, code) in [("--tail=1", 0), ("--until-settled", 1)] {
+        let (session, asks) = (SessionId::new(), [RequestId::new(), RequestId::new()]);
+        let args = ["session", "attach", &session.to_string(), flag];
+        let (reading, second_read) = tokio::sync::oneshot::channel();
+        let run = async |mut command: tokio::process::Command| {
+            let child = command.spawn().unwrap();
+            let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+            second_read.await.unwrap();
+            kill_process(pid.unwrap(), Signal::INT).unwrap();
+            child.wait_with_output().await.unwrap()
+        };
+        let row = json!({"id": session, "root": session, "depth": 0, "cwd": "/tmp", "title": "Asks",
+            "harness": {"kind": "fake"}, "permission_mode": "ask", "state": {"state": "idle"},
+            "native": {}, "created_at": 0, "last_active_at": 0});
+        let ok = json!({"type": "session", "data": row});
+        let opened = json!({"type": "session_opened", "data": {"session": row, "items": [],
+            "sub": 1, "cursor": {"epoch": 1, "seq": 0}}});
+        let events = asks.map(|id| {
+            json!({"type": "event", "data": {"sub": 1, "cursor": {"epoch": 1, "seq": 1}, "body": {
+            "type": "session", "data": {"event": {"session": session, "seq": 1, "at": 0, "kind": {
+            "type": "approval_requested", "request": {"id": id, "turn": TurnId::new(),
+            "subject": {"kind": "question", "prompt": "Go on?"}, "options": []}}}}}}})
+        });
+        let mut replies = vec![(ok, vec![]), (opened, events.to_vec())];
+        let script = async move |mut peer: Framed<tokio::net::UnixStream, ServerCodec>, _| {
+            let (mut reading, mut seen) = (Some(reading), Vec::new());
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                seen.push(request.body.method());
+                if let Some((ok, events)) = replies.pop() {
+                    let reply = json!({"id": request.id, "result": {"ok": ok}});
+                    let reply = json!({"type": "response", "data": reply});
+                    for frame in std::iter::once(reply).chain(events) {
+                        let frame = from_value::<ServerMessage>(frame).unwrap();
+                        peer.send(frame).await.unwrap();
+                    }
+                } else if let Some(reading) = reading.take() {
+                    reading.send(()).unwrap(); // Attach listens since the first read of the row.
+                }
+            }
+            seen.retain(|method| *method != "unsubscribe");
+            assert_eq!(seen, ["open_session", "get_session", "get_session"]);
+        };
+        let output = run_with_scripted_daemon(&args, Manifest::current(), run, script).await;
+        let text = String::from_utf8(output.stderr).unwrap();
+        let shown = asks.map(|id| text.contains(&id.to_string()));
+        let ended = (output.status.code(), text.contains("wait canceled"), shown);
+        assert_eq!(ended, (Some(code), code == 1, [true, false]), "{text}");
     }
 }
 
@@ -8672,11 +8977,11 @@ fn a_panicking_cli_test_reaps_its_daemon_even_without_discovery() {
     let lines = spawn_lines(&mut spawner);
     let _: Value = serde_json::from_str(&next_line(&lines)).unwrap();
     std::fs::remove_file(home.join("run/daemon.json")).unwrap();
-    let result = std::panic::catch_unwind(move || {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _fleet = fleet;
         let _spawner = spawner;
         panic!("simulated mid-test assertion failure");
-    });
+    }));
     assert!(result.is_err());
     // The spawner's guard reaps the spawner before this check.
     let spawner_pid = rustix::process::Pid::from_raw(i32::try_from(spawner_pid).unwrap()).unwrap();

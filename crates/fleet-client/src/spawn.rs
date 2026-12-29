@@ -805,6 +805,16 @@ async fn connect_or_spawn_with_limit_status(
     result
 }
 
+#[cfg(windows)]
+fn is_windows_initial_connect_retry(error: &ClientError) -> bool {
+    error.is_outdated_discovery()
+        || matches!(error, ClientError::Timeout { .. })
+        || matches!(
+            error,
+            ClientError::Io { source, .. } if matches!(source.raw_os_error(), Some(32 | 233))
+        )
+}
+
 async fn connect_or_spawn_inner(
     connector: &Connector,
     spawn: &SpawnOptions,
@@ -848,14 +858,7 @@ async fn connect_or_spawn_inner(
             }
             Ok(Err(error)) if error.is_not_running() => break,
             #[cfg(windows)]
-            Ok(Err(error))
-                if error.is_outdated_discovery()
-                    || matches!(&error, ClientError::Timeout { .. })
-                    || matches!(
-                        &error,
-                        ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
-                    ) =>
-            {
+            Ok(Err(error)) if is_windows_initial_connect_retry(&error) => {
                 classify |= spawn.no_start && error.is_outdated_discovery();
                 if Instant::now() >= deadline && !classify {
                     return Err(timeout_error());
@@ -1547,6 +1550,13 @@ mod tests {
             assert!(!plain_aborted.is_retryable_connect());
             assert!(!should_retry_connect(&plain_aborted, &mut cred_budget));
             assert!(!id_err.is_outdated_discovery());
+            for code in [32, 233] {
+                let err = ClientError::io("connect", io::Error::from_raw_os_error(code));
+                assert!(err.is_retryable_connect() && is_windows_initial_connect_retry(&err));
+                assert!(should_retry_connect(&err, &mut cred_budget));
+            }
+            let denied = ClientError::io("connect", io::Error::from_raw_os_error(5));
+            assert!(!is_windows_initial_connect_retry(&denied));
         }
     }
 

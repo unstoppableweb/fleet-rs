@@ -4874,8 +4874,7 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
             ..DaemonConfig::default()
         },
         DriverRegistry::new().with(Arc::new(FakeDriver::new(fleet_harness::fake::FakeConfig {
-            chunks: 128,
-            interval: Duration::from_millis(1),
+            steer: true,
             ..fleet_harness::fake::FakeConfig::default()
         }))),
         Supervisor::new(),
@@ -4975,10 +4974,16 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
         .send_turn(
             &RequestCtx::internal(),
             session.id,
-            TurnInput::text("private human turn ".repeat(40)),
+            TurnInput::text("private human turn\n!wait"),
         )
         .await
         .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.state.signal_entered.notified(),
+    )
+    .await
+    .unwrap();
     kernel
         .sessions
         .note_delegation(session.id, Some(TurnId::new()))
@@ -4987,6 +4992,11 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
         .sessions
         .note_delegation(session.id, Some(human))
         .await;
+    kernel
+        .sessions
+        .steer(session.id, TurnInput::text("continue"))
+        .await
+        .unwrap();
     completed_turn(&mut completion_events, session.id, Some(human)).await;
     let human_record = tokio::time::timeout(Duration::from_secs(5), ingest_receiver.recv())
         .await
@@ -4998,12 +5008,6 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
         "native fake turns remain capturable"
     );
     assert_eq!(human_record.delegations, 1);
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        provider.state.signal_entered.notified(),
-    )
-    .await
-    .unwrap();
     let scheduled = fleet_core::TurnId::new();
     let send_started = std::time::Instant::now();
     kernel

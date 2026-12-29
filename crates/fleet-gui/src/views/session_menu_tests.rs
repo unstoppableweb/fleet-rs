@@ -40,6 +40,14 @@ struct Gui {
     session: SessionId,
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn approval_window(cx: &mut TestAppContext) -> WindowHandle<Workspace> {
+    let mut gui = Gui::boot(cx);
+    let turn = fleet_core::TurnId::new();
+    gui.set_state(cx, SessionState::AwaitingApproval { turn });
+    gui.window
+}
+
 impl Gui {
     fn boot(cx: &mut TestAppContext) -> Self {
         cx.update(|cx| {
@@ -664,7 +672,7 @@ fn a_daemon_without_fork_shows_no_fork_row(cx: &mut TestAppContext) {
 fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
     use fleet_core::{RequestId, TurnId, plan::PendingPlan};
 
-    const DISMISS_PLAN: &str = "approval-choice-3";
+    const DISMISS_PLAN: &str = "dismiss-plan-3";
 
     let mut gui = Gui::boot(cx);
     let id = gui.session;
@@ -1163,4 +1171,31 @@ fn session_auth_filters_generic_and_wrong_api_profiles_and_requires_a_resume_ref
             "a stopped conversation can select its next auth"
         );
     });
+}
+
+#[gpui::test]
+fn a_failed_session_offers_resume_beside_its_reason(cx: &mut TestAppContext) {
+    let mut gui = Gui::boot(cx);
+    gui.give_history(cx);
+    let reason = "boom".into();
+    gui.set_state(cx, SessionState::Failed { reason });
+    gui.sent(cx);
+    let button = |gui: &Gui, cx: &mut TestAppContext| {
+        VisualTestContext::from_window(gui.window.into(), cx).debug_bounds("resume-failed")
+    };
+    let center = button(&gui, cx).expect("the button is painted").center();
+    gui.click(cx, f32::from(center.x), f32::from(center.y));
+    assert_eq!(gui.sent(cx), [Action::Resume(gui.session)]);
+    gui.state.update(cx, |s, cx| {
+        let mut row = s.model.session(gui.session).unwrap().clone();
+        row.has_native = false;
+        s.model.upsert_session(row);
+        s.model.flush();
+        cx.notify();
+    });
+    gui.settle(cx);
+    assert_eq!(button(&gui, cx), None, "nothing to resume");
+    gui.open_menu(cx);
+    let resume = gui.probe(cx).rows[2].clone();
+    assert_eq!((resume.label, resume.enabled), ("Resume", false));
 }

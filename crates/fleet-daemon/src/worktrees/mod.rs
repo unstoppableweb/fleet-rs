@@ -129,7 +129,7 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
 }
 
 type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
-type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<status::LocalRefCache>>>;
+type PackedRefCaches = HashMap<std::path::PathBuf, Arc<status::RepoRefCache>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
 
 /// Aborts the wrapped task when dropped.
@@ -764,6 +764,14 @@ impl WorktreeService {
         Some((entry.row.project_id, path, attached, expected))
     }
 
+    pub(crate) fn index_incomplete_for(&self, id: WorktreeId) -> bool {
+        !self
+            .inner
+            .index_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.inner.state.read().get(id).is_none()
+    }
+
     pub(crate) async fn verify_checkout(&self, id: WorktreeId) -> Option<CheckoutIdentity> {
         self.verify_with(id, || {}).await
     }
@@ -961,7 +969,7 @@ impl WorktreeService {
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(ServiceError::unavailable(
-                "the worktree index did not load; a session cannot start inside a fleet checkout",
+                "Fleet could not load the worktrees at its start. It works after the person restarts Fleet. If not, its log says why",
             ));
         }
         let mut parts = relative.components();
@@ -1298,6 +1306,18 @@ impl Inner {
         ));
         error.retry_after_ms = Some(5_000);
         error
+    }
+
+    /// The row of `id` has left the index, so no session can open there again: what waits for its
+    /// sessions ends, and each sender is told. No message comes after it (`check_mail_target`).
+    /// Call it without the order lock and the index lock: it reads the store, and a send holds
+    /// the queue when it looks at the index.
+    async fn end_mail(&self, id: WorktreeId) {
+        if let Some(broker) = self.broker.get().and_then(Weak::upgrade)
+            && let Err(error) = broker.settle_worktree_mail(id, true).await
+        {
+            tracing::warn!(worktree = %id, %error, "could not end the messages of a worktree that is gone");
+        }
     }
 
     async fn worktree_row(&self, id: WorktreeId) -> ServiceResult<Option<Worktree>> {
