@@ -1742,6 +1742,7 @@ impl SessionManager {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn end_report_wait(
         &self,
         id: SessionId,
@@ -2548,6 +2549,12 @@ impl SessionManager {
             let row = live.row.lock();
             !row.hidden && row.state == SessionState::Idle && live.phase() == index::Phase::Idle
         })
+    }
+
+    /// Whether the last turn of the delegate `id` failed at a usage limit.
+    pub(crate) fn limited(&self, id: SessionId) -> bool {
+        let live = self.env.index.live(id);
+        live.is_some_and(|live| live.limited.load(Ordering::Acquire))
     }
 
     pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
