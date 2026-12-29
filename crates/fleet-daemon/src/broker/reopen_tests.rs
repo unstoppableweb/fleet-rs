@@ -31840,6 +31840,68 @@ async fn a_refused_stop_starts_a_follow_up_that_the_person_held_back() {
     rig.kernel.shutdown().await;
 }
 
+/// A tree stop ends the last delegate of an idle one in silence, and the harness of the idle one
+/// refuses its close. Its agent has a newer answer, so the store refuses the end with the older
+/// one. The look, a next turn without an answer or a park comes before Fleet uses that refusal, or
+/// after it. The run always ends: with the newer answer, or when its hour is over.
+#[tokio::test]
+async fn the_silent_end_of_the_last_delegate_does_not_bring_an_older_answer() {
+    for case in ["the look", "no answer", "a park"] {
+        for refused_first in [true, false] {
+            eprintln!("case: {case}, the refusal comes first: {refused_first}");
+            mail_step(case, Box::pin(silent_last_end(case, refused_first))).await;
+        }
+    }
+}
+
+async fn silent_last_end(case: &str, refused_first: bool) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let gates = &rig.inner().gates;
+    let mut quiet = own_turn(&rig, child, "own answer").await;
+    let (refused, verdict) = gates.settlement_receipt_ready.arm(child);
+    *refusal.lock() = Some(child);
+    let stop = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+    let error = stop.await.unwrap_err().message;
+    assert!(error.contains("close not accepted"), "{error}");
+    mail_step("the refusal", refused).await.unwrap();
+    let mut verdict = Some(verdict);
+    if refused_first {
+        drop(verdict.take());
+        waits_again(&rig, child).await;
+    }
+    match case {
+        "the look" if refused_first => {}
+        "the look" => {
+            // This look meets the end on its way. The refusal brings the next one.
+            assert!(quiet_time_ends_run(&rig, child, quiet).await);
+            let (over, look) = gates.own_turn_asks.arm(child);
+            quiet = (tokio::time::Instant::now(), over, look);
+        }
+        "no answer" => {
+            let cut = fleet_core::event::TurnOutcome::Interrupted;
+            quiet = end_own_turn(&rig, child, "half", cut).await;
+        }
+        _ => rig.kernel.sessions.park(child).await.unwrap(),
+    }
+    if !refused_first {
+        drop(verdict);
+        waits_again(&rig, child).await;
+    }
+    if case == "the look" {
+        assert!(quiet_time_ends_run(&rig, child, quiet).await);
+        let results = settled_record(&rig, root, child).await.results;
+        assert_eq!((results.len(), &*results[0].excerpt), (1, "own answer"));
+    } else {
+        expire_background(&rig, child);
+        check_timeout(&rig, root, child).await;
+    }
+    rig.kernel.shutdown().await;
+}
+
 /// The agent dies in its own turn while a follow-up for run 2 is held. The session is open again
 /// before the broker reads that end. Run 2 has no wait for this end, so the follow-up starts it.
 #[tokio::test]
