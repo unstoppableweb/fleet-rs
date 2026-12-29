@@ -10759,8 +10759,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     and no owned end. When it ends, Fleet waits five seconds (`OWN_TURN_QUIET`),
     because a next one can start at once and nothing tells Fleet before. Then the
     answer of that turn closes the run, if no later turn ended and nothing is open.
-    Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
-    open is over, the end of the turn that follows looks again. One function has the
+    Else the hour goes on. A stop also goes first. The run keeps the answer that needs a
+    look (`Run::owed`), and one look runs for it. Only a look that decides takes it away: it
+    closes the run, or it starts the hour again for a job or a question of the agent. If
+    something else is open, the next event that can end it asks again. One function has the
     list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
     for a listed job and for the work of others, but not for an open question. This is
     open:
@@ -10779,6 +10781,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     look goes first. If the run is still open after it and got no new hour, the wait fails.
     The wait keeps that its hour is over (`BackgroundWait::over`), also when the session
     parks or opens again before the look. The look waits until a reopen or a close is over.
+    An hour that runs out while a look is on its way does not wait for that look.
+    The hour can also run out while the session closes or opens, or while a turn starts.
+    Then the check of the hour cannot end the wait, and it leaves the wait as `Deferred`.
+    The end of the turn, of the close (`actor_unregistered`) or the undo of the start asks
+    again. So does the end of an open, when the actor is ready, and the end of a claim
+    (`claim_released`): an edit of a parked session, for example its title, takes its slot
+    for a moment. An open can also fail before the session has its new life. Then the store
+    still has the mark of the reopen when the claim ends, so the undo of that mark asks, too
+    (`retry_reopened`). There is one question (`ask_hour`), and it decides in the state lock of
+    the event that asks: an answer that needs a look gets it, else an hour that is over gets its
+    check. An event that meets a running check makes it begin again with this question. The
+    session asks for that before it ends the wait (`check_begins_again`). A look that acts
+    inside an open or a close, or while a start has the slot, starts no check: the end of that
+    asks, also the end of a close that fails (`may_start_again`). It is the same wait if it has
+    the same turn and wait ID, also when a reopen gave it a new owner. The end of a cut turn
+    goes first.
     A run takes an answer only when it had a turn, or when the turn that ends used its
     slot: a turn that ends while the next run is still queued belongs to no run.
     If a next own turn started after the end began, the store refuses the end, also when
@@ -10792,7 +10810,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     are repeated.
     When a run has ended and no follow-up continues it, its session no longer stays for a
     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
-    when a release of an earlier end arrives late.
+    when a release of an earlier end arrives late, and while the end is on its way and the
+    store can still refuse it. A wait for a delegate only, or for a retry, has no hold.
     The look at stuck runs and this close never end one run two times. A run that only
     waits is not stuck, and both act under the state lock, only if no end has begun.
     A turn that the agent starts after the close belongs to no run. Its text is only
