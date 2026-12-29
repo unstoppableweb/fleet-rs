@@ -3970,7 +3970,7 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
     let refused = ask_as_person(&rig, message_to(child)).await.unwrap_err();
     let text = refused.message;
     assert!(text.contains("stop this session"), "{text}");
-    assert!(text.contains("send your message again"), "{text}");
+    assert!(text.contains("then resume it."), "{text}");
     assert!(sends.try_recv().is_err(), "a turn began beside the program");
     // The agent ends, and a program that it started runs on. The session is failed.
     let mut started = OldProgram::start(program.0.id());
