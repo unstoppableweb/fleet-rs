@@ -632,7 +632,8 @@ pub enum OperationChange {
         attempt: OperationId,
         /// The original owner observed a successful native Restore reply.
         restored: bool,
-        /// The original owner confirmed a Close or reaped its process.
+        /// The original owner confirmed a Close or reaped its process, or
+        /// every process of the owner's run is proven gone.
         closed: bool,
     },
     /// Reconcile an unconfirmed attempt after the writer barrier and proof.
