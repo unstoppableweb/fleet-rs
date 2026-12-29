@@ -4292,7 +4292,8 @@ enum LateEnd {
     Stall,
     /// The person presses Stop after the stall began.
     StopInStall,
-    /// The Stop was accepted before the stall, and the agent refuses it.
+    /// The Stop comes with the log line of the router: after the stall is found, before
+    /// it has an effect. The agent refuses the Stop.
     StopBeforeStall,
     Crash,
 }
@@ -4332,15 +4333,22 @@ async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
                 let notice =
                     notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
                 assert!(shared.sink.try_send(HarnessEvent::Event(notice)));
-                if stop_first {
-                    session.close(CloseMode::Stop).await.unwrap();
-                }
                 if late == LateEnd::Crash {
                     conn.prompts.exited();
                     conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
                 } else {
                     let token = shared.route_token.load(Ordering::Acquire);
-                    conn.router.overflowed_updates("synthetic-session", token);
+                    let stop = Arc::clone(&session);
+                    let log = tracing_subscriber::fmt().with_writer(move || {
+                        if stop_first {
+                            let _ = futures::FutureExt::now_or_never(stop.close(CloseMode::Stop));
+                        }
+                        std::io::sink()
+                    });
+                    tempfile::keep_log_lines();
+                    tracing::subscriber::with_default(log.finish(), || {
+                        conn.router.overflowed_updates("synthetic-session", token);
+                    });
                 }
                 if late == LateEnd::StopInStall {
                     session.close(CloseMode::Stop).await.unwrap();
@@ -4354,7 +4362,7 @@ async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
                     }
                     Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(error) })) => {
                         assert_ne!(late, LateEnd::Crash);
-                        assert!(stop_first || error.contains("stalled"), "{late:?}: {error}");
+                        assert!(error.contains("stalled"), "{late:?}: {error}");
                         assert_eq!(error.contains("; retry Stop"), stop_first, "{error}");
                     }
                     other => panic!("{late:?}: {other:?}"),

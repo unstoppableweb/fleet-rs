@@ -22260,11 +22260,13 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         unreachable!()
     };
     call.status = ToolStatus::Failed;
+    let empty = || async { (sink.queued() == 0).then_some(()) };
+    wait_for("the queue to be empty", empty).await;
+    // No `await` in these lines: the exit is not the first event of its batch.
+    assert!(sink.try_send(raw()));
     sink.project_tool_approval(final_item);
-    tokio::time::timeout(WAIT, sink.send(HarnessEvent::Exited { error: None }))
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+    sink.end(None);
     restart_event(&mut sub, |event| {
         is_status(event, final_id, ToolStatus::Failed)
     })

@@ -917,7 +917,8 @@ impl EventStream {
                     return self
                         .next_delta(true)
                         .map(delta_event)
-                        .or_else(|| self.last());
+                        .or_else(|| self.next_approval_display(true))
+                        .or_else(|| self.take_end());
                 }
             }
             if let Some(d) = self.next_delta(false) {
@@ -950,7 +951,8 @@ impl EventStream {
         limit
     }
 
-    /// Receives one immediately available event without waiting.
+    /// Receives one immediately available event without waiting. A tool display
+    /// stays in its mailbox: behind an exit in the same batch it would be lost.
     #[must_use]
     pub fn try_recv(&mut self) -> Option<HarnessEvent> {
         // As in `recv`: the end counts only when nothing is left before it.
@@ -958,13 +960,11 @@ impl EventStream {
         self.try_recv_durable()
             .ok()
             .or_else(|| self.next_delta(false).map(delta_event))
-            .or_else(|| if open { None } else { self.last() })
+            .or_else(|| if open { None } else { self.take_end() })
     }
 
-    /// What comes after the last queued event and delta of an ended stream.
-    fn last(&self) -> Option<HarnessEvent> {
-        self.next_approval_display(true)
-            .or_else(|| self.shared.stream.lock().end.take().map(|event| *event))
+    fn take_end(&self) -> Option<HarnessEvent> {
+        self.shared.stream.lock().end.take().map(|event| *event)
     }
 
     fn try_recv_durable(&mut self) -> Result<HarnessEvent, mpsc::error::TryRecvError> {
@@ -1270,7 +1270,7 @@ mod tests {
     }
 
     /// The end takes no slot, comes behind all that was sent, and is the only one,
-    /// for each way to read.
+    /// for each way to read. Only `recv` gives a waiting tool display too.
     #[tokio::test]
     async fn the_end_of_a_full_stream_comes_last_and_once() {
         let exited = |error: Option<&str>| HarnessEvent::Exited {
@@ -1300,14 +1300,15 @@ mod tests {
                     stream.drain_into(&mut seen, 10);
                 }
             }
-            assert_eq!(seen.len(), 4, "{way}: {seen:?}");
-            assert_eq!(seen[0], HarnessEvent::Event(upsert(item)), "{way}");
-            assert_eq!(seen[1], HarnessEvent::Event(text(item, "a")), "{way}");
-            assert!(
-                matches!(seen[2], HarnessEvent::ToolApprovalDisplay(_)),
-                "{way}: {seen:?}"
-            );
-            assert_eq!(seen[3], exited(None), "{way}");
+            if way == "recv" {
+                let display = seen.remove(2);
+                assert!(matches!(display, HarnessEvent::ToolApprovalDisplay(_)));
+            }
+            let sent = [upsert(item), text(item, "a")].map(HarnessEvent::Event);
+            assert_eq!(seen.pop(), Some(exited(None)), "{way}");
+            assert_eq!(seen, sent, "{way}");
+            let left = stream.take_tool_approval_displays().count();
+            assert_eq!(left, usize::from(way != "recv"), "{way}");
             assert_eq!(stream.recv().await, None, "{way}");
         }
     }
