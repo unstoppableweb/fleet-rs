@@ -408,7 +408,6 @@ pub(crate) struct Run {
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
     pub(super) read_reports: HashSet<Key>,
-    pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
@@ -575,7 +574,6 @@ impl Run {
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
             read_reports: HashSet::new(),
-            delivery_teardown: None,
             queued_followup: None,
             refused_claims: 0,
             wake_queued: false,
@@ -798,7 +796,6 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
         self.pending_retry = None;
@@ -1673,6 +1670,7 @@ impl State {
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
                     || matches!(e.reason, Some((_, true)))
+                    || e.retried
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,
