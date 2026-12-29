@@ -26,13 +26,16 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use compact_str::CompactString;
 use fleet_core::background::{self, BackgroundTask};
 use fleet_core::event::{
-    ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, EventKind, Item,
-    ItemBody, Notice, Provenance, Role, Severity, TurnInput, TurnOutcome,
+    ApprovalOption, ApprovalRequest, ApprovalSubject, ContentBlock, Decision, DecisionEffect,
+    EventKind, Item, ItemBody, Notice, Provenance, Role, Severity, TurnInput, TurnOutcome,
 };
 use fleet_core::model::PermissionMode;
 use fleet_core::question::QuestionDelivery;
+use fleet_core::session_credential::cut_end;
+use fleet_core::source::clean_label_with_limit;
 use fleet_core::{ItemId, RequestId, TurnId};
 use fleet_harness::managed_mcp::{
     MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp, ManagedMcpNotification,
@@ -41,7 +44,8 @@ use fleet_harness::managed_mcp::{
 use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
-    AuthorityEpoch, CompactionStep, EventSink, HarnessError, HarnessEvent, ToolCallCtx, ToolHost,
+    AuthorityEpoch, CloseMode, CompactionStep, EventSink, HarnessError, HarnessEvent, ToolCallCtx,
+    ToolHost,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -213,7 +217,7 @@ pub(crate) enum Cmd {
         add: Vec<String>,
         reply: oneshot::Sender<Result<u64, HarnessError>>,
     },
-    Close,
+    Close(CloseMode),
 }
 
 /// Operating limits.
@@ -627,11 +631,11 @@ struct Actor<R> {
     /// idle, or when a turn of ours starts.
     steers: Vec<Steer>,
     /// Inputs the daemon gave an echo id that the CLI has not yet proven it
-    /// took: the uuid each went under, and the echo id. The only proof is
+    /// took: its uuid, its echo id and its first words. The only proof is
     /// its listing in a `result`'s `user_message_uuids` (the agent consumed
     /// it); it may come in a later turn, so this outlives the turn. Bounded,
     /// oldest dropped first.
-    unproven: Vec<(String, ItemId)>,
+    unproven: Vec<(String, ItemId, CompactString)>,
     /// The adapter ended an interrupted turn on its own, so the CLI's tail for
     /// it (partial frames, a late `result`) is still to come. Lasts until the
     /// CLI says it is idle or starts its next turn (`init`); everything until
@@ -678,7 +682,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     } else {
                         // Every handle was dropped: wind the session down.
                         self.cmd_open = false;
-                        self.begin_close().await;
+                        self.begin_close(CloseMode::Park).await;
                     }
                 }
                 () = sleep_until_opt(deadline) => {
@@ -1054,7 +1058,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 | Cmd::SetMode { .. }
                 | Cmd::SetModel { .. }
                 | Cmd::SetEffort { .. }
-                | Cmd::Close => {}
+                | Cmd::Close(_) => {}
             }
             return;
         }
@@ -1152,7 +1156,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 )
                 .await;
             }
-            Cmd::Close => self.begin_close().await,
+            Cmd::Close(mode) => self.begin_close(mode).await,
         }
     }
 
@@ -1249,7 +1253,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // The id the daemon chose for this input's user item (its echo); the
         // prompt went under it as its uuid.
         if let Some(echo) = input.meta.echo() {
-            self.await_proof(echo.as_uuid().to_string(), echo);
+            self.await_proof(echo.as_uuid().to_string(), echo, &input.content);
         }
         let echo = input.echo_id();
         self.emit(EventKind::ItemUpserted {
@@ -1367,9 +1371,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             // The caller gave up between the check and the answer.
             return;
         }
-        let settle = input.meta.echo().is_some();
+        let id = input.echo_id();
+        self.await_proof(uuid.clone(), id, &input.content);
         let item = Item {
-            id: input.echo_id(),
+            id,
             turn: Some(turn),
             native_id: None,
             parent: None,
@@ -1382,9 +1387,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             source: None,
             hosted_message_id: None,
         };
-        if settle {
-            self.await_proof(uuid.clone(), item.id);
-        }
         self.steers.push(Steer {
             uuid,
             item: item.clone(),
@@ -1421,8 +1423,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         self.interrupt_deadline = Some(Instant::now() + self.limits.interrupt_timeout);
         let timeout = self.limits.control_timeout;
         // Messages still queued in the CLI would start a turn of their own
-        // after the abort: the person who interrupts wants it to stop.
-        let cancel_queued = !self.steers.is_empty();
+        // after the abort: the person who interrupts wants it to stop. With
+        // none, do not ask: the flag also drops the CLI's own task notices.
+        let cancel_queued = !self.open_steers().is_empty();
         self.send_ctl(
             OutRequest::Interrupt { cancel_queued },
             PendingKind::Interrupt,
@@ -1434,7 +1437,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// Starts shutting the session down: the running turn ends as
     /// interrupted, stdin closes, the stop ladder starts, and the loop keeps
     /// draining stdout until EOF so the child never blocks on a full pipe.
-    async fn begin_close(&mut self) {
+    async fn begin_close(&mut self, mode: CloseMode) {
         if self.closing.is_some() {
             return;
         }
@@ -1443,16 +1446,20 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             managed.cancel.cancel();
         }
         self.cancel_approvals(true).await;
-        if self.turn_now().is_some() {
+        let running = self.turn_now().is_some();
+        if running {
             self.end_turn(EndBy::Fleet, TurnOutcome::Interrupted, None)
                 .await;
-            // Best effort: make the CLI abandon the turn instead of
-            // finishing it after EOF.
+        }
+        // Best effort: make the CLI abandon the turn instead of finishing it
+        // after EOF, and drop what waits there, also with no turn running (at
+        // a Stop always: the CLI's own task notices can start a turn, too).
+        if running || mode == CloseMode::Stop || !self.unproven.is_empty() {
             let id = self.next_request_id();
             self.write(request_line(
                 &id,
                 OutRequest::Interrupt {
-                    cancel_queued: false,
+                    cancel_queued: true,
                 },
             ))
             .await;
@@ -1478,9 +1485,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             tracing::debug!(session = %self.shared.session, "skipping non-JSON stdout line");
             return;
         }
-        if self.closing.is_some() {
-            return;
-        }
         let Ok(text) = std::str::from_utf8(line) else {
             self.invalid_line("line is not valid UTF-8").await;
             return;
@@ -1493,7 +1497,13 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 return;
             }
         };
-        match normalize::classify(&frame) {
+        let class = normalize::classify(&frame);
+        // The turn of a closing CLI is over for fleet: only what became of a
+        // message still counts.
+        if self.closing.is_some() && !matches!(class, Class::Result | Class::Lifecycle) {
+            return;
+        }
+        match class {
             Class::Content => self.on_content(&frame).await,
             Class::Result => self.on_result(text).await,
             Class::System(kind) => self.on_system(kind, &frame, text).await,
@@ -1518,7 +1528,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     async fn invalid_line(&mut self, why: &str) {
         self.invalid_lines += 1;
-        if self.invalid_lines <= MAX_INVALID_NOTICES {
+        if self.closing.is_none() && self.invalid_lines <= MAX_INVALID_NOTICES {
             self.emit(notice(Severity::Debug, "invalid_message", why))
                 .await;
         }
@@ -1628,7 +1638,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         for uuid in &parsed.user_message_uuids {
             self.proven(uuid, true).await;
         }
-        if !self.usage.accepts(parsed.result_index) {
+        if self.closing.is_some() || !self.usage.accepts(parsed.result_index) {
             return;
         }
         let tokens = self.usage.report(&parsed);
@@ -1758,24 +1768,65 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     }
 
     /// Waits for the CLI's proof that it took the input sent under `uuid`.
-    fn await_proof(&mut self, uuid: String, echo: ItemId) {
+    fn await_proof(&mut self, uuid: String, echo: ItemId, content: &[ContentBlock]) {
         if self.unproven.len() == MAX_UNPROVEN {
             self.unproven.remove(0);
         }
-        self.unproven.push((uuid, echo));
+        let words = match content.first() {
+            Some(ContentBlock::Text { text }) => {
+                clean_label_with_limit(&text[..cut_end(text, 80)], 80)
+            }
+            _ => "(an attachment)".into(),
+        };
+        self.unproven.push((uuid, echo, words));
     }
 
     /// The CLI reported what became of the input sent under `uuid`: taken (a
     /// `result` listing it) or cancelled before delivery. Nothing else
     /// (queueing, lifecycle receipts, the order of events) settles one.
-    async fn proven(&mut self, uuid: &str, taken: bool) {
-        let Some(at) = self.unproven.iter().position(|(u, _)| u == uuid) else {
-            return;
-        };
-        let (_, echo) = self.unproven.remove(at);
+    /// Returns its first words when it was still open.
+    async fn proven(&mut self, uuid: &str, taken: bool) -> Option<CompactString> {
+        let at = self.unproven.iter().position(|(u, ..)| u == uuid)?;
+        let (_, echo, words) = self.unproven.remove(at);
         self.send_event(HarnessEvent::InputSettled {
             echo,
             item: taken.then_some(echo),
+        })
+        .await;
+        Some(words)
+    }
+
+    /// The first words of each steer the CLI has not proven it took. A steer
+    /// goes under a uuid of its own, a prompt under its echo.
+    fn open_steers(&self) -> Vec<CompactString> {
+        self.unproven
+            .iter()
+            .filter(|(uuid, echo, _)| *uuid != echo.as_uuid().to_string())
+            .map(|(.., words)| words.clone())
+            .collect()
+    }
+
+    /// Says what became of a message, as an item: a plain notice below an
+    /// error is only live, and the sender may look later.
+    async fn note_message(&mut self, code: &str, message: String) {
+        self.emit(EventKind::ItemUpserted {
+            item: Item {
+                id: ItemId::new(),
+                turn: None,
+                native_id: None,
+                parent: None,
+                body: ItemBody::Notice(Notice {
+                    severity: Severity::Warning,
+                    code: code.into(),
+                    message,
+                    limit: None,
+                    compaction: None,
+                }),
+                order: None,
+                created_at: None,
+                source: None,
+                hosted_message_id: None,
+            },
         })
         .await;
     }
@@ -1791,8 +1842,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // (the CLI reports them also for a prompt its fold path dropped); only
         // a `result` listing the uuid does. `cancelled` settles it as not
         // taken, whether it is still a queued steer here or not.
-        if frame.state == "cancelled" {
-            self.proven(&frame.command_uuid, false).await;
+        if frame.state == "cancelled"
+            && let Some(words) = self.proven(&frame.command_uuid, false).await
+        {
+            let said = format!("Not delivered, cancelled before the agent took it: {words}");
+            self.note_message("steer_dropped", said).await;
         }
         let Some(at) = self
             .steers
@@ -1810,16 +1864,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             "started" if self.turn_now().is_none() && !self.stale && self.closing.is_none() => {
                 self.ensure_turn().await;
             }
-            "cancelled" => {
-                self.steers.remove(at);
-                self.emit(notice(
-                    Severity::Info,
-                    "steer_dropped",
-                    "a steering message was not delivered: it was cancelled before the agent took it".to_owned(),
-                ))
-                .await;
-            }
-            "completed" => {
+            "completed" | "cancelled" => {
                 self.steers.remove(at);
             }
             _ => {}
@@ -2744,6 +2789,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 | PendingKind::Interrupt
                 | PendingKind::ManagedMcpAck => {}
             }
+        }
+
+        for words in self.open_steers() {
+            let said = format!("Not known whether the agent took it before it ended: {words}");
+            self.note_message("delivery_unknown", said).await;
         }
 
         // stdin: ask the writer to stop; abort it if it is stuck on a pipe

@@ -12,6 +12,7 @@ use fleet_core::event::{
     ToolKind, ToolStatus, TurnInput, TurnOutcome,
 };
 use fleet_core::model::{NativeRef, PermissionMode, UsageLimitKind};
+use fleet_core::session_credential::SessionCredential;
 use fleet_core::{SessionId, TurnId};
 use fleet_harness::managed_mcp::{MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp};
 use fleet_harness::sink::{EventStream, channel};
@@ -249,9 +250,9 @@ fn tag(e: &HarnessEvent) -> String {
                 ItemBody::Reasoning { .. } => "item:reasoning".into(),
                 ItemBody::ToolCall(c) => format!("item:tool:{:?}", c.status).to_lowercase(),
                 ItemBody::Plan { .. } => "item:plan".into(),
+                ItemBody::Notice(notice) => format!("item:notice:{}", notice.code),
                 // Adapters never write these rows: the daemon does.
                 ItemBody::TurnEnd(_)
-                | ItemBody::Notice(_)
                 | ItemBody::FocusedResponse { .. }
                 | ItemBody::SessionCreated { .. }
                 | ItemBody::SessionLabels { .. }
@@ -2473,7 +2474,10 @@ async fn close_mid_turn_interrupts_then_ends_the_turn_once() {
     r.session.close(CloseMode::Stop).await.unwrap();
     // The CLI is told to abandon the turn before stdin closes.
     let req = r.cli.recv().await;
-    assert_eq!(req["request"], json!({"subtype": "interrupt"}));
+    assert_eq!(
+        req["request"],
+        json!({"subtype": "interrupt", "cancel_queued": true})
+    );
     assert!(r.cli.recv_within(T).await.is_none());
     r.cli.exit().await;
     let evs = r
@@ -3661,7 +3665,7 @@ async fn interrupting_with_a_steering_message_waiting_cancels_the_cli_queue() {
     let evs = r.events.until_turn_end().await;
     assert_eq!(turn_ends(&evs), [&TurnOutcome::Interrupted]);
     assert!(
-        tags(&evs).contains(&"notice:steer_dropped".to_owned()),
+        tags(&evs).contains(&"item:notice:steer_dropped".to_owned()),
         "{:?}",
         tags(&evs)
     );
@@ -3792,6 +3796,228 @@ async fn steering_is_refused_without_a_turn_while_interrupting_and_past_the_cap(
     r.session.interrupt().await.unwrap();
     let _req = r.cli.recv().await;
     assert!(unsent(r.session.steer(TurnInput::text("too late")).await));
+}
+
+/// Sends `text` with an echo id, as the daemon does: a steer, or a prompt when
+/// no turn runs. Returns the uuid claude got.
+async fn send_echoed(r: &mut Rig, text: &str, prompt: bool) -> String {
+    let mut input = TurnInput::text(text);
+    input.meta.set_echo(fleet_core::ItemId::new());
+    if prompt {
+        r.session.start_turn(TurnId::new(), input).await.unwrap();
+    } else {
+        r.session.steer(input).await.unwrap();
+    }
+    r.cli.recv().await["uuid"].as_str().unwrap().to_owned()
+}
+
+fn lifecycle(uuid: &str, state: &str) -> String {
+    json!({"type": "command_lifecycle", "command_uuid": uuid, "state": state}).to_string()
+}
+
+fn result_listing(uuids: &[&str]) -> String {
+    json!({"type": "result", "is_error": true, "user_message_uuids": uuids}).to_string()
+}
+
+/// Plays a claude that holds `held` until its input ends: only an interrupt
+/// with `cancel_queued` drops them. Returns the messages it would now start,
+/// and how many interrupts it read.
+async fn started_after_close(r: &mut Rig, mut held: Vec<String>) -> (Vec<String>, usize) {
+    let mut interrupts = 0;
+    while let Some(line) = tokio::time::timeout(T, r.cli.rd.next_line())
+        .await
+        .expect("timed out waiting for the engine to close stdin")
+        .unwrap()
+    {
+        let line: Value = serde_json::from_slice(&line).unwrap();
+        let request = &line["request"];
+        interrupts += usize::from(request["subtype"] == "interrupt");
+        if request["cancel_queued"] == true {
+            for uuid in held.drain(..) {
+                r.cli.send(&lifecycle(&uuid, "cancelled")).await;
+            }
+        }
+    }
+    (held, interrupts)
+}
+
+async fn until_exit(r: &mut Rig) -> Vec<HarnessEvent> {
+    r.cli.exit().await;
+    let exited = |e: &HarnessEvent| matches!(e, HarnessEvent::Exited { .. });
+    r.events.until(exited).await
+}
+
+fn count(tags: &[String], start: &str) -> usize {
+    tags.iter().filter(|t| t.starts_with(start)).count()
+}
+
+/// The stored words on what became of a message: code and text.
+fn words(events: &[HarnessEvent]) -> Vec<(&str, &str)> {
+    kinds(events)
+        .into_iter()
+        .filter_map(|kind| match kind {
+            EventKind::ItemUpserted { item } => match &item.body {
+                ItemBody::Notice(n) => Some((n.code.as_str(), n.message.as_str())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+const DROPPED: &str = "Not delivered, cancelled before the agent took it: ";
+const UNKNOWN: &str = "Not known whether the agent took it before it ended: ";
+
+/// Way 1: the message waits in the running turn, behind an older steer that
+/// fleet no longer lists (the next prompt cleared its list). Each word names
+/// its message, safe for one line and without a part of a credential.
+#[tokio::test]
+async fn a_close_drops_what_waits_in_a_running_turn() {
+    let mut r = rig(RigOptions::default());
+    let _ = r.start("count to 100").await;
+    let secret = SessionCredential::new(SessionId::new(), [7; 32]).to_env_value();
+    let long = format!("{} {secret}", "x".repeat(70));
+    let mut held = vec![send_echoed(&mut r, "then\n\u{1b}stop", false).await];
+    r.cli.send(RESULT_OK).await;
+    let _ = r.events.until_turn_end().await;
+    held.push(send_echoed(&mut r, "next prompt", true).await);
+    held.push(send_echoed(&mut r, &long, false).await);
+    r.session.close(CloseMode::Stop).await.unwrap();
+    let (started, _) = started_after_close(&mut r, held).await;
+    assert_eq!(started.len(), 0, "{started:?}");
+    let evs = until_exit(&mut r).await;
+    let said = ["then stop", "next prompt", &"x".repeat(70)].map(|w| format!("{DROPPED}{w}"));
+    assert_eq!(
+        words(&evs),
+        said.each_ref().map(|w| ("steer_dropped", w.as_str()))
+    );
+}
+
+/// Way 2: the turn has just ended and the message waits. Each order of the
+/// CLI's `idle` and the close: an `idle` written before the CLI read the
+/// message clears fleet's list.
+#[tokio::test]
+async fn a_close_drops_what_waits_after_the_turn_ended() {
+    for (mode, idle_first) in [
+        (CloseMode::Stop, false),
+        (CloseMode::Stop, true),
+        (CloseMode::Park, false),
+        (CloseMode::Park, true),
+    ] {
+        let mut r = rig(RigOptions::default());
+        let _ = r.start("count to 10").await;
+        let held = vec![send_echoed(&mut r, "then stop", false).await];
+        r.cli.send(RESULT_OK).await;
+        let _ = r.events.until_turn_end().await;
+        if idle_first {
+            r.cli.send(IDLE).await;
+            r.cli.send(r#"{"type":"fence"}"#).await;
+            let fence = |e: &HarnessEvent| tag(e) == "notice:unknown_message";
+            let _ = r.events.until(fence).await;
+        }
+        r.session.close(mode).await.unwrap();
+        let (started, _) = started_after_close(&mut r, held).await;
+        assert_eq!(started.len(), 0, "{mode:?}, {idle_first}: {started:?}");
+        assert_eq!(words(&until_exit(&mut r).await).len(), 1);
+    }
+}
+
+/// No message waits: a Stop, or any close of a running turn, sends one
+/// interrupt, which also drops the CLI's own queue (the notice of a background
+/// task has no uuid and fleet does not know it). An idle park sends nothing.
+#[tokio::test]
+async fn a_close_with_no_waiting_message_says_nothing() {
+    for (mode, running, expected) in [
+        (CloseMode::Stop, false, 1),
+        (CloseMode::Park, false, 0),
+        (CloseMode::Park, true, 1),
+    ] {
+        let mut r = rig(RigOptions::default());
+        if running {
+            let _ = r.start("go").await;
+        } else {
+            let prompt = send_echoed(&mut r, "go", true).await;
+            let steer = send_echoed(&mut r, "and the tests", false).await;
+            r.cli.send(&result_listing(&[&prompt, &steer])).await;
+            let _ = r.events.until_turn_end().await;
+        }
+        r.session.close(mode).await.unwrap();
+        let (kept, interrupts) = started_after_close(&mut r, vec!["task".to_owned()]).await;
+        assert_eq!(
+            (kept.len(), interrupts),
+            (1 - expected, expected),
+            "{mode:?}"
+        );
+        let evs = until_exit(&mut r).await;
+        assert_eq!(words(&evs).len(), 0, "{mode:?}: {:?}", words(&evs));
+        assert_eq!(evs.last(), Some(&HarnessEvent::Exited { error: None }));
+    }
+}
+
+/// What the sender hears when claude does not cancel the message: nothing
+/// when its last `result` lists it as taken, else "not known". An old claude
+/// ignores the flag and runs it; fleet shows no such turn.
+#[tokio::test]
+async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
+    for case in ["taken", "silent", "old", "died"] {
+        let mut r = rig(RigOptions::default());
+        let _ = r.start("run the build").await;
+        let uuid = send_echoed(&mut r, "and the tests", false).await;
+        if case != "died" {
+            r.session.close(CloseMode::Stop).await.unwrap();
+            r.cli.stdin_closed().await;
+        }
+        if case == "taken" {
+            r.cli.send(&result_listing(&[&uuid])).await;
+            r.cli.send(&lifecycle(&uuid, "cancelled")).await;
+        } else if case == "old" {
+            r.cli.send(&lifecycle(&uuid, "started")).await;
+            r.cli.send(RUNNING).await;
+            r.cli.send(&lifecycle(&uuid, "completed")).await;
+            r.cli.send("{").await;
+        }
+        let evs = until_exit(&mut r).await;
+        let said = format!("{UNKNOWN}and the tests");
+        let expected = match case {
+            "taken" => Vec::new(),
+            _ => vec![("delivery_unknown", said.as_str())],
+        };
+        assert_eq!(words(&evs), expected, "{case}");
+        // Nothing else of the closing claude shows.
+        let t = tags(&evs);
+        assert_eq!(count(&t, "turn_started"), 1, "{case}: {t:?}");
+        assert_eq!(count(&t, "notice:"), 0, "{case}: {t:?}");
+    }
+}
+
+/// An interrupt also cancels an older steer that fleet no longer lists; one it
+/// still lists gets the same words. With no steer the CLI keeps its queue: its
+/// own notice that a background task ended may wait there.
+#[tokio::test]
+async fn an_interrupt_drops_a_steer_from_before_the_running_turn() {
+    for (older, newer) in [(true, false), (true, true), (false, false)] {
+        let mut r = rig(RigOptions::default());
+        let _ = send_echoed(&mut r, "count to 10", true).await;
+        let mut held = Vec::new();
+        if older {
+            held.push(send_echoed(&mut r, "older", false).await);
+        }
+        r.cli.send(RESULT_OK).await;
+        let _ = r.events.until_turn_end().await;
+        let _ = send_echoed(&mut r, "next prompt", true).await;
+        if newer {
+            held.push(send_echoed(&mut r, "newer", false).await);
+        }
+        r.session.interrupt().await.unwrap();
+        let asked = r.cli.recv().await["request"]["cancel_queued"] == true;
+        assert_eq!(asked, older || newer, "older {older}, newer {newer}");
+        for uuid in &held {
+            r.cli.send(&lifecycle(uuid, "cancelled")).await;
+        }
+        r.cli.send(RESULT_OK).await;
+        let evs = r.events.until_turn_end().await;
+        assert_eq!(words(&evs).len(), held.len(), "{:?}", words(&evs));
+    }
 }
 
 // ----- AskUserQuestion ----------------------------------------------------
