@@ -4061,6 +4061,32 @@ async fn an_interrupt_drops_a_steer_from_before_the_running_turn() {
     }
 }
 
+/// After `idle`, no `result` lists a steer that the CLI already ended: it is reported once. One
+/// that is still queued, or has no receipt, can run later.
+#[tokio::test]
+async fn idle_reports_a_steer_that_ended_without_a_proof() {
+    for (state, listed, told) in [
+        ("", false, 0),
+        ("queued", false, 0),
+        ("started", false, 1),
+        ("completed", false, 1),
+        ("completed", true, 0),
+    ] {
+        let mut r = rig(RigOptions::default());
+        let prompt = send_echoed(&mut r, "go", true).await;
+        let steer = send_echoed(&mut r, "and the tests", false).await;
+        let taken = [prompt.as_str(), steer.as_str()];
+        let taken = &taken[..1 + usize::from(listed)];
+        r.cli.send(&result_listing(taken)).await;
+        r.cli.send(&lifecycle(&steer, state)).await;
+        r.cli.send(IDLE).await;
+        r.cli.send(IDLE).await;
+        let tags = tags(&until_exit(&mut r).await);
+        let unknown = count(&tags, "input_delivery_unknown");
+        assert_eq!(unknown, told, "{state} {listed}: {tags:?}");
+    }
+}
+
 // ----- AskUserQuestion ----------------------------------------------------
 
 /// The `can_use_tool` input of a recorded request.

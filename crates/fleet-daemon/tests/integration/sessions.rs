@@ -25862,6 +25862,7 @@ async fn a_lost_steer_is_told_once() {
     for (word, early, want) in [
         ("refused", false, vec![&dropped]),
         ("refused", true, vec![&dropped]),
+        ("refused, exit", true, vec![&dropped]),
         ("unknown", false, vec![&unknown]),
         ("unknown", true, vec![&unknown]),
         ("shown", false, vec![&shown]),
@@ -25881,6 +25882,8 @@ async fn a_lost_steer_is_told_once() {
         let (kernel, input) = (Arc::clone(&r.kernel), TurnInput::text(&text));
         let mut sent = tokio::spawn(async move { kernel.sessions.steer(id, input).await });
         let (gate, sink) = (probe.steer_gate.as_ref().unwrap(), probe.sink(id));
+        // The agent program can be in a turn that Fleet does not know yet.
+        let other = TurnId::new();
         gate.wait().await;
         let echo = probe.steers.lock().unwrap()[0].meta.echo().unwrap();
         if !early {
@@ -25888,10 +25891,11 @@ async fn a_lost_steer_is_told_once() {
             (&mut sent).await.unwrap().unwrap();
         }
         if word == "shown" {
-            sink.emit(user_message(echo, turn, &text)).await.unwrap();
+            let message = user_message(echo, other, &text);
+            sink.emit(message).await.unwrap();
         }
         let event = match word {
-            "refused" | "not sent" => InputSettled { echo, item: None },
+            "refused" | "refused, exit" | "not sent" => InputSettled { echo, item: None },
             "taken" => InputSettled {
                 echo,
                 item: Some(echo),
@@ -25911,6 +25915,10 @@ async fn a_lost_steer_is_told_once() {
                 items.iter().any(|item| item.id == mark).then_some(())
             })
             .await;
+            if word == "refused, exit" {
+                sink.send(Exited { error: None }).await.unwrap();
+                r.wait_state(id, "over", |state| !state.is_busy()).await;
+            }
             assert_eq!(lost_notices(&r, id).await.len(), 0, "before the answer");
             gate.release.add_permits(1);
             assert_eq!((&mut sent).await.unwrap().is_ok(), word != "not sent");
@@ -25923,6 +25931,12 @@ async fn a_lost_steer_is_told_once() {
         let _ = r.kernel.sessions.stop(id).await;
         let told = lost_notices(&r, id).await;
         assert_eq!(told.iter().collect::<Vec<_>>(), want, "{word} {early}");
+        let items = r.items(id).await;
+        let notice = items.iter().find(|item| {
+            matches!(&item.body, ItemBody::Notice(notice) if want.contains(&&notice.message))
+        });
+        let of = if word == "shown" { other } else { turn };
+        assert!(notice.is_none_or(|item| item.turn == Some(of)), "{word}");
         assert_eq!(probe.steers.lock().unwrap().len(), 1, "sent again");
         assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
     }

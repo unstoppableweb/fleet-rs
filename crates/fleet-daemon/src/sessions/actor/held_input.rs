@@ -219,6 +219,7 @@ impl Actor {
             text.shown();
         } else if let Some(steer) = steer {
             steer.text.shown();
+            steer.turn = item.turn.or(steer.turn);
         }
     }
 
@@ -280,7 +281,7 @@ impl Actor {
                 Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
                 continue;
             }
-            steer.lost = lost.then_some(may_have).or(steer.lost);
+            steer.lost = steer.lost.or(lost.then_some(may_have));
             self.open_steers.push(steer);
         }
     }

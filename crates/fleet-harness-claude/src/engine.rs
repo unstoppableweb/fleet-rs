@@ -1981,8 +1981,19 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 self.cli_active = true;
             }
             "idle" => {
-                // Nothing is queued in the CLI any more.
+                // Nothing is queued in the CLI any more, and no later `result`
+                // lists a steer it already ended. Without such a receipt, the
+                // CLI may not have read it yet: it can still run.
                 self.steers.clear();
+                let ended = |input: &mut Unproven| {
+                    input.steer && matches!(input.state.as_str(), "started" | "completed")
+                };
+                let ended: Vec<_> = self.unproven.extract_if(.., ended).collect();
+                for Unproven { echo, .. } in ended {
+                    let cancelled = false;
+                    self.send_event(HarnessEvent::InputDeliveryUnknown { echo, cancelled })
+                        .await;
+                }
                 if self.stale {
                     // The abandoned turn's tail is over.
                     self.stale = false;

@@ -339,6 +339,8 @@ for each of the two answers, with a line for each message, and no turn starts fo
 look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
 for all its notices, and a stored turn that the agent refuses can lose mail too. No notice is no proof
 of a delivery.
+A message that you steered into a running turn (`steered`, or `fleet_session_steer`) has the same two
+notices when the recipient did not take it, or did not confirm it. Fleet does not send it again.
 
 **Lost messages.** You also read such a notice as one line. Lines that come close together make one
 turn if you are idle. There is no such turn after a turn that already began with a line, in plan

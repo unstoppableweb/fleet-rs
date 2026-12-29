@@ -1954,11 +1954,14 @@ daemon restart without a persisted counter or deleted-child records.
     still reads `cancelled` and a `result`'s list; a prompt last reported
     `queued` gets the notice `delivery_unknown` at the exit. At most 8 wait at once.
   - *A lost steer.* The session actor keeps each steer of every harness, at most
-    64, until the harness proves it (`InputSettled`). It tells a loss one time, in
+    64, until the harness proves it (`InputSettled`). A steered report of a delegate
+    is not in this list: the broker gives it again. The actor tells a loss one time, in
     one place (`lose_steers`): `steer_dropped` after a refusal or a cancel, and
     `delivery_unknown` ("may have arrived") after `InputDeliveryUnknown`, at the
-    exit, and for the oldest one over the limit. A sender that reads "not sent"
-    gets no notice. The text is as for a held message: whole for a person if the
+    exit, and for the oldest one over the limit. Claude reports a steer as unknown at
+    `idle` when the CLI ended it and no `result` lists it. A sender that reads "not
+    sent" gets no notice from the actor; Codex can show a live `steer_dropped` line
+    for it. The text is as for a held message: whole for a person if the
     chat does not show it, else the first words. A session that sent the steer gets
     its own notice. The notice in the chat has the turn of the steer, so a fork copies it
     only with that turn. Fleet never sends a steer again.
