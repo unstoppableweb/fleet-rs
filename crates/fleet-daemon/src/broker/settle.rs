@@ -924,7 +924,8 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = [why, "No answer came. Look at its chat first."][usize::from(may_have)];
+            let unknown = format!("It did not confirm it. {}", crate::scheduled::NEXT_STEP[1]);
+            let why = [why, &unknown][usize::from(may_have)];
             let message = format!("Message to {to} ({words}): {end} {why}");
             if self.closing() {
                 // The chat of the sender closes now. `Broker::shutdown` writes the line after that.

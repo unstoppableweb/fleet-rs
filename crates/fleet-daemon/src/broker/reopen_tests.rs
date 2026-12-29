@@ -1833,7 +1833,7 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
         assert!(accepted.is_some(), "{case}: the report keeps its way");
         if unknown {
             let text = format!(
-                "Message to {root} ({case}): The agent may have it. No answer came. Look at its chat first."
+                "Message to {root} ({case}): The agent may have it. It did not confirm it. Look into its chat before you send it again."
             );
             want.push((UNKNOWN.to_owned(), text));
         } else if case != "sent" {
@@ -1946,7 +1946,7 @@ async fn mail_in_a_turn_with_an_unknown_result_never_goes_again() {
 }
 
 fn unknown_mail_notice(to: SessionId, text: &str) -> (String, String) {
-    let end = "The agent may have it. No answer came. Look at its chat first.";
+    let end = "The agent may have it. It did not confirm it. Look into its chat before you send it again.";
     let text = format!("Message to {to} ({text}): {end}");
     ("delivery_unknown".to_owned(), text)
 }
@@ -2282,7 +2282,9 @@ async fn the_sender_of_lost_mail_is_told_once() {
             let text = format!("{case} {part} {}", "x".repeat(90));
             if let Some(code) = code {
                 let end = match case {
-                    _ if code == UNKNOWN => "may have it. No answer came. Look at its chat first.",
+                    _ if code == UNKNOWN => {
+                        "may have it. It did not confirm it. Look into its chat before you send it again."
+                    }
                     "worktree" => "did not get it. Its worktree is gone.",
                     "report wait" | "stop" => "did not get it. Its session ended or was closed.",
                     _ => "did not get it. Its session refused it. You can send it again.",
@@ -36423,7 +36425,7 @@ async fn each_end_of_a_session_tells_who_wrote_to_it() {
 async fn a_stop_of_fleet_tells_who_wrote_to_a_session() {
     const LOST: &str =
         "The agent did not get it. Fleet stopped. Unless its session ended, you can send it again.";
-    const UNKNOWN: &str = "The agent may have it. No answer came. Look at its chat first.";
+    const UNKNOWN: &str = "The agent may have it. It did not confirm it. Look into its chat before you send it again.";
     let (start, id) = (tokio::time::Instant::now(), uuid::Uuid::now_v7());
     let codes = ["held_turn_not_sent", "delivery_unknown"];
     for early in [false, true] {

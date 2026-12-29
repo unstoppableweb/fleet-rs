@@ -1846,10 +1846,17 @@ daemon restart without a persisted counter or deleted-child records.
     A sender guard refusal skips only that message. An attempted start that is
     refused or unconfirmed cancels the tail. The actor asks the adapter for
     one verdict per held start: taken, refused or unknown. Claude commits on
-    enqueue, Codex uses native start evidence and ACP uses work on the turn
-    or the first prompt's receipt, not a steer's. An error after work fails
-    the turn but does not undo delivery. Missing proof at end or exit means
-    `delivery_unknown`.
+    enqueue, Codex uses native start evidence and ACP uses the answer to the
+    first prompt, not to a steer. Only a good answer means taken. An error with
+    no output since the prompt means refused. Output is text, a thought, a tool,
+    a plan or a request of the agent (a permission or a question). A request
+    counts when its frame arrives (`Claims::admit`), also when Fleet refuses it.
+    No ACP v1 output names its prompt, so it can be of an older one: an error or
+    an exit after output means `delivery_unknown`. So does an error, other than
+    a missing sign-in, in a turn that was interrupted, because it can have come
+    before the interrupt. With Claude and Codex an error
+    after work fails the turn but does not undo delivery. Missing proof at end
+    or exit means `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn
@@ -11116,7 +11123,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic
     idle wakes until new mail arrives or a person starts a turn. Transport loss,
-    exit without a receipt, and a cancelled prompt (including an error in
+    exit without a receipt, an error after output (by the same record as for a
+    held start), and a cancelled prompt (including an error in
     reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
     queued when the session is parked, including after a reopenable unexpected
     exit. A stop or failure clears queued mail and invalidates its claims.
