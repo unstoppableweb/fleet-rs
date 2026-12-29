@@ -34948,7 +34948,7 @@ async fn a_refused_message_does_not_pass_a_stop_or_outlive_its_sender() {
                 mail_step("the stop", sessions.stop(tab)).await.unwrap();
             }
             if case == "stop and reopen" {
-                mail_step("the reopen", rig.resume(tab)).await;
+                Box::pin(mail_step("the reopen", rig.resume(tab))).await;
             }
             go.send(()).unwrap();
         };
