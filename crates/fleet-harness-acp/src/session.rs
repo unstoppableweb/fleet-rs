@@ -6990,7 +6990,6 @@ impl Actor {
                 shared.take_turn();
                 shared.release();
                 shared.release_permission_scope();
-                shared.acp_exit.lock().take();
                 let event = shared.conn.prompts.exit_event(false, Some(reason.into()));
                 sink.end(Some(event));
             }
@@ -9135,12 +9134,6 @@ impl Actor {
             .router
             .stall_timeout()
             .min(Duration::from_secs(10));
-        // After a loss `run` ends this at `close_timeout`: the last part is for the journal.
-        let local_limit = if connection_lost {
-            local_limit.min(self.tuning.close_timeout * 4 / 5)
-        } else {
-            local_limit
-        };
         let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
         let end = started + STORE_TIMEOUT + local_limit + reply_limit;
         let mut attempt = None;
@@ -9388,9 +9381,7 @@ impl Actor {
         if parked {
             self.shared.release_wire();
         }
-        let mut event = self.shared.conn.prompts.exit_event(close_confirmed, error);
-        // A stalled session ends below, when its process is gone.
-        emit &= !stalled;
+        let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
         if emit {
             let event = event.clone();
             emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
@@ -9430,8 +9421,6 @@ impl Actor {
                 if confirmed {
                     journal.journal.forget_outcome(attempt);
                 } else {
-                    // A late reader then writes its row without this closed attempt.
-                    self.shared.acp_exit.lock().take();
                     let failure = AcpFailure {
                         reason: "ACP exit publication was not confirmed".into(),
                         settled: settled || close_confirmed,
@@ -9447,18 +9436,9 @@ impl Actor {
         if !release_before_drain {
             self.shared.release();
         }
-        // No reply proves the end of a stalled turn; the exit of its own process does.
-        if stalled && self.shared.conn.key.dedicated {
-            let until = Instant::now() + STORE_TIMEOUT + reply_limit;
-            let exited = self.shared.conn.prompts.wait_for_exit();
-            let until = self.shared.conn.control_deadline(until);
-            if tokio::time::timeout_at(until, exited).await.is_ok() {
-                // No error: a close that waits for this end did not fail.
-                event = HarnessEvent::Exited { error: None };
-            }
-        }
-        // For a late reader, if the line had no room until now.
-        if !silent {
+        // For a late reader, if the line had no room until now. A watchdog exit keeps
+        // its commit time: after it, no exit goes out.
+        if !silent && !timed_out {
             self.sink.end(Some(event));
         }
         for waiter in waiters {

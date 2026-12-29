@@ -383,8 +383,13 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Only for a caller with proof that every process of the earlier run is gone.
     pub(crate) async fn reconcile_restart_dispatches(&self) -> ServiceResult<()> {
-        self.env.reconcile_restart_dispatches().await
+        // First, because the other step can wake a conversation. An error of one
+        // does not hold back the other.
+        let settled = self.env.settle_earlier_acp().await;
+        self.env.reconcile_restart_dispatches().await?;
+        settled
     }
 
     pub(crate) fn start_idle_parker(&self) {
@@ -2538,6 +2543,11 @@ impl SessionManager {
 
     pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
         self.env.index.live(id).map(|live| live.shown_row())
+    }
+
+    /// Whether no turn runs in the live session `id` and no input is on its way to it.
+    pub(crate) fn idle_without_input(&self, id: SessionId) -> bool {
+        (self.env.index.live(id)).is_some_and(|live| live.idle_without_input())
     }
 
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {

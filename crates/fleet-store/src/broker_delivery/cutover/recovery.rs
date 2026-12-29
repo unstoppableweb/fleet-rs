@@ -11,12 +11,13 @@ use uuid::Uuid;
 use super::{ACTIVATION_BUDGET, OPERATION_BUDGET, PAGE_SIZE, command, inspection_only, write};
 use crate::broker_delivery::{
     Activation, DispatchAttempt, DispatchTransport, EndDisposition, EndEvidence, EndOwner,
-    GenerationId, GenerationState, OwnerPhase, OwnerSnapshot, ProviderFence, ProviderFenceUpdate,
-    ReopenOwner, ReopenUpdate, TransportProcess, Write, activation, active, generation,
-    owner_snapshot, ownership::dispatch::submission_transport, ownership::end::wait_expiry,
+    Generation, GenerationId, GenerationState, InputOwner, OwnerPhase, OwnerSnapshot,
+    ProviderFence, ProviderFenceUpdate, ReopenOwner, ReopenUpdate, TransportProcess, TurnStamp,
+    Write, activation, active, generation, owner_snapshot,
+    ownership::dispatch::submission_transport, ownership::end::wait_expiry,
     ownership::reopen::provider_transport, ownership::wake::reserved_wake, refused, steer,
 };
-use crate::{Result, Store, WriteCmd};
+use crate::{NativeTurnEnd, Result, Store, WriteCmd};
 
 const ATTEMPTS: usize = 2;
 /// The start of the last daemon that ended every wait left by the one before it.
@@ -550,6 +551,57 @@ pub fn process_recovery_write(
         evidence,
         disposition,
     }))))
+}
+
+/// What the store knows of a run in which nothing works any more.
+#[derive(Debug)]
+pub enum StuckRun {
+    /// The end is stored already.
+    Ended(Box<Generation>),
+    /// No turn is stored under the slot, and no other turn of the session can be open.
+    Unused,
+    /// The exact end of the stored turn, or of the wait.
+    Proved(InputOwner, TurnStamp, EndEvidence),
+    /// Nothing proves an end.
+    Open,
+}
+
+/// The proof of a restart, for one run in a running daemon. Here the process can still live. So
+/// the end that the agent reported for this turn stands for its exit.
+pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
+    if let Some(row) = generation(conn, id)?.filter(|row| row.record.status.is_terminal()) {
+        return Ok(StuckRun::Ended(Box::new(row)));
+    }
+    let owner = owner_snapshot(conn, id.child)?;
+    // A turn of the agent itself, or a reopen. It can belong to any run.
+    if owner.is_some_and(|owner| owner.provider_fence.is_some() || owner.reopening) {
+        return Ok(StuckRun::Open);
+    }
+    let ours = owner.filter(|owner| {
+        (owner.key.parent, owner.key.generation) == (Some(id.parent), Some(id.generation))
+    });
+    let Some((owner, turn)) = ours.and_then(|owner| Some((owner, owner.turn?))) else {
+        let open = owner.filter(|owner| owner.has_dispatch_fence());
+        return Ok(open.map_or(StuckRun::Unused, |_| StuckRun::Open));
+    };
+    let attempt = match owner.dispatch_attempt {
+        Some(1) => Some(DispatchAttempt::First),
+        Some(2) => Some(DispatchAttempt::Retry),
+        _ => None,
+    };
+    let evidence = match owner.phase {
+        OwnerPhase::Waiting => owner.wait.map(EndEvidence::Waiting),
+        OwnerPhase::InputCommitted => Some(EndEvidence::DefinitelyUnsent(attempt)),
+        OwnerPhase::Submitting | OwnerPhase::Running | OwnerPhase::Unresolved => {
+            let row = crate::turns::get(conn, id.child, turn.turn)?;
+            row.filter(|row| matches!(row.native_end, Some(NativeTurnEnd::Native { .. })))
+                .and(attempt.map(EndEvidence::Confirmed))
+        }
+        _ => None,
+    };
+    Ok(evidence.map_or(StuckRun::Open, |evidence| {
+        StuckRun::Proved(owner.key, turn, evidence)
+    }))
 }
 
 fn restart_evidence(

@@ -4830,6 +4830,14 @@ struct GatedHarness {
 
 #[async_trait]
 impl HarnessSession for GatedHarness {
+    fn history_fork_point(&self, turn: TurnId) -> Option<String> {
+        self.handle.history_fork_point(turn)
+    }
+
+    async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.handle.set_permission_mode(mode).await
+    }
+
     fn start_was_refused(&self, turn: TurnId) -> bool {
         self.refused_start
             .as_ref()
@@ -11578,6 +11586,7 @@ async fn assert_writer_acceptance_order(acceptance_first: bool) {
                     authority: None,
                 })),
                 reservation: proof,
+                works: Arc::default(),
             }]);
             2
         };
@@ -12815,7 +12824,7 @@ async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
             let mut state = inner.state.lock();
             let issuer = inner.reservation_issuer.read();
             let run = state.runs.get_mut(&receiver).unwrap();
-            let id = run.reserve_slot(issuer.as_ref().unwrap()).id();
+            let id = run.reserve_slot(issuer.as_ref().unwrap()).0.id();
             let attempt = ResumeAttempt::new(run, id).unwrap();
             state.trees.get_mut(&root).unwrap().running += 1;
             attempt
@@ -12908,7 +12917,7 @@ async fn cutover_outdated_followup_parks_neither_for_a_restart_nor_for_a_handoff
             let mut state = inner.state.lock();
             let issuer = inner.reservation_issuer.read();
             let run = state.runs.get_mut(&receiver).unwrap();
-            let id = run.reserve_slot(issuer.as_ref().unwrap()).id();
+            let id = run.reserve_slot(issuer.as_ref().unwrap()).0.id();
             let attempt = ResumeAttempt::new(run, id).unwrap();
             state.trees.get_mut(&root).unwrap().running += 1;
             attempt
@@ -15891,7 +15900,7 @@ async fn stop_at_restore_exit(stop_first: bool) {
                 let mut state = inner.state.lock();
                 let issuer = inner.reservation_issuer.read();
                 let run = state.runs.get_mut(&child).unwrap();
-                let id = run.reserve_slot(issuer.as_ref().unwrap()).id();
+                let id = run.reserve_slot(issuer.as_ref().unwrap()).0.id();
                 let attempt = ResumeAttempt::new(run, id).unwrap();
                 state.trees.get_mut(&root).unwrap().running += 1;
                 attempt
@@ -21972,6 +21981,12 @@ async fn cutover_parent_completion_keeps_its_answer_with_an_unresolved_steer() {
 /// A root whose one turn has settled, so that it can be forked.
 async fn fork_source(rig: &Rig) -> SessionId {
     let root = rig.root().await;
+    fork_history(rig, root).await;
+    root
+}
+
+/// Gives `root` a history that a fork can copy.
+async fn fork_history(rig: &Rig, root: SessionId) {
     // `turn_ended` sees the row before the actor releases its dispatch hold.
     let (settled, release_settled) = rig.kernel.sessions.turn_idle_pause().arm(root);
     let seed = rig.send(root, "seed conversation").await;
@@ -21989,7 +22004,6 @@ async fn fork_source(rig: &Rig) -> SessionId {
         (!history_pending).then_some(())
     })
     .await;
-    root
 }
 
 #[tokio::test]
@@ -28022,7 +28036,7 @@ async fn cutover_idle_wait_release_on_owned_submission() {
             let issuer = inner.reservation_issuer.read();
             let run = state.runs.get_mut(&child).unwrap();
             let mut owner = run.owned_wait.unwrap().key;
-            owner.reservation = Some(run.reserve_slot(issuer.as_ref().unwrap()).id());
+            owner.reservation = Some(run.reserve_slot(issuer.as_ref().unwrap()).0.id());
             owner
         };
         super::Hooks(Arc::downgrade(inner)).owned_turn_submitting(
@@ -30053,6 +30067,615 @@ async fn a_new_run_out_of_time_ends_as_its_session_did() {
         .await;
         rig.kernel.shutdown().await;
     }
+}
+
+async fn looks(rig: &Rig, count: u8) {
+    for _ in 0..count {
+        rig.inner().look_at_runs().await;
+    }
+}
+
+/// Waits until no task holds the guard of the run.
+async fn left_alone(rig: &Rig, child: SessionId) {
+    let state = || rig.inner().state.lock();
+    let alone = || Arc::strong_count(&state().runs[&child].works) == 1;
+    wait_for("no worker", async || alone().then_some(())).await;
+}
+
+/// Two looks do nothing. The third one asks the store.
+async fn third_look(rig: &Rig, child: SessionId) {
+    let (checked, _) = rig.inner().gates.stuck_checked.arm(child);
+    looks(rig, 2).await;
+    assert_eq!(rig.inner().state.lock().runs[&child].stuck.1, 2);
+    looks(rig, 1).await;
+    mail_step("the third look", checked).await.unwrap();
+}
+
+fn mark_ending(rig: &Rig, child: SessionId, ending: bool) {
+    let mut state = rig.inner().state.lock();
+    let run = state.runs.get_mut(&child).unwrap();
+    (run.settling, run.settlement_pending) = (ending, ending);
+}
+
+/// The worker of a start leaves, or the broker loses the end of a turn.
+async fn worker_leaves(rig: &Rig, child: SessionId, go: tokio::sync::oneshot::Sender<()>) {
+    mark_ending(rig, child, true);
+    go.send(()).unwrap();
+    left_alone(rig, child).await;
+    drain_broker_events(rig.inner()).await;
+    mark_ending(rig, child, false);
+}
+
+/// Ten more looks start nothing and tell nobody again. `unsent`: the notices of the sender.
+async fn over_for_good(rig: &Rig, root: SessionId, child: SessionId, unsent: usize) {
+    let stats = || rig.kernel.broker.tree_stats(root);
+    let over = || (stats().active, stats().running, stats().queued) == (0, 0, 0);
+    wait_for("no run and no slot", async || over().then_some(())).await;
+    wait_for_unsent(rig, root, unsent).await;
+    let texts = rig.user_texts(child).await;
+    looks(rig, 10).await;
+    drain_broker_events(rig.inner()).await;
+    assert!(over());
+    // One more notice that is told after all of them: so each one that was on its way is there.
+    let last = rig.delegate(root, "fake:chunks=1", "!wait").await;
+    let held = follow_up(rig, root, last, "the last one").await;
+    assert_eq!(held["delivery"], "queued_behind_current_run");
+    rig.tool(root, "fleet_delegate_stop", json!({"delegate": last}))
+        .await;
+    wait_for_unsent(rig, root, unsent + 1).await;
+    assert_eq!(rig.user_texts(child).await, texts);
+}
+
+/// A run that is left in one of these states ends at the third look, with the proof of the store.
+/// One log line says it, without a text. The parent finds the last complete answer. A message that
+/// did not go is told to its sender one time, and nothing starts again.
+#[tokio::test]
+async fn a_stuck_run_is_ended_with_the_proof_of_the_store() {
+    for (case, answer, unsent) in [
+        ("a slot", "shell build", 0),
+        ("an end", "shell build", 0),
+        ("a pending end", "shell build", 0),
+        ("an old mark", "shell build", 0),
+        ("a turn that ended", "continue", 1),
+        ("a start with no worker", "", 1),
+        ("a held start with no worker", "", 1),
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(end_a_stuck_run(case, answer, unsent))).await;
+    }
+}
+
+async fn end_a_stuck_run(case: &str, answer: &str, unsent: usize) {
+    let (rig, root, child) = job_over(2).await;
+    let inner = rig.inner();
+    match case {
+        "a slot" => {
+            reserve_report_start(inner, root, child);
+        }
+        "an end" => mark_ending(&rig, child, true),
+        "a pending end" => {
+            let end = Some(uuid::Uuid::now_v7());
+            inner.state.lock().runs.get_mut(&child).unwrap().pending_end = end;
+        }
+        "an old mark" => {
+            let mut state = inner.state.lock();
+            state.uncharged_turns.insert(child, TurnId::new());
+            state.enqueue_resume(root, child, root, "continue".into(), false, None);
+        }
+        "a held start with no worker" => {
+            let (ended, end) = inner.gates.turn.arm(child);
+            follow_up(&rig, root, child, "one").await;
+            mail_step(case, ended).await.unwrap();
+            let held = follow_up(&rig, root, child, "continue").await;
+            assert_eq!(held["delivery"], "queued_behind_current_run");
+            let (reached, go) = inner.gates.resume_sending.arm(child);
+            // Run 1 ends with its answer, and the held message starts run 2.
+            end.send(()).unwrap();
+            mail_step(case, reached).await.unwrap();
+            worker_leaves(&rig, child, go).await;
+        }
+        _ => {
+            let new_run = case == "a start with no worker";
+            if new_run {
+                follow_up(&rig, root, child, "one").await;
+                settled_record(&rig, root, child).await;
+            }
+            let gate = [&inner.gates.turn, &inner.gates.resume_sending][usize::from(new_run)];
+            let (reached, go) = gate.arm(child);
+            follow_up(&rig, root, child, "continue").await;
+            mail_step(case, reached).await.unwrap();
+            if !new_run {
+                let held = follow_up(&rig, root, child, "held").await;
+                assert_eq!(held["delivery"], "queued_behind_current_run");
+            }
+            worker_leaves(&rig, child, go).await;
+        }
+    }
+    let output = rig.home.join("stuck");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::fs::File::create(&output).unwrap())
+        .with_ansi(false)
+        .finish();
+    tempfile::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    third_look(&rig, child).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
+    let result = record.latest_result().unwrap();
+    let args = json!({"delegate": child});
+    let out = rig.tool(root, "fleet_delegate_output", args).await;
+    let text = out["answer"]["text"].as_str().unwrap();
+    assert_eq!(text.is_empty(), answer.is_empty(), "{case}: {out}");
+    assert!(text.ends_with(answer), "{case}: {out}");
+    let known = result.item.map(|item| item.to_string());
+    let known = known.unwrap_or_else(|| "no complete answer".into());
+    assert!(result.excerpt.contains(&known), "{case}: {result:?}");
+    over_for_good(&rig, root, child, unsent).await;
+    drop(capture);
+    let log = std::fs::read_to_string(output).unwrap();
+    let lines = log.lines().filter(|line| line.contains("stuck run"));
+    let lines: Vec<_> = lines.collect();
+    assert_eq!(lines.len(), 1, "{case}: {log}");
+    let state = format!("session={child} seen=Seen {{ generation: ");
+    assert!(lines[0].contains(&state), "{case}: {log}");
+    assert!(lines[0].contains("looks=3 proof="), "{case}: {log}");
+    assert!(!lines[0].contains("continue"), "{case}: {log}");
+    rig.kernel.shutdown().await;
+}
+
+/// The line only missed its event, or the store has the end already. The run gets what is there.
+#[tokio::test]
+async fn a_stuck_run_goes_on_with_what_is_there() {
+    let (rig, root, child) = job_over(2).await;
+    {
+        let mut state = rig.inner().state.lock();
+        state.enqueue_resume(root, child, root, "continue".into(), false, None);
+    }
+    third_look(&rig, child).await;
+    let answered = Box::pin(assert_answered(&rig, root, child, "continue"));
+    mail_step("the answer", answered).await;
+
+    let (rig, root, child) = job_over(2).await;
+    store_an_end(&rig, root, child).await;
+    third_look(&rig, child).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Completed);
+    assert_eq!(rig.queued(root), [child], "the parent gets the report");
+    over_for_good(&rig, root, child, 0).await;
+    mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
+}
+
+/// The store has the end of the run, and nobody hears of it.
+async fn store_an_end(rig: &Rig, root: SessionId, child: SessionId) {
+    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
+
+    let inner = rig.inner();
+    mark_ending(rig, child, true);
+    let mut record = inner.state.lock().runs[&child].rec.clone();
+    let end = inner.state.lock().runs[&child].owned_wait.unwrap();
+    (record.status, record.phase) = (DelegationStatus::Completed, DelegationPhase::Idle);
+    record.results = settled_delegate(root, child).results;
+    record.notified = false; // An end that its parent must hear of.
+    let id = GenerationId::from(&record);
+    let proof = super::persist::SettlementProof::Turn(end);
+    drop(inner.persist.settle_tracked(record, Some(proof)));
+    wait_for("the stored end", async || {
+        let store = &inner.deps.store;
+        let row = store.read(move |conn| generation(conn, id)).await;
+        (row.unwrap()?.state == GenerationState::Settled).then_some(())
+    })
+    .await;
+}
+
+/// The state changes after the third look. The net does not move the line, and does not take the
+/// report of a stored end. When the state is quiet again, the next looks do it.
+#[tokio::test]
+async fn a_late_look_changes_nothing() {
+    for stored in [false, true] {
+        eprintln!("a stored end: {stored}");
+        mail_step("a late look", Box::pin(look_too_late(stored))).await;
+    }
+}
+
+async fn look_too_late(stored: bool) {
+    let (rig, root, child) = job_over(2).await;
+    let inner = rig.inner();
+    if stored {
+        store_an_end(&rig, root, child).await;
+    } else {
+        let mut state = inner.state.lock();
+        state.enqueue_resume(root, child, root, "continue".into(), false, None);
+    }
+    let gate = [&inner.gates.stuck_acting, &inner.gates.stuck_read][usize::from(stored)];
+    let (reached, go) = gate.arm(child);
+    let (checked, _) = inner.gates.stuck_checked.arm(child);
+    looks(&rig, 3).await;
+    mail_step("the third look", reached).await.unwrap();
+    let turn = native_start(&rig, child).await;
+    go.send(()).unwrap();
+    mail_step("the second look", checked).await.unwrap();
+    let queued = rig.kernel.broker.tree_stats(root).queued;
+    assert_eq!(queued, u32::from(!stored), "the line stays");
+    assert_eq!(rig.queued(root), [] as [SessionId; 0], "no report");
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    third_look(&rig, child).await;
+    if !stored {
+        return Box::pin(assert_answered(&rig, root, child, "continue")).await;
+    }
+    settled_record(&rig, root, child).await;
+    assert_eq!(rig.queued(root), [child], "the parent gets the report");
+    rig.kernel.shutdown().await;
+}
+
+/// An event between two looks starts the count again. A turn that starts after the store was read
+/// goes first. Without a proof the run stays, and it is tried again.
+#[tokio::test]
+async fn a_stuck_run_stays_without_a_proof_or_with_news() {
+    let (rig, root, child) = job_over(2).await;
+    let inner = rig.inner();
+    let ends = || inner.state.lock().runs[&child].settling;
+    reserve_report_start(inner, root, child);
+    looks(&rig, 2).await;
+    // The stamp of an event has milliseconds, so the event comes in a later one.
+    let stamp = rig.kernel.sessions.get(child).await.unwrap().last_active_at;
+    let later = async || (Timestamp::now() > stamp).then_some(());
+    wait_for("a later millisecond", later).await;
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    looks(&rig, 1).await;
+    let count = inner.state.lock().runs[&child].stuck.1;
+    assert_eq!(count, 1, "an event between two looks");
+
+    let (read, go) = inner.gates.stuck_read.arm(child);
+    let (checked, _) = inner.gates.stuck_checked.arm(child);
+    looks(&rig, 2).await;
+    mail_step("the store is read", read).await.unwrap();
+    let turn = native_start(&rig, child).await;
+    go.send(()).unwrap();
+    mail_step("the second look", checked).await.unwrap();
+    assert!(!ends(), "a turn goes first");
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let sql = "UPDATE broker_delivery_turn_owners SET reopening = ?1 WHERE session_id = ?2";
+    for (reopening, tries) in [(true, 2), (false, 1)] {
+        let changed = db.execute(sql, rusqlite::params![reopening, child.as_uuid()]);
+        assert_eq!(changed.unwrap(), 1);
+        for _ in 0..tries {
+            assert!(!ends(), "no proof");
+            third_look(&rig, child).await;
+        }
+    }
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
+    mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
+}
+
+/// The most important rule of the net: nothing is ended that works. Ten looks at each work that can
+/// last for long, with a full disk and a slow worktree, too. Then the work goes on to its end.
+#[tokio::test]
+async fn no_look_ends_a_run_that_works() {
+    for case in [
+        "a slow worktree",
+        "the line for a live session",
+        "a wait on a full disk",
+        "an end on a full disk",
+        "a store before its change",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(look_at_a_slow_machine(case))).await;
+    }
+    for case in [
+        "a follow-up before its open",
+        "a text without a key",
+        "a full tree",
+        "a turn",
+        "a job",
+        "a helper",
+        "an open",
+        "a report",
+        "an undo",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(look_at_work(case))).await;
+    }
+}
+
+/// The run has a slot or an end, or is first in line. Ten looks see why it is not stuck. Each one is
+/// checked: when the net ends a run, that end looks like work to the next look.
+async fn ten_looks(rig: &Rig, child: SessionId, case: &str) {
+    for look in 1..=10 {
+        looks(rig, 1).await;
+        let state = rig.inner().state.lock();
+        let run = &state.runs[&child];
+        let line = &state.trees[&run.rec.root].queue;
+        let first = line.front().is_some_and(|job| job.owner() == child);
+        assert!(run.reservation.is_some() || run.settling || first, "{case}");
+        assert_eq!(run.stuck, (None, 1), "{case}, look {look}");
+    }
+}
+
+/// The run completes, as without the looks.
+async fn completes(rig: &Rig, root: SessionId, child: SessionId, case: &str) {
+    let record = settled_record(rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Completed, "{case}");
+    rig.kernel.shutdown().await;
+}
+
+async fn look_at_a_slow_machine(case: &str) {
+    let mut limits = quiet();
+    limits.max_live_sessions = 2;
+    let rig = Rig::with(limits).await;
+    let inner = rig.inner();
+    let root = rig.root().await;
+    if case == "a store before its change" {
+        let child = start_background(&rig, root).await;
+        clear_background(&rig, child).await;
+        mark_ending(&rig, child, true);
+        ten_looks(&rig, child, case).await;
+        mark_ending(&rig, child, false);
+        return rig.kernel.shutdown().await;
+    }
+    enable_cutover(&rig).await;
+    let mut args = json!({"agent": "fake:chunks=1", "prompt": "go"});
+    if case == "a slow worktree" {
+        let worktrees = &rig.kernel.worktrees;
+        let project = worktrees.get(rig.worktree).await.unwrap().project_id;
+        let order = format!("worktree.order:{project}");
+        let slow = worktrees.lock_key(&order).await;
+        args["worktree"] = json!("new");
+        let look = async {
+            let start = || {
+                let state = inner.state.lock();
+                let run = state.runs.iter().find(|(_, run)| run.reservation.is_some());
+                run.map(|(child, _)| *child)
+            };
+            let child = wait_for("the start", async || start()).await;
+            ten_looks(&rig, child, case).await;
+            drop(slow);
+            child
+        };
+        let (_, child) = tokio::join!(rig.tool(root, "fleet_delegate", args), look);
+        return completes(&rig, root, child, case).await;
+    }
+    if case == "the line for a live session" {
+        let other = rig.root().await;
+        rig.send(other, "!wait").await;
+        let out = rig.tool(root, "fleet_delegate", args).await;
+        assert_eq!(out["waiting_on"], "max_live_sessions", "{out}");
+        let child = out["delegate"].as_str().unwrap().parse().unwrap();
+        ten_looks(&rig, child, case).await;
+        rig.kernel.sessions.stop(other).await.unwrap();
+        return completes(&rig, root, child, case).await;
+    }
+    let waits = case == "a wait on a full disk";
+    if waits {
+        args["prompt"] = json!("!background shell job");
+    }
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_wait BEFORE UPDATE OF phase ON broker_delivery_turn_owners
+         WHEN NEW.phase = 'waiting' AND OLD.phase != 'waiting'
+         BEGIN SELECT RAISE(ABORT, 'full'); END;
+         CREATE TRIGGER no_end BEFORE UPDATE OF state ON broker_delivery_generations
+         WHEN NEW.state IN ('settled', 'quarantined') BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let (wait_kept, wait_again) = inner.gates.wait_write_failed.arm_any();
+    let (end_kept, end_again) = inner.persist.receipt.owned_recovery.arm_any();
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    if waits {
+        mail_step(case, wait_kept).await.unwrap();
+        clear_background(&rig, child).await;
+    } else {
+        mail_step(case, end_kept).await.unwrap();
+    }
+    ten_looks(&rig, child, case).await;
+    db.execute_batch("DROP TRIGGER no_wait; DROP TRIGGER no_end;")
+        .unwrap();
+    if waits {
+        wait_again.send(()).unwrap();
+        owned_wait(&rig, child).await;
+        return rig.kernel.shutdown().await;
+    }
+    end_again.send(()).unwrap();
+    completes(&rig, root, child, case).await;
+}
+
+async fn look_at_work(case: &str) {
+    let (rig, root, child) = job_over(if case == "a full tree" { 1 } else { 2 }).await;
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let (gates, options) = (
+        &inner.gates,
+        fleet_protocol::request::SendOptions::default(),
+    );
+    let look_at = async |reached: tokio::sync::oneshot::Receiver<()>| {
+        mail_step(case, reached).await.unwrap();
+        ten_looks(&rig, child, case).await;
+    };
+    match case {
+        "a follow-up before its open" => {
+            let (reached, go) = gates.resume_sending.arm(child);
+            follow_up(&rig, root, child, "continue").await;
+            look_at(reached).await;
+            go.send(()).unwrap();
+            return completes(&rig, root, child, case).await;
+        }
+        "a text without a key" => {
+            let (reached, go) = gates.person_wake_claimed.arm(child);
+            let sent = person_text(&rig, child, "no key", &options, false);
+            look_at(reached).await;
+            go.send(()).unwrap();
+            sent.await.unwrap().unwrap();
+            return completes(&rig, root, child, case).await;
+        }
+        "a full tree" => {
+            let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+            follow_up(&rig, root, child, "continue").await;
+            ten_looks(&rig, child, case).await;
+            rig.finish(root, holder).await;
+            return completes(&rig, root, child, case).await;
+        }
+        "a turn" => {
+            follow_up(&rig, root, child, "!wait").await;
+            let runs = || sessions.in_native_wait(child).then_some(());
+            wait_for("the turn", async || runs()).await;
+            left_alone(&rig, child).await;
+            ten_looks(&rig, child, case).await;
+        }
+        "a job" => {
+            // The broker loses the end of a turn that leaves a job.
+            let (reached, go) = gates.turn.arm(child);
+            follow_up(&rig, root, child, "!background shell job").await;
+            mail_step(case, reached).await.unwrap();
+            worker_leaves(&rig, child, go).await;
+            ten_looks(&rig, child, case).await;
+            // The end of the job starts the count.
+            clear_background(&rig, child).await;
+            third_look(&rig, child).await;
+            let record = settled_record(&rig, root, child).await;
+            assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
+        }
+        "a helper" => {
+            reserve_report_start(inner, root, child);
+            rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+            ten_looks(&rig, child, case).await;
+        }
+        "an open" => {
+            sessions.release_wait_install(child).await.unwrap();
+            sessions.park(child).await.unwrap();
+            reserve_report_start(inner, root, child);
+            let (reached, go) = rig.probe.opening.arm(child);
+            let look = async {
+                look_at(reached).await;
+                go.send(()).unwrap();
+            };
+            tokio::join!(rig.resume(child), look);
+        }
+        "a report" => {
+            rig.report(child, root);
+            let (reached, _go) = gates.send.arm(child);
+            let look = async {
+                mail_step(case, reached).await.unwrap();
+                // A reopen takes the mark from the batch, and the task still has the slot.
+                sessions.release_wait_install(child).await.unwrap();
+                sessions.park(child).await.unwrap();
+                rig.resume(child).await;
+                let marked = |batch: &super::state::Notices| batch.delivering;
+                assert!(!inner.state.lock().notices.get(&child).is_some_and(marked));
+                ten_looks(&rig, child, case).await;
+            };
+            tokio::select! {
+                _ = inner.deliver_now(child) => panic!("the report waits at its gate"),
+                () = look => {}
+            }
+        }
+        _ => {
+            let (claimed, send) = gates.person_wake_claimed.arm(child);
+            let (undoing, undo) = gates.wake_probing.arm(child);
+            let text = person_text(&rig, child, "hello", &options, false);
+            mail_step(case, claimed).await.unwrap();
+            // An own turn refuses the text.
+            let turn = native_start(&rig, child).await;
+            send.send(()).unwrap();
+            mail_step(case, undoing).await.unwrap();
+            native_end(&rig, child, turn).await;
+            rig.actor_idle(child).await;
+            // The send waits five seconds for the undo, from whenever it starts to wait.
+            wait_for("the end of the send", async || {
+                advance_retry_time(Duration::from_secs(1)).await;
+                text.is_finished().then_some(())
+            })
+            .await;
+            let _ = text.await.unwrap();
+            left_alone(&rig, child).await;
+            ten_looks(&rig, child, case).await;
+            undo.send(()).unwrap();
+            let held = || inner.state.lock().trees[&root].running > 0;
+            wait_for("the slot is free", async || (!held()).then_some(())).await;
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// The person writes to a parked session while the end of an unused start is on its way. Their turn
+/// runs in the slot of that start. The store then refuses the end, and the chat takes no message.
+/// After three looks of the clock the run ends, and the next message of the person gets a turn: with
+/// the same agent, and after a park. The parent finds the answer of the turn that was over.
+#[tokio::test]
+async fn the_chat_takes_messages_again_after_a_stuck_run() {
+    for parks in [false, true] {
+        eprintln!("a park: {parks}");
+        // The looks move the clock past the limit of one step, so each part has its own.
+        let stuck = mail_step("the stuck chat", Box::pin(stuck_chat())).await;
+        Box::pin(chat_after_a_stuck_run(stuck, parks)).await;
+    }
+}
+
+async fn stuck_chat() -> (Rig, SessionId, SessionId) {
+    let rig = Rig::new().await;
+    let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+    let (root, child) = (busy.parent, busy.child);
+    let (read, write) = super::persist::BEFORE_UNUSED_END.arm(child);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    let exit = HarnessEvent::Exited { error: None };
+    rig.probe.sink(child).send(exit).await.unwrap();
+    mail_step("the owner is read", read).await.unwrap();
+    busy.decide.send(()).unwrap();
+    let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+    wait_for("the exit", gone).await;
+    let turn = rig.send(child, "hello").await;
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    write.send(()).unwrap();
+    left_alone(&rig, child).await;
+    let (ctx, early) = (RequestCtx::internal(), TurnInput::text("too early"));
+    let early = rig.kernel.sessions.send_turn(&ctx, child, early).await;
+    assert!(early.is_err(), "the chat takes no message");
+    (rig, root, child)
+}
+
+async fn chat_after_a_stuck_run(stuck: (Rig, SessionId, SessionId), parks: bool) {
+    let (rig, root, child) = stuck;
+    let inner = rig.inner();
+    // The third look sets the count to 0. A look that does not come gets five minutes more.
+    for count in [1, 2, 0] {
+        let seen = || {
+            let state = inner.state.lock();
+            let run = state.runs.get(&child);
+            run.is_none_or(|run| run.stuck.0.is_some() && run.stuck.1 == count)
+        };
+        wait_for("a look", async || {
+            if seen() {
+                return Some(());
+            }
+            advance_retry_time(Duration::from_mins(5)).await;
+            None
+        })
+        .await;
+    }
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
+    let args = json!({"delegate": child});
+    let out = rig.tool(root, "fleet_delegate_output", args).await;
+    assert_eq!(out["answer"]["text"], "echo: hello");
+    over_for_good(&rig, root, child, 2).await;
+
+    if parks {
+        rig.kernel.sessions.park(child).await.unwrap();
+    }
+    let next = Box::pin(rig.person_writes(child, "next"));
+    mail_step("the next message", next).await;
+    // Not the two messages of the parent, which were told as not sent.
+    let texts = rig.user_texts(child).await;
+    assert_eq!(texts[1..], ["hello", "next"]);
+    mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
 }
 
 /// The time for the tries of a follow-up is over while the end of its run is on the way. Its slot
@@ -33493,6 +34116,191 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     let call = host.call(ToolCallCtx::default(), name, args);
     let out = tokio::time::timeout(WAIT, call).await.unwrap();
     (out.is_error, serde_json::from_str(&out.text).unwrap())
+}
+
+/// One step with a short limit. The log has its name also when an outer limit ends the row.
+#[cfg(feature = "test-support")]
+async fn short_step<T>(step: &str, event: impl Future<Output = T>) -> T {
+    eprintln!("step: {step}");
+    let result = tokio::time::timeout(Duration::from_secs(20), event).await;
+    result.unwrap_or_else(|_| panic!("{step}: longer than 20 seconds"))
+}
+
+/// Input that comes while a session starts waits. It gets one turn when the session is ready, in the
+/// mode that the session then has. If the start is refused, there is no turn, and the sender hears it.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn input_waits_until_a_new_session_is_ready() {
+    for case in [
+        "a fork",
+        "a fork, an agent writes",
+        "a fork, the person writes",
+        "a fork, a stop at the decision",
+        "a new tab",
+        "a refused first turn",
+        "a removed checkout",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(input_to_a_new_session(case))).await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+async fn input_to_a_new_session(case: &str) {
+    use PermissionMode::{Ask, FullAccess};
+    use fleet_core::Change::Keep;
+    use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
+    const WORDS: &str = "hello new tab";
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    // Each input that an agent gets. One first turn is refused.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Some(attempt) = attempts.recv().await {
+            let text = format!("{:?}", attempt.input.content);
+            let no = || HarnessError::Unavailable("no".into());
+            let no = || HarnessError::StartupEffortRefused(Box::new(no()));
+            let refused = text.contains("refuse me").then(no);
+            log.lock().push((attempt.session, text));
+            let _ = attempt.reply.send(refused.map_or(Ok(()), Err));
+        }
+    });
+    let sessions = &rig.kernel.sessions;
+    let agent = "fake:chunks=1,dispatch_gate=1";
+    let request = json!({"harness": {"kind": "fake", "agent": agent}, "worktree": rig.worktree});
+    let mut request: CreateSession = serde_json::from_value(request).unwrap();
+    if case == "a refused first turn" {
+        request.initial_prompt = Some(TurnInput::text("refuse me"));
+    }
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let root = || rig.root_with_mode(HarnessKind::Fake, agent, Some(FullAccess));
+    let roots = Box::pin(async { (root().await, root().await) });
+    let (source, peer) = short_step("two sessions", roots).await;
+    let fork = case.starts_with("a fork");
+    let stop = case == "a fork, a stop at the decision";
+    let refused = stop || ["a refused first turn", "a removed checkout"].contains(&case);
+    if fork {
+        let history = Box::pin(fork_history(&rig, source));
+        short_step("the history of the source", history).await;
+    }
+    let mut held = sessions.fork_held_pause().arm(source);
+    let (starting, open) = sessions.starting_gate().arm_any();
+    let create = async {
+        if fork {
+            let made = sessions.fork(&ctx, source).await;
+            // At once: the other side waits for the reads of the source.
+            assert_eq!(made.is_err(), refused, "{case}: {made:?}");
+            made
+        } else {
+            sessions.create(&ctx, request).await
+        }
+    };
+    let queue = async |tab: SessionId| {
+        let args = json!({"to": tab, "message": WORDS});
+        let sent = rig.tool(peer, "fleet_send_message", args);
+        let sent = short_step("the message of the agent", Box::pin(sent)).await;
+        assert_eq!(sent["delivery"], "queued", "{case}");
+    };
+    let write = async {
+        if !fork {
+            short_step("the start", starting).await.unwrap();
+            let filter = SessionFilter {
+                states: vec![Starting],
+                ..SessionFilter::default()
+            };
+            let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
+            let tab = page.items[0].id;
+            queue(tab).await;
+            if case == "a removed checkout" {
+                let (ready, go) = sessions.starting_gate().arm(tab);
+                assert_ne!(sessions.cancel_worktree_holds(rig.worktree), 0);
+                open.send(()).unwrap();
+                short_step("the actor", ready).await.unwrap();
+                let (closing, close) = sessions.starting_gate().arm(tab);
+                go.send(()).unwrap();
+                short_step("the close", closing).await.unwrap();
+                // The actor answers, so its start is complete. The close is not on its way yet.
+                rig.actor_idle(tab).await;
+                let taken = rig.inner().state.lock().mail_claims.contains_key(&tab);
+                assert!(!taken, "a message goes to a folder that goes away");
+                assert_eq!(mail_queue(&rig, tab), [WORDS]);
+                close.send(()).unwrap();
+                return tab;
+            }
+            open.send(()).unwrap();
+            return tab;
+        }
+        open.send(()).unwrap();
+        // The source is read before the copy, before the fork has a row, and before it is ready.
+        for read in ["the first read", "the second read"] {
+            short_step(read, held.0).await.unwrap();
+            let next = sessions.fork_held_pause().arm(source);
+            held.1.send(()).unwrap();
+            held = next;
+        }
+        short_step("the last read", held.0).await.unwrap();
+        let page = sessions.list(SessionFilter::default(), PageRequest::first(9));
+        let rows = page.await.unwrap().items;
+        let tab = rows.iter().find(|row| ![source, peer].contains(&row.id));
+        let tab = tab.unwrap();
+        assert_eq!(tab.state, SessionState::Starting, "{case}");
+        // This agent has no plan mode.
+        let (id, store) = (tab.id, &rig.kernel.deps.store);
+        let stored = store.read(move |conn| fleet_store::sessions::get(conn, id));
+        assert_eq!(stored.await.unwrap().unwrap().permission_mode, Ask);
+        if stop {
+            queue(tab.id).await;
+            let send = Box::pin(sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS)));
+            let ready = async { held.1.send(()).unwrap() };
+            // In one step: the text is in line, the stop is marked, and the comparison can end.
+            let stopped = Box::pin(sessions.stop(tab.id));
+            let all = async { tokio::join!(biased; send, stopped, ready) };
+            let (sent, stopped, ()) = short_step("the stop of the fork", all).await;
+            stopped.unwrap();
+            assert!(sent.is_err(), "no turn for the text: {sent:?}");
+            return tab.id;
+        }
+        let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
+        short_step("a lower mode", Box::pin(lower)).await.unwrap();
+        match case {
+            "a fork" => queue_peer_mail(&rig, tab.id, WORDS),
+            "a fork, an agent writes" => queue(tab.id).await,
+            _ => {
+                let send = sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS));
+                let ready = async { held.1.send(()).unwrap() };
+                let sent = async { tokio::join!(biased; Box::pin(send), ready).0 };
+                short_step("the text of the person", sent).await.unwrap();
+                return tab.id;
+            }
+        }
+        held.1.send(()).unwrap();
+        tab.id
+    };
+    let (made, tab) = tokio::join!(Box::pin(create), Box::pin(write));
+    assert_eq!(made.is_err(), refused, "{case}: {made:?}");
+    if fork {
+        let mode = sessions.get(tab).await.unwrap().permission_mode;
+        assert_eq!((mode, sessions.autonomy(tab, mode).ceiling), (Ask, Ask));
+    }
+    let inputs = || {
+        let seen = seen.lock();
+        let to_tab = seen.iter().filter(|(id, _)| *id == tab);
+        to_tab.filter(|(_, text)| text.contains(WORDS)).count()
+    };
+    if !refused {
+        wait_for(case, async || (inputs() == 1).then_some(())).await;
+        texts_with(&rig, tab, WORDS).await;
+        rig.wait_state(tab, &SessionState::Idle).await;
+    }
+    // A timer or a second wake would start another turn now.
+    advance_retry_time(Duration::from_secs(5)).await;
+    short_step("the events of the broker", drain_broker_events(rig.inner())).await;
+    let told = all_mail_notices(&rig, peer).await.len();
+    let expected = (usize::from(!refused), usize::from(refused));
+    assert_eq!((inputs(), told), expected, "{case}");
+    assert_eq!(mail_queue(&rig, tab).len(), 0, "{case}");
+    short_step("the stop", Box::pin(rig.kernel.shutdown())).await;
 }
 
 /// A recipient that ends before a message is in its queue: the message is not sent. The end of

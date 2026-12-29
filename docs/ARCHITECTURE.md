@@ -771,15 +771,30 @@ daemon restart without a persisted counter or deleted-child records.
     above it. For a fork that an agent asks for, each authority check of the open,
     the copy and the registration includes this comparison. A fork that a person
     asks for has no epoch check, so another session never ends or repeats it. For such
-    a fork, Fleet compares once more after the open. If the source got a lower mode
-    in the meantime, Fleet lowers the fork to it, and never raises it. A fork with the
-    earlier history then stays open. A fork without it has no registration that could
-    refuse it, so Fleet stops it and refuses the request; a later message opens it in
-    the lower mode. If the agent refuses the lower mode, Fleet stops the fork,
-    refuses the request and writes the mode to the stopped row. If the stop or this
-    write fails, the error has the ID of the session and the reason. The person then
-    stops that session or sets its mode. Each read of the source for these
-    comparisons has a limit of 5 seconds; a late one refuses the registration.
+    a fork, the actor of the fork compares once more, before the fork leaves
+    `starting` (`Actor::follow_source`). The actor reads no command before that, so
+    no input starts a turn, also when the requester went away. If the source got a lower
+    mode in the meantime, the actor lowers the fork to it. A fork with the earlier
+    history then stays open. A fork without it has no registration that could refuse
+    it, so the actor stops it and refuses the request; a later message opens it in
+    the lower mode. If the agent refuses the lower mode, the actor stops the fork,
+    refuses the request and writes the mode to the row. If the agent refuses the
+    stop, the actor ends and the fork is `failed`; the error has the ID of the session
+    and the reason. Each read of the source for these comparisons has a limit of
+    5 seconds. A late one refuses the registration. After the registration the actor
+    reads one time more; if this read fails too, the fork is refused and its row gets
+    the strictest mode that its agent offers (`plan`, if the agent has it). A stop of
+    the fork, or of Fleet, does not wait for the comparison: it ends it, with the
+    same result. The actor asks for such a stop one time more when the comparison is
+    complete, so a waiting input starts no turn before the stop. The forced removal of a
+    checkout waits for the comparison.
+
+    The registration of a fork with the earlier history stores this strictest mode, too.
+    The store gets the mode of the fork when the actor has decided it: a lowered mode at
+    once, while the fork is still `starting`, and each other mode with the change to
+    `idle`. So if Fleet ends before the decision, a fork with the earlier history comes back
+    in the strictest mode, and the person can raise it. A fork without the history has its
+    own mode in the store from the start.
     The mode of the source is here always the one that Fleet authorized, never a
     higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
@@ -1908,8 +1923,15 @@ daemon restart without a persisted counter or deleted-child records.
     it consumed it (an item the CLI ran as a turn of its own is moved to that
     turn by re-upserting the same item), `command_lifecycle started` with no
     turn running starts that next turn at once, and `cancelled` (after an
-    interrupt, which sends `cancel_queued` while any steering message waits)
-    drops it with a notice. At most 8 wait at once.
+    interrupt, which sends `cancel_queued` only while a steer is unproven and
+    not reported `completed`: it also drops the CLI's own task notices) drops
+    it with a stored notice that has its sender's first words. A close sends the interrupt with `cancel_queued` when
+    a turn runs or an input is unproven, and a Stop always does, so no waiting
+    message starts a turn after a Stop (a CLI without
+    `interrupt_cancel_queued_v1` ignores it). While it closes, the adapter
+    still reads `cancelled` and a `result`'s list; an unproven steer, and a
+    prompt last reported `queued`, get the notice `delivery_unknown` at the
+    exit. At most 8 wait at once.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
@@ -5846,6 +5868,9 @@ updates instead:
   tags, stash, notes and prefetch) carry exact ref names: an indexed dependency lookup
   ignores them unless a tracked comparison choice depends on one, in which
   case the repository's shared tracking pass reconciles affected comparisons.
+  When a local branch ref resolves as `LocalRefState::Unknown`, cached diffs
+  remain valid without rescanning all worktrees, and one per-repository retry
+  timer checks again after 15 minutes (clean repositories arm no timer).
   Ordinary local commits keep the committing worktree's own dirtiness and do
   not re-dirty every checkout. Work-tree contents are re-scanned
   on demand only: at turn end of any session in that worktree, on
@@ -8441,16 +8466,14 @@ passed, enqueue `Exited` only if the sink has room. An exit that found no room
 is not lost: after everything is released, `EventSink::end` keeps it beside the
 full queue. It takes no slot and nothing waits. A late reader gets all queued
 events, then this exit, then the end of the stream. The first end counts, a
-later one does nothing. An exit that the daemon did not confirm within 5 s (or
-by the watchdog commit cutoff) gives its journal attempt back, so a late reader
-writes the final row without it. A stalled session always ends in this way. Its
-prompt has no reply, and without proof of its end the turn owner refuses the
-next message (`receiver_busy`). When the process serves only this session, the
-actor first releases it and waits at most 10 s for its exit: then the event is
-`Exited`, else `UnconfirmedExit`. This `Exited` has no error, because an error
-would make a close that waits for it fail; the turn end has the reason. After a lost connection the drain gets at most
-4/5 of the close timeout; the rest is for the journal record, because an open
-record refuses the next resume. While an earlier mode edit is
+later one does nothing. A teardown that a lost connection cuts short ends the
+stream in the same way. A watchdog exit keeps its cutoff: after it, no exit comes.
+A late exit brings no new proof and no new journal attempt. When the store
+refuses its final write, the row keeps its old state until the next message or
+start. When the end of the turn is not proven, one Stop is needed first. A park
+asks the agent for no close. When the adapter reports its end with an error, the
+session is parked and the error goes to the log. An unconfirmed native close, a
+handoff, and an end that the daemon makes itself still fail. While an earlier mode edit is
 unconfirmed, the mode cache is only what was asked for: an edit that would be
 "nothing to send" against it is sent again, so a retried downgrade is
 confirmed by the agent or fails, never reported applied from the cache. A
@@ -8684,7 +8707,7 @@ The store owns the durable intent and outcome described above.
 |---|---|
 | ACP load-only restore | Use `session/list` to prove the saved ID exists before a journaled `session/load`. Keep the early `Starting` write for cold Continue. If existence cannot be confirmed, send no load and return the visible refusal through the normal failed-open path. Restore the prior state and keep the binding. The attempt may advance `last_active_at`. Pending broker reports stay in the ledger, and the failed open takes no delegate slot. |
 | Races and restart | Close during Opening revokes readiness and hands off any committed intent without a gap. Fork during Closing waits within its original bound and revalidates the source. Duplicate Park joins; a duplicate fork against the reserved source is refused. Unexpected actor exit uses the same owner-scoped teardown. No runtime claim survives restart: recover under the durable fence before admitting a cold row. |
-| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry (the next Restore clears one that is not a Close, without waiting for the startup recovery); unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
+| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry (the next Restore clears one that is not a Close, without waiting for the startup recovery); unknown stays fenced, but a failed detach is no fence. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
 | Fork and teardown (#217) | The history guard, separate from the lifecycle claim, requires a quiet ACP source and a copy point equal to the latest durable native point. Otherwise refuse with a retryable conflict. Teardown never waits for a fork open: it invalidates a fork that has not claimed commit. A fork that claimed commit first may reconcile its child from the commit receipt without blocking source teardown, but may publish only while the exact source fork intent is still pending. |
 | Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the guard limit (20 s for `session/new`, the route stall timeout for `session/fork`) and remaining open time; each wait for room in a session inbox during the handoff ends at the route stall timeout. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
 | Fresh ACP open on an existing row | Reserve the attempt against the exact saved row generation before `session/new`. Keep the old row and binding visible. The first actor write consumes the matching reservation and atomically publishes the checked binding, row and any handoff item. Before that write, failure preserves the old row and binding and releases only this reservation. A stale reopen or handoff loses the generation check without replacing the row or binding. |
@@ -8707,7 +8730,7 @@ never update a successor or drop an unread report to make an exit succeed.
 
 | Durable boundary and exit | Required settlement |
 |---|---|
-| Abandoned settlement (startup and bounded periodic sweep) | Reconcile each New reservation, Restore, Fork, Close (including retries), unused Starting owner and interrupted fresh-actor report scan that has no live attempt. Read back the exact attempt behind the writer barrier; apply known proof only to that attempt. If unproved, record Failed with a fixed unknown-outcome reason and retain any row, binding and fence evidence. Never replay native work or close an unproven ID. Recover reports from the existing unread ledger, never from a saved prompt. Native Fork discard remains receipt-gated. |
+| Abandoned settlement (startup and bounded periodic sweep) | Reconcile each New reservation, Restore, Fork, Close (including retries), unused Starting owner and interrupted fresh-actor report scan that has no live attempt. Read back the exact attempt behind the writer barrier; apply known proof only to that attempt. If unproved, record Failed with a fixed unknown-outcome reason and retain any row, binding and fence evidence. A detach asks nothing of the agent, so a failed detach is no fence: the next Restore clears it without proof. When every recorded process of an earlier run is proven gone, that settles the Restore, Close and Detach attempts which that run left open or failed without proof, but no Fork: the Restore and the Detach are cleared, and the Close becomes a settled failure, never a success. When its session exists, only a Stop sends it again. When its session was deleted, the reason in the record decides. A Close that was still Pending at the proof gets a reason that recovery skips, so only a person sends it again (`fleet session acp-fences --retry`). A Close that was already Failed, by the sweep or by the earlier run, keeps its reason, and a later recovery pass can send it again by itself. Never replay native work or close an unproven ID. Recover reports from the existing unread ledger, never from a saved prompt. Native Fork discard remains receipt-gated. |
 | Non-dispatch rule: any refusal before a frame can leave the bridge | Record request-scoped NotDispatched proof for the exact attempt and settle it, or leave that proof for the abandoned-settlement sweep. Keep the earlier retry link when RetryClose was refused. An ambiguous transport failure is not proof. This covers Fork Begin acknowledged after the ingress deadline and Restore, Close or RetryClose refused by the bridge cutoff or outbound cap before send. |
 | New reservation or checked binding: acknowledgement, ingress, dispatch, reply, claim, staging or materialization fails; local setup, actor-life installation, Starting publication, first write or readiness refuses | Exact release and normal failed-open handling apply while live, including ordinary delegated-launch settlement. Keep an existing row unchanged before its first actor write; a checked new row keeps its binding if it fails. The abandoned-settlement sweep owns incomplete cleanup, including unused actor life and reservations. |
 | Boot order rule: checked New is left before the first actor write | Reconcile the exact checked-New boundary before generic orphan recovery can obscure it, or select it from durable evidence that survives that recovery. After the checked INSERT but before writer-life install, ordinary recovery can reopen the retained binding. After life install but before the first actor write, settle the failed New and release only its matching unused life. Keep the checked binding in both cases. Ordinary orphan recovery is unchanged. The abandoned-settlement sweep owns incomplete settlement. |
@@ -8728,10 +8751,11 @@ never update a successor or drop an unread report to make an exit succeed.
 The owner commits intent before dispatch. A timeout does not cancel a
 submitted store write or establish non-dispatch; reconcile the committed
 row and exact attempt behind a bounded writer barrier before allowing new
-work. An intent without proof stays fenced. A Stop requiring a native reply
-cannot treat transport loss or driver exit as success. Recovery uses the
-binding and route on the intent, not a replacement row. Confirmed exit of
-the process that received the close settles the failed attempt for retry,
+work. An intent without proof stays fenced, but a failed detach is no fence.
+A Stop requiring a native reply cannot treat transport loss or driver exit
+as success. Recovery uses the binding and route on the intent, not a
+replacement row. Confirmed exit of the process that received the close
+settles the failed attempt for retry,
 not for success, and proves nothing about an earlier process. A cancellation
 reply supplies no settlement proof. The refusal
 tells the person to retry Stop when settlement is proved.
@@ -10585,7 +10609,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  `note`. For a definite unsent refusal unrelated to policy, the tool can
+  `note`. The actor of a new session without a first turn asks the queue when the
+  session leaves `starting`. A hosted chat gets its first turn from its maker.
+  For a definite unsent refusal unrelated to policy, the tool can
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds
   nothing if the recipient is stopped, failed, or removed, if authority or
@@ -10732,6 +10758,66 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `unconfirmed_children`, for the parent notice and `fleet_delegate_output`.
     This does not release the reports for another delivery. When Fleet ends the
     session in a report wait, the run is `resume_failed`, also if its turn completes.
+  - *A run that nobody works on.* An event can be lost: the start or the end of a
+    turn, or the end of a run. Then a run keeps its slot, or an end that never comes,
+    and its chat can refuse messages. So each five minutes Fleet looks at all runs
+    (`look_at_runs`). A look reads only the memory, starts nothing and writes nothing.
+    A run is **stuck** if it holds a slot, an end that is written (`settling`) or an end
+    of its session (`pending_end`), or is first in line with a free slot, and nothing
+    works on it (`Inner::stuck`). At the third equal look, 10 to 15 minutes after it got
+    stuck, Fleet asks the store and acts one time. Another state, or an event of its
+    session, starts the count again. The look counts looks and not time, so a sleep of
+    the computer ends nothing.
+
+    The state decides, not the phase, and not the way that led to it. This is work:
+
+    | Work | How the look sees it |
+    |---|---|
+    | A start with a slot: a job, also in the line for a live session or behind a slow worktree; a report; a text of the person without a key | Its task holds the guard of the run (`Run::works`) |
+    | The write of a wait, the write of an end with a proof | The same guard |
+    | A turn, an approval, an input on its way | The live session is not idle, or counts a send |
+    | A background job that the live session lists, as at the end of a turn | `Session.background` is not empty |
+    | A session that opens or closes | `Activity::Settling` |
+    | An undo of a start that is tried again | `wake_undo` is open |
+    | A delegate of this run | It is active |
+
+    A run gets a slot only in `Run::reserve_slot`, and this call gives the guard with the
+    slot. The one who takes the slot keeps both until the start is done or undone. **What
+    the type cannot see is a task that such a start leaves behind: it takes a copy of the
+    guard, or has a sign of its own, as `wake_undo`.** A task that hangs for ever keeps
+    the guard, so the net does not end its run. The same is true for a job that never
+    ends. When the last job ends, the count starts: a turn that the agent then starts
+    is work again, and if none comes, the third look acts.
+
+    This is not work: an open question or a proposed plan (a normal end does not wait
+    for them), an agent message in the queue, and an end of a turn that is still on its way to the
+    broker. Such an end normally needs less than one look.
+
+    The store gives the act (`stuck_run`). It uses what a restart takes as a proof. A
+    restart also uses the exit of the process. Here the process can still live, so the end
+    that the agent itself reported for exactly this turn stands for it.
+
+    | What is there | Act |
+    |---|---|
+    | A free slot, and a job in line can start | The line goes on. The run is not ended |
+    | The end of the run is stored | The broker takes this end, with its report |
+    | A turn of the agent itself, or a reopen, of any run of the session | Nothing. It is tried again after three more looks |
+    | No turn under the slot, and no sent turn of the session outside this run | The run ends: the start was never used |
+    | A wait; an input that never went out; a turn whose end the agent reported | The run ends with this proof |
+    | Anything else: an open turn, a claimed wait | Nothing. It is tried again after three more looks |
+
+    Fleet looks again before each of these acts: if the state changed, it does nothing.
+    For the end of a run, the store then asks for the exact owner and revision, and for the turn
+    if there is one. If it refuses the end because a turn started in this moment, the
+    turn goes on, but the run can stay marked as ending until a later look. The store does
+    not ask for a turn that the agent starts itself in this moment: the run ends, and that
+    turn goes on in the session. A run that the net ends is `failed`, with the reason
+    `Fleet lost the start or the end of its last turn`. Its result names the last complete
+    answer of this run that Fleet knows, and no answer of the run before it. A held
+    follow-up is told as not sent, and nothing starts
+    again by itself. The session stays as it is, so its chat takes messages again. Each
+    act, and each try without a proof, writes one log line `stuck run` with the session,
+    the state, the count of looks and the proof, and with no text.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.

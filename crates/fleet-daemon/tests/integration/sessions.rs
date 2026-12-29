@@ -4157,6 +4157,8 @@ struct Probe {
     accepted_close_gate: Option<Arc<Gate>>,
     driver_shutdown: Option<Arc<tokio::sync::Semaphore>>,
     close_error: Option<String>,
+    /// The next close is refused, and the agent stays.
+    close_refused: std::sync::atomic::AtomicBool,
     parks_enabled: std::sync::atomic::AtomicBool,
     dispatch_entry: std::sync::Mutex<Option<Arc<Gate>>>,
     hang_start_turn: std::sync::atomic::AtomicBool,
@@ -5131,6 +5133,9 @@ impl HarnessSession for ProbeSession {
     async fn close(&self, _mode: CloseMode) -> Result<NativeRef, HarnessError> {
         let index = self.probe.closes.fetch_add(1, Ordering::Relaxed);
         self.probe.close_observed.notify_one();
+        if self.probe.close_refused.swap(false, Ordering::Relaxed) {
+            return Err(HarnessError::Unavailable("synthetic close refusal".into()));
+        }
         if let Some(gate) = &self.probe.accepted_close_gate {
             let gate = Arc::clone(gate);
             let sink = self.probe.sink(self.session);
@@ -14706,14 +14711,14 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
     // A fork with the history passes this pause two times before its last check.
     // It stays live. A fork without the history is stopped, so its row is stored.
     for (fresh, passes) in [(false, 2), (true, 0)] {
-        let (rig, _, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
+        let (rig, probe, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
         route.release.add_permits(1);
         let sessions = &rig.kernel.sessions;
         let other = rig.create(None, None).await.id;
         let request = fork_request(&rig, source, fresh);
         let mut held = sessions.fork_held_pause().arm(source);
         let ctx = fleet_daemon::test_support::local_repair_ctx();
-        let (result, fork) = tokio::time::timeout(WAIT, async {
+        let (result, (fork, image)) = tokio::time::timeout(WAIT, async {
             tokio::join!(Box::pin(rig.kernel.handle(&ctx, request)), async {
                 for _ in 0..passes {
                     held.0.await.unwrap();
@@ -14729,14 +14734,15 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
                     .items;
                 let known = [source, other];
                 let fork = rows.iter().find(|row| !known.contains(&row.id)).unwrap().id;
-                for (id, mode) in [(source, Ask), (fork, Plan), (other, Plan)] {
-                    sessions
-                        .update_settings(id, Keep, Keep, Some(mode), None)
-                        .await
-                        .unwrap();
-                }
-                held.1.send(()).unwrap();
-                fork
+                let image = (!fresh).then(|| fork_crash_image(&rig));
+                let set = |id, mode| sessions.update_settings(id, Keep, Keep, Some(mode), None);
+                set(source, Ask).await.unwrap();
+                set(other, Plan).await.unwrap();
+                // The edit of the fork waits until the fork is ready.
+                let ready = async { held.1.send(()).unwrap() };
+                let (edited, ()) = tokio::join!(biased; set(fork, Plan), ready);
+                edited.unwrap();
+                (fork, image)
             })
         })
         .await
@@ -14745,26 +14751,90 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
         let row = sessions.get(fork).await.unwrap();
         assert_eq!(row.permission_mode, Plan, "fresh={fresh}");
         assert_eq!(row.state == SessionState::Stopped, fresh);
+        // Fleet ends during the last check: the fork comes back in the strictest mode.
+        if let Some(image) = image {
+            let next = open_probe_checkpoint_image(image.path(), &probe).await;
+            let sessions = &next.sessions;
+            let row = sessions.get(fork).await.unwrap();
+            let mode = (row.state, row.permission_mode, row.mode_before_plan);
+            assert_eq!(mode, (SessionState::Parked, Plan, None));
+            let raise = sessions.update_settings(fork, Keep, Keep, Some(Ask), None);
+            raise.await.unwrap();
+            let opened = sessions.resume(&ctx, fork, StopScope::Session);
+            opened.await.unwrap();
+            assert_eq!(probe.opened_modes.lock().unwrap().last(), Some(&Ask));
+            next.shutdown().await;
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The last read of the source goes on when the requester leaves. A stop does not wait for it.
+#[tokio::test]
+async fn a_fork_ends_without_its_requester_and_on_a_stop() {
+    use PermissionMode::{Ask, FullAccess, Plan};
+    use fleet_core::Change::Keep;
+
+    for stop in [false, true] {
+        let (rig, _, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
+        route.release.add_permits(1);
+        let sessions = &rig.kernel.sessions;
+        let (reading, release) = sessions.fork_held_pause().arm(source);
+        let request = fork_request(&rig, source, true);
+        let ctx = fleet_daemon::test_support::local_repair_ctx();
+        let mut create = Box::pin(rig.kernel.handle(&ctx, request));
+        tokio::select! {
+            early = &mut create => panic!("not held: {early:?}"),
+            read = tokio::time::timeout(WAIT, reading) => read.unwrap().unwrap(),
+        }
+        let row = async || {
+            let page = sessions.list(SessionFilter::default(), PageRequest::default());
+            let rows = page.await.unwrap().items;
+            rows.into_iter().find(|row| row.id != source).unwrap()
+        };
+        if stop {
+            let stopped = sessions.stop(row().await.id);
+            // The read is still held.
+            let (stopped, made) = tokio::join!(Box::pin(stopped), create);
+            stopped.unwrap();
+            let error = made.unwrap_err();
+            assert!(error.message.contains("was stopped"), "{error:?}");
+        } else {
+            drop(create);
+            let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
+            lower.await.unwrap();
+            release.send(()).unwrap();
+        }
+        let ended = async || (row().await.state == SessionState::Stopped).then_some(());
+        wait_for("the fork to end", ended).await;
+        let mode = if stop { Plan } else { Ask };
+        assert_eq!(row().await.permission_mode, mode, "stop={stop}");
         rig.kernel.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn a_refused_fork_that_cannot_be_stopped_is_named() {
-    let probe = Arc::new(Probe {
-        acp: true,
-        close_error: Some("synthetic close refusal".into()),
-        ..Probe::default()
-    });
-    let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, false)).await;
-    let text = format!("session {} could not be stopped and lowered", fork.id);
-    assert!(error.message.contains(&text), "{error:?}");
-    assert!(
-        error.message.contains("synthetic close refusal"),
-        "{error:?}"
-    );
-    assert_eq!(fork.permission_mode, PermissionMode::Plan);
-    rig.kernel.shutdown().await;
+    // The agent exits with an error, or it refuses the stop and stays.
+    for stays in [false, true] {
+        let why = "synthetic close refusal";
+        let probe = Arc::new(Probe {
+            acp: true,
+            close_error: (!stays).then(|| why.into()),
+            close_refused: stays.into(),
+            ..Probe::default()
+        });
+        let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, stays)).await;
+        let text = format!("session {} did not stop", fork.id);
+        assert!(error.message.contains(&text), "{error:?}");
+        assert!(error.message.contains(why), "{error:?}");
+        assert_eq!(fork.permission_mode, PermissionMode::Plan);
+        let ended = matches!(fork.state, SessionState::Failed { .. });
+        assert!(ended, "stays={stays}: {:?}", fork.state);
+        let live = || rig.kernel.sessions.counters().live;
+        wait_for("only the source", async || (live() == 1).then_some(())).await;
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -21041,6 +21111,95 @@ async fn acp_duplicate_stop_joins_the_accepted_close_result() {
     let saved = sessions.get(row.id).await.unwrap();
     assert_eq!(saved.native, row.native);
     rig.kernel.shutdown().await;
+}
+
+/// A park asks an ACP agent for no close. When the adapter reports the end, an
+/// error in it does not make the park fail: the log has it, and the next message
+/// opens the conversation. A Stop, a native close that was not confirmed, and an
+/// end that Fleet makes itself still fail.
+#[tokio::test]
+async fn an_acp_park_is_parked_when_the_adapter_reports_an_error() {
+    use CloseMode::{Park, Stop};
+    use HarnessKind::{Acp, Claude};
+    const CRASH: &str = "synthetic agent exit";
+    const REFUSED: &str = "synthetic refusal; retry Stop to confirm the native close";
+    tempfile::keep_log_lines();
+    for (kind, mode, error, confirmed, parked) in [
+        (Acp, Park, Some(CRASH), true, true),
+        (Acp, Park, Some(CRASH), false, true),
+        (Acp, Park, Some(REFUSED), false, false),
+        // The adapter reports no end.
+        (Acp, Park, None, false, false),
+        (Acp, Stop, Some(CRASH), false, false),
+        (Claude, Park, Some(CRASH), false, false),
+    ] {
+        let case = format!("{kind:?} {mode:?} {error:?} {confirmed}");
+        let gate = Arc::new(Gate::new());
+        let probe = Arc::new(Probe {
+            accepted_close_gate: Some(Arc::clone(&gate)),
+            ..Probe::default()
+        });
+        let drivers = DriverRegistry::new().with(Arc::new(ProbeDriver {
+            probe: Arc::clone(&probe),
+            resume: true,
+            kind,
+        }));
+        let rig = rig_with(limits(8, 4), drivers).await;
+        let sessions = &rig.kernel.sessions;
+        let mut request = rig.req(None, None);
+        request.harness = HarnessRef::new(kind);
+        let ctx = RequestCtx::internal();
+        let id = sessions.create(&ctx, request).await.unwrap().id;
+        let log = rig.home.path().join("park-log");
+        let _capture = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::fs::File::create(&log).unwrap())
+                .finish(),
+        );
+        let close = tokio::spawn({
+            let kernel = Arc::clone(&rig.kernel);
+            async move {
+                match mode {
+                    Park => kernel.sessions.park(id).await,
+                    Stop => kernel.sessions.stop(id).await,
+                }
+            }
+        });
+        gate.wait().await;
+        if let Some(error) = error {
+            let error = Some(error.into());
+            let end = if confirmed {
+                HarnessEvent::Exited { error }
+            } else {
+                HarnessEvent::UnconfirmedExit { error }
+            };
+            probe.sink(id).send(end).await.unwrap();
+        } else {
+            // The actor sets its own limit after the close was accepted.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::resume();
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(60), close).await;
+        assert_eq!(closed.unwrap().unwrap().is_ok(), parked, "{case}");
+        let state = rig.state(id).await;
+        if parked {
+            assert_eq!(state, SessionState::Parked, "{case}");
+            let log = std::fs::read_to_string(&log).unwrap();
+            let line = format!("session={id} error={CRASH}");
+            assert!(log.contains(&line), "{case}: {log}");
+            rig.send(id, "synthetic next").await.unwrap();
+        } else {
+            assert!(
+                matches!(state, SessionState::Failed { .. }),
+                "{case}: {state:?}"
+            );
+        }
+        gate.release.add_permits(8);
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]

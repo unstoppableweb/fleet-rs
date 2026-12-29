@@ -531,7 +531,13 @@ impl View {
                     self.break_line()?;
                     note(&format!("  [handoff] {}", change.describe()));
                 }
-                // The turn end and the notice are shown from their own events.
+                // What became of a message has no event of its own.
+                ItemBody::Notice(notice)
+                    if matches!(notice.code.as_str(), "steer_dropped" | "delivery_unknown") =>
+                {
+                    self.event(EventKind::Notice { notice }, false, ended)?;
+                }
+                // The turn end and other notices are shown from their own events.
                 // A focused response reaches the CLI as an assistant message
                 // (it does not ask for `item.focused_response`).
                 ItemBody::Message { .. }
@@ -593,5 +599,22 @@ impl View {
             self.break_line()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_stored_word_on_a_message_is_printed() {
+    for code in ["steer_dropped", "delivery_unknown", "other"] {
+        let item = serde_json::json!({"id": ItemId::new(), "body": {"type": "notice",
+            "severity": "warning", "code": code, "message": "words"}});
+        let item = serde_json::from_value(item).unwrap();
+        let mut view = View::new();
+        // Printing starts a new line first.
+        view.fresh_line = false;
+        let mut ended = HashMap::new();
+        let event = EventKind::ItemUpserted { item };
+        view.event(event, false, &mut ended).unwrap();
+        assert_eq!(view.fresh_line, code != "other", "{code}");
     }
 }

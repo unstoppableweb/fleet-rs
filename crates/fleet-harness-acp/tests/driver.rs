@@ -5668,6 +5668,7 @@ async fn a_stuck_consumer_is_dropped_and_cannot_block_other_sessions() {
         })
         .collect();
     // The turn end may have had no room in time: the daemon then ends the turn.
+    // `nothing_comes_after_an_end_in_time` proves the one turn end of a reader in time.
     assert!(ended.len() <= 1, "{events:?}");
     let failed = |end: &TurnOutcome| matches!(end, TurnOutcome::Failed { .. });
     assert!(ended.iter().all(failed), "{ended:?}");

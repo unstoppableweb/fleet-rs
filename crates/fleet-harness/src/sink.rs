@@ -917,8 +917,7 @@ impl EventStream {
                     return self
                         .next_delta(true)
                         .map(delta_event)
-                        .or_else(|| self.next_approval_display(true))
-                        .or_else(|| self.shared.stream.lock().end.take().map(|event| *event));
+                        .or_else(|| self.last());
                 }
             }
             if let Some(d) = self.next_delta(false) {
@@ -954,9 +953,18 @@ impl EventStream {
     /// Receives one immediately available event without waiting.
     #[must_use]
     pub fn try_recv(&mut self) -> Option<HarnessEvent> {
+        // As in `recv`: the end counts only when nothing is left before it.
+        let open = self.shared.stream.lock().open;
         self.try_recv_durable()
             .ok()
             .or_else(|| self.next_delta(false).map(delta_event))
+            .or_else(|| if open { None } else { self.last() })
+    }
+
+    /// What comes after the last queued event and delta of an ended stream.
+    fn last(&self) -> Option<HarnessEvent> {
+        self.next_approval_display(true)
+            .or_else(|| self.shared.stream.lock().end.take().map(|event| *event))
     }
 
     fn try_recv_durable(&mut self) -> Result<HarnessEvent, mpsc::error::TryRecvError> {
@@ -1261,25 +1269,65 @@ mod tests {
         assert_eq!(out[2], HarnessEvent::Event(text(b, "2")));
     }
 
-    /// The end takes no slot, comes behind all that was sent, and is the only one.
+    /// The end takes no slot, comes behind all that was sent, and is the only one,
+    /// for each way to read.
     #[tokio::test]
     async fn the_end_of_a_full_stream_comes_last_and_once() {
         let exited = |error: Option<&str>| HarnessEvent::Exited {
             error: error.map(Into::into),
         };
+        for way in ["recv", "try_recv", "drain_into"] {
+            let (sink, mut stream) = channel(1);
+            let item = ItemId::new();
+            sink.emit(upsert(item)).await.unwrap();
+            sink.emit(text(item, "a")).await.unwrap();
+            sink.project_tool_approval(approval_tool(ToolStatus::Running));
+            sink.end(Some(exited(None)));
+            sink.end(Some(exited(Some("again"))));
+            let mut seen = Vec::new();
+            match way {
+                "recv" => {
+                    while let Some(event) = stream.recv().await {
+                        seen.push(event);
+                    }
+                }
+                "try_recv" => {
+                    while let Some(event) = stream.try_recv() {
+                        seen.push(event);
+                    }
+                }
+                _ => {
+                    stream.drain_into(&mut seen, 10);
+                }
+            }
+            assert_eq!(seen.len(), 4, "{way}: {seen:?}");
+            assert_eq!(seen[0], HarnessEvent::Event(upsert(item)), "{way}");
+            assert_eq!(seen[1], HarnessEvent::Event(text(item, "a")), "{way}");
+            assert!(
+                matches!(seen[2], HarnessEvent::ToolApprovalDisplay(_)),
+                "{way}: {seen:?}"
+            );
+            assert_eq!(seen[3], exited(None), "{way}");
+            assert_eq!(stream.recv().await, None, "{way}");
+        }
+    }
+
+    /// An event and the end arrive after `try_recv` looked at the queue: the end
+    /// never comes first. The held lock stops the read behind that look.
+    #[test]
+    fn the_end_never_overtakes_an_event() {
+        let exited = |error: Option<&str>| HarnessEvent::Exited {
+            error: error.map(Into::into),
+        };
         let (sink, mut stream) = channel(1);
-        let item = ItemId::new();
-        sink.emit(upsert(item)).await.unwrap();
-        sink.emit(text(item, "a")).await.unwrap();
+        let deltas = sink.shared.deltas.lock();
+        let reader = std::thread::spawn(move || [(); 3].map(|()| stream.try_recv()));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(sink.try_send(exited(Some("before"))));
         sink.end(Some(exited(None)));
-        sink.end(Some(exited(Some("again"))));
-        assert_eq!(stream.recv().await, Some(HarnessEvent::Event(upsert(item))));
-        assert_eq!(
-            stream.recv().await,
-            Some(HarnessEvent::Event(text(item, "a")))
-        );
-        assert_eq!(stream.recv().await, Some(exited(None)));
-        assert_eq!(stream.recv().await, None);
+        drop(deltas);
+        let seen: Vec<_> = reader.join().unwrap().into_iter().flatten().collect();
+        assert_eq!(seen, [exited(Some("before")), exited(None)]);
     }
 
     /// A commit under `while_open` and the stream's close never overlap: the
