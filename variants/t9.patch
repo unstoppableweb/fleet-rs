@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index fcdcc3d..0ad9236 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -960,7 +960,7 @@ impl Inner {
+         let tell = tokio::spawn(async move {
+             let next = || inner.left_mail.lock().pop_first();
+             while let Some(((sender, code), lines)) = next() {
+-                inner.capacity_notice(sender, code, lines.join("\n")).await;
++                inner.capacity_notice(sender, code, lines[0].clone()).await;
+             }
+         });
+         if notices > 0 && tokio::time::timeout_at(until, tell).await.is_err() {

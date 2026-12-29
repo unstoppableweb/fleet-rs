@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index d71a77e..e13d1cb 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1491,7 +1491,7 @@ impl Broker {
+         self.end_queued_texts();
+         let until = tokio::time::Instant::now() + UNSENT_LIMIT / 2;
+         self.save_unsent(true).await;
+-        self.inner.tell_left_mail(until).await;
++        let _ = until;
+         let (ack, drained) = oneshot::channel();
+         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
+             let _ = drained.await;

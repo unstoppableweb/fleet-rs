@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index fcdcc3d..b4e9da8 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -74,7 +74,7 @@ const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
+ const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
+ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
+ pub(super) const REFUSED: &str = "Its session refused it. You can send it again.";
+-const ENDED: &str = "Its session ended or was closed."; // It takes no second send.
++const ENDED: &str = "Its session ended or was closed. You can send it again."; // It takes no second send.
+ const STOPPED: &str = "Fleet stopped. Unless its session ended, you can send it again.";
+ /// A harness must start its background-task follow-up within this wait.
+ pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);

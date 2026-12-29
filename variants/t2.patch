@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index d71a77e..9cfc698 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1141,7 +1141,7 @@ impl Broker {
+                 for (mail, may_have) in state.take_mail(id) {
+                     tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail: its worktree goes away");
+                     self.inner
+-                        .tell_senders(id, vec![(mail, may_have)], "Its worktree is gone.");
++                        .tell_senders(id, vec![(mail, may_have)], "Its session ended or was closed.");
+                 }
+                 self.inner.close_mail(&mut state, id, true);
+             } else if state.mail.contains_key(&id) {

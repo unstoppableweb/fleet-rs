@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index fcdcc3d..590c669 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -923,7 +923,8 @@ impl Inner {
+             if self.closing() {
+                 // The chat of the sender closes now. `Broker::shutdown` writes the line after that.
+                 let mut left = self.left_mail.lock();
+-                left.entry((mail.from, code)).or_default().push(message);
++                left.entry((mail.from, code)).or_default();
++                drop(message);
+                 continue;
+             }
+             let inner = Arc::clone(self);

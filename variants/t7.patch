@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index fcdcc3d..fef012a 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -940,7 +940,8 @@ impl Inner {
+         let sent = ran || claim.is_some_and(|id| st.claim_was_sent(session, id) == Some(true));
+         let mut mail = st.take_mail(session);
+         for (_, may_have) in &mut mail {
+-            *may_have &= sent;
++            *may_have = false;
++            let _ = sent;
+         }
+         self.tell_senders(session, mail, [ENDED, STOPPED][usize::from(self.closing())]);
+         self.interest_changed(st, session);

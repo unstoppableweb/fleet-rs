@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index fcdcc3d..ec55c75 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -942,7 +942,7 @@ impl Inner {
+         for (_, may_have) in &mut mail {
+             *may_have &= sent;
+         }
+-        self.tell_senders(session, mail, [ENDED, STOPPED][usize::from(self.closing())]);
++        self.tell_senders(session, mail, [ENDED, STOPPED][0]);
+         self.interest_changed(st, session);
+     }
+ 
