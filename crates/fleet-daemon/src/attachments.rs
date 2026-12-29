@@ -540,6 +540,8 @@ impl Attachments {
                 undo: Undo::default(),
             });
         }
+        #[cfg(windows)]
+        reject_unc_requests(&input.attachments)?;
         if !cfg!(unix) {
             return Err(ServiceError::unsupported(
                 "attachment delivery is unavailable on this platform",
@@ -776,8 +778,13 @@ impl Attachments {
                 if let Some(e) = error.get_ref()
                     && e.is::<directory::OwLocked>()
                 {
+                    if stored_only || hide_diagnostics {
+                        return read_failure(io::ErrorKind::NotFound.into());
+                    }
                     let raw = leaf.map_or("attachment".into(), OsStr::to_string_lossy);
                     let name = if staging.is_some() { plain_name(&raw) } else { &raw };
+                    let req = request.name.as_deref().and_then(|n| display_name(n).ok());
+                    let name = req.as_deref().filter(|n| !n.contains(['/', '\\'])).unwrap_or(name);
                     return ServiceError::invalid(format!(
                         "{name}: Fleet can't send this upload, because an earlier crash left it read-only. Attach the original file again."
                     ))
@@ -1035,6 +1042,8 @@ impl Attachments {
                 "attachment delivery is unavailable on this platform",
             ));
         }
+        #[cfg(windows)]
+        reject_unc_requests(send.as_deref().unwrap_or(&[]))?;
         self.staged_uploads_local(session, send).await
     }
 
@@ -1265,6 +1274,19 @@ impl Undo {
 
 fn rollback_conflict() -> ServiceError {
     ServiceError::conflict("attachment rollback could not finish; check the files before retrying")
+}
+
+#[cfg(windows)]
+fn reject_unc_requests(items: &[AttachmentRequest]) -> ServiceResult<()> {
+    use fleet_core::{attachment::paths as p, win_fs::is_reserved_device_name as dev};
+    for i in items {
+        p::reject_unc_or_device(&i.path).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        let bad = |c| matches!(c, std::path::Component::Normal(s) if dev(&s.to_string_lossy()));
+        if i.path.components().any(bad) {
+            return Err(ServiceError::invalid("reserved Windows device name"));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses input whose content already carries attachment metadata: only
@@ -3056,6 +3078,29 @@ fn main() {
             (err.code, err.not_sent, err.message.as_str()),
             (fleet_protocol::ErrorCode::InvalidRequest, true, want)
         );
+        let ni = TurnInput::text("n")
+            .with_attachments(vec![AttachmentRequest::new(&r1.path).named("Q4.pdf")]);
+        let ne = store.resolve_local(sid, ni, false, None).await.unwrap_err();
+        assert_eq!(
+            (ne.code, ne.not_sent, ne.message),
+            (err.code, true, want.replace("report.pdf", "Q4.pdf"))
+        );
+        let miss = r1.path.with_file_name("missing.pdf");
+        for (so, hd) in [(true, false), (false, true)] {
+            let mk = |p: &Path| {
+                let mut i = TurnInput::text("r").with_attachments(vec![AttachmentRequest::new(p)]);
+                *i.meta.stored_only() = so;
+                store.resolve_local(sid, i, hd, None)
+            };
+            let (a, b) = (
+                mk(&r1.path).await.unwrap_err(),
+                mk(&miss).await.unwrap_err(),
+            );
+            assert_eq!(
+                (a.code, a.not_sent, a.message),
+                (b.code, b.not_sent, b.message)
+            );
+        }
         assert!(n1.path.exists() && r1.path.exists());
         let r2 = st("report.pdf", b"fresh").await.unwrap();
         assert!(go(&[&r2.path]).await.is_ok() && go(&[&n1.path]).await.is_ok());
