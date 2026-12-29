@@ -2427,6 +2427,7 @@ const fn diff_is_current(diff_failed: bool, committed_current: bool) -> bool {
 }
 
 #[cfg(test)]
+#[cfg(windows)]
 fn local_ref_probe_changed(
     common: &Path,
     reference: &str,
