@@ -4156,6 +4156,7 @@ struct Probe {
     close_gate: Option<Gate>,
     accepted_close_gate: Option<Arc<Gate>>,
     driver_shutdown: Option<Arc<tokio::sync::Semaphore>>,
+    stall_driver_shutdown: bool,
     close_error: Option<String>,
     /// The next close is refused, and the agent stays.
     close_refused: std::sync::atomic::AtomicBool,
@@ -4391,6 +4392,9 @@ impl HarnessDriver for ProbeDriver {
     async fn shutdown(&self) {
         if let Some(started) = &self.probe.driver_shutdown {
             started.add_permits(1);
+        }
+        if self.probe.stall_driver_shutdown {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -19020,6 +19024,11 @@ mod leases {
                 ..Default::default()
             };
             let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
+            let mut turns = rig
+                .kernel
+                .bus()
+                .subscribe(SubscriptionFilter::default(), None)
+                .unwrap();
             let call =
                 |action| (rig.kernel).handle(&ctx, RequestBody::BackgroundJob { session, action });
             let job = async |action| match call(action).await.unwrap() {
@@ -19044,7 +19053,19 @@ mod leases {
                     release.send(()).unwrap();
                 }
                 // A second notice of an earlier job would come here.
-                assert_eq!(told().await, (id, JobStatus::Exited(0)));
+                assert_eq!(told().await, (id.clone(), JobStatus::Exited(0)));
+                let turn = collect_until(&mut turns, |label| label == "turn_ended:completed").await;
+                assert_eq!(
+                    labels(&turn)
+                        .iter()
+                        .filter(|label| *label == "turn_started:System")
+                        .count(),
+                    1
+                );
+                assert!(turn.iter().any(|body| matches!(body, EventBody::Session { event, .. }
+                    if event.session == session && matches!(&event.kind, EventKind::ItemUpserted { item }
+                        if text_of(item).contains(&id)))));
+                assert_eq!(job(Get { id }).await.status, JobStatus::Exited(0));
             }
             let (_queued, release) = sessions.close_pauses().job_inspection.arm(session);
             let reads = (0..6).map(|_| Box::pin(call(Get { id: "job".into() })));
@@ -19060,6 +19081,7 @@ mod leases {
             let stopping = Arc::new(tokio::sync::Semaphore::new(0));
             let probe = Arc::new(Probe {
                 driver_shutdown: Some(Arc::clone(&stopping)),
+                stall_driver_shutdown: true,
                 ..Probe::default()
             });
             let (_home, rig) =
@@ -19068,18 +19090,41 @@ mod leases {
             req.permission_mode = Some(PermissionMode::FullAccess);
             let sessions = &rig.kernel.sessions;
             let created = sessions.create(&RequestCtx::internal(), req).await;
-            let (_binding, agent) = agent_of(&rig.kernel, created.unwrap().id);
+            let owner = created.unwrap().id;
+            let (_binding, agent) = agent_of(&rig.kernel, owner);
             let release = sessions.delay_next_job_reap();
             let job = (rig.kernel).run_background_command(&agent, start_true(&rig.path));
-            job.await.unwrap();
+            let id = job.await.unwrap().id;
+            let key = format!("agent-job:{owner}:{id}");
+            let get = || {
+                rig.kernel
+                    .run_background_command(&agent, BackgroundCommand::Get(id.clone()))
+            };
+            tokio::time::timeout(WAIT, async {
+                while get().await.unwrap().status != JobStatus::ReapUnconfirmed {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
             let stopped = async {
                 let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
                 let early = driver.await.is_ok();
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(21)).await;
+                tokio::time::resume();
+                tokio::task::yield_now().await;
                 release.send(()).unwrap();
                 early
             };
             let ((), early) = tokio::join!(rig.kernel.shutdown(), stopped);
             assert!(early, "the driver stop waited for the job");
+            let db =
+                rusqlite::Connection::open(Paths::new(rig.tmp.path().join("fleet")).db).unwrap();
+            let bytes = fleet_store::kv::get(&db, &key).unwrap().unwrap();
+            let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(row["state"], "finished");
+            assert_eq!(row["exit"], serde_json::json!(JobStatus::Exited(0)));
         }
 
         enum Race {

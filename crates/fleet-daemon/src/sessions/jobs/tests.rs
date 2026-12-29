@@ -911,6 +911,14 @@ async fn unconfirmed_job_has_no_final_output() {
     assert_eq!(job.stdout, "partial");
     assert_eq!(job.stderr, "partial");
     assert!(job.stdout_cut && job.stderr_cut);
+    jobs.cancel();
+    let closing = jobs.agent_snapshot(&record.key, false).unwrap();
+    assert_eq!(closing.status, JobStatus::ReapUnconfirmed);
+    assert!(closing.stdout.is_empty() && closing.stderr.is_empty());
+    assert!(jobs.legacy_snapshot(&record.key).is_err());
+    let mut foreign = record.key.clone();
+    foreign.owner.1 += 1;
+    assert!(jobs.agent_snapshot(&foreign, false).is_err());
 }
 
 #[tokio::test]
@@ -933,6 +941,9 @@ async fn unconfirmed_reap_outlives_close() {
             assert!(job.stdout.is_empty() && job.stderr.is_empty());
         }
         jobs.cancel();
+        let closing = jobs.legacy_snapshot(&key).unwrap();
+        assert_eq!(closing.status, JobStatus::ReapUnconfirmed);
+        assert!(jobs.agent_snapshot(&key, false).is_err());
         assert!(matches!(event(&mut jobs).await, Event::Closed));
         assert!(claimed());
         jobs.renew_for_waiters().unwrap();
