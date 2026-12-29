@@ -2317,7 +2317,7 @@ impl State {
     }
 
     /// Takes the message for `child` that waits in the queue of its tree, if any.
-    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
+    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Followup> {
         let root = self.runs.get(&child)?.rec.root;
         let queue = &mut self.trees.get_mut(&root)?.queue;
         let at = queue.iter().position(|job| {
@@ -2329,7 +2329,10 @@ impl State {
         if !queue.iter().any(|job| job.owner() == child) {
             self.set_waiting(child, None);
         }
-        Some(job)
+        match job {
+            Job::Resume(job) => Some((job.from, job.text, job.authority)),
+            _ => None,
+        }
     }
 
     // ---- follow-ups held behind a run ------------------------------------------

@@ -11188,6 +11188,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     changed it, the agent gets no notice of a failure. A message of the
     person makes only the notice in the chat. The batch window and the delivery
     are those of reports, with these differences:
+    - *Follow-ups.* The agent of the sender also gets a line about a lost
+      follow-up (`Inner::tell_lost`): "Follow-up to <delegate> (<first 80 bytes>)
+      was not sent." The store writes its notice (`followup_requires_new_request`),
+      which has no words. The line comes only for a text that Fleet still had: held
+      behind the run, or in the queue of the tree. It comes when the text is dropped:
+      at the end of the run, at a stop, or at the start of a retry wait. There is
+      no line for a follow-up that had its slot, was in its start or was a part of
+      the first task: only the store knows if it arrived. There is none for a parent
+      that stops the delegate itself (`unsent_followups` in the answer names it),
+      at a tree stop of the delegate for a text in the queue, or after a restart. For
+      a merged text the first sender has the line. Fleet sends nothing again by itself.
     - A line about a lost message starts a turn in an idle tab only if Fleet
       did not start the last turn of the tab with a line, and only if the tab is
       not in plan mode and has no open plan, question or interruption
