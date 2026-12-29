@@ -169,6 +169,10 @@ pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Ga
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
+pub(crate) static BEFORE_RESEND: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
@@ -1852,7 +1856,7 @@ impl SessionManager {
                     })
                     .await
             }
-            StopScope::Tree => self.env.interrupt_tree(id).await,
+            StopScope::Tree => self.env.interrupt_tree(id, admission).await,
         }
     }
 
@@ -1957,7 +1961,7 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id).await,
+            StopScope::Tree => self.env.stop_tree(id, None).await,
         }
     }
 
@@ -1994,7 +1998,7 @@ impl SessionManager {
                     .map(drop),
                 fleet_harness::CloseMode::Stop => match scope {
                     StopScope::Session => self.env.stop_with_admission(id, admission).await,
-                    StopScope::Tree => self.env.stop_tree(id).await,
+                    StopScope::Tree => self.env.stop_tree(id, admission).await,
                 },
             }
         };
@@ -2031,7 +2035,7 @@ impl SessionManager {
     ///
     /// `Unsupported` (with the reason) if the session cannot resume (its
     /// harness cannot, or no native id was recorded); `Conflict` if it
-    /// failed, is closed (hidden) or its working directory is gone; whatever
+    /// failed (a person can), is closed (hidden) or its working directory is gone; whatever
     /// starting the harness fails with (the row stays `parked`).
     pub async fn resume(
         &self,

@@ -194,16 +194,17 @@ pub enum HarnessEvent {
     /// (`TurnInput::meta`), sent only on the harness protocol's own proof:
     /// it took exactly that input (`item`: its own user item for it), or
     /// said it did not (`None`: refused, cancelled before delivery, or an
-    /// error answer). Order, queueing or timing are never proof. Only a
-    /// proven, taken input enters fleet's send record, the user side a
-    /// harness handoff replays.
+    /// error answer with no output before it). Order, queueing or timing are
+    /// never proof. Only a proven, taken input enters fleet's send record,
+    /// the user side a harness handoff replays.
     InputSettled {
         /// The echo id the daemon gave the input.
         echo: fleet_core::ItemId,
         /// The harness's user item for it, when taken.
         item: Option<fleet_core::ItemId>,
     },
-    /// The input ended without proof of whether the provider took it.
+    /// The input ended without proof of whether the provider took it: also an
+    /// ACP error after output, because no ACP output names its prompt.
     InputDeliveryUnknown {
         echo: fleet_core::ItemId,
         /// The provider answered with cancellation, rather than the transport closing.

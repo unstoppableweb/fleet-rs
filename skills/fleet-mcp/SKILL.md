@@ -580,7 +580,7 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
-The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
+The daemon checks the caller authority for each interrupt and stop request, and for a park request of a live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 No interrupt or close is sent to the actor that failed admission.
 A refused stop may already have cancelled a queued reopen.
@@ -590,6 +590,11 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  A session with a higher permission mode than yours is refused, also a parked one. With
+  `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
+  the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
+  When a tree stop cannot stop all, the error gives the number and at most 20 session IDs. If it
+  says that more can still run, stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
@@ -824,8 +829,8 @@ dismissal drops the approval: plan mode comes back, and nothing is implemented. 
 `keep_planning` or dismissal that read the plan before an approval was recorded gets
 `Conflict` ("already implementing: the plan was approved meanwhile"). An Implement into a
 stopped or failed session is not waited for: it reports `Timeout` ("pending", cause
-`resume_refused`), and the approval stays for a later resume (a failed session cannot be
-resumed). A message sent meanwhile waits for the
+`resume_refused`), and the approval stays for a later resume (only a person can resume a
+failed session). A message sent meanwhile waits for the
 implementation turn (the approved plan goes first). While it cannot
 restart (live delegates, background work), implementing is refused with `Conflict` and the
 plan stays offered. Sending the session any other message

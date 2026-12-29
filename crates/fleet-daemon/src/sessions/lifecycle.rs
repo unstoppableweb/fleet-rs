@@ -227,12 +227,6 @@ impl Env {
                 }
             });
         let timed_out = tokio::time::timeout_at(cutoff, close_all).await.is_err();
-        if tokio::time::timeout_at(cutoff, self.jobs.drain())
-            .await
-            .is_err()
-        {
-            tracing::warn!("background jobs did not drain before shutdown budget ended");
-        }
         let (parked, stopped, failed, ended_before_close) = tally.counts();
         tracing::info!(
             sessions = total,
@@ -250,6 +244,7 @@ impl Env {
                 "timed out closing sessions at shutdown; the next start recovers them as parked"
             );
         }
+        let driver_start = tokio::time::Instant::now();
         futures::future::join_all(self.drivers.iter().map(|driver| async move {
             if tokio::time::timeout(DRIVER_SHUTDOWN_BUDGET, driver.shutdown())
                 .await
@@ -259,11 +254,19 @@ impl Env {
             }
         }))
         .await;
+        let job_cutoff = cutoff + driver_start.elapsed().min(DRIVER_SHUTDOWN_BUDGET);
         if tokio::time::timeout_at(cutoff, self.wait_for_shutdown_rows())
             .await
             .is_err()
         {
             tracing::warn!("session actors did not drain before closing the store");
+        }
+        // Last: a job without exit proof must not take the time of the drivers and the rows.
+        if tokio::time::timeout_at(job_cutoff, self.jobs.drain())
+            .await
+            .is_err()
+        {
+            tracing::warn!("background jobs did not drain before shutdown budget ended");
         }
         self.compaction_releases.drain().await;
     }

@@ -75,8 +75,6 @@ mod migrations;
 // Uses Unix permission and symlink test helpers.
 #[cfg(unix)]
 mod oauth_injection;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod selection;
 // Uses Unix permission test helpers.
 #[cfg(unix)]

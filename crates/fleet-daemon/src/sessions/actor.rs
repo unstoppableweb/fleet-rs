@@ -438,6 +438,8 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    /// The store did not reserve the steer.
+    Refused,
     ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
@@ -2933,7 +2935,10 @@ impl Actor {
                 }
             }
             Command::ReleaseWaitInstall(reply) => {
+                // An open wait holds the session for a newer turn: this release is late.
+                let life = self.live.writer_life;
                 if self.turn.is_none()
+                    && !(self.env.hooks()).is_some_and(|hook| hook.holds_followup(self.id, life))
                     && std::mem::take(&mut self.background_followup)
                     && self.background_grace.is_none()
                 {
@@ -6508,9 +6513,7 @@ impl Actor {
                 not_submitted
             }
             Ok(Err(error)) if !matches!(error, fleet_store::StoreError::Closed) => {
-                let _ = reply.send(Ok(ReportSteerOutcome::Resolved(
-                    steer::Resolution::Released,
-                )));
+                let _ = reply.send(Ok(ReportSteerOutcome::Refused));
                 return;
             }
             _ => not_submitted,
