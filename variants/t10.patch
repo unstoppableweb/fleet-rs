@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8d6c0a..fe9a3cb 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -953,7 +953,7 @@ impl Inner {
+         for id in waiting {
+             // A chat that did not close in time can still send a claimed message.
+             let open = self.sessions.has_slot(id);
+-            self.close_mail(&mut self.state.lock(), id, open);
++            let _ = open;
+         }
+         let inner = Arc::clone(self);
+         let tell = tokio::spawn(async move {

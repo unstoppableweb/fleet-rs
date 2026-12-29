@@ -1,0 +1,37 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index ccef0c6..77fde34 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -34643,6 +34643,32 @@ async fn a_stop_of_fleet_tells_who_wrote_to_a_session() {
+     }
+ }
+ 
++/// Scratch, not for a commit: the time for the notices of 1,000 waiting messages.
++#[tokio::test]
++async fn scratch_a_stop_with_1000_waiting_messages() {
++    for senders in [1, 50] {
++        let rig = Box::pin(Rig::new()).await;
++        Box::pin(enable_cutover(&rig)).await;
++        let to = rig.root().await;
++        rig.kernel.sessions.park(to).await.unwrap();
++        let mut from = Vec::new();
++        for _ in 0..senders {
++            let id = rig.root().await;
++            rig.kernel.sessions.park(id).await.unwrap();
++            from.push(id);
++        }
++        for n in 0..1_000 {
++            guarded_mail(&rig, to, from[n % senders], &format!("note {n} {}", "x".repeat(200)));
++        }
++        rig.kernel.deps.shutdown.cancel();
++        let start = tokio::time::Instant::now();
++        rig.inner().tell_left_mail(start + Duration::from_mins(1)).await;
++        eprintln!("senders={senders} elapsed={:?}", start.elapsed());
++        assert_eq!(rig.inner().left_mail.lock().len(), 0);
++        Box::pin(rig.kernel.shutdown()).await;
++    }
++}
++
+ /// The user texts of `id` once one has `text`, which must be there one time.
+ async fn texts_with(rig: &Rig, id: SessionId, text: &str) -> Vec<String> {
+     let texts = wait_for(text, || async {

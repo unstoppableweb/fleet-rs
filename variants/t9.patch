@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8d6c0a..746adf3 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -962,7 +962,8 @@ impl Inner {
+                 inner.capacity_notice(sender, code, lines.join("\n")).await;
+             }
+         });
+-        if tokio::time::timeout_at(until, tell).await.is_err() {
++        let _ = until;
++        if tell.await.is_err() {
+             let senders = self.left_mail.lock().len();
+             tracing::warn!(senders, "lost messages have no notice at the stop");
+         }

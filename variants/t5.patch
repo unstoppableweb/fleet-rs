@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8d6c0a..8c6b1ca 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -916,7 +916,7 @@ impl Inner {
+                 ("delivery_unknown", "The agent may have it."),
+             ][usize::from(may_have)];
+             let words = &mail.text[..cut_end(&mail.text, 80)];
+-            let lost = [MAIL_LOST, "Fleet stopped"][usize::from(self.closing())];
++            let lost = MAIL_LOST;
+             let why = [lost, "No answer came"][usize::from(may_have)];
+             let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
+             let message = format!("Message to {to} ({words}): {end} {why}. {next}");
