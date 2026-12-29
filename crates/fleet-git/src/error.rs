@@ -136,11 +136,47 @@ impl GitError {
     }
 }
 
-/// Replaces `user:password@` (or `token@`) in every `scheme://...` URL in
-/// `text` with `***@`, and drops values of auth-looking `-c` style settings.
+/// Hides what can hold a key in every `scheme://...` address in `text`: the
+/// user info, the query and the fragment. An address ends at white space;
+/// closing punctuation after it stays.
+/// shortcut: a key in the path, after white space or in an address without
+/// `://` stays; hide the whole address when a host that does this is in use.
 #[must_use]
 pub fn redact(text: &str) -> String {
+    let closes = |c: char| c.is_whitespace() || "'\"`:,.;)/".contains(c);
     let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        let from = word.find("://").map_or(word.len(), |at| at + 3);
+        let address = &word[from..];
+        let authority = address.split(['/', '?', '#']).next().unwrap_or("");
+        // `user:pa/ss@host`: no port, so a password that was not encoded.
+        let password = !authority.contains('@')
+            && !authority.starts_with('[')
+            && authority.split_once(':').is_some_and(|(_, port)| {
+                !port
+                    .trim_end_matches(closes)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            });
+        let cut = if password {
+            from
+        } else {
+            address
+                .find(['?', '#'])
+                .map_or(word.len(), |at| from + at + 1)
+        };
+        let (shown, hidden) = word.split_at(cut);
+        hide_user_info(shown, &mut out);
+        let key = hidden.trim_end_matches(closes);
+        if !key.is_empty() {
+            out.push_str("***");
+        }
+        out.push_str(&hidden[key.len()..]);
+    }
+    out
+}
+
+fn hide_user_info(text: &str, out: &mut String) {
     let mut rest = text;
     while let Some(pos) = rest.find("://") {
         let (head, tail) = rest.split_at(pos + 3);
@@ -159,7 +195,6 @@ pub fn redact(text: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
 }
 
 /// Renders argv for error text: lossy UTF-8, credentials redacted, capped.
@@ -232,6 +267,33 @@ mod tests {
             redact("a https://u:p@h/1 and http://x:y@z/2"),
             "a https://***@h/1 and http://***@z/2"
         );
+    }
+
+    #[test]
+    fn redacts_keys_in_every_part_that_can_hold_one() {
+        for (text, want) in [
+            ("'https://h/r?made-up-key/': why", "'https://h/r?***/': why"),
+            ("https://h/r?made-up-key\nwhy", "https://h/r?***\nwhy"),
+            ("https://h/r.git#made-up-key", "https://h/r.git#***"),
+            ("https://u:p@h/r?a=made@up-key", "https://***@h/r?***"),
+            ("'https://h/r?t=it's-made-up-key/'", "'https://h/r?***/'"),
+            ("https://u:made/up-key@h/r", "https://***"),
+            ("https://u:made?up-key@h/r", "https://***"),
+            ("https://u:made-up-key%40h:1/r", "https://***"),
+            (
+                "https://a/,http://u:p@h/r?k why",
+                "https://a/,http://***@h/r?*** why",
+            ),
+        ] {
+            assert_eq!(redact(text), want);
+        }
+        for text in [
+            "http://h:80, http://h:81: why",
+            "see https://h/docs? (or https://h/x#).",
+            "http://[::1]:80/r",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 
     #[test]

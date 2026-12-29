@@ -2463,7 +2463,9 @@ fn clone_failure(url: &str, rev: Option<&str>, error: &fleet_git::GitError) -> S
 }
 
 fn redact(url: &str) -> String {
-    // `https://user:token@host/...` must not reach an error message.
+    // `https://user:token@host/...` must not reach an error message, also when
+    // the token has a `/`.
+    let url: &str = &fleet_git::error::redact(url);
     match url.split_once("://") {
         Some((scheme, rest)) => match rest.rsplit_once('@') {
             Some((_, host)) if !rest.split('/').next().unwrap_or("").is_empty() => {
@@ -3945,6 +3947,7 @@ mod tests {
             redact("https://github.com/x/y.git"),
             "https://github.com/x/y.git"
         );
+        assert_eq!(redact("https://made/up-key@h/r"), "https://***@h/r");
         assert_eq!(redact("/local/path"), "/local/path");
     }
 
@@ -4040,12 +4043,12 @@ mod tests {
     #[test]
     fn a_source_in_a_message_carries_no_credentials() {
         let source = PluginSource::Git {
-            url: "https://user:token@example.com/a.git".into(),
+            url: "https://user:token@example.com/a.git?key=token".into(),
             rev: Some("v1".into()),
             subdir: Some("p".into()),
         };
         let text = describe_source(&source);
-        assert_eq!(text, "https://***@example.com/a.git@v1#p");
+        assert_eq!(text, "https://***@example.com/a.git?***@v1#p");
         assert!(!text.contains("token"));
     }
 

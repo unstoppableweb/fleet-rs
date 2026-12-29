@@ -5266,6 +5266,24 @@ async fn a_seeded_synchronous_add_answers_ready_and_still_takes_worktrees() -> T
     Ok(())
 }
 
+// Windows refuses such an address at the add.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_key_in_the_address_is_in_no_name_and_no_refusal() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    let url = "http://127.0.0.1:1/o/r.git?token=made-up-key";
+    git(&s.seed, &["remote", "set-url", "origin", url])?;
+    let project = env.add_seeded(url, &s.seed, false).await?;
+    assert_eq!(project.name, "r");
+    assert_eq!(project.slug.as_str(), "r");
+    let other = env.source("other", 3)?;
+    let refused = env.kernel.projects.update(project.id, Some(other)).await;
+    let text = refused.expect_err("another repository").message;
+    assert!(text.ends_with(" is not a checkout of project r"), "{text}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_seed_that_is_another_repository_falls_back_to_the_url_with_a_note() -> TestResult {
     let env = Env::new().await?;
