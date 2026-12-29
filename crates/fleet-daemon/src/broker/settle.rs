@@ -916,7 +916,7 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
+            let why = [MAIL_LOST, "It did not confirm it"][usize::from(may_have)];
             let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
             let message = format!("Message to {to} ({words}): {end} {why}. {next}");
             let inner = Arc::clone(self);

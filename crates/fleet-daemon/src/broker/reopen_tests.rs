@@ -1833,7 +1833,7 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
         assert!(accepted.is_some(), "{case}: the report keeps its way");
         if unknown {
             let text = format!(
-                "Message to {root} ({case}): The agent may have it. No answer came. Look at its chat first."
+                "Message to {root} ({case}): The agent may have it. It did not confirm it. Look into its chat, then send it again if needed."
             );
             want.push((UNKNOWN.to_owned(), text));
         } else if case != "sent" {
@@ -1946,7 +1946,7 @@ async fn mail_in_a_turn_with_an_unknown_result_never_goes_again() {
 }
 
 fn unknown_mail_notice(to: SessionId, text: &str) -> (String, String) {
-    let end = "The agent may have it. No answer came. Look at its chat first.";
+    let end = "The agent may have it. It did not confirm it. Look into its chat, then send it again if needed.";
     let text = format!("Message to {to} ({text}): {end}");
     ("delivery_unknown".to_owned(), text)
 }
@@ -2284,7 +2284,7 @@ async fn the_sender_of_lost_mail_is_told_once() {
                 let end = if code == LOST {
                     "The agent did not get it. Its session ended, was closed or refused it. You can send it again."
                 } else {
-                    "The agent may have it. No answer came. Look at its chat first."
+                    "The agent may have it. It did not confirm it. Look into its chat, then send it again if needed."
                 };
                 let words = &text[..80];
                 want.push((

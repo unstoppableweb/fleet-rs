@@ -882,8 +882,13 @@ struct TurnState {
 }
 
 impl TurnState {
-    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) {
-        self.start_verdict.get_or_insert((turn, verdict));
+    /// Only the answer proves `Taken`, and it wins. Else the first record stays: output
+    /// is `Unknown`, because no ACP output names its prompt (it can be an older one's).
+    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) -> StartVerdict {
+        if verdict == StartVerdict::Taken {
+            self.start_verdict = None;
+        }
+        self.start_verdict.get_or_insert((turn, verdict)).1
     }
 
     fn register_mode_edit(&mut self) -> u64 {
@@ -7347,7 +7352,7 @@ impl Actor {
         {
             let mut turns = self.shared.turns.lock();
             if turns.active.as_ref().map(|active| active.id) == Some(turn) {
-                turns.record_start(turn, StartVerdict::Taken);
+                turns.record_start(turn, StartVerdict::Unknown);
                 self.noted_prompt_work = true;
             }
         }
@@ -8559,7 +8564,7 @@ impl Actor {
                 charge,
                 prompt,
             ) {
-                turns.record_start(turn, StartVerdict::Taken);
+                turns.record_start(turn, StartVerdict::Unknown);
                 self.norm.flush_text(&mut self.out);
                 self.out.push(EventKind::ApprovalRequested { request });
             } else {
@@ -8619,6 +8624,7 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
+        let mut unknown = lost;
         if sequence == first_sequence {
             let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
             let mut turns = self.shared.turns.lock();
@@ -8633,7 +8639,7 @@ impl Actor {
                     StartVerdict::Refused
                 };
                 let id = active.id;
-                turns.record_start(id, verdict);
+                unknown |= turns.record_start(id, verdict) == StartVerdict::Unknown;
             }
         }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
@@ -8657,7 +8663,7 @@ impl Actor {
                 }
                 Err(_) => false,
             };
-            let receipt = if lost || cancelled {
+            let receipt = if unknown || cancelled {
                 HarnessEvent::InputDeliveryUnknown { echo, cancelled }
             } else {
                 HarnessEvent::InputSettled {

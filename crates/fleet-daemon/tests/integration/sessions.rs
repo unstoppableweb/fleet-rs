@@ -6712,9 +6712,23 @@ async fn held_acp_prompt_refusal() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn held_acp_error_after_output_is_taken() {
-    Box::pin(held_mode_edit(HeldModeChange::Prompt("worked", None))).await;
-    Box::pin(held_mode_edit(HeldModeChange::Prompt("question", None))).await;
+async fn held_acp_error_after_output_is_unknown() {
+    for text in ["worked", "question", "late"] {
+        let change = HeldModeChange::Prompt(text, Some("delivery_unknown"));
+        Box::pin(held_mode_edit(change)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_hears_once_what_became_of_its_held_acp_message() {
+    for (text, code) in [
+        ("worked", "delivery_unknown"),
+        ("late", "delivery_unknown"),
+        ("refuse", "held_turn_not_sent"),
+    ] {
+        Box::pin(held_mode_edit(HeldModeChange::AgentPrompt(text, code))).await;
+    }
 }
 
 #[cfg(unix)]
@@ -6735,6 +6749,7 @@ async fn held_acp_cancelled_prompt_is_taken() {
 #[cfg(unix)]
 enum HeldModeChange {
     Prompt(&'static str, Option<&'static str>),
+    AgentPrompt(&'static str, &'static str),
     Queued,
     Applied,
     Provider,
@@ -6768,6 +6783,7 @@ async fn held_mode_edit(change: HeldModeChange) {
         }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in *'"session/prompt"'*) printf '%s\n' "$line" >> "$1/prompts" ;; esac
             case "$line" in
                 *'"initialize"'*) respond "$id" '{"protocolVersion":1}' ;;
                 *'"session/new"'*) respond "$id" '{"sessionId":"fixture","configOptions":['"$model"'],"modes":{"currentModeId":"'"$mode"'","availableModes":[{"id":"'"$mode"'","name":"Initial"},{"id":"plan","name":"Plan"}]}}' ;;
@@ -6789,6 +6805,7 @@ async fn held_mode_edit(change: HeldModeChange) {
                         printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":'"$update"'}}'
                     fi ;;
                 *'"session/prompt"'*'"first"'*)
+                    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"of-first","title":"run"}}}'
                     : > "$1/first"
                     (
                         tries=0
@@ -6802,8 +6819,9 @@ async fn held_mode_edit(change: HeldModeChange) {
                     wait_file "$1/release"
                     [ -n "$auth" ] || exit 1
                     printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$auth" ;;
-                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*)
+                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*|*'"session/prompt"'*'"late"'*)
                     case "$line" in
+                        *'"late"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"of-first","status":"completed"}}}' ;;
                         *'"question"'*)
                             printf '%s\n' '{"jsonrpc":"2.0","id":42,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"Question","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}'
                             wait_file "$1/release" ;;
@@ -6896,7 +6914,7 @@ async fn held_mode_edit(change: HeldModeChange) {
     let session = rig
         .kernel
         .sessions
-        .create(&hold_person(), create)
+        .create(&hold_person(), create.clone())
         .await
         .unwrap()
         .id;
@@ -6919,9 +6937,30 @@ async fn held_mode_edit(change: HeldModeChange) {
         files.path().join("first").exists().then_some(())
     })
     .await;
-    if let HeldModeChange::Prompt(text, expected) = change {
+    let prompt = match change {
+        HeldModeChange::Prompt(text, expected) => Some((text, expected, None)),
+        HeldModeChange::AgentPrompt(text, code) => {
+            let from = rig.kernel.sessions.create(&hold_person(), create).await;
+            Some((text, Some(code), Some(from.unwrap().id)))
+        }
+        _ => None,
+    };
+    if let Some((text, expected, from)) = prompt {
         let mut events = rig.subscribe();
-        let head = hold_turn(&rig, session, TurnInput::text(text)).await;
+        let mut sender = hold_person();
+        if from.is_some() {
+            sender.meta.next_turn = true;
+            sender.caller = Caller::Session(fleet_daemon::ctx::SessionCaller {
+                session: from,
+                harness: None,
+                evidence: fleet_daemon::ctx::Evidence::Credential,
+            });
+        }
+        let request = hold_request(session, TurnInput::text(text));
+        let held = hold_send(&rig, sender, request, from.is_none()).await;
+        let Ok(ResponseBody::TurnHeld { turn: head, .. }) = held else {
+            panic!("{held:?}")
+        };
         let tail = hold_turn(&rig, session, TurnInput::text("tail")).await;
         std::fs::write(files.path().join("finish"), []).unwrap();
         if text == "question" {
@@ -6944,7 +6983,21 @@ async fn held_mode_edit(change: HeldModeChange) {
         }
         verdicts.push((Some(tail), "held_turn_not_sent".to_owned()));
         assert_eq!(held_verdicts(&mut events, tail).await, verdicts);
+        if let Some(from) = from {
+            let told = wait_for("the notice of the sender", || async {
+                let mut told = rig.items(from).await;
+                told.retain(|item| {
+                    matches!(&item.body, ItemBody::Notice(notice)
+                    if Some(notice.code.as_str()) == expected)
+                });
+                (!told.is_empty()).then_some(told.len())
+            })
+            .await;
+            assert_eq!(told, 1);
+        }
         rig.kernel.shutdown().await;
+        let sent = std::fs::read_to_string(files.path().join("prompts")).unwrap();
+        assert_eq!(sent.matches(&format!("\"{text}\"")).count(), 1, "{sent}");
         return;
     }
     if custom_agent {

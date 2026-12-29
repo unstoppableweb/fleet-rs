@@ -1049,6 +1049,12 @@ async fn gate_refusal_after_queued_prompt_done_counts_in_next_turn() {
             HarnessEvent::Event(EventKind::TurnEnded { .. })
         ) {}
         peer.queue_start().await;
+        while !matches!(
+            peer.event().await,
+            HarnessEvent::Event(EventKind::TurnStarted { .. })
+        ) {}
+        let record = peer.session.shared.turns.lock().start_verdict;
+        assert_eq!(record.unwrap().1, StartVerdict::Unknown);
         peer.announce(TOOL, "write_file").await;
         peer.ask(2, TOOL, target(), false);
         peer.manual(2, Some("already")).await;
