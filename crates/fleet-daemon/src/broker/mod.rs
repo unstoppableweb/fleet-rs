@@ -793,6 +793,9 @@ impl SessionHooks for Hooks {
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
+                if answer.is_some() && wait.phase == state::ExpiryPhase::Deferred {
+                    return None; // The look decides first.
+                }
                 wait.notify_expiry()
             });
             if let Some((proof, epoch)) = check {

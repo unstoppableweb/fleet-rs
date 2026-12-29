@@ -86,6 +86,8 @@ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
+const LAST_ANSWER: &str = "The delegate's last complete answer is";
+const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
@@ -1367,11 +1369,7 @@ impl Inner {
                 return;
             }
             let reason = Some("background_wait_timeout".into());
-            let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
-            if let Some(item) = run.answer {
-                let text = format!("{WAIT_OVER} {item}. {NOT_FINAL}");
-                (outcome.item, outcome.excerpt) = (Some(item), text);
-            }
+            let outcome = Outcome::new(DelegationStatus::Failed, reason);
             self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
         }
     }
@@ -1396,14 +1394,18 @@ impl Inner {
                 let (own, _) = Self::open_work(&st, child, row.as_ref());
                 if asked.is_ok()
                     && inner.waking_mail(&st, child).is_none()
-                    && row.is_some_and(|row| row.state == SessionState::Idle)
+                    && row
+                        .as_ref()
+                        .is_some_and(|row| row.state == SessionState::Idle)
                     && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
                     && run.answer == Some(item)
                     && let Some((_, saved)) = &mut run.wait_completion
                     && saved.status == DelegationStatus::Completed
                 {
                     (saved.item, saved.excerpt) = (Some(item), text);
-                    let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
+                    let timer = run.background_wait.take_if(|wait| {
+                        matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
+                    });
                     if !own {
                         inner.reconcile_parent_wait_locked(&mut st, child);
                     } else if timer.is_some() {
@@ -1412,11 +1414,16 @@ impl Inner {
                     // Something else is open: the hour goes on.
                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
                         run.background_wait = run.background_wait.take().or(timer);
-                    } else {
-                        // The run ends, so the session need not stay for a turn after its job.
-                        let end = Arc::clone(&inner);
-                        tokio::spawn(async move { end.sessions.release_wait_install(child).await });
                     }
+                }
+                // The hour ran out in that turn, and the run is still open: now the hour counts.
+                if row.is_none_or(|row| !row.state.is_busy())
+                    && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
+                    && run.answer == Some(item)
+                    && let Some(wait) = &mut run.background_wait
+                    && let Some((proof, epoch)) = wait.notify_expiry()
+                {
+                    inner.spawn_due(child, epoch, Some(proof));
                 }
             }
             #[cfg(test)]
@@ -1810,10 +1817,7 @@ impl Inner {
             return;
         };
         let mut outcome = Outcome::new(DelegationStatus::Failed, Some(STUCK.into()));
-        outcome.item = run.answer;
-        outcome.excerpt = outcome.item.map_or(NO_ANSWER.into(), |item| {
-            format!("The delegate's last complete answer is {item}.\nRead it with fleet_delegate_output.")
-        });
+        outcome.excerpt = (run.answer).map_or(NO_ANSWER.into(), |_| String::new());
         run.retire_wait_settlement();
         log(&proof.map(|end| (end.turn, end.evidence)));
         self.begin_durable_settlement_with(&mut st, child, outcome, proof);
@@ -2134,6 +2138,10 @@ impl Inner {
                     let outcome = Outcome::new(DelegationStatus::Completed, None);
                     run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
                     inner.wait_for_background(child, run);
+                    if inner.sessions.idle_without_input(child) {
+                        // That turn is over, and its look can have met the end on its way.
+                        inner.own_turn_ended(child, run.answer);
+                    }
                     drop(state);
                     inner.resume_held(child);
                     inner.after_idle(child);
@@ -2641,7 +2649,7 @@ impl Inner {
         outcome: Outcome,
     ) -> Option<Delegation> {
         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
-        let outcome = if !run.unresolved_delivery.is_empty()
+        let mut outcome = if !run.unresolved_delivery.is_empty()
             && outcome.reason.as_deref() == Some("resume_failed")
         {
             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
@@ -2652,6 +2660,17 @@ impl Inner {
         } else {
             outcome
         };
+        // Each failed end names the answer of the last turn that ended, if that turn gave one.
+        if outcome.status == DelegationStatus::Failed
+            && let Some(item) = run.answer
+        {
+            let (about, more) = match outcome.reason.as_deref() {
+                Some("background_wait_timeout") => (WAIT_OVER, NOT_FINAL),
+                _ => (LAST_ANSWER, LATER_TURN),
+            };
+            let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);
+            (outcome.item, outcome.excerpt) = (Some(item), text.trim_end().to_owned());
+        }
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
@@ -2865,6 +2884,9 @@ impl Inner {
                 st.released_waits.truncate(255);
                 st.released_waits.push_front((parent, child, generation));
             }
+            // The run has ended, so its session need not stay for a turn after the last job.
+            let inner = Arc::clone(self);
+            tokio::spawn(async move { inner.sessions.release_wait_install(child).await });
             st.settlement_epoch += 1;
             if away == Some(Away::Stopped) && st.kids_of(parent) == 0 {
                 st.away.remove(&parent);
