@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-harness-codex/src/session.rs b/crates/fleet-harness-codex/src/session.rs
+index 87c65b7..09dd193 100644
+--- a/crates/fleet-harness-codex/src/session.rs
++++ b/crates/fleet-harness-codex/src/session.rs
+@@ -2468,10 +2468,8 @@ impl Actor {
+             thread_id: self.thread_id.clone(),
+         };
+         let step = self.cfg.request_timeout.min(TEARDOWN_STEP);
+-        let _: Result<Value, _> = self
+-            .conn
+-            .request(client::THREAD_UNSUBSCRIBE, &params, step)
+-            .await;
++        let _ = step;
++        self.conn.send_nowait(client::THREAD_UNSUBSCRIBE, &params);
+     }
+ 
+     async fn finish_events(

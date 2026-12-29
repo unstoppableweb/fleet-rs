@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-codex/src/session.rs b/crates/fleet-harness-codex/src/session.rs
+index 87c65b7..569a0f9 100644
+--- a/crates/fleet-harness-codex/src/session.rs
++++ b/crates/fleet-harness-codex/src/session.rs
+@@ -2528,6 +2528,8 @@ impl Actor {
+                     .await
+             {
+                 tokio::spawn(held.settle_on_stop());
++            } else if error.is_some() && !confirmed {
++                lease.retire("trial");
+             }
+             if error.is_none()
+                 && let Some(cause) = lease.retirement_cause()

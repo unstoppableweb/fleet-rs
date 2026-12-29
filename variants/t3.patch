@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-codex/src/session.rs b/crates/fleet-harness-codex/src/session.rs
+index 87c65b7..af42755 100644
+--- a/crates/fleet-harness-codex/src/session.rs
++++ b/crates/fleet-harness-codex/src/session.rs
+@@ -2522,7 +2522,6 @@ impl Actor {
+             }
+             // Refuse the thread until its process is gone, also on `Err`. Siblings keep their turns.
+             if let Some(cause) = &error
+-                && !confirmed
+                 && let Ok(held) = lease
+                     .quarantine(&self.thread_id, cause, QUARANTINE_LOCK_WAIT)
+                     .await
