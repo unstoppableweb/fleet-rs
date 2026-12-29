@@ -851,8 +851,11 @@ impl Registry {
                             let job = match kind {
                                 Inspection::List => {
                                     let rows = self.legacy_jobs(Some(OPEN_LIMIT + RESULT_LIMIT))
-                                        .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) });
-                                    return Ok(ResponseBody::BackgroundJobs(rows.collect()));
+                                        .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) })
+                                        .collect();
+                                    // Cancellation can race the owner filter.
+                                    return (!self.closed()).then_some(ResponseBody::BackgroundJobs(rows))
+                                        .ok_or_else(|| ServiceError::unavailable("Cannot list background jobs now. Try again."));
                                 }
                                 Inspection::Legacy(id) => self.legacy_snapshot(&key(id)),
                                 Inspection::Get(id) => self.agent_snapshot(&key(id), false),

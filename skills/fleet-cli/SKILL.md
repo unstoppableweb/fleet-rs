@@ -66,7 +66,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session resume <ses>` brings it back, when its old program is gone. It sends
   nothing: an approved plan that had not started is offered again. A message, a scheduled
   send and an agent's resume do not open it. A person's `--tree` opens the failed session
-  that it names, but no failed session below it.
+  that it names, but no failed session below it. A stop keeps it `failed`.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -183,6 +183,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   and native work have stopped. `session show` displays the repair receipt.
   Other checkpoints stay untouched. Repair parks a teardown-only failure
   only with no other blocking checkpoint; sends then resume under normal rules.
+  A failed session is `parked` after it, so an agent can open it again.
   Until an adapter proves native history agreement, forks require
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
@@ -469,6 +470,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   connection during the handshake, the CLI reports the reason on stderr
   (`fleet remote --json` writes `{"error":"<message>"}` to stdout instead).
   If a reader such as `head` closes stdout early, the CLI exits 0.
+  If a `fleet remote --json` request fails, the CLI exits 1 even when stdout is closed.
   `fleet run gh` never starts fleetd. If fleetd is down, it exits 70 even with `--no-start`.
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.
@@ -1497,7 +1499,7 @@ again only a copy that Fleet stored for the receiving session. The refusal is th
 Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 On a repeated key, `--wait` follows a running turn or returns its stored
-outcome and exit code. If the end is unknown it exits 1 without waiting.
+outcome. If the end is unknown it exits 1 without waiting.
 Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
@@ -1641,8 +1643,9 @@ proposed plan [req_...] (the agent's turn is over; implementing leaves plan mode
   or say what to change: fleet session deny ses_... req_... -m "..."
 ```
 
-`--wait --json` ends with a `"type":"result"` line whose `pending_approvals` lists the plan
-the turn proposed (absent when there is none).
+`--wait --json` ends with a `"type":"result"` line. `pending_approvals` lists the plan
+the turn proposed and is absent when there is none. If Fleet cannot read approvals,
+it reports the error on stderr and exits `1`. In JSON, `pending_approvals` is `null`.
 
 ```bash
 fleet session approve <ses> <req>                    # implement: leaves plan mode (back to the mode the
@@ -1766,7 +1769,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   anything else queued), so an agent can compact its own session. It prints the
   compaction's turn id and whether it was queued (`--json`: `{session, turn, queued}`, plus
   `own_session: true` when you compact your own session).
-  `--wait` follows the compaction's turn and exits when it ends (0 when it completed). Never
+  `--wait` follows the compaction's turn and exits when it ends (0 when it completed, but 1
+  when Fleet fails to read the pending approvals). Never
   wait on your own session's compaction from your turn: it starts only when your turn ends.
   When you compact your own session while your turn runs, the command prints a warning, and
   `--wait` does not follow the turn (it reports the queued compaction and exits 0). A queued
@@ -2676,6 +2680,7 @@ It then prints one JSON line per decision: `{"request":"…","approved":true,"re
 Its `result` is `ok`, `expired`, or `cancelled` (the approval paired nothing).
 Pair still reads answers from stdin and prints prompts on stderr with `--json`.
 Failures return exit code 1 and print `{"error":"<message>"}` on stdout with `--json`.
+If Fleet cannot write that object, it prints the error message on stderr.
 When fleetd refused the request, the object also has the daemon's error `code`.
 An unknown device returns `{"error":"Remote device not found","code":"not_found"}`.
 
