@@ -15843,11 +15843,14 @@ async fn cutover_stop_ends_the_run_of_a_refused_completion() {
 
 /// The sender hears of `count` messages that a stop took.
 async fn wait_for_unsent(rig: &Rig, sender: SessionId, count: usize) {
-    wait_for("the notices of unsent messages", || async {
-        let page = PageRequest::first(500);
-        let items = rig.kernel.sessions.transcript(sender, page).await.unwrap();
-        let text = format!("{:?}", items.items);
-        (text.matches("followup_requires_new_request").count() == count).then_some(())
+    let mut seen: Vec<(String, String)> = Vec::new();
+    wait_for("the notices of unsent messages", async || {
+        let told = stored_notices(rig, sender, &["followup_requires_new_request"]).await;
+        if told != seen {
+            eprintln!("{} of {count} notices: {told:?}", told.len());
+            seen.clone_from(&told);
+        }
+        (told.len() == count).then_some(())
     })
     .await;
 }
@@ -32668,30 +32671,47 @@ async fn look_at_work(case: &str) {
 /// The person writes to a parked session while the end of an unused start is on its way. Their turn
 /// runs in the slot of that start. The store then refuses the end, and the chat takes no message.
 /// After three looks of the clock the run ends, and the next message of the person gets a turn: with
-/// the same agent, and after a park. The parent finds the answer of the turn that was over.
+/// the same agent, and after a park. The parent finds the answer of the turn that was over. It is
+/// told of its two messages, also when the start of the first one gives up after the reopen.
 #[tokio::test]
 async fn the_chat_takes_messages_again_after_a_stuck_run() {
-    for parks in [false, true] {
-        eprintln!("a park: {parks}");
+    for (parks, late) in [(false, false), (true, false), (false, true)] {
+        eprintln!("a park: {parks}, a late start: {late}");
         // The looks move the clock past the limit of one step, so each part has its own.
-        let stuck = mail_step("the stuck chat", Box::pin(stuck_chat())).await;
+        let stuck = mail_step("the stuck chat", Box::pin(stuck_chat(late))).await;
         Box::pin(chat_after_a_stuck_run(stuck, parks)).await;
     }
 }
 
-async fn stuck_chat() -> (Rig, SessionId, SessionId) {
+async fn stuck_chat(late: bool) -> (Rig, SessionId, SessionId) {
     let rig = Rig::new().await;
     let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
     let (root, child) = (busy.parent, busy.child);
     let (read, write) = super::persist::BEFORE_UNUSED_END.arm(child);
-    expiry_follow_up(&rig, root, child).await.unwrap();
+    let second = expiry_follow_up(&rig, root, child).await.unwrap();
+    eprintln!("the second message: {}", second["followup_id"]);
     let exit = HarnessEvent::Exited { error: None };
     rig.probe.sink(child).send(exit).await.unwrap();
     mail_step("the owner is read", read).await.unwrap();
-    busy.decide.send(()).unwrap();
     let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
     wait_for("the exit", gone).await;
-    let turn = rig.send(child, "hello").await;
+    let (finished, _) = rig.inner().gates.resume_finished.arm(child);
+    let gives_up = async {
+        busy.decide.send(()).unwrap();
+        mail_step("the first start", finished).await.unwrap();
+    };
+    let turn = if late {
+        let (opens, open) = rig.probe.opening.arm(child);
+        let first = async {
+            mail_step("the reopen", opens).await.unwrap();
+            gives_up.await;
+            open.send(()).unwrap();
+        };
+        tokio::join!(first, rig.send(child, "hello")).1
+    } else {
+        gives_up.await;
+        rig.send(child, "hello").await
+    };
     rig.turn_ended(child, turn).await;
     rig.actor_idle(child).await;
     write.send(()).unwrap();
