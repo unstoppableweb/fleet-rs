@@ -225,6 +225,12 @@ impl Env {
         if let Some(stopping) = tree_stop {
             stopping.announce(self);
         }
+        // A dispatch repair does not park a failed session that was stopped.
+        if mode == CloseMode::Stop && matches!(session.state, SessionState::Failed { .. }) {
+            self.store()
+                .write(WriteCmd::SetDispatchFailure(id, None))
+                .await?;
+        }
         if mode == CloseMode::Stop
             && session.harness.kind == HarnessKind::Acp
             && self
@@ -258,13 +264,8 @@ impl Env {
         let target = match (mode, &session.state) {
             // Already terminal: nothing to do. (A `Failed` session keeps its
             // reason; stopping it must not turn it into a plain `Stopped`.)
-            (CloseMode::Stop, SessionState::Failed { .. }) => {
-                self.store()
-                    .write(WriteCmd::SetDispatchFailure(id, None))
-                    .await?;
-                return Ok(());
-            }
-            (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
+            (CloseMode::Park, SessionState::Parked)
+            | (CloseMode::Stop, SessionState::Stopped | SessionState::Failed { .. }) => {
                 return Ok(());
             }
             (CloseMode::Park, state) => {

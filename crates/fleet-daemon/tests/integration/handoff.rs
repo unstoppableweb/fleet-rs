@@ -588,7 +588,9 @@ fn acp_lifecycle_drivers(
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$child" ;;
                 *'"session/close"'*)
                     printf '%s\n' "$line" >> "$2/close-requests"
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                    end='"result":{}'
+                    [ ! -f "$2/refuse-close" ] || end='"error":{"code":-32603,"message":"synthetic"}'
+                    printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$end" ;;
                 *'"session/load"'*)
                     : > "$2/load-was-sent"
                     printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
@@ -6847,7 +6849,8 @@ async fn acp_replacement_exit_does_not_prove_the_parked_process_exited() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sessions.get(id).await.unwrap().state, SessionState::Stopped);
+    let state = sessions.get(id).await.unwrap().state;
+    assert!(matches!(state, SessionState::Failed { .. }), "{state:?}");
     driver.shutdown().await;
 }
 
@@ -8771,4 +8774,75 @@ async fn a_person_resumes_a_failed_session_in_its_conversation_without_a_second_
     rig.turn(id, "go on").await.unwrap();
     assert_eq!(prompts().lines().count(), 2);
     rig.kernel.shutdown().await;
+}
+
+/// The real ACP adapter: a Stop asks again for the close of a failed session.
+#[tokio::test]
+async fn a_second_stop_keeps_the_first_failure() {
+    use fleet_core::{OperationId, Timestamp};
+    use fleet_protocol::StopScope;
+    use fleet_store::{WriteCmd, acp_lifecycle as state};
+
+    for refused in [false, true] {
+        let rig = acp_lifecycle_rig(Resume).await;
+        let (sessions, store) = (&rig.kernel.sessions, &rig.kernel.deps.store);
+        let mut ctx = RequestCtx::internal();
+        let mut request = create_req(rig.cwd.path());
+        request.harness = acp_fixture_harness();
+        let id = sessions.create(&ctx, request).await.unwrap().id;
+        sessions.park(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        let reason = "boom".into();
+        row.state = SessionState::Failed { reason };
+        let binding = store.read(move |conn| state::binding(conn, id)).await;
+        let key = binding.unwrap().unwrap().key;
+        let attempt = OperationId::new();
+        let change = state::OperationChange::Begin {
+            session: id,
+            generation: None,
+            attempt,
+            kind: state::OperationKind::Close,
+            reply_deadline: Some(Timestamp(i64::MAX)),
+        };
+        let failure = state::OperationFailure {
+            reason: "not confirmed".into(),
+            settled: true,
+        };
+        let failed = WriteCmd::Batch(vec![
+            WriteCmd::ChangeAcpOperation {
+                key: key.clone(),
+                change,
+            },
+            WriteCmd::FinishAcpClose {
+                key: key.clone(),
+                attempt,
+                row: row.clone(),
+                outcome: Err(failure),
+            },
+            WriteCmd::SetDispatchFailure(id, Some(TurnId::new())),
+        ]);
+        store.write(failed).await.unwrap();
+        if refused {
+            std::fs::write(rig.cwd.path().join("refuse-close"), []).unwrap();
+        }
+        assert_eq!(sessions.stop(id).await.is_err(), refused);
+        assert_eq!(rig.get(id).await.state, row.state, "refused: {refused}");
+        let count = "SELECT count(*) FROM session_dispatch_failure WHERE session_id = ?1";
+        let marks = store.read(move |conn| {
+            let repair: i64 = conn.query_row(count, [id.as_bytes()], |row| row.get(0))?;
+            Ok((state::operation(conn, &key)?.is_some(), repair))
+        });
+        // No repair parks it later.
+        assert_eq!(marks.await.unwrap(), (refused, 0));
+
+        ctx.caller = Caller::Person;
+        let opened = sessions.resume(&ctx, id, StopScope::Session).await;
+        assert_eq!(opened.is_err(), refused, "{opened:?}");
+        if !refused {
+            let open = rig.get(id).await;
+            let own = (SessionState::Idle, row.native.id);
+            assert_eq!((open.state, open.native.id), own);
+        }
+        rig.kernel.shutdown().await;
+    }
 }

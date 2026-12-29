@@ -66,7 +66,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session resume <ses>` brings it back, when its old program is gone. It sends
   nothing: an approved plan that had not started is offered again. A message, a scheduled
   send and an agent's resume do not open it. A person's `--tree` opens the failed session
-  that it names, but no failed session below it.
+  that it names, but no failed session below it. A stop keeps it `failed`.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -183,6 +183,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   and native work have stopped. `session show` displays the repair receipt.
   Other checkpoints stay untouched. Repair parks a teardown-only failure
   only with no other blocking checkpoint; sends then resume under normal rules.
+  A failed session is `parked` after it, so an agent can open it again.
   Until an adapter proves native history agreement, forks require
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
