@@ -33525,6 +33525,7 @@ async fn input_waits_until_a_new_session_is_ready() {
         "a fork",
         "a fork, an agent writes",
         "a fork, the person writes",
+        "a fork, a stop at the decision",
         "a new tab",
         "a refused first turn",
         "a removed checkout",
@@ -33547,14 +33548,11 @@ async fn input_to_a_new_session(case: &str) {
     tokio::spawn(async move {
         while let Some(attempt) = attempts.recv().await {
             let text = format!("{:?}", attempt.input.content);
-            let refused = Box::new(HarnessError::Unavailable("no".into()));
-            let answer = if text.contains("refuse me") {
-                Err(HarnessError::StartupEffortRefused(refused))
-            } else {
-                Ok(())
-            };
+            let no = || HarnessError::Unavailable("no".into());
+            let no = || HarnessError::StartupEffortRefused(Box::new(no()));
+            let refused = text.contains("refuse me").then(no);
             log.lock().push((attempt.session, text));
-            let _ = attempt.reply.send(answer);
+            let _ = attempt.reply.send(refused.map_or(Ok(()), Err));
         }
     });
     let sessions = &rig.kernel.sessions;
@@ -33570,6 +33568,8 @@ async fn input_to_a_new_session(case: &str) {
     let roots = Box::pin(async { (root().await, root().await) });
     let (source, peer) = short_step("two sessions", roots).await;
     let fork = case.starts_with("a fork");
+    let stop = case == "a fork, a stop at the decision";
+    let refused = stop || ["a refused first turn", "a removed checkout"].contains(&case);
     if fork {
         let history = Box::pin(fork_history(&rig, source));
         short_step("the history of the source", history).await;
@@ -33580,7 +33580,7 @@ async fn input_to_a_new_session(case: &str) {
         if fork {
             let made = sessions.fork(&ctx, source).await;
             // At once: the other side waits for the reads of the source.
-            assert!(made.is_ok(), "{case}: {made:?}");
+            assert_eq!(made.is_err(), refused, "{case}: {made:?}");
             made
         } else {
             sessions.create(&ctx, request).await
@@ -33603,9 +33603,12 @@ async fn input_to_a_new_session(case: &str) {
             let tab = page.items[0].id;
             queue(tab).await;
             if case == "a removed checkout" {
-                let (closing, close) = sessions.removed_gate().arm(tab);
+                let (ready, go) = sessions.starting_gate().arm(tab);
                 assert_ne!(sessions.cancel_worktree_holds(rig.worktree), 0);
                 open.send(()).unwrap();
+                short_step("the actor", ready).await.unwrap();
+                let (closing, close) = sessions.starting_gate().arm(tab);
+                go.send(()).unwrap();
                 short_step("the close", closing).await.unwrap();
                 // The actor answers, so its start is complete. The close is not on its way yet.
                 rig.actor_idle(tab).await;
@@ -33636,6 +33639,18 @@ async fn input_to_a_new_session(case: &str) {
         let (id, store) = (tab.id, &rig.kernel.deps.store);
         let stored = store.read(move |conn| fleet_store::sessions::get(conn, id));
         assert_eq!(stored.await.unwrap().unwrap().permission_mode, Ask);
+        if stop {
+            queue(tab.id).await;
+            let send = Box::pin(sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS)));
+            let ready = async { held.1.send(()).unwrap() };
+            // In one step: the text is in line, the stop is marked, and the comparison can end.
+            let stopped = Box::pin(sessions.stop(tab.id));
+            let all = async { tokio::join!(biased; send, stopped, ready) };
+            let (sent, stopped, ()) = short_step("the stop of the fork", all).await;
+            stopped.unwrap();
+            assert!(sent.is_err(), "no turn for the text: {sent:?}");
+            return tab.id;
+        }
         let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
         short_step("a lower mode", Box::pin(lower)).await.unwrap();
         match case {
@@ -33653,8 +33668,6 @@ async fn input_to_a_new_session(case: &str) {
         tab.id
     };
     let (made, tab) = tokio::join!(Box::pin(create), Box::pin(write));
-    eprintln!("step: the session is ready, or refused");
-    let refused = ["a refused first turn", "a removed checkout"].contains(&case);
     assert_eq!(made.is_err(), refused, "{case}: {made:?}");
     if fork {
         let mode = sessions.get(tab).await.unwrap().permission_mode;

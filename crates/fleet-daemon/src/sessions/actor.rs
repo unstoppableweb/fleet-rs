@@ -113,6 +113,7 @@ use fleet_harness::{
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::{self, Acceptance, GenerationId, InputTarget, steer};
 use fleet_store::{HistoryMarkerOwner, HistoryWriteFailure, TurnRecord, WriteCmd};
+use futures::FutureExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -2236,8 +2237,11 @@ impl Actor {
             let refused = tokio::select! {
                 biased;
                 refused = Box::pin(self.follow_source(creation)) => refused,
-                () = env.stop_waits(id) => Some((stopped, creation.strictest)),
+                () = env.stop_waits(id) => Some((stopped.clone(), creation.strictest)),
             };
+            // Also a stop that came after the last look.
+            let stop = env.stop_waits(id).now_or_never().and(creation.source);
+            let refused = stop.map(|_| (stopped, creation.strictest)).or(refused);
             if let Some((error, mode)) = refused {
                 return Box::pin(self.refuse_fork(error, mode, startup.ready)).await;
             }

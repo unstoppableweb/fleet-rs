@@ -771,12 +771,6 @@ impl SessionManager {
         self.env.index.cancel_holds_in(worktree)
     }
 
-    /// See `Env::removed_gate`.
-    #[cfg(test)]
-    pub(crate) fn removed_gate(&self) -> &crate::test_gate::Gate {
-        &self.env.removed_gate
-    }
-
     /// See `Env::starting_gate`.
     #[cfg(test)]
     pub(crate) fn starting_gate(&self) -> &crate::test_gate::Gate {

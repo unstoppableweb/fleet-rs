@@ -1559,7 +1559,7 @@ async fn open_session_inner(
     };
     #[cfg(test)]
     if removed {
-        env.removed_gate.pause(live.id).await;
+        env.starting_gate.pause(live.id).await;
     }
     if removed || env.is_closing() {
         // Shutdown (or a forced worktree removal) began while this session

@@ -341,9 +341,6 @@ pub(super) struct Env {
     /// harness is started. Re-arm it to pause before the Idle phase is published.
     #[cfg(test)]
     pub(crate) starting_gate: crate::test_gate::Gate,
-    /// Pauses an opening whose checkout was removed, after its actor is ready.
-    #[cfg(test)]
-    pub(crate) removed_gate: crate::test_gate::Gate,
 }
 
 /// One finished implement attempt (see `Env::implement_attempts`): its
@@ -815,8 +812,6 @@ impl Env {
             open_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]
             starting_gate: crate::test_gate::Gate::default(),
-            #[cfg(test)]
-            removed_gate: crate::test_gate::Gate::default(),
         })
     }
 

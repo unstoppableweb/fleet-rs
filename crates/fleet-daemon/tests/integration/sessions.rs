@@ -14783,13 +14783,10 @@ async fn a_fork_ends_without_its_requester_and_on_a_stop() {
         let request = fork_request(&rig, source, true);
         let ctx = fleet_daemon::test_support::local_repair_ctx();
         let mut create = Box::pin(rig.kernel.handle(&ctx, request));
-        let limit = tokio::time::timeout(WAIT, async {
-            tokio::select! {
-                early = &mut create => panic!("not held: {early:?}"),
-                read = reading => read.unwrap(),
-            }
-        });
-        limit.await.unwrap();
+        tokio::select! {
+            early = &mut create => panic!("not held: {early:?}"),
+            read = tokio::time::timeout(WAIT, reading) => read.unwrap().unwrap(),
+        }
         let row = async || {
             let page = sessions.list(SessionFilter::default(), PageRequest::default());
             let rows = page.await.unwrap().items;

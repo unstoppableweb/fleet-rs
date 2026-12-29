@@ -773,7 +773,7 @@ daemon restart without a persisted counter or deleted-child records.
     asks for has no epoch check, so another session never ends or repeats it. For such
     a fork, the actor of the fork compares once more, before the fork leaves
     `starting` (`Actor::follow_source`). The actor reads no command before that, so
-    each input waits, also when the requester went away. If the source got a lower
+    no input starts a turn, also when the requester went away. If the source got a lower
     mode in the meantime, the actor lowers the fork to it. A fork with the earlier
     history then stays open. A fork without it has no registration that could refuse
     it, so the actor stops it and refuses the request; a later message opens it in
@@ -785,9 +785,16 @@ daemon restart without a persisted counter or deleted-child records.
     reads one time more; if this read fails too, the fork is refused and its row gets
     the strictest mode that its agent offers (`plan`, if the agent has it). A stop of
     the fork, or of Fleet, does not wait for the comparison: it ends it, with the
-    same result. The registration stores this strictest mode too, and the change to
-    `idle` stores the mode of the fork. So a fork that was still `starting` when
-    Fleet ended comes back in the strictest mode, and the person can raise it.
+    same result. The actor asks for such a stop one time more when the comparison is
+    complete, so a waiting input starts no turn before the stop. The forced removal of a
+    checkout waits for the comparison.
+
+    The registration of a fork with the earlier history stores this strictest mode, too.
+    The store gets the mode of the fork when the actor has decided it: a lowered mode at
+    once, while the fork is still `starting`, and each other mode with the change to
+    `idle`. So if Fleet ends before the decision, a fork with the earlier history comes back
+    in the strictest mode, and the person can raise it. A fork without the history has its
+    own mode in the store from the start.
     The mode of the source is here always the one that Fleet authorized, never a
     higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
