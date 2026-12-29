@@ -34,7 +34,8 @@
 //!   record is stale;
 //! - leader gone, but members of its group that started at or after the
 //!   recorded leader start time remain (grandchildren such as MCP servers):
-//!   a survivor;
+//!   a survivor (Windows `job_owned` records judge by leader only, because the
+//!   kill-on-close job ends the tree with its owner);
 //! - otherwise: stale, if nothing of it ran at the start of the check.
 //!
 //! `sweep` keeps the survivor records and replaces exact gone records with
@@ -78,7 +79,8 @@ pub struct OrphanRecord {
     /// Wall-clock spawn time, milliseconds since the Unix epoch.
     pub spawned_at: u64,
     /// Whether the OS terminates the child tree on owner death (Windows Job
-    /// Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+    /// Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Honored only on
+    /// Windows, where the daemon releases its lock after `shutdown_all`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job_owned: bool,
 }
@@ -150,7 +152,8 @@ pub struct SweepReport {
     /// written over) until the person removes it by hand.
     pub registry_problem: Option<String>,
     /// Records proven gone: the leader pid is absent or names another
-    /// process, and the record's own group is proven empty.
+    /// process, and the record's own group is proven empty (Windows `job_owned`
+    /// records are judged by their leader only).
     pub stale: usize,
     /// Exact identities proven gone, including earlier unacknowledged proofs.
     pub gone: HashSet<(u32, StartTime)>,
@@ -201,9 +204,14 @@ struct Inherited {
     gone: HashSet<(u32, StartTime)>,
 }
 
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Opaque token identifying one tracked live registration in [`OrphanRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RegistrationToken(u64);
+pub(crate) struct RegistrationToken {
+    registry: u64,
+    seq: u64,
+}
 
 struct Inner {
     path: PathBuf,
@@ -211,6 +219,7 @@ struct Inner {
     /// over (see [`SweepReport::registry_problem`]).
     problem: Option<String>,
     coalesce: Duration,
+    registry: u64,
     next_token: AtomicU64,
     live: Mutex<HashMap<u32, (Option<RegistrationToken>, OrphanRecord)>>,
     inherited: Mutex<Inherited>,
@@ -264,6 +273,16 @@ impl OrphanRegistry {
             Ok(bytes) => match serde_json::from_slice::<FileIn>(&bytes) {
                 Ok(f) => (
                     Inherited {
+                        #[cfg(not(windows))]
+                        children: f
+                            .children
+                            .into_iter()
+                            .map(|c| OrphanRecord {
+                                job_owned: false,
+                                ..c
+                            })
+                            .collect(),
+                        #[cfg(windows)]
                         children: f.children,
                         gone: f.gone,
                     },
@@ -294,6 +313,7 @@ impl OrphanRegistry {
                 path,
                 problem,
                 coalesce,
+                registry: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
                 next_token: AtomicU64::new(1),
                 live: Mutex::new(HashMap::new()),
                 inherited: Mutex::new(inherited),
@@ -380,6 +400,10 @@ impl OrphanRegistry {
     pub fn record(&self, rec: OrphanRecord) {
         let mut live = self.inner.live.lock();
         if live.get(&rec.pid).is_some_and(|(token, _)| token.is_some()) {
+            tracing::debug!(
+                pid = rec.pid,
+                "skipping untracked orphan record over tracked entry"
+            );
             return;
         }
         live.insert(rec.pid, (None, rec));
@@ -388,9 +412,15 @@ impl OrphanRegistry {
     }
 
     /// Record a tracked live child and return its removal token.
+    ///
+    /// Crate-internal: callers must record under the child's open gate so any
+    /// overwritten entry for a reused pid is already obsolete.
     #[must_use]
-    pub fn record_with_token(&self, rec: OrphanRecord) -> RegistrationToken {
-        let token = RegistrationToken(self.inner.next_token.fetch_add(1, Ordering::Relaxed));
+    pub(crate) fn record_with_token(&self, rec: OrphanRecord) -> RegistrationToken {
+        let token = RegistrationToken {
+            registry: self.inner.registry,
+            seq: self.inner.next_token.fetch_add(1, Ordering::Relaxed),
+        };
         self.inner.live.lock().insert(rec.pid, (Some(token), rec));
         self.mark_dirty();
         token
@@ -398,7 +428,7 @@ impl OrphanRegistry {
 
     /// Forget an untracked reaped child.
     ///
-    /// Tracked registrations must be removed with [`Self::remove_with_token`].
+    /// Tracked registrations (recorded internally by the supervisor) are ignored here.
     pub fn remove(&self, pid: u32) {
         let mut live = self.inner.live.lock();
         if live.get(&pid).is_some_and(|(token, _)| token.is_none()) {
@@ -409,7 +439,10 @@ impl OrphanRegistry {
     }
 
     /// Forget a tracked child if `token` still owns `pid`'s live entry.
-    pub fn remove_with_token(&self, pid: u32, token: RegistrationToken) -> bool {
+    pub(crate) fn remove_with_token(&self, pid: u32, token: RegistrationToken) -> bool {
+        if token.registry != self.inner.registry {
+            return false;
+        }
         let mut live = self.inner.live.lock();
         if live
             .get(&pid)
@@ -1986,5 +2019,49 @@ mod decision_tests {
             discover(&owned(Some(7)), &unreadable),
             Discovery::Unknown("the leader's state cannot be read")
         );
+    }
+
+    #[test]
+    fn token_from_another_or_reopened_registry_cannot_remove_live_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path_a, path_b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        let reg_a = super::OrphanRegistry::open(&path_a).expect("open a");
+        let reg_b = super::OrphanRegistry::open(&path_b).expect("open b");
+        let reg_a2 = super::OrphanRegistry::open(&path_a).expect("reopen a");
+        let tok_a = reg_a.record_with_token(record(Some(10)));
+        let tok_b = reg_b.record_with_token(record(Some(10)));
+        let tok_a2 = reg_a2.record_with_token(record(Some(10)));
+        assert_ne!(tok_a, tok_b);
+        assert_ne!(tok_a, tok_a2);
+        assert!(!reg_b.remove_with_token(500, tok_a));
+        assert!(!reg_a2.remove_with_token(500, tok_a));
+        assert_eq!((reg_b.live_len(), reg_a2.live_len()), (1, 1));
+        assert!(reg_b.remove_with_token(500, tok_b));
+        assert!(reg_a2.remove_with_token(500, tok_a2));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_load_clears_job_owned_and_retains_surviving_group_member() {
+        let (leader, child) = (u32::MAX - 2, u32::MAX - 1);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"children":[{{"pid":{leader},"pgid":{leader},"start_time":7,"label":"a","program":"p","spawned_at":1,"job_owned":true}}]}}"#
+            ),
+        )
+        .expect("write");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let inherited = reg.inherited();
+        assert_eq!(inherited.len(), 1);
+        assert!(!inherited[0].job_owned);
+        let mut os = Fake::default();
+        os.groups.insert(leader, Some(vec![child]));
+        os.start.insert(child, 8);
+        os.exists.insert(child, Some(true));
+        let report = reg.check_with(false, &os);
+        assert_eq!((report.survivors.len(), report.stale), (1, 0));
     }
 }

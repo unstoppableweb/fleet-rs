@@ -122,24 +122,27 @@ impl crate::Kernel {
             if !admitted(&inner) || !active(&mut || {}) {
                 return Err(Unauthorized);
             }
-            let mut chats = inner.slack.threads.values().flat_map(HashMap::values);
-            if chats.any(|chat| *chat == id) {
-                return Err(Missing);
-            }
             let account = &inner.auth.as_ref().ok_or(Unauthorized)?.account;
             let (identity, _) = inner.identity.as_ref().ok_or(Unauthorized)?;
             (account.clone(), identity.install_id.clone())
         };
-        let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
-            let inner = remote.inner.lock();
-            admitted(&inner) && active(action)
-        });
         let (tree, project) = (request.worktree, request.project);
         let index = self.worktrees.clone();
         index.wait_ready().await.map_err(|_| Unconfirmed)?;
         if index.index_incomplete_for(tree) {
             return Err(Unconfirmed);
         }
+        {
+            let inner = remote.inner.lock();
+            let mut chats = inner.slack.threads.values().flat_map(HashMap::values);
+            if chats.any(|chat| *chat == id) {
+                return Err(Missing);
+            }
+        }
+        let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
+            let inner = remote.inner.lock();
+            admitted(&inner) && active(action)
+        });
         let verified = index.verify_checkout(tree).await.ok_or(Missing)?;
         let check = authorize.clone();
         let closed = self.sessions.tab_closed(id);

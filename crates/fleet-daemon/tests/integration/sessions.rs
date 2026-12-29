@@ -4156,6 +4156,7 @@ struct Probe {
     close_gate: Option<Gate>,
     accepted_close_gate: Option<Arc<Gate>>,
     driver_shutdown: Option<Arc<tokio::sync::Semaphore>>,
+    stall_stop_once: std::sync::atomic::AtomicBool,
     close_error: Option<String>,
     /// The next close is refused, and the agent stays.
     close_refused: std::sync::atomic::AtomicBool,
@@ -4391,6 +4392,9 @@ impl HarnessDriver for ProbeDriver {
     async fn shutdown(&self) {
         if let Some(started) = &self.probe.driver_shutdown {
             started.add_permits(1);
+        }
+        if self.probe.stall_stop_once.swap(false, Ordering::Relaxed) {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -16430,6 +16434,21 @@ mod leases {
         std::fs::rename(moved, path).unwrap();
         assert_eq!(web.send().await, Ok(Replay(turn)));
 
+        let kernel = &web.rig.kernel;
+        let own = Box::pin(slack_thread(kernel, web.rig.worktree)).await;
+        web.provider.second_account.store(true, Ordering::SeqCst);
+        kernel.remote_control().advance_slack_time();
+        let other = Box::pin(slack_thread(kernel, web.rig.worktree)).await;
+        assert_ne!(own, other);
+        web.provider.second_account.store(false, Ordering::SeqCst);
+        web.source = Web::connect(kernel).await;
+        let original = web.request.chat;
+        let chats = [SessionId::new(), own, other];
+        for chat in chats {
+            web.request.chat = chat;
+            assert_eq!(web.send().await, Err(Missing));
+        }
+        web.request.chat = original;
         web.rig.kernel.shutdown().await;
         web.rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
             (*web.rig.kernel.deps.paths).clone(),
@@ -16448,6 +16467,25 @@ mod leases {
         .unwrap();
         web.rig.kernel.worktrees.start();
         assert_eq!(web.send().await, Err(Unconfirmed));
+        for chat in chats {
+            web.request.chat = chat;
+            assert_eq!(web.send().await, Err(Unconfirmed));
+        }
+        let kernel = &web.rig.kernel;
+        let denied = kernel.send_hosted((web.source.1, "unknown"), &web.request, |_| true);
+        assert_eq!(denied.await, Err(Unauthorized));
+
+        let ctx = RequestCtx::internal();
+        let next = kernel
+            .worktrees
+            .create(&ctx, web.rig.project, None, None, None);
+        web.request.worktree = Box::pin(next).await.unwrap().worktree.id;
+        assert_eq!(web.send().await, Err(Missing));
+        let mut create = full_access_claude(&web.rig);
+        create.worktree = Some(web.request.worktree);
+        web.request.chat = kernel.sessions.create(&ctx, create).await.unwrap().id;
+        let turn = web.start().await;
+        wait::turn_ended(kernel, web.request.chat, turn).await;
         web.rig.kernel.shutdown().await;
     }
 
@@ -18749,14 +18787,20 @@ mod leases {
         }
 
         async fn bg_rig(reaper: fleet_proc::ReaperKind) -> (TempDir, WtRig) {
+            bg_rig_with(reaper, fake(FakeConfig::default())).await
+        }
+
+        async fn bg_rig_with(
+            reaper: fleet_proc::ReaperKind,
+            drivers: DriverRegistry,
+        ) -> (TempDir, WtRig) {
             let home = TempDir::new().unwrap();
             let supervisor = Supervisor::with_config(SupervisorConfig {
                 reaper,
                 orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
                 ..SupervisorConfig::default()
             });
-            let rig =
-                wt_rig_with_supervisor(limits(8, 4), fake(FakeConfig::default()), supervisor).await;
+            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor).await;
             (home, rig)
         }
 
@@ -18968,6 +19012,120 @@ mod leases {
             rig.wait_leases(0).await;
             rig.remove(false).await.unwrap();
             rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_tells_each_exit_proof_one_time() {
+            use fleet_protocol::request::BackgroundAction::Get;
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+            let filter = SubscriptionFilter {
+                include_jobs: true,
+                ..Default::default()
+            };
+            let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
+            let mut turns = rig
+                .kernel
+                .bus()
+                .subscribe(SubscriptionFilter::default(), None)
+                .unwrap();
+            let call =
+                |action| (rig.kernel).handle(&ctx, RequestBody::BackgroundJob { session, action });
+            let job = async |action| match call(action).await.unwrap() {
+                ResponseBody::BackgroundJob(job) => job,
+                other => panic!("{other:?}"),
+            };
+            let mut told = async || loop {
+                let event = next_body(&mut events).await;
+                if let EventBody::BackgroundJobFinished { id, status, .. } = event {
+                    break (id, status);
+                }
+            };
+            for late in [true, false, false] {
+                let release = late.then(|| sessions.delay_next_job_reap());
+                let argv = vec!["true".into()];
+                let id = job(Start { argv }).await.id;
+                if let Some(release) = release {
+                    let get = || job(Get { id: id.clone() });
+                    while get().await.status != JobStatus::ReapUnconfirmed {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    release.send(()).unwrap();
+                }
+                // A second notice of an earlier job would come here.
+                assert_eq!(told().await, (id.clone(), JobStatus::Exited(0)));
+                let turn = collect_until(&mut turns, |label| label == "turn_ended:completed").await;
+                assert_eq!(
+                    labels(&turn)
+                        .iter()
+                        .filter(|label| *label == "turn_started:System")
+                        .count(),
+                    1
+                );
+                assert!(turn.iter().any(|body| matches!(body, EventBody::Session { event, .. }
+                    if event.session == session && matches!(&event.kind, EventKind::ItemUpserted { item }
+                        if text_of(item).contains(&id)))));
+                assert_eq!(job(Get { id }).await.status, JobStatus::Exited(0));
+            }
+            let (_queued, release) = sessions.close_pauses().job_inspection.arm(session);
+            let reads = (0..6).map(|_| Box::pin(call(Get { id: "job".into() })));
+            let (first, ..) = futures::future::select_all(reads).await;
+            let error = first.unwrap_err();
+            assert!(error.message.contains("Try again"), "{error}");
+            drop(release);
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_job_without_exit_proof_does_not_hold_the_driver_stop() {
+            let stopping = Arc::new(tokio::sync::Semaphore::new(0));
+            let probe = Arc::new(Probe {
+                driver_shutdown: Some(Arc::clone(&stopping)),
+                stall_stop_once: true.into(),
+                ..Probe::default()
+            });
+            let (_home, rig) =
+                bg_rig_with(fleet_proc::ReaperKind::Auto, probe_registry(&probe, true)).await;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let sessions = &rig.kernel.sessions;
+            let created = sessions.create(&RequestCtx::internal(), req).await;
+            let owner = created.unwrap().id;
+            let (_binding, agent) = agent_of(&rig.kernel, owner);
+            let release = sessions.delay_next_job_reap();
+            let job = (rig.kernel).run_background_command(&agent, start_true(&rig.path));
+            let id = job.await.unwrap().id;
+            let key = format!("agent-job:{owner}:{id}");
+            let get = || {
+                rig.kernel
+                    .run_background_command(&agent, BackgroundCommand::Get(id.clone()))
+            };
+            tokio::time::timeout(WAIT, async {
+                while get().await.unwrap().status != JobStatus::ReapUnconfirmed {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut shutdown = Box::pin(sessions.shutdown());
+            let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
+            tokio::select! {
+                () = &mut shutdown => panic!("shutdown ended before the driver stop"),
+                result = driver => result.expect("the driver stop waited for the job").unwrap().forget(),
+            }
+            tokio::time::pause();
+            let at_proof = tokio::time::timeout(Duration::from_secs(21), &mut shutdown);
+            assert!(at_proof.await.is_err(), "job wait ended before proof");
+            tokio::time::resume();
+            release.send(()).unwrap();
+            shutdown.await;
+            rig.kernel.shutdown().await;
+            let db =
+                rusqlite::Connection::open(Paths::new(rig.tmp.path().join("fleet")).db).unwrap();
+            let bytes = fleet_store::kv::get(&db, &key).unwrap().unwrap();
+            let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(row["state"], "finished");
+            assert_eq!(row["exit"], serde_json::json!(JobStatus::Exited(0)));
         }
 
         enum Race {

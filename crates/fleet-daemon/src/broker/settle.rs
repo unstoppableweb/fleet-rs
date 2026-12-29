@@ -73,7 +73,9 @@ const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
 const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
-const MAIL_LOST: &str = "Its session ended, was closed or refused it";
+pub(super) const REFUSED: &str = "Its session refused it. You can send it again.";
+const ENDED: &str = "Its session ended or was closed."; // It takes no second send.
+const STOPPED: &str = "Fleet stopped. Unless its session ended, you can send it again.";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 /// An own turn of the agent can follow the last one at once: a close waits this long for it.
@@ -86,6 +88,10 @@ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
+/// The two lines about the answer have this room in a [`MAX_RESULT_EXCERPT`].
+const ANSWER_LINES: usize = 192;
+const LAST_ANSWER: &str = "The delegate's last complete answer is";
+const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
@@ -404,7 +410,9 @@ impl Inner {
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
         let completed = matches!(ev.outcome, TurnOutcome::Completed);
-        run.answer = ev.final_message.filter(|_| completed);
+        // A turn in the slot of a run belongs to it, also when the run had no turn yet.
+        let ours = run.turn.is_some() || ev.owned.is_some_and(|end| run.matches_owner(end.key));
+        run.answer = (ev.final_message).filter(|_| completed && ours);
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.background
             && !ev.closing
@@ -909,16 +917,21 @@ impl Inner {
 
     /// Tells the senders of mail that left the queue of `to`: the agent may have
     /// it (`true`), or does not have it.
-    pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
-        for (mail, may_have) in gone {
+    pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, all: Vec<(Mail, bool)>, why: &str) {
+        for (mail, may_have) in all {
             let (code, end) = [
                 ("held_turn_not_sent", "The agent did not get it."),
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
-            let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
-            let message = format!("Message to {to} ({words}): {end} {why}. {next}");
+            let why = [why, "No answer came. Look at its chat first."][usize::from(may_have)];
+            let message = format!("Message to {to} ({words}): {end} {why}");
+            if self.closing() {
+                // The chat of the sender closes now. `Broker::shutdown` writes the line after that.
+                let mut left = self.left_mail.lock();
+                left.entry((mail.from, code)).or_default().push(message);
+                continue;
+            }
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
@@ -935,8 +948,31 @@ impl Inner {
         for (_, may_have) in &mut mail {
             *may_have &= sent;
         }
-        self.tell_senders(session, mail);
+        self.tell_senders(session, mail, [ENDED, STOPPED][usize::from(self.closing())]);
         self.interest_changed(st, session);
+    }
+
+    /// Mail is in memory only: what still waits when the chats have closed ends here. Each sender
+    /// gets one notice for each code. Only the wait has a limit.
+    pub(super) async fn tell_left_mail(self: &Arc<Self>, until: tokio::time::Instant) {
+        let waiting: Vec<_> = self.state.lock().mail.keys().copied().collect();
+        for id in waiting {
+            // A chat that did not close in time can still send a claimed message.
+            let open = self.sessions.has_slot(id);
+            self.close_mail(&mut self.state.lock(), id, open);
+        }
+        let notices = self.left_mail.lock().len();
+        let inner = Arc::clone(self);
+        let tell = tokio::spawn(async move {
+            let next = || inner.left_mail.lock().pop_first();
+            while let Some(((sender, code), lines)) = next() {
+                inner.capacity_notice(sender, code, lines.join("\n")).await;
+            }
+        });
+        if notices > 0 && tokio::time::timeout_at(until, tell).await.is_err() {
+            let left = self.left_mail.lock().len();
+            tracing::warn!(notices, left, "lost messages have no notice at the stop");
+        }
     }
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
@@ -1142,6 +1178,7 @@ impl Inner {
             epoch,
             timer: timer.abort_handle(),
             phase: ExpiryPhase::Armed,
+            over: false,
             proof: run.owned_wait,
         });
     }
@@ -1367,11 +1404,7 @@ impl Inner {
                 return;
             }
             let reason = Some("background_wait_timeout".into());
-            let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
-            if let Some(item) = run.answer {
-                let text = format!("{WAIT_OVER} {item}. {NOT_FINAL}");
-                (outcome.item, outcome.excerpt) = (Some(item), text);
-            }
+            let outcome = Outcome::new(DelegationStatus::Failed, reason);
             self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
         }
     }
@@ -1382,11 +1415,16 @@ impl Inner {
         let quiet = tokio::time::sleep(OWN_TURN_QUIET);
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let over = inner.deps.shutdown.run_until_cancelled(quiet).await;
+            let mut over = inner.deps.shutdown.run_until_cancelled(quiet).await;
             #[cfg(test)]
             let now = Some(tokio::time::Instant::now());
             #[cfg(test)]
             inner.gates.own_turn_asks.pause_with(child, now).await;
+            // A session that opens or closes is looked at when that is over.
+            while over.is_some() && inner.sessions.activity(child) == Activity::Settling {
+                let next = tokio::time::sleep(REPORT_READ_RETRY_MAX);
+                over = inner.deps.shutdown.run_until_cancelled(next).await;
+            }
             if let Some(item) = answer.filter(|_| over.is_some()) {
                 let text = inner.excerpt_of(child, item).await;
                 // The row reads idle before the hook of a next turn. The actor answers after it.
@@ -1396,7 +1434,9 @@ impl Inner {
                 let (own, _) = Self::open_work(&st, child, row.as_ref());
                 if asked.is_ok()
                     && inner.waking_mail(&st, child).is_none()
-                    && row.is_some_and(|row| row.state == SessionState::Idle)
+                    && row
+                        .as_ref()
+                        .is_some_and(|row| row.state == SessionState::Idle)
                     && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
                     && run.answer == Some(item)
                     && let Some((_, saved)) = &mut run.wait_completion
@@ -1412,11 +1452,17 @@ impl Inner {
                     // Something else is open: the hour goes on.
                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
                         run.background_wait = run.background_wait.take().or(timer);
-                    } else {
-                        // The run ends, so the session need not stay for a turn after its job.
-                        let end = Arc::clone(&inner);
-                        tokio::spawn(async move { end.sessions.release_wait_install(child).await });
                     }
+                }
+                // The hour ran out in that turn, and the run is still open: now the hour counts.
+                if row.is_none_or(|row| !row.state.is_busy())
+                    && let Some(run) = st.runs.get(&child)
+                    && run.answer == Some(item)
+                    && let Some(wait) = run.background_wait.as_ref().filter(|wait| wait.over)
+                {
+                    let (generation, epoch) = (run.rec.generation, wait.epoch);
+                    drop(st);
+                    inner.background_expired(child, generation, epoch);
                 }
             }
             #[cfg(test)]
@@ -1810,10 +1856,7 @@ impl Inner {
             return;
         };
         let mut outcome = Outcome::new(DelegationStatus::Failed, Some(STUCK.into()));
-        outcome.item = run.answer;
-        outcome.excerpt = outcome.item.map_or(NO_ANSWER.into(), |item| {
-            format!("The delegate's last complete answer is {item}.\nRead it with fleet_delegate_output.")
-        });
+        outcome.excerpt = (run.answer).map_or(NO_ANSWER.into(), |_| String::new());
         run.retire_wait_settlement();
         log(&proof.map(|end| (end.turn, end.evidence)));
         self.begin_durable_settlement_with(&mut st, child, outcome, proof);
@@ -2134,6 +2177,10 @@ impl Inner {
                     let outcome = Outcome::new(DelegationStatus::Completed, None);
                     run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
                     inner.wait_for_background(child, run);
+                    if inner.sessions.idle_without_input(child) {
+                        // That turn is over, and its look can have met the end on its way.
+                        inner.own_turn_ended(child, run.answer);
+                    }
                     drop(state);
                     inner.resume_held(child);
                     inner.after_idle(child);
@@ -2644,17 +2691,29 @@ impl Inner {
         outcome: Outcome,
     ) -> Option<Delegation> {
         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
-        let outcome = if !run.unresolved_delivery.is_empty()
+        let mut outcome = if !run.unresolved_delivery.is_empty()
             && outcome.reason.as_deref() == Some("resume_failed")
         {
             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
-            failed.excerpt = steer::unresolved_detail(run.unresolved_delivery.iter().copied());
+            let ids = run.unresolved_delivery.iter().copied();
+            failed.excerpt = steer::unresolved_detail(ids, ANSWER_LINES);
             failed
         } else if outcome.status == DelegationStatus::Completed && !run.failed_reports.is_empty() {
             Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))
         } else {
             outcome
         };
+        // Each failed end names the answer of the last turn that ended, if that turn gave one.
+        if outcome.status == DelegationStatus::Failed
+            && let Some(item) = run.answer
+        {
+            let (about, more) = match outcome.reason.as_deref() {
+                Some("background_wait_timeout") => (WAIT_OVER, NOT_FINAL),
+                _ => (LAST_ANSWER, LATER_TURN),
+            };
+            let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);
+            (outcome.item, outcome.excerpt) = (Some(item), text.trim_end().to_owned());
+        }
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
@@ -2868,6 +2927,9 @@ impl Inner {
                 st.released_waits.truncate(255);
                 st.released_waits.push_front((parent, child, generation));
             }
+            // The run has ended, so its session need not stay for a turn after the last job.
+            let inner = Arc::clone(self);
+            tokio::spawn(async move { inner.sessions.release_wait_install(child).await });
             st.settlement_epoch += 1;
             if away == Some(Away::Stopped) && st.kids_of(parent) == 0 {
                 st.away.remove(&parent);
