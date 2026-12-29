@@ -31820,7 +31820,8 @@ async fn silent_run(case: &str) {
             }
         }
         "a parked wait" => {
-            sessions.release_wait_install(child).await.unwrap();
+            // After the last job only an own turn that leaves none lets the session park.
+            let_park(&rig, child).await;
             sessions.park(child).await.unwrap();
         }
         _ => {}
