@@ -2518,6 +2518,15 @@ impl Actor {
                     });
                 }
             }
+            // The old process may still hold the thread: refuse it until that is gone.
+            if let Some(cause) = &error
+                && !confirmed
+                && let Ok(held) = lease
+                    .quarantine(&self.thread_id, cause, QUARANTINE_LOCK_WAIT)
+                    .await
+            {
+                tokio::spawn(held.settle_on_stop());
+            }
             if error.is_none()
                 && let Some(cause) = lease.retirement_cause()
             {

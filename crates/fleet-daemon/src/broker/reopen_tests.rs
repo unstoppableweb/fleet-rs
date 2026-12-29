@@ -3979,13 +3979,17 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
     let save = |row| store.write(fleet_store::WriteCmd::UpsertSession(row));
     let (stopped, reason) = (row.clone(), "synthetic".into());
     row.state = SessionState::Failed { reason };
-    save(row).await.unwrap();
-    let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
     let named = format!("(started by {agent}, process {})", started.0.id());
-    let text = refused.message;
-    assert!(text.starts_with("The session has failed."), "{text}");
-    assert!(text.contains(&named), "{text}");
-    assert!(text.ends_with("and start a new one to go on."), "{text}");
+    let known = (row.native.id.take(), "and resume it.");
+    for (native, next) in [(None, "and start a new one to go on."), known] {
+        row.native.id = native;
+        save(row.clone()).await.unwrap();
+        let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
+        let text = refused.message;
+        assert!(text.starts_with("The session has failed."), "{text}");
+        assert!(text.contains(&named), "{text}");
+        assert!(text.ends_with(next), "{text}");
+    }
     assert_eq!(retry_owner(&rig, child).await, before);
     save(stopped).await.unwrap();
     started.end();
@@ -36712,5 +36716,84 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
     let results = settled_record(&rig, from, child).await.results;
     let ends: Vec<_> = results.iter().map(|r| (r.generation, r.status)).collect();
     assert_eq!(ends[1..], [(2, DelegationStatus::Stopped)]);
+    rig.kernel.shutdown().await;
+}
+
+/// Fails `id` as an agent does that raises its own mode.
+async fn fail_session(rig: &Rig, id: SessionId) -> SessionState {
+    let raised = HarnessEvent::PermissionMode(fleet_core::model::PermissionMode::FullAccess);
+    rig.probe.sink(id).send(raised).await.unwrap();
+    wait_for("the session failed", || async {
+        let state = rig.state(id).await;
+        let ended = !rig.inner().sessions.is_live(id);
+        (ended && matches!(state, SessionState::Failed { .. })).then_some(state)
+    })
+    .await
+}
+
+async fn person_resumes(kernel: &Kernel, id: SessionId) -> crate::error::ServiceResult<()> {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let scope = StopScope::Session;
+    let resume = RequestBody::ResumeSession { id, scope };
+    Box::pin(kernel.handle(&ctx, resume)).await.map(drop)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_two_resumes_of_a_failed_parent_start_one_program_and_keep_its_report() {
+    let rig = Rig::new().await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = rig.root().await;
+    let child = rig.long_delegate(root).await;
+    let failed = fail_session(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let before = sessions.stats().resumes;
+    let (starting, start) = sessions.starting_gate().arm(root);
+    let (loading, load) = rig.kernel.broker.reopen_load_pause().arm(root);
+    let kernel = Arc::clone(&rig.kernel);
+    let first = tokio::spawn(async move { person_resumes(&kernel, root).await });
+    starting.await.unwrap();
+    // A crash of Fleet finds this row: not parked, so no agent can open it.
+    assert_eq!(rig.state(root).await, failed);
+    assert!(person_resumes(&rig.kernel, root).await.is_err());
+    start.send(()).unwrap();
+    loading.await.unwrap();
+    rig.finish(root, child).await;
+    assert_eq!(rig.inner().deliver_now(root).await, Some(Delivery::Held));
+    load.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    person_resumes(&rig.kernel, root).await.unwrap();
+    assert_eq!(sessions.stats().resumes, before + 1);
+    rig.person_writes(root, "what happened?").await;
+    rig.assert_report_leads_the_persons_turn(root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_a_parent_goes_on_with_a_failed_delegate_that_a_person_opened() {
+    let rig = Rig::new().await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = rig.root().await;
+    let child = rig.long_delegate(root).await;
+    let failed = fail_session(&rig, child).await;
+    wait_for("the delegation settled", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    // A start that fails leaves it failed: parked would open it to agents.
+    *rig.probe.fail_open.lock() = Some(child);
+    assert!(person_resumes(&rig.kernel, child).await.is_err());
+    assert_eq!(rig.state(child).await, failed);
+    *rig.probe.fail_open.lock() = None;
+    person_resumes(&rig.kernel, child).await.unwrap();
+    // The tool answers before the turn starts. A long text keeps the turn running.
+    let args = json!({"delegate": child, "message": "x".repeat(400)});
+    let out = rig.tool(root, "fleet_delegate_message", args).await;
+    assert_eq!(out["generation"], 2, "{out}");
+    wait_for("the new turn runs", || async {
+        matches!(rig.state(child).await, SessionState::Running { .. }).then_some(())
+    })
+    .await;
+    rig.finish(root, child).await;
     rig.kernel.shutdown().await;
 }

@@ -446,8 +446,11 @@ async fn a_turn_runs_end_to_end_and_close_reaps_the_process() {
     let (sink, mut stream) = channel(256);
     let mut spec = fx.spec();
     spec.system_prompt_append = Some(APPEND.into());
+    let id = spec.session.to_string();
     let session = driver.open(spec, sink).await.unwrap();
     assert_eq!(fx.supervisor.live_count(), 1);
+    // The daemon finds the program of a session by the end of its label.
+    assert!(fx.supervisor.children()[0].label.ends_with(&id), "{id}");
     assert_eq!(driver.open_sessions(), 1);
 
     session

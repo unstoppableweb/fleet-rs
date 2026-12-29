@@ -2031,7 +2031,7 @@ impl SessionManager {
     ///
     /// `Unsupported` (with the reason) if the session cannot resume (its
     /// harness cannot, or no native id was recorded); `Conflict` if it
-    /// failed, is closed (hidden) or its working directory is gone; whatever
+    /// failed (a person can), is closed (hidden) or its working directory is gone; whatever
     /// starting the harness fails with (the row stays `parked`).
     pub async fn resume(
         &self,

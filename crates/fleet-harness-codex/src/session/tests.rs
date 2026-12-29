@@ -2664,6 +2664,21 @@ async fn archive_ack_releases_the_thread_without_confirming_process_exit() {
 }
 
 #[tokio::test]
+async fn a_thread_that_codex_closed_is_not_quarantined() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let mut o = rig.open(&mut server, spec(), "th-1").await;
+    let _sibling = rig.open(&mut server, spec(), "th-2").await;
+    let closed = thread_notice("thread/closed", "th-1", json!({}));
+    server.as_mut().unwrap().send(closed).await;
+    assert!(matches!(
+        next(&mut o.events).await,
+        HarnessEvent::Exited { error: Some(_) }
+    ));
+    assert_eq!(rig.driver.pool().stats().quarantined, 0);
+}
+
+#[tokio::test]
 async fn failed_park_unload_quarantines_the_thread_and_exits_cleanly() {
     let mut rig = rig(test_config());
     let mut server = None;

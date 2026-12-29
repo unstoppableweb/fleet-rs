@@ -824,8 +824,8 @@ dismissal drops the approval: plan mode comes back, and nothing is implemented. 
 `keep_planning` or dismissal that read the plan before an approval was recorded gets
 `Conflict` ("already implementing: the plan was approved meanwhile"). An Implement into a
 stopped or failed session is not waited for: it reports `Timeout` ("pending", cause
-`resume_refused`), and the approval stays for a later resume (a failed session cannot be
-resumed). A message sent meanwhile waits for the
+`resume_refused`), and the approval stays for a later resume (only a person can resume a
+failed session). A message sent meanwhile waits for the
 implementation turn (the approved plan goes first). While it cannot
 restart (live delegates, background work), implementing is refused with `Conflict` and the
 plan stays offered. Sending the session any other message
