@@ -187,8 +187,12 @@ async fn has_promisor_pack(packs: &Path) -> bool {
 async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream, SeedError> {
     let unusable = |why: &str| SeedError::Unusable(why.to_owned());
 
-    if !tokio::fs::metadata(seed).await.is_ok_and(|m| m.is_dir()) {
-        return Err(unusable("it is not a directory that exists"));
+    match tokio::fs::metadata(seed).await {
+        Ok(m) if m.is_dir() => {}
+        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(GitError::io("stat seed", e).into());
+        }
+        Ok(_) | Err(_) => return Err(unusable("it is not a directory that exists")),
     }
 
     // One process: is it a repository, is it shallow, does it borrow objects?
@@ -259,10 +263,13 @@ async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream,
 
     // Same repository? Its origin is the URL; failing that, it must hold the
     // commit the URL's HEAD is at (a fork or a mirror of the same history).
-    let origin = origin_url(runner, seed, Priority::Interactive)
-        .await
-        .ok()
-        .flatten();
+    let origin = match origin_url(runner, seed, Priority::Interactive).await {
+        Ok(origin) => origin,
+        Err(e @ (GitError::Timeout { .. } | GitError::Io { .. })) if cfg!(windows) => {
+            return Err(e.into());
+        }
+        Err(_) => None,
+    };
     let matches = origin
         .as_deref()
         .is_some_and(|o| normalize_url(o) == normalize_url(url));
@@ -530,5 +537,27 @@ mod tests {
                 oid(2)
             )
         );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_origin_timeout_still_uses_seed_via_remote_head() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let (sd, mir, bin) = (p.join("sd"), p.join("m"), p.join("g"));
+        let r0 = GitRunner::new(crate::RunnerConfig::default());
+        let init = ["init", "-b", "main", sd.to_str().unwrap()];
+        r0.run(GitCall::new(init)).await.unwrap();
+        let cmd = "-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        r0.run(GitCall::new(cmd.split(' ')).cwd(&sd)).await.unwrap();
+        let sh = "#!/bin/sh\ncase \"$*\" in *\"--get remote.origin.url\"*) exec sleep 5;; esac\nexec git \"$@\"\n";
+        std::fs::write(&bin, sh).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = crate::RunnerConfig::default();
+        (cfg.git_bin, cfg.default_timeout) = (bin, std::time::Duration::from_millis(500));
+        let (run, url) = (GitRunner::new(cfg), format!("file://{}", sd.display()));
+        let out = seed_mirror(&run, &url, &sd, &mir).await.unwrap();
+        assert_eq!(out.default_branch, "main");
     }
 }

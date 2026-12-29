@@ -1014,7 +1014,10 @@ fleet project rm app                              # refused while only Fleet has
   On Windows, `--seed-from` paths must stay within 200 UTF-16 code units.
   If the seed is missing or Fleet cannot build the mirror from an accepted
   seed, Fleet tries the URL. Fleet also tries the URL if it refuses a stored
-  seed on retry or restart. The URL clone can fail. Local sources cannot take a seed.
+  seed on retry or restart. On Windows, a refused stored seed or non-NotFound
+  I/O error stops the clone and keeps `local_repo`; fix the folder and retry,
+  or remove the project in Fleet and add it again. The URL clone can fail.
+  Local sources cannot take a seed.
 - Fleet mirrors a local repository directly. The mirror's `origin` is the local path,
   not the checkout's own `origin`. The path also becomes the project's local repository.
   Adding a URL keeps the URL as `origin` and sets no local repository unless you seed

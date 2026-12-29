@@ -573,6 +573,9 @@ impl GitRunner {
         }
         cmd.args(&call.args);
         if let Some(cwd) = &call.cwd {
+            #[cfg(windows)]
+            cmd.current_dir(crate::strip_verbatim_path(cwd));
+            #[cfg(not(windows))]
             cmd.current_dir(cwd);
         }
         for var in SCRUBBED_ENV {
@@ -596,6 +599,12 @@ impl GitRunner {
                 .env("GIT_CONFIG_GLOBAL", null_cfg);
         }
         for (k, v) in &call.env {
+            #[cfg(windows)]
+            let v = if k == "GIT_CEILING_DIRECTORIES" {
+                crate::strip_verbatim_path(Path::new(v)).into_os_string()
+            } else {
+                v.clone()
+            };
             cmd.env(k, v);
         }
         for (k, v) in &cfg.extra_env {
@@ -2026,6 +2035,20 @@ mod common_tests {
         assert!(out.stdout_lossy().contains("git version"));
         assert_eq!(runner.stats().spawned_total, 1);
         assert_eq!(runner.stats().in_flight, 0);
+        #[cfg(windows)]
+        {
+            let c = GitCall::new(["status"])
+                .cwd(r"\\?\C:\w")
+                .env("GIT_CEILING_DIRECTORIES", r"\\?\C:\");
+            let cmd = runner.command(&c, false);
+            assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new(r"C:\w")));
+            let envs = cmd.as_std().get_envs();
+            assert!(
+                envs.into_iter().any(|(k, v)| {
+                    k == "GIT_CEILING_DIRECTORIES" && v == Some(OsStr::new(r"C:\"))
+                })
+            );
+        }
     }
 
     #[tokio::test]
