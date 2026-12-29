@@ -6909,6 +6909,8 @@ async fn held_mode_edit(change: HeldModeChange) {
     create.model = Some("fast".into());
     create.permission_mode = Some(if withdrawal {
         PermissionMode::FullAccess
+    } else if matches!(change, HeldModeChange::AgentPrompt(..)) {
+        PermissionMode::Plan // The most that its sender can reach.
     } else {
         PermissionMode::AcceptEdits
     });
@@ -6942,8 +6944,7 @@ async fn held_mode_edit(change: HeldModeChange) {
         HeldModeChange::Prompt(text, expected) => Some((text, expected, None)),
         HeldModeChange::AgentPrompt(text, code) => {
             // Not a second ACP session: the script gives each the same session ID.
-            let mut create = rig.req(None, None);
-            create.permission_mode = Some(PermissionMode::FullAccess);
+            let create = rig.req(None, None);
             let from = rig.kernel.sessions.create(&hold_person(), create).await;
             Some((text, Some(code), Some(from.unwrap().id)))
         }
@@ -6986,7 +6987,10 @@ async fn held_mode_edit(change: HeldModeChange) {
             verdicts.push((Some(head), code.to_owned()));
         }
         verdicts.push((Some(tail), "held_turn_not_sent".to_owned()));
-        assert_eq!(held_verdicts(&mut events, tail).await, verdicts);
+        let mut told = held_verdicts(&mut events, tail).await;
+        // A notice without a turn is the one in the chat of the sender.
+        told.retain(|(turn, _)| from.is_none() || turn.is_some());
+        assert_eq!(told, verdicts);
         if let Some(from) = from {
             let told = wait_for("the notice of the sender", || async {
                 let mut told = rig.items(from).await;
