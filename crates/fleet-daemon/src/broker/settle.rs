@@ -73,7 +73,9 @@ const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
 const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
-const MAIL_LOST: &str = "Its session ended, was closed or refused it";
+pub(super) const REFUSED: &str = "Its session refused it. You can send it again.";
+const ENDED: &str = "Its session ended or was closed."; // It takes no second send.
+const STOPPED: &str = "Fleet stopped. Unless its session ended, you can send it again.";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 /// An own turn of the agent can follow the last one at once: a close waits this long for it.
@@ -915,16 +917,21 @@ impl Inner {
 
     /// Tells the senders of mail that left the queue of `to`: the agent may have
     /// it (`true`), or does not have it.
-    pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
-        for (mail, may_have) in gone {
+    pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, all: Vec<(Mail, bool)>, why: &str) {
+        for (mail, may_have) in all {
             let (code, end) = [
                 ("held_turn_not_sent", "The agent did not get it."),
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
-            let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
-            let message = format!("Message to {to} ({words}): {end} {why}. {next}");
+            let why = [why, "No answer came. Look at its chat first."][usize::from(may_have)];
+            let message = format!("Message to {to} ({words}): {end} {why}");
+            if self.closing() {
+                // The chat of the sender closes now. `Broker::shutdown` writes the line after that.
+                let mut left = self.left_mail.lock();
+                left.entry((mail.from, code)).or_default().push(message);
+                continue;
+            }
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
@@ -941,8 +948,31 @@ impl Inner {
         for (_, may_have) in &mut mail {
             *may_have &= sent;
         }
-        self.tell_senders(session, mail);
+        self.tell_senders(session, mail, [ENDED, STOPPED][usize::from(self.closing())]);
         self.interest_changed(st, session);
+    }
+
+    /// Mail is in memory only: what still waits when the chats have closed ends here. Each sender
+    /// gets one notice for each code. Only the wait has a limit.
+    pub(super) async fn tell_left_mail(self: &Arc<Self>, until: tokio::time::Instant) {
+        let waiting: Vec<_> = self.state.lock().mail.keys().copied().collect();
+        for id in waiting {
+            // A chat that did not close in time can still send a claimed message.
+            let open = self.sessions.has_slot(id);
+            self.close_mail(&mut self.state.lock(), id, open);
+        }
+        let notices = self.left_mail.lock().len();
+        let inner = Arc::clone(self);
+        let tell = tokio::spawn(async move {
+            let next = || inner.left_mail.lock().pop_first();
+            while let Some(((sender, code), lines)) = next() {
+                inner.capacity_notice(sender, code, lines.join("\n")).await;
+            }
+        });
+        if notices > 0 && tokio::time::timeout_at(until, tell).await.is_err() {
+            let left = self.left_mail.lock().len();
+            tracing::warn!(notices, left, "lost messages have no notice at the stop");
+        }
     }
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
