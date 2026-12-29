@@ -235,8 +235,12 @@ impl Actor {
             if let Err(CallError::Rejected(error)) = result
                 && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
             {
-                self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
-                    .await;
+                self.held_input_notice(
+                    turn,
+                    "held_turn_not_sent",
+                    "The message was not sent. Sender permission changed.",
+                )
+                .await;
                 self.flush_items().await;
                 self.note_held_input_end(turn, true);
             } else {
@@ -256,7 +260,7 @@ impl Actor {
         }
         let rest = queue.into_iter().flat_map(|queue| queue.entries);
         let message = if canceled {
-            "Fleet canceled the message before the next turn started."
+            "The message was not sent. Fleet canceled it before the next turn started."
         } else {
             "The next turn did not start. Fleet did not send the message."
         };

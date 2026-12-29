@@ -7189,7 +7189,9 @@ async fn held_bytes_pool_is_reserved_once() {
     assert_eq!(error, oracle);
     rig.kernel.sessions.interrupt(winner).await.unwrap();
     let said = hold_notice(&mut events, turn).await.message;
-    assert!(said.starts_with("Fleet canceled the message before the next turn started.\n\nx"));
+    assert!(said.starts_with(
+        "The message was not sent. Fleet canceled it before the next turn started.\n\nx"
+    ));
     hold_turn(&rig, loser, exact).await;
     rig.kernel.sessions.interrupt(loser).await.unwrap();
     for _ in 0..64 {
@@ -7241,7 +7243,7 @@ async fn only_accepted_controls_cancel() {
         assert_eq!(
             hold_notice(&mut events, turn).await.message,
             if accept {
-                "Fleet canceled the message before the next turn started.\n\ngo"
+                "The message was not sent. Fleet canceled it before the next turn started.\n\ngo"
             } else {
                 "The next turn did not start. Fleet did not send the message.\n\ngo"
             }
@@ -7274,7 +7276,9 @@ async fn accepted_shutdown_interrupt_cancels_waiting_input() {
     for (canceled, text) in [(turn, "go"), (next, "explicit")] {
         assert_eq!(
             hold_notice(&mut events, canceled).await.message,
-            format!("Fleet canceled the message before the next turn started.\n\n{text}")
+            format!(
+                "The message was not sent. Fleet canceled it before the next turn started.\n\n{text}"
+            )
         );
     }
     assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
@@ -7315,7 +7319,7 @@ async fn disconnect_never_replays_a_held_message() {
     rig.kernel.shutdown().await;
     assert_eq!(
         hold_notice(&mut events, waiting).await.message,
-        "Fleet canceled the message before the next turn started.\n\ntail"
+        "The message was not sent. Fleet canceled it before the next turn started.\n\ntail"
     );
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     assert!(!rig.items(session).await.iter().any(|item| {
