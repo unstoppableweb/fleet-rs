@@ -1,0 +1,37 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 4c74118..0918646 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1067,9 +1067,7 @@ impl Inner {
+                     return Delivery::Held;
+                 }
+             } else {
+-                if self.delivery.get().is_none() {
+-                    st.drop_reports(parent, entries);
+-                }
++                st.drop_reports(parent, entries);
+                 return Delivery::Held;
+             }
+             wake_attempt
+@@ -1328,8 +1326,11 @@ impl Inner {
+                     accepted = self.accepted_of(parent, &entries).await;
+                 }
+                 // After a reopen the store decides. It had this release before the reopen read it.
+-                if let Some(batch) = self.state.lock().notices_in(parent, life) {
++                let mut st = self.state.lock();
++                if let Some(batch) = st.notices_in(parent, life) {
+                     batch.put_back(entries, &accepted);
++                } else {
++                    st.drop_reports(parent, entries);
+                 }
+                 if result == ReportSteerOutcome::HeldForProviderEnd {
+                     Delivery::Later
+@@ -2332,7 +2333,7 @@ impl Claim {
+                 if remove {
+                     st.notices.remove(&self.session);
+                 }
+-                if stale && inner.delivery.get().is_none() {
++                if stale {
+                     st.drop_reports(self.session, entries.iter().cloned());
+                 }
+                 if inner.delivery.get().is_some()

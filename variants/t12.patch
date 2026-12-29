@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-store/src/broker_delivery.rs b/crates/fleet-store/src/broker_delivery.rs
+index 3ce2cc4..dda418d 100644
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -740,7 +740,9 @@ pub const NOT_UNREAD: &str = "report is not unread for this parent";
+ pub fn accepted(conn: &Connection, ids: &[GenerationId]) -> Result<Vec<GenerationId>> {
+     let mut taken = conn.prepare_cached(
+         "SELECT 1 FROM broker_delivery_generations
+-         WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3 AND accepted_by IS NOT NULL",
++         WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
++           AND (accepted_by IS NOT NULL OR EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS r
++                WHERE r.parent_id = ?1 AND r.child_id = ?2 AND r.generation = ?3))",
+     )?;
+     let mut accepted = Vec::new();
+     for id in ids {

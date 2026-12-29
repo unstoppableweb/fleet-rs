@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 3282d93..19bd6c5 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -494,7 +494,7 @@ impl Env {
+             tokio::pin!(changed);
+             changed.as_mut().enable();
+             let slot = self.slot(id, notice_until).await;
+-            if self.is_closing() || ((plan.scheduled || again) && request.caller.is_cancelled()) {
++            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+                 return Err(self.send_cancelled());
+             }
+             if again {

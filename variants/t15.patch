@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 3282d93..9a05477 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -497,10 +497,6 @@ impl Env {
+             if self.is_closing() || ((plan.scheduled || again) && request.caller.is_cancelled()) {
+                 return Err(self.send_cancelled());
+             }
+-            if again {
+-                // The session can have a new life since the refusal.
+-                place.may_open()?;
+-            }
+             match slot {
+                 Some(Slot::Live(live)) => {
+                     let _pending = live.pending_send();

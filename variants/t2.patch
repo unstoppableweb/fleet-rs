@@ -1,0 +1,60 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 5c3546099..a9d62cdfe 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1057,7 +1057,6 @@ impl Inner {
+             // pause of a send that found the actor gone) can still deliver a
+             // report the reopen also loaded. Claiming the batch in the
+             // session's own turn preparation would close it by construction.
+-            // The next refused turn takes that report out ([`Notices::put_back`]).
+             let wake_attempt = reservation
+                 .as_ref()
+                 .and_then(|(id, _)| ResumeAttempt::new(st.runs.get(&parent)?, *id));
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 3282d934e..e2cfc2940 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -485,7 +485,6 @@ impl Env {
+         let mut turn = plan.turn.unwrap_or_default();
+         let mut attempts = 0;
+         let mut restart_park = None;
+-        let mut again = false;
+         let place = self.line_up(id, false);
+         let notice_until = Instant::now() + NOTICE_WAIT;
+         while attempts < MAX_ATTEMPTS {
+@@ -494,13 +493,9 @@ impl Env {
+             tokio::pin!(changed);
+             changed.as_mut().enable();
+             let slot = self.slot(id, notice_until).await;
+-            if self.is_closing() || ((plan.scheduled || again) && request.caller.is_cancelled()) {
++            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+                 return Err(self.send_cancelled());
+             }
+-            if again {
+-                // The session can have a new life since the refusal.
+-                place.may_open()?;
+-            }
+             match slot {
+                 Some(Slot::Live(live)) => {
+                     let _pending = live.pending_send();
+@@ -621,7 +616,6 @@ impl Env {
+                                 && plan.delivery.is_none()
+                                 && plan.mail.is_none() =>
+                         {
+-                            again = true;
+                             #[cfg(test)]
+                             super::BEFORE_RESEND.pause(id).await;
+                             continue;
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 7f08bfc4d..9d4da9d18 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -11370,7 +11370,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     | Wake and repair | On first activation, page committed unread IDs and reconcile one wake per eligible parent life under the broker lock. Hidden or person-held reports remain held. Resume durable `repair_pending` entries by exact generation with a bounded recovery budget. After repair commits, reconcile from committed unread IDs without making the imported result runnable. Exclude accepted and fenced IDs from wake candidates. | Repeat the unread scan after restart, including after a repair commit that preceded wake registration. Resume only pending repairs; do not recreate accepted results. |
+     | Steer recovery | Before a steer, commit a fence with operation, parent life, turn, one-use steer ID and exact report IDs. Only a matching committed echo accepts them on the original turn. Release requires proof of non-submission or the turn end below. A long command can delay an echo. Log once at 45 seconds, and once at the verdict, with the report IDs. Keep the steer pending until echo or turn end. Queue other reports behind it. Never close a turn for a missing echo. | Resolve the fence before seeding a wake. Exclude unresolved IDs from acceptance and retry. Show them in `fleet_delegates` and `fleet session delegates` as **delivery unresolved; not retried**. |
+     | Unresolved wait | A steer is unresolved after a Stop, a shutdown or an unconfirmed exit. A missing echo closes no turn: a native wait ends when the agent's own helpers end, by an interrupt, a Stop or the exit. Keep all unresolved IDs and allow unrelated reports. A resumable Codex session with a native thread ID parks on an unconfirmed exit without an error. Release the slot only on confirmed process exit. Preserve exit errors. | Bind each steer to its generation. Restart recovery settles an interrupted wait as `resume_failed` with all unresolved IDs. It does not reopen the wait. |
+-    | Turn end without echo | Each end that the provider confirms releases the submitted batch for one more delivery: a completion, an interrupt, a failure, a limit or the exit of the process. A local end is no proof. Skip results the parent read for that child and generation. Warn that the parent may have seen the report. A duplicate is better than a lost result. The repeat goes in a turn, never inside a steer: the released steer keeps its report rows, each unread read marks these reports as repeats, and the store refuses a second steer for them. The store accepts the repeat before the dispatch, so no end of that turn gives a third copy. After a reopen the store decides: the reopen loads the unread reports, which can go on after the session is open, and a delivery of an earlier life that fails puts none back. The store has the release of a steer that was not sent before the session can open again. The release after a turn end is a later write than the end itself, so the broker reads the store again when it handles that release after a reopen: an accepted report does not come back, and an unread one waits for the next turn that takes reports. A successful send also removes the queued copies of its reports. A report that the store has accepted can still come back into the queue in memory: a Stop and a reopen can both come between the last life check of a delivery and the session that accepts its turn. The store then refuses each turn that carries it. So when it refuses a turn because a report is not unread, or does not reserve a steer, the broker reads which of these reports it has accepted. Those leave the queue for good, and the others go back in their order. All stay when the read fails, for an unknown report and for a report that a pending steer holds. The refusal comes before the harness is asked and leaves nothing in the store, so a message that was refused for this reason goes again at once, without these reports. It does not go again when a Stop came after it or its sender is gone: it is not sent. A message that itself opens a parked or stopped session is refused one time. The log has the session, the reason, the number of reports and how many of them were accepted. At a usage limit the repeat waits, as other reports do; the last look before the claim checks a delegate's live limit for a turn that the notice starts. After a Stop it starts nothing. The kept rows go when the parent or the child session is deleted. | Before release, recovery fences the submission. After release, the report is unread and the wake rules above apply; it keeps the warning and does not go into a steer. The read filter is in memory only. An older build takes a kept row for a fence: it does not deliver the report, and lists it as unread. |
++    | Turn end without echo | Each end that the provider confirms releases the submitted batch for one more delivery: a completion, an interrupt, a failure, a limit or the exit of the process. A local end is no proof. Skip results the parent read for that child and generation. Warn that the parent may have seen the report. A duplicate is better than a lost result. The repeat goes in a turn, never inside a steer: the released steer keeps its report rows, each unread read marks these reports as repeats, and the store refuses a second steer for them. The store accepts the repeat before the dispatch, so no end of that turn gives a third copy. After a reopen the store decides: the reopen loads the unread reports, which can go on after the session is open, and a delivery of an earlier life that fails puts none back. The store has the release of a steer that was not sent before the session can open again. The release after a turn end is a later write than the end itself, so the broker reads the store again when it handles that release after a reopen: an accepted report does not come back, and an unread one waits for the next turn that takes reports. A successful send also removes the queued copies of its reports. A report that the store has accepted can still come back into the queue in memory: a Stop and a reopen can both come between the last life check of a delivery and the session that accepts its turn. The store then refuses each turn that carries it. So when it refuses a turn because a report is not unread, or does not reserve a steer, the broker reads which of these reports it has accepted. Those leave the queue for good, and the others go back in their order. All stay when the read fails, for an unknown report and for a report that a pending steer holds. The refusal comes before the harness is asked and leaves nothing in the store, so a message that was refused for this reason goes again at once, without these reports. A message that itself opens a parked or stopped session is refused one time. The log has the session, the reason, the number of reports and how many of them were accepted. At a usage limit the repeat waits, as other reports do; the last look before the claim checks a delegate's live limit for a turn that the notice starts. After a Stop it starts nothing. The kept rows go when the parent or the child session is deleted. | Before release, recovery fences the submission. After release, the report is unread and the wake rules above apply; it keeps the warning and does not go into a steer. The read filter is in memory only. An older build takes a kept row for a fence: it does not deliver the report, and lists it as unread. |
+     | Restart after activation | Settle interrupted new-schema active generations with bounded `daemon_restarted` recovery where needed. Repair an incomplete projection from its receipt. Use the durable verdict and wake rules above before serving. | Repeat recovery by generation and operation ID. In-memory claims, timers and reservations were volatile; durable submission fences survive. |
+     | Rollback | Before the schema fence commits there is no persistent cutover to undo. After it commits, recover forward only: no downgrade, marker reset, or fallback to legacy delivery, even if delegation is disabled. | Retry with a compatible daemon from the persisted phase. |
+     | Refusal | Bound fence, page, writer and verdict waits. An import or activation refusal stops startup before readiness. Report the phase, safe reason, and available import-class counts to the owner through the startup error and logs, without report text. Do not discard unknown rows or treat a failed read as empty. If a generation cannot settle, record `storage_error` separately from its settlement or quarantine. Expose the exact generation in delivery inspection, exclude it from active queries and waits, and let unrelated trees proceed. | Retry the same durable phase after the owner resolves a startup refusal. A committed storage outcome suppresses further automatic settlement of that generation. If storage refuses even the outcome, log the exact generation and continue the bounded per-generation scan. |

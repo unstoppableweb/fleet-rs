@@ -1,0 +1,24 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 3282d93..665d6d2 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -497,10 +497,6 @@ impl Env {
+             if self.is_closing() || ((plan.scheduled || again) && request.caller.is_cancelled()) {
+                 return Err(self.send_cancelled());
+             }
+-            if again {
+-                // The session can have a new life since the refusal.
+-                place.may_open()?;
+-            }
+             match slot {
+                 Some(Slot::Live(live)) => {
+                     let _pending = live.pending_send();
+@@ -780,7 +776,7 @@ impl Env {
+                         ));
+                     }
+                     if let Ok(claim) = self.claim(id)
+-                        && place.may_open()?
++                        && (place.may_open().is_ok() || !self.is_closing())
+                     {
+                         plan.restarted_idle = restart_park
+                             .as_ref()
