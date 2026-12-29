@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 19:06:17
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 19:06:17
+@@ -1426,7 +1426,7 @@
+         for (key, attempt, kind) in earlier {
+             // Still Pending unless the sweep came first. The second change takes both.
+             let closed =
+-                (kind == OperationKind::Close).then_some(OperationChange::RecoverAbandoned {
++                false.then_some(OperationChange::RecoverAbandoned {
+                     attempt,
+                     restored: false,
+                     closed: true,

@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 19:06:17
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 19:06:17
+@@ -419,8 +419,7 @@
+     };
+     match operation.kind {
+         OperationKind::Close => false,
+-        OperationKind::Detach => true,
+-        OperationKind::Restore | OperationKind::Fork => settled,
++        OperationKind::Detach | OperationKind::Restore | OperationKind::Fork => settled,
+     }
+ }
+ 

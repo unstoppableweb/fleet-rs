@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs	2026-12-28 19:06:17
++++ b/crates/fleet-daemon/src/sessions/mod.rs	2026-12-28 19:06:17
+@@ -387,7 +387,7 @@
+     pub(crate) async fn reconcile_restart_dispatches(&self) -> ServiceResult<()> {
+         // First, because the other step can wake a conversation. An error of one
+         // does not hold back the other.
+-        let settled = self.env.settle_earlier_acp().await;
++        let settled = Ok(());
+         self.env.reconcile_restart_dispatches().await?;
+         settled
+     }

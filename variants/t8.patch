@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 19:06:17
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 19:06:17
+@@ -291,7 +291,7 @@
+                         OperationState::Failed {
+                             reason,
+                             settled: true,
+-                        } => format!("{reason}. Stop this session, then send the message again."),
++                        } => reason,
+                         OperationState::Failed { reason, .. } => reason,
+                     };
+                     return Err(StoreError::Refused(message));
