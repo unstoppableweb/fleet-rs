@@ -3364,6 +3364,8 @@ fn token_reread_classification_keeps_retryable_errors_and_marks_unchanged_identi
             matches!(sharing, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32))
         );
         assert!(sharing.is_retryable_connect() && !crate::resumable::is_fatal(&sharing));
+        let no_pipe = ClientError::io("connect", Error::from_raw_os_error(233));
+        assert!(no_pipe.is_retryable_connect() && !crate::resumable::is_fatal(&no_pipe));
     }
 
     for confirmed in [Ok(Some(TOKEN.to_vec())), Ok(None)] {
