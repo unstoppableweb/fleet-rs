@@ -479,6 +479,10 @@ impl SessionManager {
         self.env.session_detail(id).await
     }
 
+    pub(crate) fn has_park_blocking_command(&self, id: SessionId) -> bool {
+        self.env.jobs.blocking_job(id).is_some()
+    }
+
     /// Durable native consumption, independent of actor lifetime.
     pub async fn usage(
         &self,

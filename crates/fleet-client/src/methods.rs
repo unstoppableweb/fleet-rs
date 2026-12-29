@@ -917,6 +917,7 @@ impl Client {
                     last_turn_hosted_message_id: None,
                     running_turn_user_item: None,
                     running_turn_hosted_message_id: None,
+                    background_command: false,
                 },
                 false,
             )),

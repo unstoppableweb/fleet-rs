@@ -3947,6 +3947,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     "dispatch_blocked": reason,
                     "dispatch_unconfirmed": turn,
                     "dispatch_repair": repair,
+                    "background_command": true,
                 }}}),
             ),
             (
@@ -3987,15 +3988,27 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         let text = String::from_utf8(output.stdout).unwrap();
         if json {
             let response: Value = serde_json::from_str(&text).unwrap();
+            let _: fleet_core::model::Session = serde_json::from_str(&text).unwrap();
             assert_eq!(response["state"]["state"], "stopped");
             assert_eq!(response["dispatch_blocked"], reason);
             assert_eq!(response["dispatch_unconfirmed"], turn.to_string());
             assert_eq!(response["dispatch_repair"], repair);
+            assert_eq!(
+                response["background"],
+                serde_json::json!([{
+                    "kind": "other", "id": "", "description": "background-cmd", "started_at": 0
+                }])
+            );
             let turns = &response["usage"]["turns"]["items"];
             assert_eq!(turns[0]["outcome"]["outcome"], "completed");
             assert_eq!(turns[1]["outcome"], failure);
             assert!(turns[2].get("outcome").is_none(), "{turns}");
         } else {
+            assert!(
+                text.lines().any(|line| line.starts_with("background ")
+                    && line.split_whitespace().last() == Some("background-cmd")),
+                "{text}"
+            );
             for (turn, word) in [
                 (completed, "completed"),
                 (failed, "failed"),
@@ -4058,6 +4071,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         assert_eq!(body["dispatch_blocked"], reason);
         assert_eq!(body["dispatch_unconfirmed"], turn.to_string());
         assert!(body.get("dispatch_repair").is_none(), "{body}");
+        assert!(body.get("background").is_none(), "{body}");
         drop(input);
         assert!(child.wait().await.unwrap().success());
     };

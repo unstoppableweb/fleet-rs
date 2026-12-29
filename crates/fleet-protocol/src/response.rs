@@ -1562,6 +1562,9 @@ pub struct SessionDetail {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_turn_hosted_message_id: Option<String>,
+    /// Whether an authorized CLI read found a command that blocks automatic park.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_command: bool,
 }
 
 /// A repair receipt without the local principal or confirmation challenge.
