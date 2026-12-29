@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index a8338e7..3f2423c 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1106,7 +1106,7 @@ impl Env {
+             }
+             SessionState::Failed { reason } => {
+                 return Err(refuse(ServiceError::conflict(format!(
+-                    "session {id} failed: {reason}. Not sent. A person can resume it, then send"
++                    "session {id} failed: {reason}"
+                 ))));
+             }
+             // A parent's follow-up takes the held reports, too. A retry only repeats

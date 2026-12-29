@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/open.rs b/crates/fleet-daemon/src/sessions/open.rs
+index 993ed0a..4e51f5e 100644
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -357,8 +357,7 @@ async fn open_session_inner(
+         OnFailure::KeepExisting
+     } else if guarded_new {
+         OnFailure::GuardedNew
+-    } else if was_failed
+-        || !is_new && uses_acp_journal && resume.is_some() && handoff.is_none() && !is_fork
++    } else if !is_new && uses_acp_journal && resume.is_some() && handoff.is_none() && !is_fork
+     {
+         restore_prior_state(previous.clone(), on_failure)
+     } else if was_stopped && reopen_guard.is_some() {
