@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -275,7 +275,7 @@
+         ][usize::from(may_have)];
+         for mut steer in std::mem::take(&mut self.open_steers) {
+             let lost = echo.is_none_or(|echo| echo == steer.echo);
+-            if lost && steer.answered {
++            if lost {
+                 let item = (ItemId::new(), steer.turn);
+                 Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
+                 continue;

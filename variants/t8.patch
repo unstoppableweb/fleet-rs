@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8583,8 +8583,6 @@
+                 if item.is_none() {
+                     self.lose_steers(false, Some(echo)).await;
+                 }
+-                self.open_steers
+-                    .retain(|s| item.is_none() || s.echo != echo);
+                 let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
+                 if let Some(id) = item {
+                     let unsourced = self.unsourced.iter().position(|i| *i == id);

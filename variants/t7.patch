@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -242,7 +242,8 @@
+             let Some(oldest) = self.open_steers.iter().find(goes) else {
+                 break;
+             };
+-            self.lose_steers(true, Some(oldest.echo)).await;
++            let gone = oldest.echo;
++            self.open_steers.retain(|s| s.echo != gone);
+         }
+         self.open_steers.push(OpenSteer {
+             echo,

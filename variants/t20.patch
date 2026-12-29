@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -207,7 +207,7 @@
+     /// The start of `turn` went out. The copy of a whole text keeps the charge of its message.
+     pub(super) fn keep_charge(&mut self, turn: TurnId, charge: Option<Charge>) {
+         if let Some(HeldText::Whole(.., kept)) = self.held_text.get_mut(&turn) {
+-            *kept = charge;
++            drop((kept, charge));
+         }
+     }
+ 

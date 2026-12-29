@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -230,7 +230,7 @@
+         from: &Provenance,
+         input: &TurnInput,
+     ) {
+-        if matches!(from, Provenance::DelegateNotice { .. }) {
++        if false && matches!(from, Provenance::DelegateNotice { .. }) {
+             return; // The broker gives a report again itself.
+         }
+         let text = HeldText::of(input, from, self.id);

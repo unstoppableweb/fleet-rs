@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8581,7 +8581,6 @@
+                 };
+                 self.on_acp_mail_receipt(echo, verdict);
+                 if item.is_none() {
+-                    self.lose_steers(false, Some(echo)).await;
+                 }
+                 self.open_steers
+                     .retain(|s| item.is_none() || s.echo != echo);
