@@ -10,9 +10,7 @@ use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
 use fleet_core::session_credential::{cut_start, redact};
 use fleet_core::{SessionId, WorktreeId};
-use fleet_proc::{
-    Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
-};
+use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::request::BackgroundAction;
 pub use fleet_protocol::request::BackgroundCommand;
 use fleet_protocol::response::{BackgroundJob, JobStatus, JobSummary, ResponseBody};
@@ -1139,10 +1137,13 @@ impl Registry {
 
     /// The answer without a result here. The exit of a job from before a stop can lack its proof.
     fn unlisted(&self, key: &Key, agent: bool) -> ServiceResult<BackgroundJob> {
-        let earlier = |(old, job): (&Key, &Claim)| {
-            old.id == key.id && old.owner != key.owner && job.agent == agent
+        if key.owner != self.owner {
+            return Err(ServiceError::not_found("background job"));
+        }
+        let pending = |(old, job): (&Key, &Claim)| {
+            old.id == key.id && job.agent == agent && (old.owner != key.owner || self.closed())
         };
-        let open = |seat: &Seat| seat.jobs.iter().any(earlier);
+        let open = |seat: &Seat| seat.jobs.iter().any(pending);
         if self.pool.owners.lock().get(&key.owner.0).is_some_and(open) {
             return Ok(snapshot(key.id.clone(), Lookup::Unproven));
         }
@@ -1181,8 +1182,11 @@ impl Registry {
 
     fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
         let missing = || ServiceError::not_found("background job");
-        if self.closed() || key.owner != self.owner {
+        if key.owner != self.owner {
             return Err(missing());
+        }
+        if self.closed() {
+            return self.unlisted(key, true);
         }
         if let Some(slot) = self.active.iter().find(|slot| slot.key == *key) {
             if slot.agent != Some(true) {
@@ -1503,26 +1507,23 @@ async fn shutdown_for(
             None => "closed",
         },
     });
+    let mut stopped_running = false;
     let stop = || {
+        stopped_running = true;
         if let Some((record, reason)) = record.zip(reason) {
             let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
         }
     };
     let result = child.shutdown_with(ShutdownLadder::default(), stop).await;
-    let prior_exit = match &result {
-        Ok(outcome) if outcome.stage == ShutdownStage::AlreadyExited => {
+    if let Ok(outcome) = result {
+        if !stopped_running {
             return Ok(Status::Exit(outcome.kind()));
         }
-        Err(fleet_proc::ProcError::ReapTimeout { stage, .. }) => {
-            *stage == ShutdownStage::AlreadyExited
-        }
-        _ => false,
-    };
-    if result.is_err() {
+    } else {
         let Ok(Ok(exit)) = timeout(Duration::from_millis(250), child.wait()).await else {
             return Ok(Status::ReapUnconfirmed);
         };
-        if prior_exit {
+        if !stopped_running {
             return Ok(Status::Exit(exit.into()));
         }
     }
