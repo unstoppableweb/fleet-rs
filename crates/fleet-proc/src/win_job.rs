@@ -26,6 +26,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -847,15 +848,11 @@ impl ProcessWait {
     }
 }
 
-fn retain_on_unregister_error<S, P>(err: Option<io::Error>, signal: &Arc<S>, process: &Arc<P>) {
-    if let Some(error) = err {
-        tracing::warn!(%error, "UnregisterWaitEx failed; retaining wait state");
-        std::mem::forget((Arc::clone(signal), Arc::clone(process)));
-    }
-}
+struct FailedWait<W = ProcessWait>(W, Instant, Duration);
+static PARKED_WAITS: Mutex<Vec<ProcessWait>> = Mutex::new(Vec::new());
 
-impl Drop for ProcessWait {
-    fn drop(&mut self) {
+impl ProcessWait {
+    fn try_unregister(&mut self) -> io::Result<()> {
         if !self.wait_handle.0.is_null() {
             // SAFETY: `wait_handle` came from `RegisterWaitForSingleObject` and
             // is unregistered once here. Passing `INVALID_HANDLE_VALUE` blocks
@@ -863,18 +860,73 @@ impl Drop for ProcessWait {
             // callback only sets an atomic and notifies waiters, so it cannot
             // deadlock.
             let ok = unsafe { UnregisterWaitEx(self.wait_handle.0, INVALID_HANDLE_VALUE) };
-            let err = (ok == 0).then(io::Error::last_os_error);
-            if err.is_none() {
-                self.wait_handle.0 = ptr::null_mut();
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
             }
-            retain_on_unregister_error(err, &self.signal, &self.process);
+            self.wait_handle.0 = ptr::null_mut();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProcessWait {
+    fn drop(&mut self) {
+        if let Err(error) = self.try_unregister() {
+            tracing::warn!(%error, "UnregisterWaitEx failed; parking wait state");
+            let h = WaitHandle(std::mem::replace(&mut self.wait_handle.0, ptr::null_mut()));
+            PARKED_WAITS.lock().push(Self {
+                wait_handle: h,
+                signal: Arc::clone(&self.signal),
+                process: Arc::clone(&self.process),
+            });
         }
     }
 }
 
-struct WaitCleanupReq {
-    wait: ProcessWait,
+struct WaitCleanupReq<W = ProcessWait> {
+    wait: W,
     done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+fn run_wait_cleanup<W>(
+    rx: &mpsc::Receiver<WaitCleanupReq<W>>,
+    mut unreg: impl FnMut(&mut W) -> io::Result<()>,
+    (base, max, cap): (Duration, Duration, usize),
+) -> Vec<W> {
+    let (mut q, mut parked) = (Vec::<FailedWait<W>>::new(), Vec::new());
+    loop {
+        let r = match q.iter().map(|f| f.1).min() {
+            Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let disc = matches!(r, Err(mpsc::RecvTimeoutError::Disconnected));
+        if let Ok(mut req) = r {
+            if let Err(e) = unreg(&mut req.wait) {
+                tracing::warn!(error = %e, "UnregisterWaitEx failed; queueing retry");
+                if q.len() < cap {
+                    q.push(FailedWait(req.wait, Instant::now() + base, base));
+                } else {
+                    parked.push(req.wait);
+                }
+            }
+            let _ = req.done.map(|d| d.send(()));
+        }
+        let now = Instant::now();
+        q.retain_mut(|f| {
+            (!disc && now < f.1)
+                || unreg(&mut f.0)
+                    .inspect_err(|e| {
+                        tracing::warn!(error = %e, "UnregisterWaitEx retry failed");
+                        f.2 = (f.2 * 2).min(max);
+                        f.1 = now + f.2;
+                    })
+                    .is_err()
+        });
+        if disc {
+            parked.extend(q.into_iter().map(|f| f.0));
+            return parked;
+        }
+    }
 }
 
 /// Dedicated OS thread for `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` so
@@ -892,9 +944,10 @@ fn wait_cleanup_sender() -> Option<mpsc::Sender<WaitCleanupReq>> {
         std::thread::Builder::new()
             .name("fleet-proc-wait-cleanup".into())
             .spawn(move || {
-                for req in rx {
-                    drop(req.wait);
-                    let _ = req.done.map(|d| d.send(()));
+                let lim = (Duration::from_millis(50), Duration::from_secs(5), 256);
+                let p = run_wait_cleanup(&rx, ProcessWait::try_unregister, lim);
+                if !p.is_empty() {
+                    PARKED_WAITS.lock().extend(p);
                 }
             })
             .map(|_| tx)
@@ -1322,19 +1375,40 @@ fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
         .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
 }
 
+fn reject_bad_windows_path(p: &Path) -> io::Result<()> {
+    let b = p.as_os_str().as_encoded_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let has_share = |r: &[u8]| {
+        let mut it = r.split(|&c| sep(c));
+        it.next().is_some_and(|s| !s.is_empty()) && it.next().is_some_and(|s| !s.is_empty())
+    };
+    let tail = (b.len() >= 4
+        && sep(b[0])
+        && ((sep(b[1]) && matches!(b[2], b'?' | b'.')) || &b[1..3] == b"??")
+        && sep(b[3]))
+    .then(|| &b[4..]);
+    let bad = if let Some(t) = tail {
+        t.get(..7)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"volume{"))
+            || (t.get(..3).is_some_and(|h| h.eq_ignore_ascii_case(b"unc"))
+                && t.get(3).is_none_or(|&c| sep(c))
+                && !has_share(t.get(4..).unwrap_or(b"")))
+    } else {
+        b.len() >= 2 && sep(b[0]) && sep(b[1]) && !has_share(&b[2..])
+    };
+    (!bad)
+        .then_some(())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows path"))
+}
+
 fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
     use std::path::{Component::Prefix, Prefix as P};
+    reject_bad_windows_path(path)?;
     let Some(dir) = cwd else {
         return Ok(path.to_path_buf());
     };
     let inv = |m| io::Error::new(io::ErrorKind::InvalidInput, m);
-    if let Some(Prefix(x)) = dir.components().next()
-        && let P::Verbatim(s) | P::DeviceNS(s) = x.kind()
-        && let Some(b) = s.as_encoded_bytes().get(..7)
-        && b.eq_ignore_ascii_case(b"volume{")
-    {
-        return Err(inv("volume GUID working directory is not supported"));
-    }
+    reject_bad_windows_path(dir)?;
     let mut wide = path.as_os_str().encode_wide();
     let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
     let [u0, u1, u2, u3] = [wide.next(), wide.next(), wide.next(), wide.next()];
@@ -1350,7 +1424,7 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
                 P::Disk(d) | P::VerbatimDisk(d) => {
                     Some(OsString::from(format!("{}:", char::from(d))))
                 }
-                P::UNC(s, sh) | P::VerbatimUNC(s, sh) => {
+                P::UNC(s, sh) | P::VerbatimUNC(s, sh) if !s.is_empty() && !sh.is_empty() => {
                     let mut r = OsString::from(r"\\");
                     for x in [s, OsStr::new(r"\"), sh] {
                         r.push(x);
@@ -1407,6 +1481,10 @@ fn resolve_program(
         return Err(batch_script_error());
     }
 
+    if let Some(dir) = cwd {
+        reject_bad_windows_path(dir)?;
+    }
+
     let has_path_component = units
         .iter()
         .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
@@ -1424,7 +1502,9 @@ fn resolve_program(
         ));
     }
 
-    let Some(path_val) = child_path else {
+    let Some(path_val) =
+        child_path.filter(|p| std::env::split_paths(p).any(|d| !d.as_os_str().is_empty()))
+    else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "bare program cannot be resolved without PATH",
@@ -1804,10 +1884,57 @@ mod tests {
     }
 
     #[test]
-    fn wait_cleanup_retains_state_on_error_and_recovers_sender() {
+    fn wait_cleanup_retries_failed_waits_and_recovers_sender() {
+        let ((tx, rx), (dtx, drx)) = (mpsc::channel(), tokio::sync::oneshot::channel());
         let (sig, tag) = (Arc::new(ExitSignal::new()), Arc::new(1u8));
-        retain_on_unregister_error(Some(io::Error::other("x")), &sig, &tag);
-        assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (2, 2));
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (n2, lim) = (
+            Arc::clone(&n),
+            (Duration::from_millis(5), Duration::from_millis(20), 4),
+        );
+        let h = std::thread::spawn(move || {
+            run_wait_cleanup(
+                &rx,
+                move |_: &mut (Arc<ExitSignal>, Arc<u8>)| {
+                    (n2.fetch_add(1, Ordering::SeqCst) > 0)
+                        .then_some(())
+                        .ok_or_else(|| io::Error::other("x"))
+                },
+                lim,
+            )
+        });
+        tx.send(WaitCleanupReq {
+            wait: (Arc::clone(&sig), Arc::clone(&tag)),
+            done: Some(dtx),
+        })
+        .unwrap();
+        drx.blocking_recv().unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&sig) > 1 && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (1, 1));
+        assert!(
+            n.load(Ordering::SeqCst) >= 2 && {
+                drop(tx);
+                h.join().unwrap().is_empty()
+            }
+        );
+        let (tx2, rx2) = mpsc::channel();
+        for i in 0..3u8 {
+            tx2.send(WaitCleanupReq {
+                wait: i,
+                done: None,
+            })
+            .unwrap();
+        }
+        drop(tx2);
+        let rem = run_wait_cleanup(
+            &rx2,
+            |_| Err(io::Error::other("stuck")),
+            (Duration::from_millis(5), Duration::from_millis(5), 1),
+        );
+        assert_eq!(rem.len(), 3);
         let slot: Mutex<Option<u32>> = Mutex::new(None);
         let fail = || Err(io::Error::other("x"));
         assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
@@ -1897,9 +2024,28 @@ mod tests {
                 PathBuf::from(want)
             );
         }
-        let v = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w");
-        let err = resolve_program(re, Some(v), None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for raw in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w",
+            r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\w",
+            r"/??/volume{01234567-89ab-cdef-0123-456789abcdef}/w",
+            r"\\server",
+            r"\\server\",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\",
+            r"\\.\UNC\server",
+        ] {
+            let bc = Path::new(raw);
+            for r in [
+                resolve_program(re, Some(bc), None),
+                resolve_program(OsStr::new("app"), Some(bc), None),
+                anchor_to_cwd(bc, None),
+            ] {
+                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput, "{raw}");
+            }
+        }
+        for ep in [None, Some(OsStr::new("")), Some(OsStr::new(";;"))] {
+            assert!(nf(resolve_program(OsStr::new("app"), Some(&ad), ep)));
+        }
     }
 
     #[test]
