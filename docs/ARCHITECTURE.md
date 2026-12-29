@@ -12357,6 +12357,17 @@ if the reaper returns the permit first. A call for the same ID and digest
 also gets that reason while the failed worker still holds its permit. These
 unsent calls did not run. Only a new call can request another start.
 
+To limit repeated starts, the daemon keeps the last 64 distinct extension ID
+and approved digest pairs that failed. Count a failed launch, upload or compile
+or an unexpected worker end once, even if the worker was idle. Do not count
+permission refusals, a busy pool, normal stops or daemon shutdown.
+After the first failure, block new starts for 1 second.
+After the second, wait 2 seconds. After the third and each later failure,
+quarantine the pair for 60 seconds. The person sees `Busy, try again.` without
+the reason. Try again after the wait or use another approved digest. Fleet
+never retries automatically. A completed invoke clears the pair. A daemon
+restart clears all records.
+
 An approved new root of the same extension replaces the old worker between
 calls. The daemon removes the old stores and closes the input. It waits up to
 one second for the worker permit, then requests a kill if necessary. It checks
