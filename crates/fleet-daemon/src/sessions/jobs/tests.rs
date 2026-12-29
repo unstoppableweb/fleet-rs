@@ -92,6 +92,88 @@ async fn event(jobs: &mut Registry) -> Event {
 }
 
 #[tokio::test]
+async fn legacy_list_keeps_running_jobs_and_newest_results() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    for n in 0..16 {
+        jobs.results.push_back((
+            Key {
+                owner: rig.owner,
+                id: format!("result-{n}"),
+            },
+            Output {
+                expires: Instant::now() + RETENTION + Duration::from_secs(n),
+                agent: false,
+                pending: None,
+                status: Status::Exit(ExitKind::Success),
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_cut: false,
+                stderr_cut: false,
+            },
+        ));
+    }
+    for (start, end) in [(0, 5), (5, 21)] {
+        jobs.active.extend((start..end).map(|n| Slot {
+            key: Key {
+                owner: rig.owner,
+                id: format!("running-{n}"),
+            },
+            stop: CancellationToken::new(),
+            agent: Some(false),
+            started: None,
+            worker: tokio::spawn(std::future::pending()),
+        }));
+        let listed: Vec<_> = jobs
+            .legacy_jobs(Some(OPEN_LIMIT + RESULT_LIMIT))
+            .map(|(key, found)| (key.id.clone(), job_status(found)))
+            .collect();
+        let running: Vec<_> = (0..end)
+            .map(|n| (format!("running-{n}"), JobStatus::Running))
+            .collect();
+        assert!(listed.starts_with(&running), "{listed:?}");
+        if end == 5 {
+            let results: Vec<_> = (1..16)
+                .rev()
+                .map(|n| (format!("result-{n}"), JobStatus::Exited(0)))
+                .collect();
+            assert_eq!(listed[5..], results);
+        } else {
+            assert_eq!(listed, running);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_reads_omit_a_failed_start_notice_while_the_worker_waits() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let key = Key {
+        owner: rig.owner,
+        id: "no-start-notice".into(),
+    };
+    let (notice, started) = oneshot::channel();
+    let (release, wait) = oneshot::channel::<()>();
+    jobs.active.push(Slot {
+        key: key.clone(),
+        stop: CancellationToken::new(),
+        agent: None,
+        started: Some(started),
+        worker: tokio::spawn(async move {
+            let _ = wait.await;
+            Err(failed())
+        }),
+    });
+    drop(notice);
+    assert!(futures::poll!(std::pin::pin!(Registry::change(&mut jobs.active))).is_pending());
+    let listed = jobs.legacy_jobs(Some(OPEN_LIMIT + RESULT_LIMIT)).count();
+    let fetched = jobs.legacy_snapshot(&key).ok().map(|job| job.status);
+    release.send(()).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
+    assert_eq!((listed, fetched), (0, None));
+}
+
+#[tokio::test]
 async fn private_tails_survive_reap_without_trace_output() {
     let rig = Rig::new();
     let log = rig.home.path().join("log");
@@ -361,7 +443,7 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     assert!(job.stdout.is_empty() && job.stderr.is_empty());
     assert!(jobs.agent_snapshot(&other, true).is_err());
     assert!(jobs.legacy_snapshot(&key).is_err());
-    assert_eq!(jobs.legacy_jobs().count(), 1);
+    assert_eq!(jobs.legacy_jobs(None).count(), 1);
     jobs.agent_snapshot(&key, true).unwrap();
     jobs.agent_snapshot(&key, true).unwrap();
     assert!(matches!(
@@ -370,7 +452,7 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     ));
     let job = jobs.agent_snapshot(&key, true).unwrap();
     assert_eq!(job.status, JobStatus::Stopped);
-    assert_eq!(jobs.legacy_jobs().count(), 1);
+    assert_eq!(jobs.legacy_jobs(None).count(), 1);
     assert_eq!((job.stdout.as_str(), job.stderr.as_str()), ("out", "err"));
     assert!(matches!(jobs.lookup(&other), Some(Lookup::Running)));
     jobs.cancel();
@@ -976,13 +1058,17 @@ async fn only_the_issuing_open_can_read_a_result_until_expiry() {
     let mut keys = Vec::new();
     for _ in 0..17 {
         let key = rig.start(&mut jobs, &["true"]).unwrap();
-        assert!(!jobs.legacy_jobs().any(|(candidate, _)| *candidate == key));
+        assert!(
+            !jobs
+                .legacy_jobs(None)
+                .any(|(candidate, _)| *candidate == key)
+        );
         assert!(matches!(event(&mut jobs).await, Event::Started(_)));
         assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
         keys.push(key);
     }
     assert!(jobs.lookup(&keys[0]).is_none());
-    assert_eq!(jobs.legacy_jobs().count(), 16);
+    assert_eq!(jobs.legacy_jobs(None).count(), 16);
     let mut other = keys[1].clone();
     other.owner.0 = SessionId::new();
     assert!(jobs.lookup(&other).is_none());
@@ -992,7 +1078,7 @@ async fn only_the_issuing_open_can_read_a_result_until_expiry() {
     assert!(jobs.lookup(&keys[1]).is_some());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(901)).await;
-    assert_eq!(jobs.legacy_jobs().count(), 0);
+    assert_eq!(jobs.legacy_jobs(None).count(), 0);
     assert!(jobs.lookup(&keys[16]).is_none());
     rig.drained();
 }

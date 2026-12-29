@@ -133,8 +133,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. If Fleet says the job may have started, do not retry.
   Inspect the worktree. Use `fleet bg <ses> --list` to see IDs and states only.
   The same callers as for `--get` see running jobs and retained results.
+  The list shows all running jobs first. It adds results, newest first, up to a total of 20 rows.
   For a local person, a missing session gives `no such session` and exit 1.
-  If Fleet says `Try again`, repeat only the list request. Do not start the command again.
+  If the LIST request says `Try again`, repeat only the list request. Do not start the command again.
   A missing ID does not mean that the command did not run.
   The list is empty after a restart of Fleet, so an empty list does not prove that a command never ran.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
@@ -144,9 +145,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
   the RPC succeeded, not the job.
-  Limits: four running per owner, 64 total, 30 minutes; last 16 results for
-  15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
-  daemon shutdown cancel jobs and discard results.
+  Fleet admits up to four jobs per owner and 64 in total. Each job has a 30-minute limit.
+  Fleet retains the last 16 results for 15 minutes, with up to 4 KiB per stream.
+  Stop, handoff, permission withdrawal and daemon shutdown cancel jobs and discard results.
   After a fleetd crash, run `fleet status` to find possible survivors.
   Check the warnings for the PID, start time and any unconfirmed records.
   When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. An action that is in progress before the change is confirmed can still finish; after the confirmation nothing runs.

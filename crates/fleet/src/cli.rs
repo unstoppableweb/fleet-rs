@@ -74,7 +74,8 @@ pub(crate) enum Command {
         /// Read the status and, after the job ends, its output.
         #[arg(long, value_name = "ID", conflicts_with = "argv")]
         get: Option<String>,
-        /// List IDs and states for up to four running jobs and 16 results.
+        /// List IDs and states for all running jobs and the newest results.
+        /// It adds results, newest first, up to a total of 20 rows.
         /// For a local person, a missing session gives “no such session” and exit 1.
         /// If Fleet says “Try again”, repeat only the list request.
         /// Results expire after 15 minutes.
