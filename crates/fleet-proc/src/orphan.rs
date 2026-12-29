@@ -428,7 +428,7 @@ impl OrphanRegistry {
 
     /// Forget an untracked reaped child.
     ///
-    /// Tracked registrations must be removed with [`Self::remove_with_token`].
+    /// Tracked registrations (recorded internally by the supervisor) are ignored here.
     pub fn remove(&self, pid: u32) {
         let mut live = self.inner.live.lock();
         if live.get(&pid).is_some_and(|(token, _)| token.is_none()) {
@@ -2043,11 +2043,14 @@ mod decision_tests {
     #[cfg(not(windows))]
     #[test]
     fn unix_load_clears_job_owned_and_retains_surviving_group_member() {
+        let (leader, child) = (u32::MAX - 2, u32::MAX - 1);
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("children.json");
         std::fs::write(
             &path,
-            br#"{"version":1,"children":[{"pid":500,"pgid":500,"start_time":7,"label":"a","program":"p","spawned_at":1,"job_owned":true}]}"#,
+            format!(
+                r#"{{"version":1,"children":[{{"pid":{leader},"pgid":{leader},"start_time":7,"label":"a","program":"p","spawned_at":1,"job_owned":true}}]}}"#
+            ),
         )
         .expect("write");
         let reg = super::OrphanRegistry::open(&path).expect("open");
@@ -2055,9 +2058,9 @@ mod decision_tests {
         assert_eq!(inherited.len(), 1);
         assert!(!inherited[0].job_owned);
         let mut os = Fake::default();
-        os.groups.insert(500, Some(vec![501]));
-        os.start.insert(501, 8);
-        os.exists.insert(501, Some(true));
+        os.groups.insert(leader, Some(vec![child]));
+        os.start.insert(child, 8);
+        os.exists.insert(child, Some(true));
         let report = reg.check_with(false, &os);
         assert_eq!((report.survivors.len(), report.stale), (1, 0));
     }
