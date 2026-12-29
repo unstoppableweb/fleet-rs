@@ -7307,7 +7307,13 @@ async fn a_started_message_keeps_its_charge_until_the_chat_shows_it() {
     let exact = TurnInput::text("x".repeat(1024 * 1024 - overhead));
     let turn = hold_turn(&rig, session, exact).await;
     hold_end(&probe, session, active, TurnOutcome::Completed).await;
-    // This event is handled only after the answer to the start.
+    // Its start event must not come in one batch with that end: the session is busy then, and
+    // Fleet does not start the message.
+    wait_for("the start", || async {
+        let started = *probe.last_start.lock().unwrap() == Some(turn);
+        started.then_some(())
+    })
+    .await;
     hold_start_event(&probe, session, turn).await;
     rig.wait_state(session, "running", |s| *s == SessionState::Running { turn })
         .await;
