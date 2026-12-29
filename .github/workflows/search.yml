@@ -1,0 +1,24 @@
+name: search
+on:
+  push:
+    branches: [check-state-search-1]
+permissions:
+  contents: read
+jobs:
+  part:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        k: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run
+        env:
+          K: ${{ matrix.k }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: |
+          awk -v k=$K 'NR%6==k' parts.rest | tr '\n' '\0' | xargs -0 -P 3 -I{} python3 -I ./deep.py s103 6 "{}" | sed 's/^/R6 /'
+          awk -v k=$K 'int((NR-1)/5)%6==k' jobs | tr '\n' '\0' | xargs -0 -n5 -P 3 python3 -I ./part.py | sed 's/^/R78 /'
