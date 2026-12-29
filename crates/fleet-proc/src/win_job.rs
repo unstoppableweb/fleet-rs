@@ -872,13 +872,13 @@ impl ProcessWait {
 impl Drop for ProcessWait {
     fn drop(&mut self) {
         if let Err(error) = self.try_unregister() {
-            tracing::warn!(%error, "UnregisterWaitEx failed; parking wait state");
             let h = WaitHandle(std::mem::replace(&mut self.wait_handle.0, ptr::null_mut()));
             PARKED_WAITS.lock().push(Self {
                 wait_handle: h,
                 signal: Arc::clone(&self.signal),
                 process: Arc::clone(&self.process),
             });
+            tracing::warn!(%error, "UnregisterWaitEx failed; parking wait state");
         }
     }
 }
@@ -900,16 +900,19 @@ fn run_wait_cleanup<W>(
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         let disc = matches!(r, Err(mpsc::RecvTimeoutError::Disconnected));
-        if let Ok(mut req) = r {
-            if let Err(e) = unreg(&mut req.wait) {
-                tracing::warn!(error = %e, "UnregisterWaitEx failed; queueing retry");
-                if q.len() < cap {
-                    q.push(FailedWait(req.wait, Instant::now() + base, base));
-                } else {
-                    parked.push(req.wait);
+        if let Ok(WaitCleanupReq { mut wait, done }) = r {
+            match unreg(&mut wait) {
+                Ok(()) => drop(wait),
+                Err(e) => {
+                    tracing::warn!(error = %e, "UnregisterWaitEx failed; queueing retry");
+                    if q.len() < cap {
+                        q.push(FailedWait(wait, Instant::now() + base, base));
+                    } else {
+                        parked.push(wait);
+                    }
                 }
             }
-            let _ = req.done.map(|d| d.send(()));
+            let _ = done.map(|d| d.send(()));
         }
         let now = Instant::now();
         q.retain_mut(|f| {
@@ -1515,7 +1518,10 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = anchor_to_cwd(&dir, cwd)?.join(program);
+        let Ok(base) = anchor_to_cwd(&dir, cwd) else {
+            continue;
+        };
+        let candidate = base.join(program);
         if let Some(found) = find_native_executable_at(&candidate, false) {
             return finalize_resolved_program(&found);
         }
@@ -1885,13 +1891,24 @@ mod tests {
 
     #[test]
     fn wait_cleanup_retries_failed_waits_and_recovers_sender() {
+        struct SlowDrop(Arc<AtomicBool>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(30));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        fn req<W>(wait: W, done: Option<tokio::sync::oneshot::Sender<()>>) -> WaitCleanupReq<W> {
+            WaitCleanupReq { wait, done }
+        }
+        let (ms, lim) = (
+            Duration::from_millis,
+            (Duration::from_millis(5), Duration::from_millis(20), 4),
+        );
         let ((tx, rx), (dtx, drx)) = (mpsc::channel(), tokio::sync::oneshot::channel());
         let (sig, tag) = (Arc::new(ExitSignal::new()), Arc::new(1u8));
         let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (n2, lim) = (
-            Arc::clone(&n),
-            (Duration::from_millis(5), Duration::from_millis(20), 4),
-        );
+        let n2 = Arc::clone(&n);
         let h = std::thread::spawn(move || {
             run_wait_cleanup(
                 &rx,
@@ -1903,38 +1920,34 @@ mod tests {
                 lim,
             )
         });
-        tx.send(WaitCleanupReq {
-            wait: (Arc::clone(&sig), Arc::clone(&tag)),
-            done: Some(dtx),
-        })
-        .unwrap();
+        tx.send(req((Arc::clone(&sig), Arc::clone(&tag)), Some(dtx)))
+            .unwrap();
         drx.blocking_recv().unwrap();
         let dl = Instant::now() + Duration::from_secs(2);
         while Arc::strong_count(&sig) > 1 && Instant::now() < dl {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(ms(5));
         }
+        drop(tx);
         assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (1, 1));
-        assert!(
-            n.load(Ordering::SeqCst) >= 2 && {
-                drop(tx);
-                h.join().unwrap().is_empty()
-            }
-        );
+        assert!(n.load(Ordering::SeqCst) >= 2 && h.join().unwrap().is_empty());
         let (tx2, rx2) = mpsc::channel();
         for i in 0..3u8 {
-            tx2.send(WaitCleanupReq {
-                wait: i,
-                done: None,
-            })
-            .unwrap();
+            tx2.send(req(i, None)).unwrap();
         }
         drop(tx2);
-        let rem = run_wait_cleanup(
-            &rx2,
-            |_| Err(io::Error::other("stuck")),
-            (Duration::from_millis(5), Duration::from_millis(5), 1),
+        assert_eq!(
+            run_wait_cleanup(&rx2, |_| Err(io::Error::other("s")), (ms(5), ms(5), 1)).len(),
+            3
         );
-        assert_eq!(rem.len(), 3);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ((tx3, rx3), (d3tx, d3rx)) = (mpsc::channel(), tokio::sync::oneshot::channel());
+        let h3 = std::thread::spawn(move || run_wait_cleanup(&rx3, |_| Ok(()), lim));
+        tx3.send(req(SlowDrop(Arc::clone(&dropped)), Some(d3tx)))
+            .unwrap();
+        d3rx.blocking_recv().unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+        drop(tx3);
+        assert!(h3.join().unwrap().is_empty());
         let slot: Mutex<Option<u32>> = Mutex::new(None);
         let fail = || Err(io::Error::other("x"));
         assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
@@ -2043,9 +2056,19 @@ mod tests {
                 assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput, "{raw}");
             }
         }
+        let app = OsStr::new("app");
         for ep in [None, Some(OsStr::new("")), Some(OsStr::new(";;"))] {
-            assert!(nf(resolve_program(OsStr::new("app"), Some(&ad), ep)));
+            assert!(nf(resolve_program(app, Some(&ad), ep)));
         }
+        let mixed = std::env::join_paths([
+            Path::new(r"\\server\"),
+            Path::new(r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\w"),
+            ad.as_path(),
+        ])
+        .unwrap();
+        assert_eq!(resolve_program(app, Some(&ad), Some(&mixed)).unwrap(), ae);
+        let bad_only = std::env::join_paths([r"\\server\", r"\\?\UNC\server"]).unwrap();
+        assert!(nf(resolve_program(app, Some(&ad), Some(&bad_only))));
     }
 
     #[test]
