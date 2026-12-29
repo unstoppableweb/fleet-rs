@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 7491e83..2fb41a9 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -775,7 +775,7 @@ impl Env {
+                 tokio::time::timeout_at(gate_deadline, self.check_reopenable(&session, applying))
+                     .await
+                     .map_err(|_| refuse(gate_error()))?
+-                    .map_err(|error| if failed { with_next_step(error) } else { error })?;
++                    .map_err(|error| if failed { error } else { error })?;
+                 // A guarded start announces only after startup is authorized
+                 // and the driver opens, but before the actor can take a turn.
+                 let _reopening = if guard.is_none() {

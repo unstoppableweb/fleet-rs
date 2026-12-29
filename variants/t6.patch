@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index c692b60..f33f8d0 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -889,7 +889,7 @@ impl Env {
+         let failed = matches!(session.state, SessionState::Failed { .. });
+         let other = || foreign_acp.then(|| "its conversation is of another agent".to_owned());
+         if (failed || !applying && !fresh_acp && !foreign_acp)
+-            && let Some(why) = self.resume_blocker(session).or_else(other)
++            && let Some(why) = self.resume_blocker(session).or_else(|| other().filter(|_| false))
+         {
+             return Err(ServiceError::unsupported(format!(
+                 "session {id} is {} and cannot be resumed: {why}",

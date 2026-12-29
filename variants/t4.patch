@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 5683c7a..e5e5716 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -890,7 +890,7 @@ impl Inner {
+             // while its row still reads as ended, however long it waits for
+             // room or its harness: that batch is not a stopped parent's to
+             // drop.
+-            let reopening = !row.hidden
++            let reopening = row.state == SessionState::Stopped
+                 && matches!(
+                     self.state.lock().away.get(&parent),
+                     Some(Away::Reopening(_))

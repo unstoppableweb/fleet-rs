@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index c692b60..3aaa1b0 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -653,7 +653,7 @@ impl Env {
+                 self.check_old_program(id)?;
+                 // No open runs a claim: an approved plan waits for the person again.
+                 if let Some(plan) = &mut session.pending_plan {
+-                    plan.claim = plan.claim.or(plan.implementing.take());
++                    let _ = plan;
+                 }
+                 true
+             }
