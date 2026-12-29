@@ -11938,17 +11938,26 @@ impl Actor {
         // close is pending and deliberately does not drain actor commands.
         self.drain_route_notices(true).await;
         self.flush_account_transition().await;
-        let teardown_only = teardown_unconfirmed
-            && self.failed.is_none()
-            && self.closing.as_ref().is_some_and(|closing| {
-                closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
-            });
+        let parking = self.closing.as_ref().is_some_and(|closing| {
+            closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
+        });
+        let teardown_only = teardown_unconfirmed && self.failed.is_none() && parking;
         // Codex's shared process can retain a thread after an adapter error;
         // neither that nor a failed close is safe for a cold endpoint edit.
         // An archive failure with a retired process is a clean adapter exit:
         // keep the native id and park/stop resumably through the normal path.
-        let codex = self.live.row.lock().harness.kind == HarnessKind::Codex;
-        if (self.closing.is_some() || codex)
+        let kind = self.live.row.lock().harness.kind;
+        let codex = kind == HarnessKind::Codex;
+        // A park asks an ACP agent for no close, so an error that the adapter reports
+        // with the end is about the agent or the store: the park did not fail. An
+        // unconfirmed native close still fails; its words send the person to Stop.
+        let parked = parking
+            && kind == HarnessKind::Acp
+            && self.compaction_exit_received
+            && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));
+        if parked && let Some(error) = &error {
+            tracing::warn!(session = %self.id, %error, "the agent ended with an error during a park");
+        } else if (self.closing.is_some() || codex)
             && let Some(error) = &error
         {
             // A handoff park stores and publishes fixed words; the adapter's

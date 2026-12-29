@@ -21043,6 +21043,95 @@ async fn acp_duplicate_stop_joins_the_accepted_close_result() {
     rig.kernel.shutdown().await;
 }
 
+/// A park asks an ACP agent for no close. When the adapter reports the end, an
+/// error in it does not make the park fail: the log has it, and the next message
+/// opens the conversation. A Stop, a native close that was not confirmed, and an
+/// end that Fleet makes itself still fail.
+#[tokio::test]
+async fn an_acp_park_is_parked_when_the_adapter_reports_an_error() {
+    use CloseMode::{Park, Stop};
+    use HarnessKind::{Acp, Claude};
+    const CRASH: &str = "synthetic agent exit";
+    const REFUSED: &str = "synthetic refusal; retry Stop to confirm the native close";
+    tempfile::keep_log_lines();
+    for (kind, mode, error, confirmed, parked) in [
+        (Acp, Park, Some(CRASH), true, true),
+        (Acp, Park, Some(CRASH), false, true),
+        (Acp, Park, Some(REFUSED), false, false),
+        // The adapter reports no end.
+        (Acp, Park, None, false, false),
+        (Acp, Stop, Some(CRASH), false, false),
+        (Claude, Park, Some(CRASH), false, false),
+    ] {
+        let case = format!("{kind:?} {mode:?} {error:?} {confirmed}");
+        let gate = Arc::new(Gate::new());
+        let probe = Arc::new(Probe {
+            accepted_close_gate: Some(Arc::clone(&gate)),
+            ..Probe::default()
+        });
+        let drivers = DriverRegistry::new().with(Arc::new(ProbeDriver {
+            probe: Arc::clone(&probe),
+            resume: true,
+            kind,
+        }));
+        let rig = rig_with(limits(8, 4), drivers).await;
+        let sessions = &rig.kernel.sessions;
+        let mut request = rig.req(None, None);
+        request.harness = HarnessRef::new(kind);
+        let ctx = RequestCtx::internal();
+        let id = sessions.create(&ctx, request).await.unwrap().id;
+        let log = rig.home.path().join("park-log");
+        let _capture = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::fs::File::create(&log).unwrap())
+                .finish(),
+        );
+        let close = tokio::spawn({
+            let kernel = Arc::clone(&rig.kernel);
+            async move {
+                match mode {
+                    Park => kernel.sessions.park(id).await,
+                    Stop => kernel.sessions.stop(id).await,
+                }
+            }
+        });
+        gate.wait().await;
+        if let Some(error) = error {
+            let error = Some(error.into());
+            let end = if confirmed {
+                HarnessEvent::Exited { error }
+            } else {
+                HarnessEvent::UnconfirmedExit { error }
+            };
+            probe.sink(id).send(end).await.unwrap();
+        } else {
+            // The actor sets its own limit after the close was accepted.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::resume();
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(60), close).await;
+        assert_eq!(closed.unwrap().unwrap().is_ok(), parked, "{case}");
+        let state = rig.state(id).await;
+        if parked {
+            assert_eq!(state, SessionState::Parked, "{case}");
+            let log = std::fs::read_to_string(&log).unwrap();
+            let line = format!("session={id} error={CRASH}");
+            assert!(log.contains(&line), "{case}: {log}");
+            rig.send(id, "synthetic next").await.unwrap();
+        } else {
+            assert!(
+                matches!(state, SessionState::Failed { .. }),
+                "{case}: {state:?}"
+            );
+        }
+        gate.release.add_permits(8);
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn acp_stop_during_park_takes_the_cold_stop_without_upgrading_park() {
     let probe = Arc::new(Probe {

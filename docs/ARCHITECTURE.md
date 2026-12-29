@@ -8437,7 +8437,18 @@ and any wait for `Exited` sink space. Urgent reports stay queued until the
 sink accepts them, including when teardown interrupts a blocked drain.
 On stop, detach the route and wait for native `session/close` up to its
 own timeout before publishing `Exited`. If the drain deadline has already
-passed, enqueue `Exited` only if the sink has room. While an earlier mode edit is
+passed, enqueue `Exited` only if the sink has room. An exit that found no room
+is not lost: after everything is released, `EventSink::end` keeps it beside the
+full queue. It takes no slot and nothing waits. A late reader gets all queued
+events, then this exit, then the end of the stream. The first end counts, a
+later one does nothing. A teardown that a lost connection cuts short ends the
+stream in the same way. A watchdog exit keeps its cutoff: after it, no exit comes.
+A late exit brings no new proof and no new journal attempt. When the store
+refuses its final write, the row keeps its old state until the next message or
+start. When the end of the turn is not proven, one Stop is needed first. A park
+asks the agent for no close. When the adapter reports its end with an error, the
+session is parked and the error goes to the log. An unconfirmed native close, a
+handoff, and an end that the daemon makes itself still fail. While an earlier mode edit is
 unconfirmed, the mode cache is only what was asked for: an edit that would be
 "nothing to send" against it is sent again, so a retried downgrade is
 confirmed by the agent or fails, never reported applied from the cache. A
@@ -8454,7 +8465,8 @@ taken before the close is used. One deadline (the stall timeout) bounds the
 whole drain, the work per message included (a full sink on a prompt reply or the
 open's events); when the deadline passes, or the sink closes under an event,
 what is left is settled (requests cancelled) and logged, and nothing more is
-emitted, so no step blocks on that sink. Each mode edit
+queued, so no step blocks on that sink; only the end of the stream still comes
+(`EventSink::end`). Each mode edit
 has an id and a generation: only its own completion settles it, and a
 completion that is not of the newest edit, or that comes while closing, is
 dropped with an error and changes nothing else. A compaction turn denies every
