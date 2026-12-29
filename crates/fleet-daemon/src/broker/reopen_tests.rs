@@ -34172,15 +34172,11 @@ async fn parent_wins_during_check() {
 
 #[cfg(feature = "test-support")]
 async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        wait_for("the confirmed timeout", || async {
-            rig.delegation_settled(root, child).await.then_some(())
-        })
-        .await;
-        record(rig, root, child).await
+    wait_for("the due wait to settle after the blocker ends", || async {
+        rig.delegation_settled(root, child).await.then_some(())
     })
-    .await
-    .expect("the due wait must settle after the blocker ends");
+    .await;
+    let result = record(rig, root, child).await;
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
     assert_eq!(rig.state(child).await, SessionState::Idle);
@@ -34537,14 +34533,10 @@ async fn background_timeout_keeps_session_with_or_without_tasks() {
         if clear {
             clear_background(&rig, child).await;
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            wait_for("background timeout settlement", || async {
-                rig.delegation_settled(root, child).await.then_some(())
-            })
-            .await;
+        wait_for("the background wait to end with no follow-up", || async {
+            rig.delegation_settled(root, child).await.then_some(())
         })
-        .await
-        .expect("background wait must expire even if no follow-up ever starts");
+        .await;
         assert_eq!(rig.state(child).await, SessionState::Idle);
         let page = rig
             .kernel
