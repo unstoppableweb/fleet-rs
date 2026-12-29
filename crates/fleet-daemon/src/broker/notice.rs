@@ -52,7 +52,7 @@ use fleet_store::broker_delivery::{
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
-    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
+    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome, REFUSED,
 };
 use super::state::{
     Away, Continuation, GrantedJob, Guard, Job, Key, Life, Mail, NoticeEntry, Notices, State,
@@ -2139,7 +2139,8 @@ impl MailWorker {
         let head = st.mail.get(&self.session)?.front()?;
         let lost = lost.filter(|_| !keep).map(|_| (head.clone(), may_have));
         let idle = st.finish_mail(self.session, token, keep)?;
-        self.inner.tell_senders(self.session, Vec::from_iter(lost));
+        self.inner
+            .tell_senders(self.session, Vec::from_iter(lost), REFUSED);
         if !keep {
             st.mail_tries.remove(&self.session);
         }
@@ -2357,7 +2358,7 @@ impl Claim {
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
-                    inner.tell_senders(self.session, vec![(rider, !refused)]);
+                    inner.tell_senders(self.session, vec![(rider, !refused)], REFUSED);
                 }
             }
             if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {

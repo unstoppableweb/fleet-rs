@@ -2281,15 +2281,16 @@ async fn the_sender_of_lost_mail_is_told_once() {
         let mut queue = |part: &str, code: Option<&str>, floor: Option<PermissionMode>| {
             let text = format!("{case} {part} {}", "x".repeat(90));
             if let Some(code) = code {
-                let end = if code == LOST {
-                    "The agent did not get it. Its session ended, was closed or refused it. You can send it again."
-                } else {
-                    "The agent may have it. No answer came. Look at its chat first."
+                let end = match case {
+                    _ if code == UNKNOWN => "may have it. No answer came. Look at its chat first.",
+                    "worktree" => "did not get it. Its worktree is gone.",
+                    "report wait" | "stop" => "did not get it. Its session ended or was closed.",
+                    _ => "did not get it. Its session refused it. You can send it again.",
                 };
                 let words = &text[..80];
                 want.push((
                     code.to_owned(),
-                    format!("Message to {root} ({words}): {end}"),
+                    format!("Message to {root} ({words}): The agent {end}"),
                 ));
             }
             let authority = floor.map(|floor| QueuedAuthority {
@@ -2364,7 +2365,7 @@ async fn all_mail_notices(rig: &Rig, sender: SessionId) -> Vec<(String, String)>
         text: "last loss".into(),
         authority: None,
     };
-    rig.inner().tell_senders(root, vec![(last, false)]);
+    rig.inner().tell_senders(root, vec![(last, false)], "");
     let codes = ["held_turn_not_sent", "delivery_unknown"];
     let mut told = wait_for("the last notice of the sender", || async {
         let told = stored_notices(rig, sender, &codes).await;
@@ -14192,8 +14193,8 @@ async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> 
         text: text.into(),
         authority: None,
     };
-    rig.inner().tell_senders(to, vec![(mail, false)]);
-    let end = "The agent did not get it. Its session ended, was closed or refused it. You can send it again.";
+    rig.inner().tell_senders(to, vec![(mail, false)], "Lost.");
+    let end = "The agent did not get it. Lost.";
     let line = format!("Message to {to} ({text}): {end}");
     Box::pin(wait_for("the notice of the lost message", || async {
         let told = stored_notices(rig, from, &["held_turn_not_sent"]).await;
@@ -36291,6 +36292,52 @@ async fn each_end_of_a_session_tells_who_wrote_to_it() {
         assert!(last.1.contains(&format!("({end})")), "{end}: {told:?}");
     }
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Messages wait when Fleet stops. Each sender is told one time, in one notice for each answer,
+/// also when the stop looks at a chat (`early`) before that chat ends.
+#[tokio::test]
+async fn a_stop_of_fleet_tells_who_wrote_to_a_session() {
+    const LOST: &str =
+        "The agent did not get it. Fleet stopped. Unless its session ended, you can send it again.";
+    const UNKNOWN: &str = "The agent may have it. No answer came. Look at its chat first.";
+    let (start, id) = (tokio::time::Instant::now(), uuid::Uuid::now_v7());
+    let codes = ["held_turn_not_sent", "delivery_unknown"];
+    for early in [false, true] {
+        let mut rig = Box::pin(Rig::new()).await;
+        Box::pin(enable_cutover(&rig)).await;
+        let (sender, parked, claimed) = (rig.root().await, rig.root().await, rig.root().await);
+        // The stop parks a chat, but it ends one that cannot be resumed.
+        let ends = rig.root_with("fake:resume=0").await;
+        rig.kernel.sessions.park(parked).await.unwrap();
+        rig.kernel.sessions.park(claimed).await.unwrap();
+        let rows = [(parked, LOST), (ends, LOST), (claimed, UNKNOWN)];
+        for (to, _) in rows {
+            guarded_mail(&rig, to, sender, "note");
+        }
+        let actor = rig.kernel.sessions.mail_actor(sender).unwrap();
+        let token = rig.inner().state.lock().claim_mail(claimed, 1, false, None);
+        for step in [super::MailEvidence::Bind, super::MailEvidence::Submit(id)] {
+            let mut st = rig.inner().state.lock();
+            assert!(st.transition_mail(claimed, token.unwrap(), &actor, id, step));
+        }
+        if early {
+            rig.kernel.deps.shutdown.cancel();
+            rig.inner().tell_left_mail(start).await;
+            assert_eq!(rig.inner().left_mail.lock().len(), 2, "no wait");
+            let left = async || stored_notices(&rig, sender, &codes).await.get(1).cloned();
+            wait_for("both notices", left).await;
+        }
+        Box::pin(rig.restart()).await;
+        let told = stored_notices(&rig, sender, &codes).await;
+        assert_eq!(told.len(), 2, "early={early}: {told:?}");
+        let mut lines: Vec<_> = told.iter().flat_map(|(_, text)| text.lines()).collect();
+        let mut want = rows.map(|(to, end)| format!("Message to {to} (note): {end}"));
+        lines.sort_unstable();
+        want.sort();
+        assert_eq!(lines, want, "early={early}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 /// The user texts of `id` once one has `text`, which must be there one time.

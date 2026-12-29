@@ -5641,8 +5641,11 @@ updates instead:
   fails. Draining also fences new broker
   mail. Without force, held mail refuses removal. With force, the kernel
   discards held mail and releases its queue charge before stopping sessions.
-  When the row of a worktree has left the index, by any way, Fleet ends the mail
-  that still waits for its sessions and tells each sender (`end_mail`).
+  When a removal, a reuse or a detach has taken the row of a worktree out of the
+  index, Fleet ends the mail that still waits for its sessions and tells each
+  sender (`end_mail`). Three cases are not covered: a removal whose row could not
+  be deleted, a store that cannot be read at that moment, and the record of a
+  session from an early version with neither a worktree ID nor a checkout ID.
   Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
@@ -10412,7 +10415,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   The sender of queued mail that leaves the queue without a delivery gets one
   notice in its transcript, with at most the first 80 bytes of the message:
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
-  it may have it. This holds for a refusal, an unknown dispatch, a stop or
+  it may have it. The words say "You can send it again" only where a second send
+  can work: after a refusal, and after a stop of Fleet unless the session ended.
+  This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a start that fails, a closed tab, a report wait
   that ends without a confirmation, and a worktree that goes away (a forced or
   recovered removal, a reuse, a detach). Each end of
@@ -10439,13 +10444,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   of the sender reads the same text (see "Fleet's own lines"). The notice is
   posted once, without a second try. If its write fails and the sender is a
   delegate with an open run, only the log has a line. Queued mail is
-  in memory only: a crash or a restart loses it, and at a shutdown the notice
-  can be missing. So `fleet_send_message` looks at the shutdown mark
+  in memory only, and no start sends it again. At a normal stop, what still
+  waits ends when the chats have closed (`tell_left_mail`), and the claim decides
+  as at each other end. A sender gets one notice for each code, with a line for
+  each message. These notices and those of the person's queued texts share one
+  wait of 1 s. If that is too short, the log counts these notices, and how many
+  of them are not begun. After a crash there is no notice.
+  So `fleet_send_message` looks at the shutdown mark
   (`Kernel::shutdown`) again under the lock of the queue. When it sees the mark,
   it queues nothing, and refuses the message with a retryable error that says
   that nothing was sent. The mark is not set under that lock, so a message can
-  pass this look just before the mark. That message is lost, as is mail that was
-  queued earlier, also while `fleetd` waits for its pre-shutdown hook. A message
+  pass this look just before the mark. Its sender is told at the stop, as for
+  mail that was queued earlier. A message
   whose turn is stored before the agent refuses it can also be lost without a
   notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
