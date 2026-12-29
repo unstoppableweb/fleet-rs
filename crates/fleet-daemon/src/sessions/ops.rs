@@ -471,7 +471,10 @@ impl Env {
             return Err(refusal);
         }
         let files = Some(input.attachments.clone());
-        let staged = self.attachments.staged_uploads(id, files).await;
+        let staged = self
+            .attachments
+            .staged_uploads_for(id, files, input.meta.is_stored_only())
+            .await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses

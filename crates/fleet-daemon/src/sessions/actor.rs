@@ -3679,6 +3679,7 @@ impl Actor {
         let mut ended_unsent = false;
         let mut known_unsent = true;
         let result = if let Err(error) = explicit_steer_preflight {
+            drop(input);
             Err(error)
         } else if steering {
             if let Some(active) = self
@@ -3695,11 +3696,13 @@ impl Actor {
                     })
                     .map(|()| active)
             } else {
+                drop(input);
                 Err(ServiceError::conflict("no turn is running to steer")
                     .not_sent()
                     .into())
             }
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
+            drop(input);
             let closed = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed));
             Err(if scheduled && closed {
                 self.scheduled_close_before_dispatch()
