@@ -1670,7 +1670,6 @@ impl State {
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
                     || matches!(e.reason, Some((_, true)))
-                    || e.retried
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,
