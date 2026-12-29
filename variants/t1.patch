@@ -1,0 +1,292 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 1335ee63b..3af07162e 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -803,20 +803,18 @@ impl Inner {
+             let inner = Arc::clone(&inner);
+             let authority = authority.clone();
+             Box::pin(async move {
+-                let checked = inner.reach.queued_sender_floor(from, &authority).await;
++                let floor = inner.reach.queued_sender_floor(from, &authority).await;
+                 let row = inner.sessions.get(to).await?;
+                 let ceiling = inner.sessions.autonomy(to, row.permission_mode).ceiling;
+-                if ceiling.within(checked.unwrap_or(PermissionMode::Plan)) {
++                if ceiling.within(floor) {
+                     return Ok(());
+                 }
+-                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?checked, ?ceiling, "refused queued message outside sender reach");
+-                let why = checked.map_or_else(
+-                    || "was refused: Fleet could not check the sender or its process".to_owned(),
+-                    |floor| format!("exceeds sender authority ({floor:?} < {ceiling:?})"),
+-                );
++                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?floor, ?ceiling, "refused queued message outside sender reach");
+                 Err(ServiceError::new(
+                     ErrorCode::Unauthorized,
+-                    format!("queued message to {to} {why}"),
++                    format!(
++                        "queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"
++                    ),
+                 ))
+             })
+         })
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 3f7733517..c38f1d5e1 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -420,7 +420,6 @@ impl Inner {
+         };
+         let Some(auth) = &mail.authority else { return };
+         let limit = self.reach.queued_sender_floor(child, auth).await;
+-        let limit = limit.unwrap_or(fleet_core::model::PermissionMode::Plan);
+         #[cfg(test)]
+         self.gates.peer_sending.pause(parent).await;
+         let mut st = self.state.lock();
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 5886fa370..ea7b62378 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -18797,35 +18797,6 @@ async fn a_refused_delegate_open_reports_its_reason() {
+     rig.kernel.shutdown().await;
+ }
+ 
+-#[tokio::test]
+-async fn a_refusal_says_that_the_process_could_not_be_checked() {
+-    use crate::credentials::{DURING_LIVENESS, Liveness};
+-    let (rig, parent) = delegate_open_fixture(Some(PermissionMode::FullAccess)).await;
+-    let inner = rig.inner();
+-    for (sender, unresolved, os) in [
+-        (parent, false, Liveness::Unknown),
+-        (parent, true, Liveness::Current),
+-        (SessionId::new(), false, Liveness::Current),
+-    ] {
+-        let authority = crate::reach::QueuedAuthority {
+-            floor: PermissionMode::FullAccess,
+-            processes: own_process(unresolved),
+-            senders: vec![sender],
+-            followups: Vec::new(),
+-        };
+-        let start = inner.spawn_reach(sender, PermissionMode::FullAccess, &authority);
+-        let mail = inner.queued_guard(sender, parent, authority.clone());
+-        let refusals = DURING_LIVENESS.scope(Box::new(move || os), async {
+-            let start = start.await.unwrap_err().message;
+-            [start, mail().await.unwrap_err().message]
+-        });
+-        for text in refusals.await {
+-            assert!(text.contains("or its process"), "{text}");
+-        }
+-    }
+-    rig.kernel.shutdown().await;
+-}
+-
+ async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {
+     let rig = Rig::with(Limits {
+         max_live_sessions: 2,
+@@ -29616,16 +29587,6 @@ async fn reclaim_respects_capacity_and_shutdown() {
+     Box::pin(check_reclaim("closing")).await;
+ }
+ 
+-/// This test process, as a captured harness process.
+-fn own_process(unresolved: bool) -> crate::reach::HarnessProcesses {
+-    let pid = std::process::id();
+-    let start_time = fleet_proc::process_start_time(pid).unwrap();
+-    crate::reach::HarnessProcesses {
+-        identities: vec![crate::ctx::ProcessIdentity { pid, start_time }],
+-        unresolved,
+-    }
+-}
+-
+ async fn check_reclaim(case: &str) {
+     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+     let sessions = &rig.kernel.sessions;
+@@ -29674,14 +29635,7 @@ async fn check_reclaim(case: &str) {
+     if case == "shutdown" {
+         rig.kernel.shutdown().await;
+     } else if case == "manual" {
+-        use crate::credentials::{DURING_LIVENESS, Liveness};
+         sessions.stop(child).await.unwrap();
+-        drain_broker_events(inner).await;
+-        // No notice for a process that gives no answer.
+-        let grant = (PermissionMode::FullAccess, own_process(false));
+-        let notice = inner.queue_reclaim(child, root, grant);
+-        let unknown = Box::new(|| Liveness::Unknown);
+-        DURING_LIVENESS.scope(unknown, notice).await;
+     } else {
+         if case == "close" {
+             *refusal.lock() = Some(child);
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 959d5b878..6df0d351c 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1112,30 +1112,29 @@ impl Inner {
+     /// Whether `parent` may still start a delegate at the planned mode: its
+     /// authority recomputed now from the processes captured when it asked,
+     /// never above what it had then.
+-    pub(super) async fn spawn_reach(
++    async fn spawn_reach(
+         &self,
+         parent: SessionId,
+         mode: PermissionMode,
+         authority: &crate::reach::QueuedAuthority,
+     ) -> Result<(), ToolError> {
+-        let checked = self.reach.queued_sender_floor(parent, authority).await;
+-        if mode.within(checked.unwrap_or(PermissionMode::Plan)) {
++        let floor = self.reach.queued_sender_floor(parent, authority).await;
++        if mode.within(floor) {
+             return Ok(());
+         }
+         tracing::warn!(
+             target: "fleet::audit",
+             parent = %parent,
+             planned = ?mode,
+-            ?checked,
++            ?floor,
+             "refused queued delegate launch outside its parent's reach"
+         );
+-        let why = checked.map_or_else(
+-            || "but Fleet could not check the parent or its process, so it was not started; start it again".to_owned(),
+-            |floor| format!("more than you have now ({floor:?}), so it was not started; ask the person, or start one at your own level"),
+-        );
+         Err(ToolError::new(
+             "policy_blocked",
+-            format!("the delegate was to start with permission_mode {mode:?}, {why}"),
++            format!(
++                "the delegate was to start with permission_mode {mode:?}, more than you have now ({floor:?}), so it was not started; \
++                 ask the person, or start one at your own level",
++            ),
+         ))
+     }
+ 
+diff --git a/crates/fleet-daemon/src/credentials.rs b/crates/fleet-daemon/src/credentials.rs
+index 063690833..5bfa74cb0 100644
+--- a/crates/fleet-daemon/src/credentials.rs
++++ b/crates/fleet-daemon/src/credentials.rs
+@@ -299,8 +299,6 @@ const fn missing_start_liveness(exists: Option<bool>) -> Liveness {
+ #[derive(Debug)]
+ struct ProcessFloor {
+     mode: PermissionMode,
+-    /// Started this history. After a prune, a new binding starts another one.
+-    first_binding: u64,
+     last_binding: u64,
+ }
+ 
+@@ -534,7 +532,6 @@ impl Credentials {
+             .entry(identity)
+             .or_insert(ProcessFloor {
+                 mode: floor,
+-                first_binding: generation,
+                 last_binding: generation,
+             });
+         sticky.last_binding = generation;
+@@ -577,26 +574,20 @@ impl Credentials {
+ 
+     /// Probes without the lock, then checks the binding generation again.
+     /// Only a confirmed exit can remove a previously recorded generation.
+-    /// A session that joins the same running process says nothing new about it.
+     fn probed_process(
+         &self,
+         identity: ProcessIdentity,
+     ) -> (parking_lot::MutexGuard<'_, Inner>, Liveness) {
+         let binding = self.inner.lock().last_binding(identity);
+-        let os = (self.probe)(identity);
++        let status = (self.probe)(identity);
+         let mut inner = self.inner.lock();
+-        let now = inner.process_floors.get(&identity);
+-        let (status, reason) = match now.map(|floor| (floor.first_binding, floor.last_binding)) {
+-            None if binding.is_some() => (Liveness::Gone, "gone"),
+-            Some((first, _)) if os == Liveness::Current && Some(first) <= binding => (os, ""),
+-            Some((first, _)) if Some(first) > binding => (Liveness::Unknown, "reused"),
+-            Some((_, last)) if Some(last) != binding => (Liveness::Unknown, "changed"),
+-            _ => (os, "no answer"),
+-        };
++        match inner.last_binding(identity) {
++            None if binding.is_some() => return (inner, Liveness::Gone),
++            Some(current) if Some(current) != binding => return (inner, Liveness::Unknown),
++            _ => {}
++        }
+         if status == Liveness::Gone {
+             inner.prune(identity);
+-        } else if status == Liveness::Unknown && now.is_some() {
+-            tracing::warn!(target: "fleet::audit", reason, "could not check a process");
+         }
+         (inner, status)
+     }
+@@ -1194,32 +1185,6 @@ mod tests {
+         assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+     }
+ 
+-    #[test]
+-    fn only_a_restarted_history_makes_a_running_process_unknown() {
+-        use Liveness::{Current, Gone};
+-        use PermissionMode::{Ask, FullAccess, Plan};
+-
+-        let identity = current_process();
+-        let registry = Credentials::new();
+-        let bind = |mode| registry.register_process(identity, SessionId::new(), mode);
+-        let floor = || registry.process_authority(identity).map(|(_, floor)| floor);
+-        let parent = bind(FullAccess);
+-        for joins in [FullAccess, Ask] {
+-            let seen = during_probe(Current, floor, || drop(bind(joins)));
+-            assert_eq!(seen, Some(joins));
+-        }
+-        drop(parent);
+-
+-        // The process ends and its ID is bound again: the Ask floor is lost.
+-        let reuse = || {
+-            super::DURING_LIVENESS.sync_scope(Box::new(|| Gone), || registry.sweep_exited());
+-            drop(bind(FullAccess));
+-        };
+-        for os in [Current, Gone] {
+-            assert_eq!(during_probe(os, floor, reuse), Some(Plan));
+-        }
+-    }
+-
+     #[test]
+     fn process_probes_respect_a_concurrent_confirmed_exit() {
+         use Liveness::{Current, Gone, Unknown};
+diff --git a/crates/fleet-daemon/src/reach.rs b/crates/fleet-daemon/src/reach.rs
+index a1538b278..8e4403d54 100644
+--- a/crates/fleet-daemon/src/reach.rs
++++ b/crates/fleet-daemon/src/reach.rs
+@@ -248,19 +248,18 @@ impl Reach {
+ 
+     /// Queued work keeps its recorded cap, lowered by the sender's current
+     /// autonomy and current captured processes. A proven exit contributes no
+-    /// authority; an unresolved or unknown identity fails closed (`None`,
+-    /// held to `plan`).
++    /// authority; an unresolved or unknown identity fails closed.
+     pub(crate) async fn queued_sender_floor(
+         &self,
+         sender: SessionId,
+         auth: &QueuedAuthority,
+-    ) -> Option<PermissionMode> {
++    ) -> PermissionMode {
+         // Every sender whose text the item holds: the one it was queued
+         // under and any merged in after it. A sender that is gone is `plan`.
+         let mut floor = auth.floor;
+         for sender in std::iter::once(sender).chain(auth.senders.iter().copied()) {
+             let Ok(row) = self.sessions.get(sender).await else {
+-                return None;
++                return PermissionMode::Plan;
+             };
+             floor = lower(
+                 floor,
+@@ -268,16 +267,16 @@ impl Reach {
+             );
+         }
+         if auth.processes.unresolved {
+-            return None;
++            return PermissionMode::Plan;
+         }
+         for &identity in &auth.processes.identities {
+             match self.credentials.queued_process_floor(identity) {
+                 (Liveness::Current, Some(sticky)) => floor = lower(floor, sticky),
+                 (Liveness::Gone, _) => {}
+-                (Liveness::Current | Liveness::Unknown, _) => return None,
++                (Liveness::Current | Liveness::Unknown, _) => return PermissionMode::Plan,
+             }
+         }
+-        Some(floor)
++        floor
+     }
+ 
+     /// Cheap extra filter under the broker lock. This can only refuse more;

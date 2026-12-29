@@ -1,0 +1,46 @@
+name: variants
+on:
+  push:
+    branches: [check-stuck-chat-1]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_OPT_LEVEL: 0
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - run: cargo clippy --locked -p fleet-daemon --all-targets -- -D warnings
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        variant: [t0, t1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - name: Apply the variant
+        run: if [ "${{ matrix.variant }}" != t0 ]; then git apply --whitespace=nowarn variants/${{ matrix.variant }}.patch; fi
+      - name: Run
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            echo "RUN $i"
+            export RUST_MIN_STACK=8388608 2>&1 || true
+            timeout 1500 cargo test --locked -p fleet-daemon --lib --no-run 2>&1 || true
+            for i in $(seq 20); do for j in 1 2 3 4 5 6 7 8; do (timeout 120 cargo test --locked -p fleet-daemon --lib -- the_chat_takes_messages_again > loop.$j 2>&1 || { cat loop.$j; echo LOOPFAIL; }) & done; wait; done 2>&1 || true
+            cat loop.1 2>&1 || true
+          done
