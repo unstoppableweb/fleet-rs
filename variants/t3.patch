@@ -1,0 +1,11 @@
+--- a/crates/fleet/src/follow.rs
++++ b/crates/fleet/src/follow.rs
+@@ -539,7 +539,7 @@
+                 ItemBody::Notice(notice)
+                     if matches!(
+                         notice.code.as_str(),
+-                        "steer_dropped" | "delivery_unknown" | "held_turn_not_sent"
++                        "steer_dropped" | "delivery_unknown"
+                     ) && noticed.as_ref() != Some(&notice.message) =>
+                 {
+                     self.event(EventKind::Notice { notice }, false, ended)?;

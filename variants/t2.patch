@@ -1,0 +1,10 @@
+--- a/crates/fleet/src/follow.rs
++++ b/crates/fleet/src/follow.rs
+@@ -543,7 +543,6 @@
+                     ) && noticed.as_ref() != Some(&notice.message) =>
+                 {
+                     self.event(EventKind::Notice { notice }, false, ended)?;
+-                    self.noticed = None;
+                 }
+                 // The turn end and other notices are shown from their own events.
+                 // A focused response reaches the CLI as an assistant message
