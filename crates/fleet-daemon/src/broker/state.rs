@@ -403,6 +403,8 @@ pub(crate) struct Run {
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
     /// The answer of the last turn that ended, also of one that the agent started itself.
     pub(super) answer: crate::sessions::Answer,
+    /// The answer of an own turn that needs a look, and whether that look is on its way.
+    pub(super) owed: Option<(fleet_core::ItemId, bool)>,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
@@ -493,7 +495,7 @@ pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
-    /// Its hour ran out in a turn of the agent, and the look after that turn decides first.
+    /// The hour ran out, and the wait is still there.
     pub(super) over: bool,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
 }
@@ -511,18 +513,6 @@ pub(super) enum WaitView {
     Installing(InputOwner),
     Open(InputOwner),
     Applying,
-}
-
-impl BackgroundWait {
-    pub(super) fn notify_expiry(&mut self) -> Option<(crate::sessions::OwnedEnd, u64)> {
-        let previous = self.phase;
-        self.phase = match previous {
-            ExpiryPhase::Deferred => ExpiryPhase::Checking,
-            ExpiryPhase::Checking => ExpiryPhase::CheckingAgain,
-            _ => previous,
-        };
-        (previous == ExpiryPhase::Deferred).then_some((self.proof?, self.epoch))
-    }
 }
 
 impl Drop for BackgroundWait {
@@ -571,6 +561,7 @@ impl Run {
             submitting: None,
             wait_completion: None,
             answer: None,
+            owed: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),

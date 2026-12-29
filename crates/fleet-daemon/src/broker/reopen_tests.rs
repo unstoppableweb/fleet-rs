@@ -29381,7 +29381,7 @@ async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
         (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
     })
     .await;
-    let result = record(rig, root, child).await;
+    let result = settled_record(rig, root, child).await;
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
 }
@@ -30315,6 +30315,14 @@ async fn quiet_time_ends_run(rig: &Rig, child: SessionId, (before, over, look): 
     state.runs.get(&child).is_none_or(|run| run.settling)
 }
 
+/// An own turn that gave no answer gets no look, and the run goes on.
+async fn no_look(rig: &Rig, child: SessionId) {
+    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+    let state = rig.inner().state.lock();
+    let run = &state.runs[&child];
+    assert!(run.owed.is_none() && !run.settling);
+}
+
 async fn assert_one_result(rig: &Rig, root: SessionId, child: SessionId, answer: &str) {
     let results = settled_record(rig, root, child).await.results;
     assert_eq!((results.len(), &*results[0].excerpt), (1, answer));
@@ -30342,10 +30350,10 @@ async fn the_last_own_turn_closes_the_run_after_the_quiet_time() {
         message: "usage limit".into(),
         retryable: false,
     };
-    let quiet = end_own_turn(&rig, child, "half", limit).await;
+    drop(end_own_turn(&rig, child, "half", limit).await);
     let limited = rig.kernel.sessions.idle_mail_actor(child, true);
     assert!(limited.is_none(), "the session waits at its limit");
-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    no_look(&rig, child).await;
     let quiet = own_turn(&rig, child, "half").await;
     mark_ending(&rig, child, true);
     quiet_time_ends_run(&rig, child, quiet).await;
@@ -30403,7 +30411,11 @@ async fn an_own_turn_with_a_job_listed_starts_the_hour_again() {
         let epoch = || rig.inner().state.lock().runs[&child].background_epoch;
         let first = epoch();
         let quiet = end_own_turn(&rig, child, "the job goes on", outcome).await;
-        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+        if again {
+            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+        } else {
+            no_look(&rig, child).await;
+        }
         assert_eq!(epoch() != first, again);
         expire_background(&rig, child);
         check_timeout(&rig, root, child).await;
@@ -30522,7 +30534,11 @@ async fn refused_end(case: &str) {
     if case == "a next turn" {
         native_start(&rig, child).await;
     }
-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    if case == "a limit" {
+        no_look(&rig, child).await;
+    } else {
+        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    }
     assert_eq!(hour() != before, case == "a job");
     if case == "a limit" {
         expire_background(&rig, child);
@@ -30793,13 +30809,72 @@ async fn hour_meets_a_close_or_an_open(case: &str) {
     rig.kernel.shutdown().await;
 }
 
+/// An own turn ends with a job listed while the check runs. It gets one look, for a new hour.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn one_answer_gets_one_look() {
+    let (rig, root, child) = job_over(2).await;
+    let gates = &rig.inner().gates;
+    let (read, go_on) = gates.background_observed.arm(child);
+    let (checked, _) = gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    mail_step("the check reads", read).await.unwrap();
+    native_start(&rig, child).await;
+    leave_a_job(&rig, child).await;
+    let (_, over, look) = own_turn(&rig, child, "half").await;
+    advance_retry_time(Duration::from_secs(2)).await; // A look of the check comes later.
+    go_on.send(()).unwrap();
+    mail_step("the check leaves", checked).await.unwrap();
+    advance_retry_time(Duration::from_secs(3)).await;
+    mail_step("the look", over).await.unwrap();
+    let (mut second, _) = gates.own_turn_asks.arm(child);
+    let (acted, _) = gates.own_turn_checked.arm(child);
+    look.send(()).unwrap();
+    mail_step("the new hour", acted).await.unwrap();
+    clear_background(&rig, child).await;
+    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
+    assert!(early.is_err(), "a second look for one answer");
+    // A turn of the run comes before the look: its answer takes the place of the own one.
+    let quiet = own_turn(&rig, child, "half").await;
+    follow_up(&rig, root, child, "!background shell job").await;
+    owned_wait(&rig, child).await;
+    clear_background(&rig, child).await;
+    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    let quiet = own_turn(&rig, child, "own answer").await;
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
+}
+
+/// The look meets the start of a message, which is undone. It comes again before the hour is over.
+#[tokio::test]
+async fn a_look_that_meets_a_start_comes_again() {
+    let (rig, root, child) = job_over(2).await;
+    let gates = &rig.inner().gates;
+    let quiet = own_turn(&rig, child, "own answer").await;
+    let (claimed, send) = gates.person_wake_claimed.arm(child);
+    let sent = retry_person_send(&rig, child);
+    mail_step("the message", claimed).await.unwrap();
+    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    let (over, look) = gates.own_turn_asks.arm(child);
+    let quiet = (tokio::time::Instant::now(), over, look);
+    crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+    send.send(()).unwrap();
+    assert!(sent.await.unwrap().is_err());
+    wait_for_wake_restore(rig.inner(), child).await;
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
+}
+
 /// The hour runs out in a turn of the agent. A completed turn gets its look first: it closes the
 /// run or starts the hour again. Only when something else is open, the wait fails then.
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
     for case in [
-        "met", "inside", "message", "claimed", "done", "a job", "a helper", "failed", "parked",
+        "met", "inside", "slot", "claimed", "done", "a job", "a helper", "failed", "parked",
         "opened",
     ] {
         eprintln!("case: {case}");
@@ -30833,17 +30908,11 @@ async fn hour_over_in_a_turn(case: &str) {
         Completed
     };
     let quiet = end_own_turn(&rig, child, "own answer", outcome).await;
-    if case == "message" {
-        // It has the slot of the run when the look comes, and then its turn is refused.
-        let (claimed, send) = inner.gates.person_wake_claimed.arm(child);
-        let sent = retry_person_send(&rig, child);
-        mail_step("the message", claimed).await.unwrap();
-        let (checked, _) = inner.gates.background_checked.arm(child);
+    if case == "slot" {
+        // The store has undone a start. The slot goes back to the run only after the look.
+        let slot = reserve_report_start(inner, root, child);
         quiet_time_ends_run(&rig, child, quiet).await;
-        mail_step("the check meets it", checked).await.unwrap();
-        crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
-        send.send(()).unwrap();
-        assert!(sent.await.unwrap().is_err());
+        inner.undo_wake_locked(&mut inner.state.lock(), child, slot);
         assert_one_result(&rig, root, child, "own answer").await;
         return rig.kernel.shutdown().await;
     }
@@ -30851,29 +30920,24 @@ async fn hour_over_in_a_turn(case: &str) {
         rig.kernel.sessions.park(child).await.unwrap();
     }
     if case == "inside" {
-        // The look finds a parked session. Then a reopen begins, and the look acts inside it. Its
-        // check goes on when the session is live, before the end of that open.
-        let gates = &inner.gates;
-        let (acts, act) = gates.own_turn_acts.arm(child);
+        // The look acts inside a reopen. It starts no check: the end of that open asks again.
+        let (acts, act) = inner.gates.own_turn_acts.arm(child);
+        let (_read, _go_on) = inner.gates.background_observed.arm(child);
         let (opens, open) = rig.probe.opening.arm(child);
-        let (live, ends) = crate::sessions::BEFORE_OPEN_ENDS.arm(child);
-        let (read, go_on) = gates.background_observed.arm(child);
-        let (checked, _) = gates.background_checked.arm(child);
         let reopen = async {
             mail_step("the look", acts).await.unwrap();
             rig.resume(child).await;
         };
-        let order = async {
+        let start = async {
             mail_step("the start", opens).await.unwrap();
             act.send(()).unwrap();
-            mail_step("the check reads", read).await.unwrap();
-            open.send(()).unwrap();
-            mail_step("the session is live", live).await.unwrap();
-            go_on.send(()).unwrap();
-            mail_step("the check", checked).await.unwrap();
-            ends.send(()).unwrap();
         };
-        tokio::join!(quiet_time_ends_run(&rig, child, quiet), reopen, order);
+        let look = async {
+            quiet_time_ends_run(&rig, child, quiet).await;
+            assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
+            open.send(()).unwrap();
+        };
+        tokio::join!(reopen, start, look);
         assert_one_result(&rig, root, child, "own answer").await;
         return rig.kernel.shutdown().await;
     }
@@ -30918,7 +30982,7 @@ async fn hour_over_in_a_turn(case: &str) {
         assert_one_result(&rig, root, child, "own answer").await;
         return rig.kernel.shutdown().await;
     }
-    let ends = quiet_time_ends_run(&rig, child, quiet).await;
+    let ends = case != "failed" && quiet_time_ends_run(&rig, child, quiet).await;
     match case {
         "done" => assert_one_result(&rig, root, child, "own answer").await,
         "parked" => {

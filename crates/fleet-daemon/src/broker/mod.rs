@@ -777,10 +777,11 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             inner.resume_held(session);
-            let _ = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+            let mut st = inner.state.lock();
+            let _ = st.runs.get_mut(&session).and_then(|run| {
                 // A run that is queued and had no turn does not take the answer of another one.
                 run.answer = answer.filter(|_| run.turn.is_some());
-                inner.own_turn_ended(session, answer);
+                run.owed = run.answer.map(|item| (item, false));
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
@@ -789,26 +790,13 @@ impl SessionHooks for Hooks {
                     inner.reconcile_retry(session);
                 }
                 let wait = run.background_wait.as_mut()?;
-                if wait.phase != state::ExpiryPhase::Armed {
-                    wait.over = run.answer.is_some();
-                }
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
                 if same_life && open {
                     wait.proof = Some(proof);
                 }
-                let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
-                if armed || wait.phase == state::ExpiryPhase::Deferred {
-                    // The look decides first. As an armed wait it outlives a park and a reopen.
-                    wait.over = run.answer.is_some();
-                    wait.phase = if wait.over {
-                        state::ExpiryPhase::Armed
-                    } else {
-                        state::ExpiryPhase::Deferred
-                    };
-                }
                 Some(())
             });
-            inner.recheck_hour(session);
+            inner.ask_hour(&mut st, session);
         }
     }
 
@@ -1049,13 +1037,13 @@ impl SessionHooks for Hooks {
     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
         if let Some(inner) = self.0.upgrade() {
             inner.release_idle_grant(session, life);
-            inner.recheck_hour(session);
+            inner.ask_hour(&mut inner.state.lock(), session);
         }
     }
 
     fn claim_released(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            inner.recheck_hour(session);
+            inner.ask_hour(&mut inner.state.lock(), session);
         }
     }
 

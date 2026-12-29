@@ -412,6 +412,7 @@ impl Inner {
         // A turn in the slot of a run belongs to it, also when the run had no turn yet.
         let ours = run.turn.is_some() || ev.owned.is_some_and(|end| run.matches_owner(end.key));
         run.answer = (ev.final_message).filter(|_| completed && ours);
+        run.owed = None;
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.background
             && !ev.closing
@@ -1090,6 +1091,7 @@ impl Inner {
         st: &mut State,
         parent: SessionId,
     ) {
+        self.ask_hour(st, parent);
         // A shutdown cuts the last delegate, too. The next start ends such a wait.
         if self.delivery.get().is_none()
             || self.closing()
@@ -1160,21 +1162,44 @@ impl Inner {
         generation: u32,
         epoch: u64,
     ) {
-        let proof = {
-            let mut st = self.state.lock();
+        let mut st = self.state.lock();
+        if let Some(run) = st.runs.get_mut(&child)
+            && run.rec.generation == generation
+            && let Some(wait) = run.background_wait.as_mut().filter(|w| w.epoch == epoch)
+        {
+            wait.over = true;
+            // The hour does not wait for a look that is on its way.
+            run.owed.take_if(|(_, looking)| *looking);
+            self.ask_hour(&mut st, child);
+        }
+    }
+
+    /// The one question for a run that waits, in the lock of the event that asks it. An answer
+    /// that is owed a look gets one look. Without one, an hour that is over gets its check. A
+    /// check that runs begins again.
+    pub(super) fn ask_hour(self: &Arc<Self>, st: &mut State, child: SessionId) {
+        let (proof, epoch) = {
             let Some(run) = st.runs.get_mut(&child) else {
                 return;
             };
-            if self.closing()
-                || run.settling
-                || run.rec.generation != generation
-                || run
-                    .background_wait
-                    .as_ref()
-                    .is_none_or(|w| w.epoch != epoch || w.phase != ExpiryPhase::Armed)
-            {
+            if let Some((item, false)) = run.owed {
+                run.owed = Some((item, true));
+                self.own_turn_ended(child, item);
+            }
+            if self.closing() || run.settling || run.pending_end.is_some() {
                 return;
             }
+            let Some(wait) = run.background_wait.as_mut().filter(|wait| wait.over) else {
+                return;
+            };
+            if wait.phase == ExpiryPhase::Checking {
+                wait.phase = ExpiryPhase::CheckingAgain;
+            }
+            let rests = matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred);
+            if !rests || run.owed.is_some() {
+                return;
+            }
+            let epoch = wait.epoch;
             let proof = run.owned_wait;
             if self.delivery.get().is_some() && proof.is_none() {
                 return;
@@ -1193,7 +1218,7 @@ impl Inner {
                 run.settling = true;
                 run.background_wait = None;
             }
-            proof
+            (proof, epoch)
         };
         self.spawn_due(child, epoch, proof);
     }
@@ -1355,8 +1380,18 @@ impl Inner {
                 delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
                 continue 'check;
             };
-            if self.retire_expiry_probe(child, epoch, phase) == Some(true) {
-                self.recheck_hour(child);
+            let mut state = self.state.lock();
+            if let Some(run) = state.runs.get_mut(&child)
+                && let Some(wait) = run.background_wait.as_mut().filter(|w| w.epoch == epoch)
+            {
+                let met = wait.phase == ExpiryPhase::CheckingAgain;
+                wait.phase = ExpiryPhase::Deferred;
+                // While the store has the wait, the end of what is in the way asks again.
+                let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
+                run.background_wait.take_if(|_| !waits);
+                if met {
+                    self.ask_hour(&mut state, child);
+                }
             }
             return;
         };
@@ -1376,7 +1411,7 @@ impl Inner {
 
     /// The agent ended a turn that it started itself. If no turn follows in the quiet time, its
     /// answer closes the run, or its own open work (`open_work`) starts the hour again.
-    pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, answer: Option<ItemId>) {
+    pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, item: ItemId) {
         let quiet = tokio::time::sleep(OWN_TURN_QUIET);
         let inner = Arc::clone(self);
         tokio::spawn(async move {
@@ -1390,7 +1425,7 @@ impl Inner {
                 let next = tokio::time::sleep(REPORT_READ_RETRY_MAX);
                 over = inner.deps.shutdown.run_until_cancelled(next).await;
             }
-            if let Some(item) = answer.filter(|_| over.is_some()) {
+            if over.is_some() {
                 let text = inner.excerpt_of(child, item).await;
                 // The row reads idle before the hook of a next turn. The actor answers after it.
                 let asked = inner.sessions.actor_step(child).await;
@@ -1401,18 +1436,23 @@ impl Inner {
                 let (own, _) = Self::open_work(&st, child, row.as_ref());
                 let met = st.away.contains_key(&child)
                     || inner.sessions.activity(child) == Activity::Settling;
+                let ours = |run: &mut super::state::Run| run.owed.take_if(|o| *o == (item, true));
+                let mut again = st.runs.get_mut(&child).and_then(ours).is_some();
                 if asked.is_ok()
+                    && again
+                    && !met
                     && inner.waking_mail(&st, child).is_none()
                     && row
                         .as_ref()
                         .is_some_and(|row| row.state == SessionState::Idle)
                     && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
-                    && run.answer == Some(item)
                     && let Some((_, saved)) = &mut run.wait_completion
                     && saved.status == DelegationStatus::Completed
                 {
                     (saved.item, saved.excerpt) = (Some(item), text);
-                    let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
+                    let timer = (run.background_wait)
+                        .take_if(|w| matches!(w.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
+                    again = run.background_wait.is_some();
                     if !own {
                         inner.reconcile_parent_wait_locked(&mut st, child);
                     } else if timer.is_some() {
@@ -1421,65 +1461,22 @@ impl Inner {
                     // Something else is open: the hour goes on.
                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
                         run.background_wait = run.background_wait.take().or(timer);
+                        again |= !own;
                     }
                 }
-                // The hour ran out in that turn, and the run is still open: now the hour counts.
-                if row.is_none_or(|row| !row.state.is_busy())
-                    && let Some(run) = st.runs.get(&child)
-                    && run.answer == Some(item)
-                    && let Some(wait) = run.background_wait.as_ref().filter(|wait| wait.over)
-                {
-                    let (generation, epoch) = (run.rec.generation, wait.epoch);
-                    drop(st);
-                    inner.background_expired(child, generation, epoch);
-                    if met {
-                        // An open or a close met this look: that check begins again.
-                        inner.recheck_hour(child);
-                    }
+                // The run is still open: an hour that is over counts now. A start in line asks later.
+                let starts = (st.runs.get(&child)).is_some_and(|run| run.reservation.is_some());
+                if again && !met && !starts && row.is_none_or(|row| !row.state.is_busy()) {
+                    inner.ask_hour(&mut st, child);
+                }
+                // The next event asks for this look again.
+                if let Some(run) = st.runs.get_mut(&child).filter(|_| again) {
+                    run.owed = Some((item, false));
                 }
             }
             #[cfg(test)]
             inner.gates.own_turn_checked.signal(child);
         });
-    }
-
-    /// The check cannot end the wait now. While the store has the wait, the hour stays, and the end
-    /// of what is in the way asks again. True: an event met this check, so it begins again.
-    fn retire_expiry_probe(
-        &self,
-        child: SessionId,
-        epoch: u64,
-        phase: Option<OwnerPhase>,
-    ) -> Option<bool> {
-        let mut state = self.state.lock();
-        let run = state.runs.get_mut(&child)?;
-        let wait = run
-            .background_wait
-            .as_mut()
-            .filter(|wait| wait.epoch == epoch)?;
-        let again = wait.phase == ExpiryPhase::CheckingAgain;
-        wait.phase = ExpiryPhase::Deferred;
-        let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
-        run.background_wait.take_if(|_| !waits);
-        Some(again)
-    }
-
-    /// The one question for an hour that met an event: the look goes first, else the check.
-    pub(super) fn recheck_hour(self: &Arc<Self>, child: SessionId) {
-        let mut st = self.state.lock();
-        if let Some(run) = (st.runs.get_mut(&child)).filter(|run| run.pending_end.is_none())
-            && let Some(wait) = &mut run.background_wait
-            && wait.notify_expiry().is_some()
-        {
-            wait.phase = ExpiryPhase::Armed;
-            let (generation, epoch) = (run.rec.generation, wait.epoch);
-            let answer = run.answer.filter(|_| wait.over);
-            drop(st);
-            if answer.is_some() {
-                return self.own_turn_ended(child, answer);
-            }
-            self.background_expired(child, generation, epoch);
-        }
     }
 
     /// The start of the answer item `item` of `session`, bounded.
@@ -2139,10 +2136,8 @@ impl Inner {
                     let outcome = Outcome::new(DelegationStatus::Completed, None);
                     run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
                     inner.wait_for_background(child, run);
-                    if inner.sessions.idle_without_input(child) {
-                        // That turn is over, and its look can have met the end on its way.
-                        inner.own_turn_ended(child, run.answer);
-                    }
+                    // That turn can be over, and its look can have met the end on its way.
+                    inner.ask_hour(&mut state, child);
                     drop(state);
                     inner.resume_held(child);
                     inner.after_idle(child);

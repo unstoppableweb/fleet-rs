@@ -95,8 +95,8 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>) 
     let Some(inner) = broker.upgrade() else {
         return;
     };
-    inner.recheck_hour(session);
     let mut state = inner.state.lock();
+    inner.ask_hour(&mut state, session);
     let Some(run) = state.runs.get_mut(&session) else {
         return;
     };
@@ -501,8 +501,7 @@ impl Inner {
         if let Some((outcome, proof)) = settlement {
             self.begin_durable_settlement_with(&mut state, session, *outcome, Some(proof));
         }
-        drop(state);
-        self.recheck_hour(session);
+        self.ask_hour(&mut state, session);
         Ok(())
     }
 

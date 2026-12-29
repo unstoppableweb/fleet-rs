@@ -1596,9 +1596,7 @@ async fn open_session_inner(
             let _ = close.await;
         }
     }
-    #[cfg(test)]
-    super::BEFORE_OPEN_ENDS.pause(live.id).await;
-    // The hour that ran out during this open looks at the live session, whoever still waits for it.
+    // What this open was in the way of asks again now, whoever still waits for the open.
     if let Some(hooks) = env.hooks() {
         hooks.claim_released(live.id);
     }
