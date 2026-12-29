@@ -1,0 +1,501 @@
+diff --git a/crates/fleet-daemon/src/broker/continuation.rs b/crates/fleet-daemon/src/broker/continuation.rs
+index 569eac81d..78d184299 100644
+--- a/crates/fleet-daemon/src/broker/continuation.rs
++++ b/crates/fleet-daemon/src/broker/continuation.rs
+@@ -117,7 +117,13 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>)
+     inner.launch(launched);
+ }
+ 
++#[cfg(test)]
++pub(super) static BEFORE_REOPEN_ABORT: std::sync::LazyLock<crate::test_gate::Gate> =
++    std::sync::LazyLock::new(crate::test_gate::Gate::default);
++
+ async fn abort_reopen(store: &Store, session: SessionId, begun: OwnerSnapshot) -> bool {
++    #[cfg(test)]
++    BEFORE_REOPEN_ABORT.pause(session).await;
+     matches!(
+         store
+             .write(reopen_command(session, begun, ReopenUpdate::Abort))
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index a06fe489c..5a065d7c1 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -337,6 +337,7 @@ pub(crate) struct Gates {
+     pub(crate) overdue_read: crate::test_gate::Gate,
+     pub(crate) background_expiring: crate::test_gate::Gate,
+     pub(crate) own_turn_asks: crate::test_gate::Gate<Option<tokio::time::Instant>>,
++    pub(crate) own_turn_acts: crate::test_gate::Gate,
+     pub(crate) own_turn_checked: crate::test_gate::Gate,
+     pub(crate) wake_probing: crate::test_gate::Gate,
+     pub(crate) wake_reading: crate::test_gate::Gate,
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 46de690d0..5310633ae 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -29397,7 +29397,7 @@ async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
+         (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
+     })
+     .await;
+-    let result = record(rig, root, child).await;
++    let result = settled_record(rig, root, child).await;
+     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+     assert_eq!(result.results.len(), 1);
+ }
+@@ -30331,6 +30331,13 @@ async fn quiet_time_ends_run(rig: &Rig, child: SessionId, (before, over, look):
+     state.runs.get(&child).is_none_or(|run| run.settling)
+ }
+ 
++/// An own turn that gave no answer gets no look, and the run goes on.
++async fn no_look(rig: &Rig, child: SessionId) {
++    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
++    let state = rig.inner().state.lock();
++    assert!(state.runs[&child].owed.is_none() && !state.runs[&child].settling);
++}
++
+ async fn assert_one_result(rig: &Rig, root: SessionId, child: SessionId, answer: &str) {
+     let results = settled_record(rig, root, child).await.results;
+     assert_eq!((results.len(), &*results[0].excerpt), (1, answer));
+@@ -30358,10 +30365,10 @@ async fn the_last_own_turn_closes_the_run_after_the_quiet_time() {
+         message: "usage limit".into(),
+         retryable: false,
+     };
+-    let quiet = end_own_turn(&rig, child, "half", limit).await;
++    drop(end_own_turn(&rig, child, "half", limit).await);
+     let limited = rig.kernel.sessions.idle_mail_actor(child, true);
+     assert!(limited.is_none(), "the session waits at its limit");
+-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++    no_look(&rig, child).await;
+     let quiet = own_turn(&rig, child, "half").await;
+     mark_ending(&rig, child, true);
+     quiet_time_ends_run(&rig, child, quiet).await;
+@@ -30419,7 +30426,11 @@ async fn an_own_turn_with_a_job_listed_starts_the_hour_again() {
+         let epoch = || rig.inner().state.lock().runs[&child].background_epoch;
+         let first = epoch();
+         let quiet = end_own_turn(&rig, child, "the job goes on", outcome).await;
+-        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++        if again {
++            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++        } else {
++            no_look(&rig, child).await;
++        }
+         assert_eq!(epoch() != first, again);
+         expire_background(&rig, child);
+         check_timeout(&rig, root, child).await;
+@@ -30538,7 +30549,11 @@ async fn refused_end(case: &str) {
+     if case == "a next turn" {
+         native_start(&rig, child).await;
+     }
+-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++    if case == "a limit" {
++        no_look(&rig, child).await;
++    } else {
++        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++    }
+     assert_eq!(hour() != before, case == "a job");
+     if case == "a limit" {
+         expire_background(&rig, child);
+@@ -30612,12 +30627,271 @@ async fn an_old_mark_from_the_future_does_not_refuse_the_end() {
+     rig.kernel.shutdown().await;
+ }
+ 
++/// The running turn of the agent leaves a job.
++async fn leave_a_job(rig: &Rig, child: SessionId) {
++    use fleet_core::background::{BackgroundKind, BackgroundTask};
++
++    let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
++    let truncated = false;
++    let work = HarnessEvent::BackgroundWork { tasks, truncated };
++    rig.probe.sink(child).send(work).await.unwrap();
++}
++
++/// An end is on its way, a turn of the agent leaves a job, and the store refuses that end. When the
++/// job leaves, a next turn can follow. A wait for a retry has no end on its way: it holds nothing.
++#[tokio::test]
++async fn a_session_stays_after_a_job_only_for_a_refused_end() {
++    for refused in [true, false] {
++        let (rig, mut attempts) = retry_rig_with_option(2, false).await;
++        let inner = rig.inner();
++        let child = if refused {
++            let root = rig.root().await;
++            start_background_with(&rig, root, "fake:chunks=1,steer=1").await
++        } else {
++            capacity_delegate(&rig, &mut attempts, None, None).await.1
++        };
++        let (_, write) = inner.persist.before_settle.arm(child);
++        if refused {
++            clear_background(&rig, child).await;
++            let quiet = own_turn(&rig, child, "half").await;
++            assert!(quiet_time_ends_run(&rig, child, quiet).await);
++        }
++        native_start(&rig, child).await;
++        leave_a_job(&rig, child).await;
++        let _quiet = own_turn(&rig, child, "own answer").await;
++        let _look = inner.gates.own_turn_asks.arm(child);
++        write.send(()).unwrap();
++        let waits = async || (!inner.state.lock().runs[&child].settling).then_some(());
++        wait_for("the run waits again", waits).await;
++        clear_background(&rig, child).await;
++        let parked = rig.kernel.sessions.park(child).await;
++        assert_eq!(parked.is_err(), refused, "{parked:?}");
++        rig.kernel.shutdown().await;
++    }
++}
++
++/// The hour runs out, or its check has begun, when the session closes or opens. Then the check goes
++/// on, and the wait fails. An old answer does not close the run, and a cut turn goes first. An own
++/// turn that ends with an answer meanwhile closes the run.
++#[cfg(feature = "test-support")]
++#[tokio::test]
++async fn an_hour_that_meets_a_close_or_an_open_fails_the_wait() {
++    for case in [
++        "left", "undone", "whole", "refused", "parked", "slow", "broken", "failed", "answer", "cut",
++    ] {
++        eprintln!("case: {case}");
++        mail_step(case, Box::pin(hour_meets_a_close_or_an_open(case))).await;
++    }
++}
++
++#[cfg(feature = "test-support")]
++async fn hour_meets_a_close_or_an_open(case: &str) {
++    let (rig, root, child) = job_over(2).await;
++    let ctx = RequestCtx::internal();
++    let_park(&rig, child).await;
++    let (sessions, gates) = (&rig.kernel.sessions, &rig.inner().gates);
++    let check = async || {
++        let (checked, _) = gates.background_checked.arm(child);
++        expire_background(&rig, child);
++        mail_step("the check of the hour", checked).await.unwrap();
++    };
++    match case {
++        "left" => {
++            // The caller of a resume leaves while the program starts. The open goes on.
++            sessions.park(child).await.unwrap();
++            let (opens, open) = rig.probe.opening.arm(child);
++            tokio::select! {
++                _ = sessions.resume(&ctx, child, StopScope::Session) => panic!("no start"),
++                opens = mail_step("the start", opens) => opens.unwrap(),
++            }
++            check().await;
++            open.send(()).unwrap();
++        }
++        "undone" => {
++            // The turn of a message that opens it is refused. An own turn ends before the undo.
++            sessions.park(child).await.unwrap();
++            let (opens, open) = rig.probe.opening.arm(child);
++            let (first, dispatch) = sessions.before_first_turn_dispatch().arm(child);
++            let (undo, restore) = gates.wake_probing.arm(child);
++            let sent = retry_person_send(&rig, child);
++            mail_step("the start", opens).await.unwrap();
++            check().await;
++            open.send(()).unwrap();
++            mail_step("the first turn", first).await.unwrap();
++            crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
++            dispatch.send(()).unwrap();
++            mail_step("the undo", undo).await.unwrap();
++            drop(own_turn(&rig, child, "own answer").await);
++            restore.send(()).unwrap();
++            assert!(sent.await.unwrap().is_err());
++        }
++        "refused" => {
++            // An agent writes, and its access ends before the session has its new life.
++            sessions.park(child).await.unwrap();
++            let (starting, start) = sessions.starting_gate().arm(child);
++            let (undo, store) = super::continuation::BEFORE_REOPEN_ABORT.arm(child);
++            let access = Arc::new(AtomicUsize::new(1));
++            let left = Arc::clone(&access);
++            let guard: crate::reach::SendGuard = Arc::new(move || {
++                let left = left.load(Ordering::Relaxed) == 1;
++                let no = || crate::error::ServiceError::conflict("no access");
++                Box::pin(async move { left.then_some(()).ok_or_else(no) })
++            });
++            let from = fleet_core::event::Provenance::Agent { from: root };
++            let text = TurnInput::text("next");
++            let send = sessions.send_turn_as_guarded(&ctx, child, text, from, Some(guard));
++            let hour = async {
++                mail_step("the start", starting).await.unwrap();
++                check().await;
++                let (claim, _) = gates.background_checked.arm(child);
++                access.store(0, Ordering::Relaxed);
++                start.send(()).unwrap();
++                mail_step("the undo", undo).await.unwrap();
++                mail_step("the claim ends before it", claim).await.unwrap();
++                store.send(()).unwrap();
++            };
++            let error = tokio::join!(send, hour).0.unwrap_err();
++            assert!(error.message.contains("no access"), "{error:?}");
++        }
++        "parked" | "whole" => {
++            let (read, go_on) = gates.background_observed.arm(child);
++            expire_background(&rig, child);
++            mail_step("the check reads", read).await.unwrap();
++            if case == "parked" {
++                sessions.park(child).await.unwrap();
++            } else {
++                drop(own_turn(&rig, child, "own answer").await);
++            }
++            go_on.send(()).unwrap();
++        }
++        "slow" | "broken" | "failed" => {
++            sessions.park(child).await.unwrap();
++            let (opens, open) = rig.probe.opening.arm(child);
++            let hour = async {
++                mail_step("the start", opens).await.unwrap();
++                check().await;
++                open.send(()).unwrap();
++            };
++            *rig.probe.fail_open.lock() = (case != "slow").then_some(child);
++            if case == "slow" || case == "broken" {
++                let resume = sessions.resume(&ctx, child, StopScope::Session);
++                let error = tokio::join!(resume, hour).0.err();
++                let why = |error: crate::error::ServiceError| error.message.contains("open failed");
++                assert_eq!(error.map(why), (case == "broken").then_some(true));
++            } else {
++                let (sent, ()) = tokio::join!(retry_person_send(&rig, child), hour);
++                assert!(sent.unwrap().is_err());
++            }
++        }
++        "answer" => {
++            // With this probe a harness that opens from now on waits in its close.
++            rig.probe.close_refusal.get_or_init(Arc::default);
++            sessions.park(child).await.unwrap();
++            rig.resume(child).await;
++            let (closing, close) = rig.probe.close_without_exit.arm(child);
++            let turn = async {
++                mail_step("the close", closing).await.unwrap();
++                let turn = native_start(&rig, child).await;
++                check().await;
++                say(&rig, child, turn, &TEXTS[..1]).await;
++                native_end(&rig, child, turn).await;
++                close.send(()).unwrap();
++            };
++            tokio::join!(sessions.park(child), turn).0.unwrap();
++        }
++        _ => {
++            native_start(&rig, child).await;
++            check().await;
++            let (_, end) = gates.end.arm(child);
++            let (mut again, _) = gates.background_checked.arm(child);
++            let exit = HarnessEvent::Exited { error: None };
++            rig.probe.sink(child).send(exit).await.unwrap();
++            let early = tokio::time::timeout(Duration::from_millis(500), &mut again).await;
++            assert!(early.is_err(), "the end of the session goes first");
++            end.send(()).unwrap();
++            let result = settled_record(&rig, root, child).await;
++            assert_eq!(result.reason.as_deref(), Some("interrupted"));
++            return rig.kernel.shutdown().await;
++        }
++    }
++    if case == "undone" || case == "whole" {
++        assert_one_result(&rig, root, child, "own answer").await;
++    } else {
++        check_timeout(&rig, root, child).await;
++    }
++    drain_broker_events(rig.inner()).await;
++    assert_eq!(record(&rig, root, child).await.results.len(), 1);
++    rig.kernel.shutdown().await;
++}
++
++/// An own turn ends with a job listed while the check runs. It gets one look, for a new hour.
++#[cfg(feature = "test-support")]
++#[tokio::test]
++async fn one_answer_gets_one_look() {
++    let (rig, root, child) = job_over(2).await;
++    let gates = &rig.inner().gates;
++    let (read, go_on) = gates.background_observed.arm(child);
++    let (checked, _) = gates.background_checked.arm(child);
++    expire_background(&rig, child);
++    mail_step("the check reads", read).await.unwrap();
++    native_start(&rig, child).await;
++    leave_a_job(&rig, child).await;
++    let (_, over, look) = own_turn(&rig, child, "half").await;
++    advance_retry_time(Duration::from_secs(2)).await; // A look of the check comes later.
++    go_on.send(()).unwrap();
++    mail_step("the check leaves", checked).await.unwrap();
++    advance_retry_time(Duration::from_secs(3)).await;
++    mail_step("the look", over).await.unwrap();
++    let (mut second, _) = gates.own_turn_asks.arm(child);
++    let (acted, _) = gates.own_turn_checked.arm(child);
++    look.send(()).unwrap();
++    mail_step("the new hour", acted).await.unwrap();
++    clear_background(&rig, child).await;
++    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
++    let early = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
++    assert!(early.is_err(), "a second look for one answer");
++    // A turn of the run comes before the look: its answer takes the place of the own one.
++    let quiet = own_turn(&rig, child, "half").await;
++    follow_up(&rig, root, child, "!background shell job").await;
++    owned_wait(&rig, child).await;
++    clear_background(&rig, child).await;
++    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++    let quiet = own_turn(&rig, child, "own answer").await;
++    assert!(quiet_time_ends_run(&rig, child, quiet).await);
++    assert_one_result(&rig, root, child, "own answer").await;
++    rig.kernel.shutdown().await;
++}
++
++/// The look meets the start of a message, which is undone. It comes again before the hour is over.
++#[tokio::test]
++async fn a_look_that_meets_a_start_comes_again() {
++    let (rig, root, child) = job_over(2).await;
++    let gates = &rig.inner().gates;
++    let quiet = own_turn(&rig, child, "own answer").await;
++    let (claimed, send) = gates.person_wake_claimed.arm(child);
++    let sent = retry_person_send(&rig, child);
++    mail_step("the message", claimed).await.unwrap();
++    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
++    let (over, look) = gates.own_turn_asks.arm(child);
++    let quiet = (tokio::time::Instant::now(), over, look);
++    crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
++    send.send(()).unwrap();
++    assert!(sent.await.unwrap().is_err());
++    wait_for_wake_restore(rig.inner(), child).await;
++    assert!(quiet_time_ends_run(&rig, child, quiet).await);
++    assert_one_result(&rig, root, child, "own answer").await;
++    rig.kernel.shutdown().await;
++}
++
+ /// The hour runs out in a turn of the agent. A completed turn gets its look first: it closes the
+ /// run or starts the hour again. Only when something else is open, the wait fails then.
+ #[cfg(feature = "test-support")]
+ #[tokio::test]
+ async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
+-    for case in ["done", "a job", "a helper", "failed", "parked", "opened"] {
++    for case in [
++        "met", "inside", "slot", "claimed", "done", "a job", "a helper", "failed", "parked",
++        "opened",
++    ] {
+         eprintln!("case: {case}");
+         mail_step(case, Box::pin(hour_over_in_a_turn(case))).await;
+     }
+@@ -30625,7 +30899,6 @@ async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
+ 
+ #[cfg(feature = "test-support")]
+ async fn hour_over_in_a_turn(case: &str) {
+-    use fleet_core::background::{BackgroundKind, BackgroundTask};
+     use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+ 
+     use super::state::ExpiryPhase;
+@@ -30640,10 +30913,7 @@ async fn hour_over_in_a_turn(case: &str) {
+     let phase = || phase(&inner.state.lock().runs[&child]);
+     assert!(matches!(phase(), Some(ExpiryPhase::Deferred)));
+     if case == "a job" {
+-        let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
+-        let truncated = false;
+-        let work = HarnessEvent::BackgroundWork { tasks, truncated };
+-        rig.probe.sink(child).send(work).await.unwrap();
++        leave_a_job(&rig, child).await;
+     } else if case == "a helper" {
+         rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+     }
+@@ -30653,9 +30923,66 @@ async fn hour_over_in_a_turn(case: &str) {
+         Completed
+     };
+     let quiet = end_own_turn(&rig, child, "own answer", outcome).await;
+-    if case == "parked" || case == "opened" {
++    if case == "slot" {
++        // The store has undone a start. The slot goes back to the run only after the look.
++        let slot = reserve_report_start(inner, root, child);
++        quiet_time_ends_run(&rig, child, quiet).await;
++        assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
++        inner.undo_wake_locked(&mut inner.state.lock(), child, slot);
++        assert_one_result(&rig, root, child, "own answer").await;
++        return rig.kernel.shutdown().await;
++    }
++    if !["done", "a job", "a helper", "failed"].contains(&case) {
+         rig.kernel.sessions.park(child).await.unwrap();
+     }
++    if case == "inside" {
++        // The look acts inside a reopen. It starts no check: the end of that open asks again.
++        let (acts, act) = inner.gates.own_turn_acts.arm(child);
++        let (_read, _go_on) = inner.gates.background_observed.arm(child);
++        let (opens, open) = rig.probe.opening.arm(child);
++        let reopen = async {
++            mail_step("the look", acts).await.unwrap();
++            rig.resume(child).await;
++        };
++        let start = async {
++            mail_step("the start", opens).await.unwrap();
++            act.send(()).unwrap();
++        };
++        let look = async {
++            quiet_time_ends_run(&rig, child, quiet).await;
++            assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
++            open.send(()).unwrap();
++        };
++        tokio::join!(reopen, start, look);
++        assert_one_result(&rig, root, child, "own answer").await;
++        return rig.kernel.shutdown().await;
++    }
++    if ["claimed", "met"].contains(&case) {
++        // The look and the read of the check find a parked session.
++        let (read, go_on) = inner.gates.background_observed.arm(child);
++        quiet_time_ends_run(&rig, child, quiet).await;
++        mail_step("the check reads", read).await.unwrap();
++        if case == "met" {
++            // The whole reopen is over before the check goes on.
++            rig.resume(child).await;
++            go_on.send(()).unwrap();
++            assert_one_result(&rig, root, child, "own answer").await;
++            return rig.kernel.shutdown().await;
++        }
++        let (claimed, release) = crate::sessions::BEFORE_RESTORE_APPLY.arm(child);
++        let (checked, _) = inner.gates.background_checked.arm(child);
++        let check = async {
++            mail_step("the claim", claimed).await.unwrap();
++            go_on.send(()).unwrap();
++            mail_step("the check meets it", checked).await.unwrap();
++            release.send(()).unwrap();
++        };
++        let (title, sessions) = (Some("new".into()), &rig.kernel.sessions);
++        let edit = sessions.update_with_pin(child, title, None, None, None, None);
++        tokio::join!(edit, check).0.unwrap();
++        check_timeout(&rig, root, child).await;
++        return rig.kernel.shutdown().await;
++    }
+     if case == "opened" {
+         let (opens, open) = rig.probe.opening.arm(child);
+         let look = async {
+@@ -30671,7 +30998,7 @@ async fn hour_over_in_a_turn(case: &str) {
+         assert_one_result(&rig, root, child, "own answer").await;
+         return rig.kernel.shutdown().await;
+     }
+-    let ends = quiet_time_ends_run(&rig, child, quiet).await;
++    let ends = case != "failed" && quiet_time_ends_run(&rig, child, quiet).await;
+     match case {
+         "done" => assert_one_result(&rig, root, child, "own answer").await,
+         "parked" => {
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 11b255126..b4137b46a 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1429,6 +1429,8 @@ impl Inner {
+                 let text = inner.excerpt_of(child, item).await;
+                 // The row reads idle before the hook of a next turn. The actor answers after it.
+                 let asked = inner.sessions.actor_step(child).await;
++                #[cfg(test)]
++                inner.gates.own_turn_acts.pause(child).await;
+                 let mut st = inner.state.lock();
+                 let row = inner.sessions.live_row(child);
+                 let (own, _) = Self::open_work(&st, child, row.as_ref());
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 600228259..3ffe80160 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -403,6 +403,8 @@ pub(crate) struct Run {
+     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+     /// The answer of the last turn that ended, also of one that the agent started itself.
+     pub(super) answer: crate::sessions::Answer,
++    #[cfg(test)]
++    pub(super) owed: Option<(fleet_core::ItemId, bool)>,
+     pub(super) installing: Option<crate::sessions::OwnedEnd>,
+     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
+     pub(super) failed_reports: HashSet<(SessionId, u32)>,
+@@ -571,6 +573,8 @@ impl Run {
+             submitting: None,
+             wait_completion: None,
+             answer: None,
++            #[cfg(test)]
++            owed: None,
+             installing: None,
+             owned_wait: None,
+             failed_reports: HashSet::new(),
