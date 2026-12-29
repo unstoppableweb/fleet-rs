@@ -5725,8 +5725,8 @@ updates instead:
   there changes nothing. A lease without a row
   is a session that starts: the agent is told to try again. No lock holds the mode of a
   live session, so all are compared once more before each round of closes, and each one
-  in its actor directly before it closes. If that refuses, the worktree stays. The jobs in
-  it have ended by then, and the answer counts the sessions that closed. The person and
+  in its actor directly before it closes. If that refuses, the worktree stays. Queued
+  starts and jobs in it can have ended by then, and the answer counts the sessions that closed. The person and
   fleetd are not compared. Without force no session is stopped, and no compare runs.
   `CreateWorktree` with the name of an existing branch that has no checkout
   reattaches it (`worktree add <path> <branch>`).
