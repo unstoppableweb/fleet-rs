@@ -1036,6 +1036,15 @@ impl Attachments {
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
     ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+        self.staged_uploads_for(session, send, false).await
+    }
+
+    pub(crate) async fn staged_uploads_for(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+        stored_only: bool,
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
         }
@@ -1044,13 +1053,24 @@ impl Attachments {
                 "attachment delivery is unavailable on this platform",
             ));
         }
-        self.staged_uploads_local(session, send).await
+        self.staged_uploads_local_for(session, send, stored_only)
+            .await
     }
 
+    #[cfg(test)]
     async fn staged_uploads_local(
         &self,
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+        self.staged_uploads_local_for(session, send, false).await
+    }
+
+    async fn staged_uploads_local_for(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+        stored_only: bool,
     ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         #[cfg(windows)]
         reject_unc_requests(send.as_deref().unwrap_or(&[]))?;
@@ -1090,6 +1110,12 @@ impl Attachments {
                         !resolve_staged(&file.path).is_some_and(|p| same_path(&p, e))
                     })
                 }) {
+                    if stored_only {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            crate::reach::FILES_REFUSED,
+                        ));
+                    }
                     let leaf = file.path.file_name().unwrap_or_default().to_string_lossy();
                     let name = file.name.as_deref().unwrap_or_else(|| plain_name(&leaf));
                     let gone = format!("staged upload gone: {name}");
@@ -3125,6 +3151,15 @@ fn main() {
                 (a.code, a.not_sent, a.message),
                 (b.code, b.not_sent, b.message)
             );
+            if so {
+                let req = Some(vec![AttachmentRequest::new(&miss)]);
+                let stg = store.staged_uploads_local_for(sid, req, true).await;
+                let ow = mk(&r1.path).await.map_err(ServiceError::not_sent);
+                let (stg, ow) = (stg.unwrap_err(), ow.unwrap_err());
+                let exp = (err.code, true, crate::reach::FILES_REFUSED);
+                assert_eq!((stg.code, stg.not_sent, stg.message.as_str()), exp);
+                assert_eq!((ow.code, ow.not_sent, ow.message.as_str()), exp);
+            }
         }
         assert!(n1.path.exists() && r1.path.exists());
         let r2 = st("report.pdf", b"fresh").await.unwrap();
@@ -3182,5 +3217,41 @@ fn main() {
         assert!(img.mime == "image/png" && img.data == "iVBORw0KGgoAAAANSUhEUg==");
         let no_img = read_img(sid, &inp, &p1, m1, true).await.unwrap();
         assert!(no_img.is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_uploads_for_stored_only_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, sid) = (Attachments::new(&Paths::new(tmp.path())), SessionId::new());
+        let st = store.stage_local(sid, "live.txt".into(), b"hi".to_vec());
+        let live = st.await.unwrap();
+        let miss = live.path.with_file_name("gone.txt");
+        let stg = |p: &Path, so| {
+            store.staged_uploads_local_for(sid, Some(vec![AttachmentRequest::new(p)]), so)
+        };
+        let shape = |e: ServiceError| (e.code, e.not_sent, e.message);
+        let inv = fleet_protocol::ErrorCode::InvalidRequest;
+        let gone = stg(&miss, false).await.unwrap_err();
+        let want_gone = (inv, true, "staged upload gone: gone.txt".to_owned());
+        assert_eq!(shape(gone), want_gone);
+        let hid = stg(&miss, true).await.unwrap_err();
+        let mut inp = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&miss)]);
+        *inp.meta.stored_only() = true;
+        #[cfg(unix)]
+        let res = store.resolve_with_privacy(sid, inp, false, None).await;
+        #[cfg(not(unix))]
+        let res = store.resolve_local(sid, inp, false, None).await;
+        let res = res.map_err(ServiceError::not_sent).unwrap_err();
+        let want = (inv, true, crate::reach::FILES_REFUSED.to_owned());
+        assert!(shape(hid) == want && shape(res) == want);
+        #[cfg(unix)]
+        {
+            let f = Some(vec![AttachmentRequest::new(&miss)]);
+            let pe = store.staged_uploads_for(sid, f, true).await.unwrap_err();
+            assert_eq!(shape(pe), want);
+        }
+        assert!(stg(&live.path, true).await.unwrap().is_some());
+        store.staged_uploads(sid, None).await.unwrap();
+        assert!(!live.path.exists());
     }
 }

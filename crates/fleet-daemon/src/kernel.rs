@@ -2716,10 +2716,18 @@ impl Kernel {
                 let guard = request_send_guard(&self.reach, &ctx.caller, session, false, files);
                 let _staged = self
                     .attachments
-                    .staged_uploads(session, Some(input.attachments.clone()))
+                    .staged_uploads_for(
+                        session,
+                        Some(input.attachments.clone()),
+                        input.meta.is_stored_only(),
+                    )
                     .await
                     .map_err(ServiceError::not_sent)?;
-                let (input, undo) = self.attach(session, input).await?.into_parts();
+                let (input, undo) = self
+                    .attach(session, input)
+                    .await
+                    .map_err(ServiceError::not_sent)?
+                    .into_parts();
                 #[cfg(feature = "test-support")]
                 let test_gate = self
                     .steer_test_gate
