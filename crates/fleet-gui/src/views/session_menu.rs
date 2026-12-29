@@ -232,7 +232,7 @@ pub(crate) fn fork_offer(
                 Some("A turn is running. Fork once it ends.")
             }
             SessionState::Starting => Some("The agent is still starting."),
-            SessionState::Failed { .. } => Some("A failed session cannot be forked."),
+            SessionState::Failed { .. } => Some("This session failed. Resume it, then fork it."),
             SessionState::Idle | SessionState::Parked | SessionState::Stopped
                 if !row.has_history || !row.has_native =>
             {
@@ -264,7 +264,7 @@ pub(crate) fn entries(
     let mut rows: SmallVec<[Entry; 7]> = SmallVec::new();
     rows.push(row(MenuAction::EditLabel, true));
     rows.push(row(MenuAction::EditPlugins, true));
-    rows.push(if matches!(state, SessionState::Stopped) {
+    rows.push(if !live && !matches!(state, SessionState::Parked) {
         row(MenuAction::Resume, true)
     } else {
         row(MenuAction::Park, live)
@@ -679,6 +679,8 @@ mod tests {
 
     #[test]
     fn a_stopped_session_offers_resume_in_parks_place() {
+        let failed = SessionState::Failed { reason: "x".into() };
+        assert_eq!(actions(&failed, true)[2], (MenuAction::Resume, true));
         let rows = actions(&SessionState::Stopped, true);
         assert_eq!(rows[2], (MenuAction::Resume, true));
         assert!(!rows.iter().any(|(a, _)| *a == MenuAction::Park));

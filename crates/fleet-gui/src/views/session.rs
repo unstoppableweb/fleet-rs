@@ -2035,9 +2035,19 @@ impl SessionView {
             ));
         }
         if let SessionState::Failed { reason } = &snap.state {
-            out.push(Self::column(
-                Notice::new(NoticeIntent::Destructive, "Session failed").body(reason.clone()),
-            ));
+            let mut notice =
+                Notice::new(NoticeIntent::Destructive, "Session failed").body(reason.clone());
+            let (id, model) = (snap.id, &self.state.read(cx).model);
+            if model.session(id).is_some_and(|row| row.has_native) {
+                notice = notice.trailing(
+                    Button::new("resume-failed", "Resume")
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.act(Action::Resume(id), cx);
+                        })),
+                );
+            }
+            out.push(Self::column(notice));
         }
         match &snap.phase {
             Phase::Failed(error) => out.push(Self::column(
