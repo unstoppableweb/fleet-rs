@@ -2800,6 +2800,39 @@ async fn acp_fresh_reopen_with_no_saved_id_commits_or_keeps_the_row() {
     rig.kernel.shutdown().await;
 }
 
+/// Without its own conversation nothing starts: no empty one under the old name.
+#[tokio::test]
+async fn a_failed_acp_session_opens_only_its_own_conversation() {
+    use fleet_core::acp_lifecycle::NAMESPACE_FIELD;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut row = rig.get(id).await;
+    row.harness = acp_fixture_harness();
+    let reason = "boom".into();
+    row.state = SessionState::Failed { reason };
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Person;
+    let foreign = NativeRef {
+        id: Some("other-1".into()),
+        extra: serde_json::json!({NAMESPACE_FIELD: {"agent": "other", "store": "primary"}}),
+    };
+    let opened = rig.kernel.sessions.stats().resumes;
+    for native in [NativeRef::default(), foreign] {
+        row.native = native;
+        let write = fleet_store::WriteCmd::UpsertSession(row.clone());
+        rig.kernel.deps.store.write(write).await.unwrap();
+        let scope = fleet_protocol::StopScope::Session;
+        let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+        let text = rig.kernel.handle(&ctx, resume).await.unwrap_err();
+        assert!(text.message.ends_with("start a new session."), "{text:?}");
+        assert_eq!(rig.get(id).await, row);
+        assert_eq!(rig.kernel.sessions.stats().resumes, opened);
+    }
+    rig.kernel.shutdown().await;
+}
+
 const CLAUDE: HarnessRef = HarnessRef::new(HarnessKind::Claude);
 const FAKE: HarnessRef = HarnessRef::new(HarnessKind::Fake);
 const CODEX: HarnessRef = HarnessRef::new(HarnessKind::Codex);

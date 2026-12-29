@@ -737,8 +737,11 @@ daemon restart without a persisted counter or deleted-child records.
     directory is gone, with `Conflict`; a live session is left as it is. If
     the harness fails to start, the row stays `parked` (it still resumes on
     its next message) and the error says so. A `Failed` session opens only
-    when the person resumes this session itself: no message, agent, schedule,
-    tree resume or recovery opens it. No child process with the session in its
+    when the person resumes this session itself, with either scope: no message,
+    agent, schedule or recovery opens it, and `scope: tree` opens no failed
+    session below the named one. It opens its own stored conversation, never a
+    fresh one. An approved plan that had not started becomes its `claim`: it is
+    offered again, and no open runs it. No child process with the session in its
     label may be left, and an open turn must have ended. The row is stored as
     `failed` until the harness is open, and a failed start keeps it so:
     `parked` would open it to agents. `scope: tree` also reopens the

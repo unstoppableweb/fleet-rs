@@ -651,6 +651,10 @@ impl Env {
                     ))));
                 }
                 self.check_old_program(id)?;
+                // No open runs a claim: an approved plan waits for the person again.
+                if let Some(plan) = &mut session.pending_plan {
+                    plan.claim = plan.claim.or(plan.implementing.take());
+                }
                 true
             }
             // A live state with no actor is a leftover the next start
@@ -882,10 +886,10 @@ impl Env {
             journaled_acp = driver.uses_acp_journal();
         }
         let fresh_acp = journaled_acp && (foreign_acp || session.native.id.is_none());
-        if !applying
-            && !fresh_acp
-            && !foreign_acp
-            && let Some(why) = self.resume_blocker(session)
+        let failed = matches!(session.state, SessionState::Failed { .. });
+        let other = || foreign_acp.then(|| "its conversation is of another agent".to_owned());
+        if (failed || !applying && !fresh_acp && !foreign_acp)
+            && let Some(why) = self.resume_blocker(session).or_else(other)
         {
             return Err(ServiceError::unsupported(format!(
                 "session {id} is {} and cannot be resumed: {why}",

@@ -1195,4 +1195,7 @@ fn a_failed_session_offers_resume_beside_its_reason(cx: &mut TestAppContext) {
     });
     gui.settle(cx);
     assert_eq!(button(&gui, cx), None, "nothing to resume");
+    gui.open_menu(cx);
+    let resume = gui.probe(cx).rows[2].clone();
+    assert_eq!((resume.label, resume.enabled), ("Resume", false));
 }

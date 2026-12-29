@@ -1458,7 +1458,21 @@ async fn an_implement_into_a_failed_session_is_refused_at_once() {
         row.pending_plan.is_some_and(|p| p.implementing.is_some()),
         "the record stays: {row:?}"
     );
-    assert_eq!(rig.implementations(session.id).await, 0);
+    // The person's Resume names the plan and runs nothing, also one park later.
+    let attempt = row.pending_plan.unwrap().implementing.unwrap().attempt;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let (id, scope) = (session.id, fleet_protocol::StopScope::Session);
+    let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+    let mut sub = subscribe(&rig);
+    Box::pin(rig.kernel.handle(&ctx, resume)).await.unwrap();
+    attempt_notice(&mut sub, id, "plan_start_unknown", attempt).await;
+    rig.offered_again(id, request).await;
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.resume(id).await;
+    rig.offered_again(id, request).await;
+    assert_eq!(rig.implementations(id).await, 0);
+    rig.implement_later(id, request).await;
     rig.kernel.shutdown().await;
 }
 
