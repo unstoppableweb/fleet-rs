@@ -1005,7 +1005,7 @@ impl Inner {
             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
             hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
-            told: Some(text),
+            told: Some((text, lost)),
         };
         let now = tokio::time::Instant::now().into_std();
         st.notices_of(to, now).add(entry, now);
@@ -1117,7 +1117,7 @@ impl Inner {
             || st
                 .notices
                 .get(&parent)
-                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
             || st.kids_of(parent) != 0
             || st.runs.get(&parent).is_some_and(person);
         (own, others)

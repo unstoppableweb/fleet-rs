@@ -866,8 +866,9 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
-    /// A line of Fleet's own, not a report: the store does not have it.
-    pub(super) told: Option<String>,
+    /// A line of Fleet's own, not a report: the store does not have it. True: it is about a lost
+    /// message.
+    pub(super) told: Option<(String, bool)>,
 }
 
 /// Read-only timing for a report, independent of delivery ownership.
@@ -1115,6 +1116,13 @@ impl Notices {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Whether an open run must hear something of this. A turn for a line about a lost message would
+    /// take the place of the answer of the run.
+    pub(super) fn holds_run(&self) -> bool {
+        let lost = |e: &NoticeEntry| matches!(e.told, Some((_, true)));
+        !self.steered.is_empty() || !self.entries.iter().all(lost)
     }
 
     pub(super) fn has_reports(&self) -> bool {
