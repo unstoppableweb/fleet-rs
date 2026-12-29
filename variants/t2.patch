@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 549421c..f8c9bee 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -749,7 +749,7 @@ impl SessionHooks for Hooks {
+                 run.retries = 0;
+                 run.capacity_progress = None;
+                 // An end that is on its way still tells the sender of a start that did not go.
+-                run.retry_sender.take_if(|_| !run.settling);
++                run.retry_sender = None;
+             }
+             run.submit_turn(turn, None);
+             if run.owned_wait.take().is_some() || pending {
