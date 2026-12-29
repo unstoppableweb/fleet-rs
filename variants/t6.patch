@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/open.rs b/crates/fleet-daemon/src/sessions/open.rs
+index 993ed0a..588893c 100644
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -428,7 +428,7 @@ async fn open_session_inner(
+             previous.clone(),
+             is_new,
+             // Stored as failed until it is open: a crash must not leave it parked.
+-            was_failed,
++            false,
+         )
+         .await
+     {

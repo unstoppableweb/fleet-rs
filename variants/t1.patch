@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 7491e83..21948ec 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -645,7 +645,7 @@ impl Env {
+             SessionState::Stopped => true,
+             SessionState::Failed { reason } => {
+                 let by_person = matches!(reach, Reach::Open(r) if r.origin == OpenOrigin::Person);
+-                if !by_person || only_parked || interrupted_at.is_some() {
++                if only_parked || interrupted_at.is_some() {
+                     return Err(refuse(ServiceError::conflict(format!(
+                         "session {id} failed ({reason}); only a person can resume it"
+                     ))));

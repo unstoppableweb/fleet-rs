@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-codex/src/pool.rs b/crates/fleet-harness-codex/src/pool.rs
+index ffb9af2..f078839 100644
+--- a/crates/fleet-harness-codex/src/pool.rs
++++ b/crates/fleet-harness-codex/src/pool.rs
+@@ -1044,7 +1044,7 @@ impl Pool {
+                         // thread may have replaced this one meanwhile: look
+                         // again rather than return.
+                         Some(Ok(())) => self.inner.unquarantine(thread_id, token),
+-                        Some(Err(_)) if identity.is_some_and(ProcIdentity::gone) => {
++                        Some(Err(_)) if false && identity.is_some_and(ProcIdentity::gone) => {
+                             // Its stop was not confirmed, but the process no
+                             // longer exists.
+                             self.inner.unquarantine(thread_id, token);

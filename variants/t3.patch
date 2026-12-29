@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/driver.rs b/crates/fleet-harness-claude/src/driver.rs
+index 6927017..077791e 100644
+--- a/crates/fleet-harness-claude/src/driver.rs
++++ b/crates/fleet-harness-claude/src/driver.rs
+@@ -334,7 +334,7 @@ impl HarnessDriver for ClaudeDriver {
+                 .args(&launch_args)
+                 .cwd(&spec.cwd)
+                 .env(policy.with_harness_path())
+-                .label(format!("claude:{}", spec.session));
++                .label("claude");
+             process.stderr_probe = Some(recent_auth);
+             if spec.system_prompt_append.is_some() {
+                 process = process.stderr(fleet_proc::StdioMode::Null);

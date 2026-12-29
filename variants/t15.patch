@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index cecc7bf..9442833 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -810,7 +810,7 @@ impl Env {
+                         }
+                         // A person reads only the first sentence.
+                         let first = "The old Codex program may still run. Try again later. ";
+-                        if let Some((before, after)) = e.message.split_once(first) {
++                        if let Some((before, after)) = e.message.split_once("no such sentence") {
+                             e.message = format!("{first}{before}{after}");
+                         }
+                         e

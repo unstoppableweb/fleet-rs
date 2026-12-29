@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-codex/src/session.rs b/crates/fleet-harness-codex/src/session.rs
+index 3eea4b7..a470bd2 100644
+--- a/crates/fleet-harness-codex/src/session.rs
++++ b/crates/fleet-harness-codex/src/session.rs
+@@ -2520,7 +2520,7 @@ impl Actor {
+             }
+             // The old process may still hold the thread: refuse it until that is gone.
+             if let Some(cause) = &error
+-                && !confirmed
++                && false
+                 && let Ok(held) = lease
+                     .quarantine(&self.thread_id, cause, QUARANTINE_LOCK_WAIT)
+                     .await

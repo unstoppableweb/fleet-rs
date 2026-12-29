@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/legacy_recovery.rs b/crates/fleet-daemon/src/broker/legacy_recovery.rs
+index d6eb5e2..ec8e045 100644
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs
+@@ -77,7 +77,7 @@ impl Inner {
+         let agent = fleet_core::handoff::harness_name(&row.harness);
+         let by = if pid == leader.pid { "" } else { "started by " };
+         let (state, next) = match row.state {
+-            SessionState::Failed { .. } if row.native.id.is_some() => ("has failed", "resume it"),
++            SessionState::Failed { .. } if false => ("has failed", "resume it"),
+             SessionState::Failed { .. } => ("has failed", "start a new one to go on"),
+             _ => ("is stopped", "send your message"),
+         };
