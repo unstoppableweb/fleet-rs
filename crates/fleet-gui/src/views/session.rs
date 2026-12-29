@@ -25,7 +25,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fleet_core::approval::{ApprovalText, approval_text, proposed_plan};
+use fleet_core::approval::{ApprovalText, approval_text};
 use fleet_core::background::BackgroundKind;
 use fleet_core::event::{
     ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, ItemBody,
@@ -417,7 +417,7 @@ impl SessionView {
             let request = slot
                 .approvals()
                 .iter()
-                .find(|r| proposed_plan(r).is_some())?;
+                .find(|r| fleet_core::approval::proposed_plan(r).is_some())?;
             let option = request.options.iter().find(|o| o.id == option)?.clone();
             Some((slot.id(), request.id, option))
         });
