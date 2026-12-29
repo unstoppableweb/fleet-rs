@@ -1491,6 +1491,14 @@ impl PluginService {
     ) -> ServiceResult<()> {
         if let SelectionScope::Session(session) = scope {
             self.selection_changing(session, &record.selection);
+        } else if exists && let SelectionScope::Project(project) = scope {
+            let affected = self.db.update_project_selection(project, &record).await?;
+            if !affected.is_empty()
+                && let Some(sessions) = self.sessions.get().and_then(Weak::upgrade)
+            {
+                sessions.plugins_catalog_changed(affected).await;
+            }
+            return Ok(());
         }
         let write = if exists {
             WriteCmd::UpdatePluginSelection {
@@ -1558,7 +1566,9 @@ impl PluginService {
                 && approval.matches(&self.get(&approval.id).await?);
             // The person's own approval is not a copy, also when the values are equal.
             let replaces_copy = approved.contains(&approval.id)
-                && old.is_some_and(|old| old.stamp.pending_from.is_some());
+                && old.is_some_and(|old| {
+                    old.stamp.pending_from.is_some() || old.stamp.inherited_from.is_some()
+                });
             stamp(approval, old, activated || replaces_copy);
             if replaces_copy {
                 approval.stamp.pending_from = None;
@@ -3274,8 +3284,11 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn session_copies_at_first_readiness() {
+            use crate::bus::{Delivery, Subscription};
             use crate::ctx::RequestCtx;
+            use fleet_protocol::event::EventBody;
             use fleet_protocol::request::CreateSession;
+            use futures::FutureExt;
             use serde_json::{from_value, json};
 
             let (tmp, dir, _store) = fixture();
@@ -3319,10 +3332,36 @@ mod tests {
             }]})).unwrap();
             let grant = SelectionChange::Patch(patch);
             let approve = || service.change_project_selection(project, grant.clone());
+            let subscribe = || kernel.bus().subscribe(Default::default(), None).unwrap();
+            let announcements = |mut events: Subscription, id| {
+                let mut records = Vec::new();
+                while let Some(Some(event)) = events.next().now_or_never() {
+                    if let Delivery::Event(event) = event
+                        && let EventBody::SessionPlugins(info) = event.body.as_ref()
+                        && info.session == id
+                    {
+                        records.push(SelectionRecord {
+                            selection: info.selection.clone(),
+                            generation: info.generation,
+                        });
+                    }
+                }
+                records
+            };
             approve().await.unwrap();
+            let events = subscribe();
             let parent = sessions.create(&ctx, req.clone()).await.unwrap().id;
             let ready = service.selection_for_open(parent).await.unwrap().unwrap();
             assert!(ready.selection.active_extension(&entry).is_some());
+            assert_eq!(announcements(events, parent), [ready]);
+            let target = Target::for_kind(HarnessKind::Fake);
+            let enable = || service.change_session_selection(parent, target, grant.clone());
+            let (direct, changed) = attributed(&ctx, None, "session", enable()).await.unwrap();
+            let approval = direct.selection.active_extension(&entry).unwrap();
+            assert!(changed);
+            assert_eq!(approval.stamp.origin.as_deref(), Some("session"));
+            assert_eq!(approval.stamp.inherited_from, None);
+            assert!(!enable().await.unwrap().1);
             let (settled, release) = sessions.turn_idle_pause().arm(parent);
             let input = fleet_core::event::TurnInput::text("start");
             sessions.send_turn(&ctx, parent, input).await.unwrap();
@@ -3362,6 +3401,9 @@ mod tests {
                             _ => None,
                         });
                         let id = pending.unwrap();
+                        let session = ApprovalScope::Session(id);
+                        let row = rows.iter().find(|row| row.key.scope == session).unwrap();
+                        assert!(row.to_string().contains(", pending)"));
                         let saved = service.session_selection(id).await.unwrap().unwrap();
                         let early = service.selection_for_open(id).await.unwrap().unwrap();
                         assert_eq!(early.selection.extensions.len(), 0);
@@ -3373,8 +3415,19 @@ mod tests {
                         };
                         let mut keys = rows.into_iter().map(|row| row.key);
                         let key = keys.find(|key| key.scope == scope).unwrap();
-                        let edit = service.edit_approval(key, ApprovalAction::Disable);
-                        edit.await.unwrap();
+                        let events = subscribe();
+                        if project_scope && kind == "fork" {
+                            let patch = json!({"extensions":[{"op":"set_mode", "id":"checklist",
+                                "mode":"tools_only", "digest":entry.root, "grants":["tools"]}]});
+                            let narrow = SelectionChange::Patch(from_value(patch).unwrap());
+                            let change = service.change_project_selection(project, narrow);
+                            change.await.unwrap();
+                        } else {
+                            let edit = service.edit_approval(key, ApprovalAction::Disable);
+                            edit.await.unwrap();
+                        }
+                        let after = service.session_selection(id).await.unwrap().unwrap();
+                        assert_eq!(announcements(events, id), [after]);
                         resume.send(()).unwrap();
                         (id, saved)
                     };
@@ -3465,6 +3518,7 @@ mod tests {
                 ),
             ] {
                 approve().await.unwrap();
+                let events = subscribe();
                 let gate = sessions.starting_gate();
                 let (starting, resume) = gate.arm_any();
                 let create = async { sessions.create(&ctx, req.clone()).await.unwrap().id };
@@ -3483,6 +3537,8 @@ mod tests {
                 let saved = service.session_selection(id).await.unwrap().unwrap();
                 let copy = &saved.selection.extensions[0];
                 assert_eq!(copy.stamp.pending_from, Some(project));
+                assert!(announcements(events, id).is_empty());
+                let events = subscribe();
                 let (settled, release) = sessions.turn_idle_pause().arm(id);
                 let input = fleet_core::event::TurnInput::text("retry");
                 sessions.send_turn(&ctx, id, input).await.unwrap();
@@ -3491,20 +3547,41 @@ mod tests {
                 let saved = service.session_selection(id).await.unwrap().unwrap();
                 let copy = saved.selection.active_extension(&entry).unwrap();
                 assert_eq!(copy.stamp.inherited_from, Some(project));
+                assert_eq!(announcements(events, id), [saved]);
                 own.push(id);
             }
             drop(raw);
 
-            let (id, record) = interrupted.unwrap();
+            let (id, mut record) = interrupted.unwrap();
             let scope = SelectionScope::Session(id);
+            let mut other = direct.selection.extensions[0].clone();
+            other.id = "other".into();
+            record.selection.extensions.push(other.clone());
+            let mixed = WriteCmd::PutPluginSelection {
+                scope,
+                record: record.clone(),
+            };
+            service.db.write(mixed).await.unwrap();
+            let patch = json!({"extensions":[{"op":"disable", "id":"checklist"}]});
+            let disable = SelectionChange::Patch(from_value(patch).unwrap());
+            let change = service.change_project_selection(project, disable);
+            change.await.unwrap();
+            let remaining = service.session_selection(id).await.unwrap().unwrap();
+            assert_eq!(remaining.selection.extensions, [other.clone()]);
+            let saved_parent = service.session_selection(parent).await.unwrap();
+            assert_eq!(saved_parent, Some(direct));
             let restore = WriteCmd::PutPluginSelection { scope, record };
             service.db.write(restore).await.unwrap();
             kernel.shutdown().await;
             let restarted = open().await.unwrap();
             let service = &restarted.deps.plugins;
-            for id in known {
-                let saved = service.session_selection(id).await.unwrap().unwrap();
-                assert_eq!(saved.selection.extensions.is_empty(), id != parent);
+            for session in known {
+                let saved = service.session_selection(session).await.unwrap().unwrap();
+                if session == id {
+                    assert_eq!(saved.selection.extensions, [other.clone()]);
+                } else {
+                    assert_eq!(saved.selection.extensions.is_empty(), session != parent);
+                }
             }
             for id in own {
                 let saved = service.session_selection(id).await.unwrap().unwrap();

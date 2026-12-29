@@ -12579,22 +12579,27 @@ impl Actor {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
         let mut selection_guard = None;
-        let mut copies_read = false;
+        let mut settled_selection = None;
+        let mut read_error = None;
         if idle && self.pending_copies {
             let service = &self.env.deps.plugins;
             selection_guard = Some(service.selection_lock().lock_owned().await);
             let selection = match self.env.store().flush().await {
-                Ok(()) => service.session_selection(self.id).await.ok(),
-                Err(_) => None,
+                Ok(()) => service.session_selection(self.id).await,
+                Err(error) => Err(ServiceError::from(error)),
             };
-            copies_read = selection.is_some();
-            if let Some(mut record) = selection.flatten() {
+            if let Ok(Some(mut record)) = selection {
                 let desired = &self.live.plugins.desired;
                 desired.fetch_max(record.generation, Ordering::AcqRel);
+                let mut changed = false;
                 for copy in &mut record.selection.extensions {
                     if let Some(project) = copy.stamp.pending_from.take() {
                         copy.stamp.inherited_from = Some(project);
+                        changed = true;
                     }
+                }
+                if changed {
+                    settled_selection = Some(record.clone());
                 }
                 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
                 self.live.scopes.retain(&record.selection);
@@ -12604,6 +12609,8 @@ impl Actor {
                     required: true,
                 };
                 cmd = WriteCmd::Batch(vec![cmd, settle]);
+            } else {
+                read_error = selection.err();
             }
         }
         let mut holds = Some((history, dispatch, compact));
@@ -12640,14 +12647,19 @@ impl Actor {
         } else {
             write.await
         };
-        drop(selection_guard);
         let acknowledged = result.is_ok();
+        if acknowledged && let Some(record) = settled_selection {
+            self.env.bus().publish(EventBody::SessionPlugins(
+                self.env.plugins_info_of(&snapshot, record),
+            ));
+        }
+        drop(selection_guard);
         if idle && self.pending_copies {
-            self.pending_copies = !(copies_read && acknowledged);
+            self.pending_copies = read_error.is_some() || !acknowledged;
             if self.pending_copies {
                 tracing::warn!(
                     session = %self.id,
-                    copies_read,
+                    error = read_error.as_ref().map(|error| error.message.as_str()),
                     "session approval copies stay pending until the next Idle"
                 );
             }
