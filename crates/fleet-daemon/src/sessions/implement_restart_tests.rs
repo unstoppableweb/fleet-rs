@@ -1418,7 +1418,7 @@ async fn a_failed_recovery_clear_keeps_the_claim() {
     rig.kernel.shutdown().await;
 }
 
-/// A failed session with a record cannot be resumed, so a later Implement
+/// Only a person's Resume opens a failed session with a record, so a later Implement
 /// does not wait for an open that never comes: it is refused at once, and
 /// the record stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

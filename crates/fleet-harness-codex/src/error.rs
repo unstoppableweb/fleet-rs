@@ -54,7 +54,7 @@ pub enum CodexError {
     ShuttingDown,
     /// An earlier app-server has not confirmed that it released the thread,
     /// and the wait for it ran out. Retry later.
-    #[error("codex thread `{0}` is still being released by an earlier app-server; retry shortly")]
+    #[error("The old Codex program may still run. Try again later. codex thread `{0}`")]
     Quarantined(String),
     /// The quarantine log could not be read, so which threads an earlier
     /// app-server may still hold is not known.

@@ -1051,7 +1051,7 @@ impl Pool {
                         }
                         Some(Err(err)) => {
                             return Err(CodexError::Shutdown(format!(
-                                "thread `{thread_id}` may still be loaded by an earlier codex app-server: {err}"
+                                "The old Codex program may still run. Try again later. codex thread `{thread_id}`: {err}"
                             )));
                         }
                         // The sender lives as long as the process: look again.

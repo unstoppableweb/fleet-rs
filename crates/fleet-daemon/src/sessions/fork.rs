@@ -714,7 +714,7 @@ fn refusal(source: &Session, can_fork: bool, has_history: bool) -> Option<Servic
             return Some(ServiceError::conflict("the session is still starting"));
         }
         SessionState::Failed { .. } => {
-            return Some(ServiceError::conflict("a failed session cannot be forked"));
+            return Some(ServiceError::conflict("resume the failed session first"));
         }
     }
     if !has_history || source.native.id.is_none() {
