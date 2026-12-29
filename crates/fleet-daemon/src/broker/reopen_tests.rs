@@ -14707,6 +14707,78 @@ async fn a_delegate_that_did_not_start_comes_before_lines_that_wait() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Lines about lost messages wait when a delegate gets its next run. The answer of its task ends
+/// that run: no line takes its place, also after a reopen, and none makes the run fail when the
+/// session does not open. A line that the task did not take waits for a later turn.
+#[tokio::test]
+async fn a_line_that_waits_does_not_take_the_answer_of_a_run() {
+    for case in ["live", "reopened", "before", "after", "helper", "no open"] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(line_waits_in_a_run(case))).await;
+    }
+}
+
+async fn line_waits_in_a_run(case: &str) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    release_retry_holder(&rig, child).await;
+    settled_record(&rig, root, child).await;
+    // One line is enough if a delivery has the batch when the task starts. That delivery ends
+    // before the task or after it.
+    let one = ["before", "after", "helper"].contains(&case);
+    for n in 1..=if one { 1 } else { 33 } {
+        inner.told(child, format!("line {n}."), true);
+    }
+    let batch = |change: fn(&mut super::state::Notices)| {
+        change(inner.state.lock().notices.get_mut(&child).unwrap());
+    };
+    if case == "reopened" {
+        sessions.park(child).await.unwrap();
+    }
+    if one {
+        batch(|batch| batch.delivering = true);
+    }
+    follow_up(&rig, root, child, if one { "!wait" } else { "next" }).await;
+    if one {
+        let waits = || sessions.in_native_wait(child).then_some(());
+        wait_for("the task", async || waits()).await;
+        if case != "after" {
+            batch(|batch| batch.delivering = false);
+        }
+        if case == "helper" {
+            rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+        }
+        release_retry_holder(&rig, child).await;
+        rig.actor_idle(child).await;
+        drain_broker_events(inner).await;
+        batch(|batch| batch.delivering = false);
+        inner.reconcile_parent_wait_locked(&mut inner.state.lock(), child);
+    }
+    let turns = 3 + usize::from(one);
+    texts_of_turns(&rig, child, turns).await;
+    if case == "no open" {
+        sessions.park(child).await.unwrap();
+        batch(|batch| batch.retries = super::notice::MAX_RESUME_RETRIES);
+        *rig.probe.fail_open.lock() = Some(child);
+    }
+    let delivery = inner.deliver_now(child).await;
+    if case == "helper" {
+        // The run stays open for the helper. Its report takes the line with it.
+        assert_eq!(delivery, Some(Delivery::Held), "a turn for a line");
+        return rig.kernel.shutdown().await;
+    }
+    let record = settled_record(&rig, root, child).await;
+    let end = (record.status, record.results.len());
+    assert_eq!(end, (DelegationStatus::Completed, 2), "{record:?}");
+    assert_eq!(delivery, Some(Delivery::Held), "a turn for a line");
+    assert_eq!(rig.user_texts(child).await.len(), turns);
+    assert_eq!(rig.queued(child).len(), 1, "the line waits");
+    rig.kernel.shutdown().await;
+}
+
 /// A delegate with an open run gets no turn for a lost message: its answer
 /// would replace the answer that the parent waits for. It gets one for its own
 /// delegate that did not start. Such a line is no report that comes too late.
@@ -14742,6 +14814,19 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
         (idle && texts.last()?.contains("did not start.")).then_some(())
     }))
     .await;
+
+    // A reopen holds such a line, too. The run still has to hear it.
+    let waits = || {
+        let state = inner.state.lock();
+        let run = &state.runs[&delegate];
+        (run.wait_completion.is_some() && !run.settling).then_some(())
+    };
+    Box::pin(wait_for("the run waits again", async || waits())).await;
+    inner.told(delegate, "Delegate y did not start.".into(), false);
+    Box::pin(rig.kernel.sessions.park(delegate)).await.unwrap();
+    Box::pin(rig.resume(delegate)).await;
+    let delivery = Box::pin(inner.deliver_now(delegate)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
     Box::pin(rig.kernel.shutdown()).await;
 }
 
