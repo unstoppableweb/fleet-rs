@@ -361,7 +361,7 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     assert!(job.stdout.is_empty() && job.stderr.is_empty());
     assert!(jobs.agent_snapshot(&other, true).is_err());
     assert!(jobs.legacy_snapshot(&key).is_err());
-    assert_eq!(jobs.legacy_jobs().count(), 1);
+    assert_eq!(jobs.legacy_jobs(None).count(), 1);
     jobs.agent_snapshot(&key, true).unwrap();
     jobs.agent_snapshot(&key, true).unwrap();
     assert!(matches!(
@@ -370,7 +370,7 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     ));
     let job = jobs.agent_snapshot(&key, true).unwrap();
     assert_eq!(job.status, JobStatus::Stopped);
-    assert_eq!(jobs.legacy_jobs().count(), 1);
+    assert_eq!(jobs.legacy_jobs(None).count(), 1);
     assert_eq!((job.stdout.as_str(), job.stderr.as_str()), ("out", "err"));
     assert!(matches!(jobs.lookup(&other), Some(Lookup::Running)));
     jobs.cancel();
@@ -976,13 +976,17 @@ async fn only_the_issuing_open_can_read_a_result_until_expiry() {
     let mut keys = Vec::new();
     for _ in 0..17 {
         let key = rig.start(&mut jobs, &["true"]).unwrap();
-        assert!(!jobs.legacy_jobs().any(|(candidate, _)| *candidate == key));
+        assert!(
+            !jobs
+                .legacy_jobs(None)
+                .any(|(candidate, _)| *candidate == key)
+        );
         assert!(matches!(event(&mut jobs).await, Event::Started(_)));
         assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
         keys.push(key);
     }
     assert!(jobs.lookup(&keys[0]).is_none());
-    assert_eq!(jobs.legacy_jobs().count(), 16);
+    assert_eq!(jobs.legacy_jobs(None).count(), 16);
     let mut other = keys[1].clone();
     other.owner.0 = SessionId::new();
     assert!(jobs.lookup(&other).is_none());
@@ -992,7 +996,7 @@ async fn only_the_issuing_open_can_read_a_result_until_expiry() {
     assert!(jobs.lookup(&keys[1]).is_some());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(901)).await;
-    assert_eq!(jobs.legacy_jobs().count(), 0);
+    assert_eq!(jobs.legacy_jobs(None).count(), 0);
     assert!(jobs.lookup(&keys[16]).is_none());
     rig.drained();
 }

@@ -18642,6 +18642,42 @@ mod leases {
             kernel.shutdown().await;
         }
 
+        #[tokio::test]
+        async fn bg_list_refuses_a_caller_that_loses_access_while_waiting() {
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let kernel = &rig.kernel;
+            let person = RequestCtx::internal();
+            let action = Start {
+                argv: vec!["true".into()],
+            };
+            kernel
+                .handle(&person, RequestBody::BackgroundJob { session, action })
+                .await
+                .unwrap();
+            let (binding, ctx) = agent_of(kernel, session);
+            let missing = kernel
+                .handle(&ctx, list_jobs(SessionId::new()))
+                .await
+                .unwrap_err();
+            assert_eq!(missing.code, ErrorCode::Unauthorized);
+            let read = || kernel.handle(&ctx, list_jobs(session));
+            assert!(
+                matches!(read().await.unwrap(), ResponseBody::BackgroundJobs(rows) if rows.len() == 1)
+            );
+
+            let (queued, release) = kernel.sessions.close_pauses().job_inspection.arm(session);
+            let revoke = async {
+                queued.await.unwrap();
+                drop(binding);
+                release.send(()).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(read(), revoke) })
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap_err(), missing);
+            kernel.shutdown().await;
+        }
+
         async fn bg_rig(reaper: fleet_proc::ReaperKind) -> (TempDir, WtRig) {
             let home = TempDir::new().unwrap();
             let supervisor = Supervisor::with_config(SupervisorConfig {

@@ -673,7 +673,7 @@ impl Reservation {
 struct Slot {
     key: Key,
     stop: CancellationToken,
-    agent: bool,
+    agent: Option<bool>,
     started: Option<oneshot::Receiver<bool>>,
     worker: JoinHandle<ServiceResult<Output>>,
 }
@@ -842,7 +842,7 @@ impl Registry {
                         let result = access.checked(access_changed, || {
                             let job = match kind {
                                 Inspection::List => {
-                                    let rows = self.legacy_jobs().take(OPEN_LIMIT + RESULT_LIMIT)
+                                    let rows = self.legacy_jobs(Some(OPEN_LIMIT + RESULT_LIMIT))
                                         .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) });
                                     return Ok(ResponseBody::BackgroundJobs(rows.collect()));
                                 }
@@ -1109,7 +1109,7 @@ impl Registry {
         });
         self.active.push(Slot {
             key: key.clone(),
-            agent: false,
+            agent: None,
             stop: cancel_job,
             started: Some(started),
             worker,
@@ -1124,27 +1124,33 @@ impl Registry {
         }
     }
 
-    fn legacy_jobs(&mut self) -> impl Iterator<Item = (&Key, Lookup<'_>)> {
+    fn legacy_jobs(&mut self, limit: Option<usize>) -> impl Iterator<Item = (&Key, Lookup<'_>)> {
         self.expire();
         let running = self
             .active
             .iter()
-            .filter(|slot| !slot.agent && slot.started.is_none())
+            .filter(|slot| slot.agent == Some(false))
             .map(|slot| (&slot.key, Lookup::Running));
         let ended = self
             .results
             .iter()
             .filter(|(_, output)| !output.agent)
             .map(|(key, output)| (key, Lookup::Complete(output)));
+        // A worker can still appear here after its admission slot returns.
+        let running_limit = limit.map_or(usize::MAX, |limit| {
+            limit.saturating_sub(ended.clone().count())
+        });
         let owner = (!self.closed()).then_some(self.owner);
         running
+            .take(running_limit)
             .chain(ended)
             .filter(move |(key, _)| Some(key.owner) == owner)
+            .take(limit.unwrap_or(usize::MAX))
     }
 
     fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
         let job = self
-            .legacy_jobs()
+            .legacy_jobs(None)
             .find(|(candidate, _)| *candidate == key)
             .map(|(_, found)| snapshot(key.id.clone(), found));
         job.ok_or_else(|| {
@@ -1158,7 +1164,7 @@ impl Registry {
             return Err(missing());
         }
         if let Some(slot) = self.active.iter().find(|slot| slot.key == *key) {
-            if !slot.agent {
+            if slot.agent != Some(true) {
                 return Err(missing());
             }
             if stop {
@@ -1197,7 +1203,7 @@ impl Registry {
                     };
                     slot.started = None;
                     if let Ok(agent) = result {
-                        slot.agent = agent;
+                        slot.agent = Some(agent);
                         return Poll::Ready((slot.key.clone(), None));
                     }
                 }
