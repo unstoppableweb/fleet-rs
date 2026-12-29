@@ -6171,6 +6171,26 @@ async fn forced_worktree_removal_releases_peer_mail_capacity() {
     rig.kernel.shutdown().await;
 }
 
+/// The caller counts with the lowest mode, and the parked recipient has a higher one.
+#[tokio::test]
+async fn a_refused_forced_removal_keeps_waiting_mail() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    assert!(!send_removal_mail(&rig, sender, recipient).await.is_error);
+    let (ctx, id) = (RequestCtx::internal(), rig.worktree);
+    let body = RequestBody::RemoveWorktree { id, force: true };
+    let caller = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    let kernel = &rig.kernel;
+    let removal = kernel.handle_with_create_id(&ctx, body, None, Some(&caller), None);
+    let refused = removal.await.unwrap_err();
+    assert_eq!(refused.code, fleet_protocol::ErrorCode::Unauthorized);
+    rig.person_writes(recipient, "go on").await;
+    let texts = rig.user_texts(recipient).await;
+    assert!(texts.last().unwrap().contains("held note"));
+    rig.kernel.shutdown().await;
+}
+
 /// A message waits when the worktree of its recipient goes away: its sender is told one time.
 #[cfg(feature = "test-support")]
 async fn the_worktree_goes(way: &str) {
@@ -9066,7 +9086,7 @@ async fn stop_tree_with_rowless_launch(
         let worktree = rig.worktree;
         let plain = tokio::spawn(async move {
             if force {
-                sessions.stop_in_worktree(worktree).await.map(|_| ())
+                sessions.stop_in_worktree(worktree, None).await.map(|_| ())
             } else {
                 sessions.stop(root).await
             }
@@ -14008,7 +14028,7 @@ async fn cutover_tree_stop_ends_a_start_that_began_while_its_root_closed() {
             seen.await.unwrap();
             let go = force.then_some(go);
             if force {
-                tokio::spawn(async move { other.stop_in_worktree(worktree).await });
+                tokio::spawn(async move { other.stop_in_worktree(worktree, None).await });
             }
             closing.await.unwrap();
             drop(go);
@@ -34460,15 +34480,11 @@ async fn parent_wins_during_check() {
 
 #[cfg(feature = "test-support")]
 async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        wait_for("the confirmed timeout", || async {
-            rig.delegation_settled(root, child).await.then_some(())
-        })
-        .await;
-        record(rig, root, child).await
+    wait_for("the due wait to settle after the blocker ends", || async {
+        rig.delegation_settled(root, child).await.then_some(())
     })
-    .await
-    .expect("the due wait must settle after the blocker ends");
+    .await;
+    let result = record(rig, root, child).await;
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
     assert_eq!(rig.state(child).await, SessionState::Idle);
@@ -34825,14 +34841,10 @@ async fn background_timeout_keeps_session_with_or_without_tasks() {
         if clear {
             clear_background(&rig, child).await;
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            wait_for("background timeout settlement", || async {
-                rig.delegation_settled(root, child).await.then_some(())
-            })
-            .await;
+        wait_for("the background wait to end with no follow-up", || async {
+            rig.delegation_settled(root, child).await.then_some(())
         })
-        .await
-        .expect("background wait must expire even if no follow-up ever starts");
+        .await;
         assert_eq!(rig.state(child).await, SessionState::Idle);
         let page = rig
             .kernel
