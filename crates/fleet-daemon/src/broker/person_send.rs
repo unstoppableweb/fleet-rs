@@ -130,11 +130,8 @@ impl PersonSend {
             } else {
                 UNCONFIRMED
             };
-            let mut line = format!("{first} Reason: {why}\n");
-            if let files @ 1.. = self.input.attachments.len() {
-                line = format!("{line}(with {files} file(s); add them again)\n");
-            }
-            line = line + "\n" + &whole_text(&self.input);
+            let text = lost_text(&whole_text(&self.input), self.input.attachments.len());
+            let line = format!("{first} Reason: {why}\n{text}");
             inner.unsent.lock().insert(key, Some(line));
         } else if let Some(inner) = self.inner.upgrade() {
             inner.unsent.lock().remove(&key);
@@ -660,13 +657,22 @@ impl Broker {
     }
 }
 
-/// The whole text of a message, for a notice.
+/// The whole text of a message, for a notice: not what Fleet put in front of it.
 pub(crate) fn whole_text(input: &TurnInput) -> String {
-    let blocks = input.content.iter().filter_map(|block| match block {
-        ContentBlock::Text { text } => Some(text.as_str()),
+    let blocks = input.content.iter().enumerate();
+    let blocks = blocks.filter_map(|(at, block)| match block {
+        ContentBlock::Text { text } => text.get(input.meta.authored_start(at)?..),
         _ => None,
     });
     blocks.collect::<Vec<_>>().join("\n")
+}
+
+/// What a notice gives back of a lost message: a line on its files, and the whole text.
+pub(crate) fn lost_text(text: &str, files: usize) -> String {
+    match files {
+        0 => format!("\n{text}"),
+        files => format!("(with {files} file(s); add them again)\n\n{text}"),
+    }
 }
 
 fn mismatch() -> ServiceError {

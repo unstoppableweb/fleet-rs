@@ -51,7 +51,7 @@ use fleet_core::event::{
     ContentBlock, Decision, EventKind, Item, Severity, TurnInput, TurnOutcome,
 };
 use fleet_core::model::{NativeRef, PermissionMode};
-use fleet_core::{RequestId, TurnId};
+use fleet_core::{ItemId, RequestId, TurnId};
 use fleet_harness::attachments;
 use fleet_harness::sink::{EventSink, HarnessEvent, SinkClosed, TurnEnqueueFence};
 use fleet_harness::spi::{OpenCheck, check_admission};
@@ -1205,6 +1205,8 @@ enum RpcDone {
         late_deadline: Instant,
     },
     Steer(Result<(), CodexError>),
+    /// A steer with this echo ID went out and failed; `true`: Codex refused it.
+    SteerLost(ItemId, bool),
     Interrupt(Result<(), CodexError>),
     /// A `skills/list` pass, already normalized.
     Skills(Result<CommandReport, CodexError>),
@@ -1766,11 +1768,12 @@ impl Actor {
             let shared = Arc::clone(&self.shared);
             let build_check = self.build_check.clone();
             let timeout = self.cfg.rpc_timeout();
+            let echo = given.meta.echo();
             let params = TurnSteerParams {
                 thread_id: self.thread_id.clone(),
                 expected_turn_id: expected_turn_id.clone(),
                 input,
-                client_user_message_id: given.meta.echo().map(|echo| echo.to_string()),
+                client_user_message_id: echo.map(|echo| echo.to_string()),
             };
             self.rpcs.spawn(async move {
                 let slot = match conn.reserve().await {
@@ -1822,7 +1825,12 @@ impl Actor {
                 if state.turn.as_ref().is_some_and(|turn| turn.fleet == fleet) {
                     state.pending_steers -= 1;
                 }
-                RpcDone::Steer(result)
+                match (echo, result) {
+                    (Some(echo), Err(error)) => {
+                        RpcDone::SteerLost(echo, !turn_may_have_started(&error))
+                    }
+                    (_, result) => RpcDone::Steer(result),
+                }
             });
         }
     }
@@ -1973,6 +1981,14 @@ impl Actor {
                     &mut self.out,
                 );
                 self.retain_turn_start_reply(fleet, submitted, late_deadline);
+            }
+            // The daemon tells it, with the text.
+            RpcDone::SteerLost(echo, refused) => {
+                let (item, cancelled) = (None, false);
+                let refusal = HarnessEvent::InputSettled { echo, item };
+                let unknown = HarnessEvent::InputDeliveryUnknown { echo, cancelled };
+                self.delivery
+                    .push_back(if refused { refusal } else { unknown });
             }
             RpcDone::Steer(Err(err)) => self.out.push(notice(
                 Severity::Warning,
