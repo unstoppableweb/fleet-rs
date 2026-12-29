@@ -1378,7 +1378,7 @@ fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
         .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
 }
 
-fn reject_bad_windows_path(p: &Path) -> io::Result<()> {
+fn reject_bad_windows_path(p: &Path, reject_vol: bool) -> io::Result<()> {
     let b = p.as_os_str().as_encoded_bytes();
     let sep = |c: u8| c == b'\\' || c == b'/';
     let has_share = |r: &[u8]| {
@@ -1391,8 +1391,9 @@ fn reject_bad_windows_path(p: &Path) -> io::Result<()> {
         && sep(b[3]))
     .then(|| &b[4..]);
     let bad = if let Some(t) = tail {
-        t.get(..7)
-            .is_some_and(|h| h.eq_ignore_ascii_case(b"volume{"))
+        (reject_vol
+            && t.get(..7)
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"volume{")))
             || (t.get(..3).is_some_and(|h| h.eq_ignore_ascii_case(b"unc"))
                 && t.get(3).is_none_or(|&c| sep(c))
                 && !has_share(t.get(4..).unwrap_or(b"")))
@@ -1405,13 +1406,17 @@ fn reject_bad_windows_path(p: &Path) -> io::Result<()> {
 }
 
 fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
+    anchor_path(path, cwd, true)
+}
+
+fn anchor_path(path: &Path, cwd: Option<&Path>, reject_vol: bool) -> io::Result<PathBuf> {
     use std::path::{Component::Prefix, Prefix as P};
-    reject_bad_windows_path(path)?;
+    reject_bad_windows_path(path, reject_vol)?;
     let Some(dir) = cwd else {
         return Ok(path.to_path_buf());
     };
     let inv = |m| io::Error::new(io::ErrorKind::InvalidInput, m);
-    reject_bad_windows_path(dir)?;
+    reject_bad_windows_path(dir, true)?;
     let mut wide = path.as_os_str().encode_wide();
     let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
     let [u0, u1, u2, u3] = [wide.next(), wide.next(), wide.next(), wide.next()];
@@ -1485,7 +1490,7 @@ fn resolve_program(
     }
 
     if let Some(dir) = cwd {
-        reject_bad_windows_path(dir)?;
+        reject_bad_windows_path(dir, true)?;
     }
 
     let has_path_component = units
@@ -1518,7 +1523,7 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let Ok(base) = anchor_to_cwd(&dir, cwd) else {
+        let Ok(base) = anchor_path(&dir, cwd, false) else {
             continue;
         };
         let candidate = base.join(program);
@@ -2060,15 +2065,25 @@ mod tests {
         for ep in [None, Some(OsStr::new("")), Some(OsStr::new(";;"))] {
             assert!(nf(resolve_program(app, Some(&ad), ep)));
         }
-        let mixed = std::env::join_paths([
-            Path::new(r"\\server\"),
-            Path::new(r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\w"),
-            ad.as_path(),
-        ])
-        .unwrap();
+        let mixed = std::env::join_paths([Path::new(r"\\server\"), ad.as_path()]).unwrap();
         assert_eq!(resolve_program(app, Some(&ad), Some(&mixed)).unwrap(), ae);
         let bad_only = std::env::join_paths([r"\\server\", r"\\?\UNC\server"]).unwrap();
         assert!(nf(resolve_program(app, Some(&ad), Some(&bad_only))));
+        let out = Command::new("mountvol")
+            .args([root.as_os_str(), OsStr::new("/L")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        let vs = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success() && vs.trim().starts_with(r"\\?\Volume{"));
+        let bd = tempfile::tempdir().unwrap();
+        let vdir = Path::new(vs.trim()).join(ad.strip_prefix(root).unwrap());
+        std::fs::write(bd.path().join("app.exe"), b"y").unwrap();
+        let vp = std::env::join_paths([vdir.as_path(), bd.path()]).unwrap();
+        assert_eq!(
+            resolve_program(app, Some(&ad), Some(&vp)).unwrap(),
+            vdir.join("app.exe")
+        );
     }
 
     #[test]
