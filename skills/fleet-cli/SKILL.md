@@ -1856,7 +1856,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   without restarting the agent. `fleet session list --hidden` includes closed ones.
 - `fleet session show <ses>` prints state, how the last turn ended (`last turn`), model,
   effort, speed, mode, auth (endpoint id or `native sign-in`), cwd, worktree and parent, and a `background` block (one line per task, ending with its `(token …)`) while the agent has background work.
-  `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it.
+  `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it. While Fleet sees the program of that execution run, the stop ends the session but returns an error with the program and its process number: when the program has ended, stop the session again.
 - An ACP Stop without a confirmed native close returns an error and keeps the
   session record. Follow the error's retry instructions; a process exiting
   does not by itself confirm the native close.

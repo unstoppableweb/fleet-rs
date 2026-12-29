@@ -1992,7 +1992,9 @@ impl Actor {
                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
                 () = sleep_until_opt(exit_deadline) => {
                     tracing::warn!(session = %self.id, "harness did not report exit after close");
-                    Box::pin(self.finish_exit(Some("harness did not confirm exit after close".into()), false, true)).await;
+                    let gone = Box::pin(self.program_is_gone()).await;
+                    let error = (!gone).then(|| "harness did not confirm exit after close".into());
+                    Box::pin(self.finish_exit(error, gone, !gone)).await;
                 }
             }
         }
@@ -2002,6 +2004,16 @@ impl Actor {
         #[cfg(test)]
         self.env.after_actor_mailbox_close.pause(self.id).await;
         Box::pin(self.finish_teardown()).await;
+    }
+
+    /// The report of an end can be lost. The end of the program is proof too.
+    async fn program_is_gone(&self) -> bool {
+        let pid = self.live.handle.os_pid();
+        let Some(program) = pid.and_then(|pid| self.live.bound_harness_process(pid)) else {
+            return false;
+        };
+        crate::broker::look_at_process(program.pid, program.start_time).await
+            == fleet_proc::ProcessLook::Gone
     }
 
     async fn finish_teardown(&mut self) {

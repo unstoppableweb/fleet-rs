@@ -95,6 +95,7 @@ mod recovery;
 pub(crate) mod repair;
 mod replay;
 mod resume;
+pub(crate) use resume::earlier_turn_message;
 mod settings;
 mod source_use;
 mod tabs;
