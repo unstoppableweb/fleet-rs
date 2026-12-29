@@ -34,6 +34,7 @@
 //! run, so that turn takes a slot of the tree like any other delegate turn
 //! (queued first-in-first-out when the tree is full).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -45,14 +46,16 @@ use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
 use fleet_store::broker_delivery::cutover::InputCommit;
-use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
+use fleet_store::broker_delivery::{
+    GenerationId, NOT_UNREAD, WakeReservation, accepted, owner_snapshot, steer,
+};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
     CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
 };
 use super::state::{
-    Away, Continuation, GrantedJob, Guard, Job, Life, Mail, NoticeEntry, Notices, State,
+    Away, Continuation, GrantedJob, Guard, Job, Key, Life, Mail, NoticeEntry, Notices, State,
 };
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
@@ -1054,6 +1057,7 @@ impl Inner {
             // pause of a send that found the actor gone) can still deliver a
             // report the reopen also loaded. Claiming the batch in the
             // session's own turn preparation would close it by construction.
+            // The next refused turn takes that report out ([`Notices::put_back`]).
             let wake_attempt = reservation
                 .as_ref()
                 .and_then(|(id, _)| ResumeAttempt::new(st.runs.get(&parent)?, *id));
@@ -1071,6 +1075,8 @@ impl Inner {
             }
             wake_attempt
         };
+        #[cfg(test)]
+        self.gates.send_checked.pause(parent).await;
         let first = entries[0].child;
         let text = self.report_batch(&entries, kids);
         if let Some((turn, method)) = steer
@@ -1107,6 +1113,7 @@ impl Inner {
                 mail_life: None,
                 mail_attempt: None,
                 accepting: false,
+                accepted: HashSet::new(),
                 sender_releases: true,
                 lost,
             });
@@ -1315,10 +1322,15 @@ impl Inner {
                 Delivery::Delivered
             }
             ReportSteerOutcome::HeldForProviderEnd
+            | ReportSteerOutcome::Refused
             | ReportSteerOutcome::Resolved(steer::Resolution::Released) => {
+                let mut accepted = HashSet::new();
+                if result == ReportSteerOutcome::Refused {
+                    accepted = self.accepted_of(parent, &entries).await;
+                }
                 // After a reopen the store decides. It had this release before the reopen read it.
                 if let Some(batch) = self.state.lock().notices_in(parent, life) {
-                    batch.restore(entries);
+                    batch.put_back(entries, &accepted);
                 }
                 if result == ReportSteerOutcome::HeldForProviderEnd {
                     Delivery::Later
@@ -1458,6 +1470,24 @@ impl Inner {
             } else {
                 n.forget(delivered);
             }
+        }
+    }
+
+    /// The reports of `entries` that the store has accepted. Without its answer: none.
+    async fn accepted_of(&self, parent: SessionId, entries: &[NoticeEntry]) -> HashSet<Key> {
+        let ids = report_ids(parent, entries);
+        #[cfg(test)]
+        let fails = self.gates.accepted_read.take(parent);
+        let read = self.deps.store.read(move |conn| {
+            #[cfg(test)]
+            if fails {
+                return Err(fleet_store::StoreError::Closed);
+            }
+            accepted(conn, &ids)
+        });
+        match tokio::time::timeout(RECEIVER_READ_BUDGET, read).await {
+            Ok(Ok(ids)) => ids.iter().map(|id| (id.child, id.generation)).collect(),
+            _ => HashSet::new(),
         }
     }
 
@@ -1796,6 +1826,7 @@ impl Inner {
                 mail_life,
                 mail_attempt: None,
                 accepting: false,
+                accepted: HashSet::new(),
                 sender_releases: false,
                 lost: false,
             })),
@@ -2224,6 +2255,8 @@ struct Claim {
     mail_life: Option<Life>,
     mail_attempt: Option<MailAttempt>,
     accepting: bool,
+    /// What the store has accepted already of a claim that it refused.
+    accepted: HashSet<Key>,
     sender_releases: bool,
     /// Only lines about lost messages start this turn.
     lost: bool,
@@ -2285,11 +2318,12 @@ impl Claim {
                         remove = !n.delivering && n.is_idle() && !n.loading();
                     }
                     (Some(n), true, false) => {
-                        n.restore(entries.clone());
+                        n.put_back(entries.clone(), &self.accepted);
                         if !self.sender_releases {
                             n.delivering = false;
                             n.redo = false;
                             redo = true;
+                            remove = n.is_idle() && !n.loading();
                         }
                     }
                     (Some(n), false, true) => n.forget(&entries),
@@ -2479,7 +2513,11 @@ impl TurnClaim for Claim {
                     Err(ServiceError::conflict("report input was not accepted").not_sent())
                 }
                 cutover::InputCommit::Refused(reason) => {
-                    tracing::warn!(session = %parent, %reason, reports = self.entries.len(), "the store refused a turn; its reports wait again");
+                    if reason == NOT_UNREAD {
+                        self.accepted = self.inner.accepted_of(parent, &self.entries).await;
+                    }
+                    let reports = report_ids(parent, &self.entries).len();
+                    tracing::warn!(session = %parent, %reason, reports, accepted = self.accepted.len(), "the store refused a turn");
                     #[cfg(test)]
                     self.inner
                         .gates
@@ -2487,7 +2525,11 @@ impl TurnClaim for Claim {
                         .pause_with(parent, reason.clone())
                         .await;
                     self.accepting = false;
-                    Err(ServiceError::conflict(reason).not_sent())
+                    let mut error = ServiceError::conflict(reason).not_sent();
+                    if !self.accepted.is_empty() {
+                        error = error.unsent(UnsentCause::ReportsLeft);
+                    }
+                    Err(error)
                 }
                 cutover::InputCommit::Unresolved => {
                     Err(ServiceError::unavailable("input_verdict_unresolved"))

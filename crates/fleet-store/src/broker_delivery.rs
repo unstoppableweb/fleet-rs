@@ -733,6 +733,28 @@ pub fn unread_generation(conn: &Connection, id: GenerationId) -> Result<Option<G
     rows.next()?.map(read_generation).transpose()
 }
 
+/// Why a turn is refused that names a report which is not unread.
+pub const NOT_UNREAD: &str = "report is not unread for this parent";
+
+/// Those of `ids` that a turn or an echo has accepted. No report becomes unread again after that.
+pub fn accepted(conn: &Connection, ids: &[GenerationId]) -> Result<Vec<GenerationId>> {
+    let mut taken = conn.prepare_cached(
+        "SELECT 1 FROM broker_delivery_generations
+         WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3 AND accepted_by IS NOT NULL",
+    )?;
+    let mut accepted = Vec::new();
+    for id in ids {
+        if taken.exists(params![
+            id.parent.as_bytes(),
+            id.child.as_bytes(),
+            id.generation
+        ])? {
+            accepted.push(*id);
+        }
+    }
+    Ok(accepted)
+}
+
 /// Pages visible idle or running parents with potentially runnable reports.
 pub fn unread_wake_parents(
     conn: &Connection,
@@ -1525,7 +1547,7 @@ fn accept(
                 echo
             ])? != 1
         {
-            return Err(refused("report is not unread for this parent"));
+            return Err(refused(NOT_UNREAD));
         }
         legacy::project_acceptance(&writer, *id)?;
     }
