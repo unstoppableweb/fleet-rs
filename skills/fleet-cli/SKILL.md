@@ -458,7 +458,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
   With `--json`, stderr carries one object with `code: "daemon_not_running"` and
   `message`. Connection failures while fleetd is starting, shutting down, or
-  unresponsive keep the ordinary failure exit code 1.
+  unresponsive keep the ordinary failure exit code 1. If the daemon closes the
+  connection during the handshake, the CLI reports the reason on stderr
+  (`fleet remote --json` writes `{"error":"<message>"}` to stdout instead).
+  If a reader such as `head` closes stdout early, the CLI exits 0.
   `fleet run gh` never starts fleetd. If fleetd is down, it exits 70 even with `--no-start`.
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.

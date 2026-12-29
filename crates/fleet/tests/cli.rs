@@ -4125,22 +4125,62 @@ async fn run_with_contract_daemon<T>(
 }
 
 #[cfg(unix)]
-async fn run_with_scripted_daemon<T>(
+#[tokio::test]
+async fn broken_pipe_at_handshake_is_a_connection_error() {
+    for args in [["session", "list"], ["remote", "--json"]] {
+        let output = run_with_socket(
+            &args,
+            async |mut cmd| cmd.output().await.unwrap(),
+            async |stream, _| drop(stream),
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        if args[0] == "remote" {
+            let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("daemon"));
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("daemon"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broken_pipe_after_head_is_success() {
+    let row =
+        serde_json::json!({"kind": "acp", "capabilities": fleet_core::Capabilities::default()});
+    let reply = serde_json::json!({"ok": {"type": "harnesses", "data": vec![row; 4096]}});
+    let output = run_with_contract_daemon(
+        &["harnesses"],
+        fleet_protocol::Manifest::current(),
+        [(fleet_protocol::RequestBody::ListHarnesses, reply)],
+        async |mut cmd| {
+            let mut child = cmd.spawn().unwrap();
+            let reader: Stdio = child.stdout.take().unwrap().try_into().unwrap();
+            let first = tokio::process::Command::new("head")
+                .args(["-n", "1"])
+                .stdin(reader)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(first.stdout.starts_with(b"HARNESS"), "{first:?}");
+            child.wait_with_output().await.unwrap()
+        },
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+}
+
+#[cfg(unix)]
+async fn run_with_socket<T>(
     args: &[&str],
-    manifest: fleet_protocol::Manifest,
     run: impl AsyncFnOnce(tokio::process::Command) -> T,
-    script: impl AsyncFnOnce(
-        tokio_util::codec::Framed<tokio::net::UnixStream, fleet_protocol::ServerCodec>,
-        fleet_protocol::Codec,
-    ),
+    serve: impl AsyncFnOnce(tokio::net::UnixStream, &[u8]),
 ) -> T {
     use fleet_core::Timestamp;
-    use fleet_protocol::{
-        Challenge, ClientMessage, Codec, DaemonInfo, Epoch, Nonce, ProtocolRange, ServerCodec,
-        ServerMessage, Welcome,
-    };
-    use futures::{SinkExt as _, StreamExt as _};
-    use tokio_util::codec::Framed;
+    use fleet_protocol::ProtocolRange;
 
     let home = tempfile::Builder::new()
         .prefix("fl")
@@ -4181,6 +4221,39 @@ async fn run_with_scripted_daemon<T>(
         .kill_on_drop(true);
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
+        Box::pin(serve(stream, token)).await;
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run(cmd), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    output
+}
+
+#[cfg(unix)]
+async fn run_with_scripted_daemon<T>(
+    args: &[&str],
+    manifest: fleet_protocol::Manifest,
+    run: impl AsyncFnOnce(tokio::process::Command) -> T,
+    script: impl AsyncFnOnce(
+        tokio_util::codec::Framed<tokio::net::UnixStream, fleet_protocol::ServerCodec>,
+        fleet_protocol::Codec,
+    ),
+) -> T {
+    use fleet_core::Timestamp;
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, DaemonInfo, Epoch, Nonce, ProtocolRange, ServerCodec,
+        ServerMessage, Welcome,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    run_with_socket(args, run, async move |stream, token| {
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
             panic!("expected hello");
@@ -4219,17 +4292,8 @@ async fn run_with_scripted_daemon<T>(
         .await
         .unwrap();
         script(peer, hello.codec).await;
-    };
-    let (output, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(run(cmd), serve)
     })
     .await
-    .unwrap();
-    assert_eq!(
-        listener.into_std().unwrap().accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    output
 }
 
 /// The daemon is a fake with this test's own pid, so it never exits.
