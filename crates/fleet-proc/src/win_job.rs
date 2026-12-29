@@ -846,13 +846,28 @@ impl ProcessWait {
 
 const MAX_ACTIVE_WAITS: usize = 63;
 const MAX_OVERFLOW: usize = 256;
+const MAX_PARKED_WAITS: usize = 64;
 struct PendingWait(OwnedHandle, Arc<ExitSignal>, Arc<OwnedHandle>);
 type ParkedWait = (Option<OwnedHandle>, Arc<ExitSignal>, Arc<OwnedHandle>);
+// Keep wait state (event, signal context, process handle) alive until completion
+// fires or when status is unknown to prevent use-after-free in the wait callback.
 static PARKED_WAITS: Mutex<Vec<ParkedWait>> = Mutex::new(Vec::new());
 
+fn park_wait_with<T>(store: &Mutex<Vec<T>>, item: T, cap: usize, error: &io::Error) {
+    let mut g = store.lock();
+    let parked = g.len();
+    if parked < cap {
+        g.push(item);
+        tracing::warn!(%error, parked = parked + 1, cap, "parking wait state");
+    } else {
+        tracing::error!(%error, parked, cap, "parked wait cap reached; leaking state");
+        std::mem::forget(item);
+    }
+}
+
 fn park_state(ev: Option<OwnedHandle>, s: &Arc<ExitSignal>, p: &Arc<OwnedHandle>, e: &io::Error) {
-    PARKED_WAITS.lock().push((ev, Arc::clone(s), Arc::clone(p)));
-    tracing::warn!(error = %e, "parking wait state");
+    let item = (ev, Arc::clone(s), Arc::clone(p));
+    park_wait_with(&PARKED_WAITS, item, MAX_PARKED_WAITS, e);
 }
 
 fn manual_event() -> io::Result<OwnedHandle> {
@@ -1958,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_cleanup_nonblocking_and_recovers_sender() {
+    fn wait_cleanup_nonblocking_bounded_and_recovers_sender() {
         use tokio::sync::oneshot::{channel as one, error::TryRecvError::Empty};
         struct SlowDrop(mpsc::Sender<()>, mpsc::Receiver<()>, Arc<AtomicBool>);
         impl Drop for SlowDrop {
@@ -1988,6 +2003,9 @@ mod tests {
         });
         assert!(pend.is_some() && pw.wait_handle.0.is_null());
         assert_eq!((drop((pw, pend)), calls.get()).1, 1);
+        let (store, err) = (Mutex::new(Vec::new()), io::Error::other("e"));
+        (0..3).for_each(|_| park_wait_with(&store, Arc::clone(&sig), 2, &err));
+        assert_eq!((store.lock().len(), Arc::strong_count(&sig)), (2, 4));
         let (wake, (tx, rx)) = (Arc::new(mk()), mpsc::channel());
         let (w_raw, w_t) = (wake.as_raw_handle().cast(), Arc::clone(&wake));
         let h = std::thread::spawn(move || {
