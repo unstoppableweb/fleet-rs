@@ -3507,3 +3507,26 @@ async fn windows_shutdown_and_wait_rejects_generic_stream_without_sending_shutdo
         srv.await.unwrap();
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_methods_reject_invalid_path_components_before_absolute() {
+    use fleet_core::{ProjectId, model::ProjectSource as Src};
+    use std::{io::ErrorKind as K, path::PathBuf};
+    fn chk<T>(r: crate::Result<T>) {
+        let ok =
+            matches!(r, Err(ClientError::Io { source, .. }) if source.kind() == K::InvalidInput);
+        assert!(ok);
+    }
+    let ((cl, _fake), pid, ap) = (pair().await, ProjectId::new(), crate::AddProject::new);
+    let url = "https://e.invalid/r.git".into();
+    let rem = Src::Remote { url };
+    for bad in [r"C:\w\repo.", r"C:\w\repo ", r"C:\w\CON"] {
+        let p = PathBuf::from(bad);
+        chk(cl.add_project(ap(Src::Local { path: p.clone() })).await);
+        chk(cl.add_project(ap(rem.clone()).seeded_from(p.clone())).await);
+        chk(cl.update_project(pid, Some(p.clone()), None).await);
+        chk(cl.attach_worktree(pid, p.clone(), None).await);
+        chk(cl.attach_worktrees(pid, [p]).await);
+    }
+}

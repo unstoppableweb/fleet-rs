@@ -4731,4 +4731,23 @@ mod tests {
         kernel.deps.shutdown.cancel();
         drop((materialized, lease, kernel, lock));
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_plugin_add_rejects_userinfo_file_url_without_echoing_token() {
+        let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
+        let (p, cfg) = (
+            Paths::new(tmp.path().join("f")),
+            crate::DaemonConfig::default(),
+        );
+        let drv = crate::DriverRegistry::new();
+        let k = crate::test_support::open(p, cfg, drv, sup).await.unwrap();
+        let (url, rev, subdir) = ("file://token@host/share/repo".into(), None, None);
+        let src = PluginSource::Git { url, rev, subdir };
+        let err = k.deps.plugins.add(src).await.unwrap_err();
+        let bad = "token|plain path|local drive path";
+        assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(bad.split('|').all(|b| !err.message.contains(b)), "{err}");
+        k.deps.shutdown.cancel();
+    }
 }

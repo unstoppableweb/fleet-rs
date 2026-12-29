@@ -51,6 +51,18 @@ fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
+#[cfg(windows)]
+fn check_client_path(path: &std::path::Path) -> Result<()> {
+    fleet_core::win_fs::check_plain_path_components(path)
+        .map_err(|e| ClientError::io("invalid Windows path", e))
+}
+
+#[cfg(windows)]
+fn check_abs(path: PathBuf) -> Result<PathBuf> {
+    check_client_path(&path)?;
+    Ok(absolute(path))
+}
+
 /// Parameters of `add_project`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddProject {
@@ -408,7 +420,13 @@ impl Client {
         if let ProjectSource::Local { path } = &mut source {
             // The daemon refuses relative paths (its working directory is
             // not the caller's): resolve against ours.
+            #[cfg(windows)]
+            check_client_path(path)?;
             *path = absolute(std::mem::take(path));
+        }
+        #[cfg(windows)]
+        if let Some(p) = &seed_from {
+            check_client_path(p)?;
         }
         let body = RequestBody::AddProject {
             name,
@@ -473,6 +491,10 @@ impl Client {
         local_repo: Option<PathBuf>,
         reuse: Option<WorktreeReuse>,
     ) -> Result<Project> {
+        #[cfg(windows)]
+        if let Some(p) = &local_repo {
+            check_client_path(p)?;
+        }
         let local_repo = local_repo.map(absolute);
         expect!(self, RequestBody::UpdateProject { id, local_repo, source: None, allow_unrelated_history: false, reuse }, ResponseBody::Project(project) => project)
     }
@@ -633,6 +655,9 @@ impl Client {
         path: impl Into<PathBuf>,
         slug: Option<Slug>,
     ) -> Result<WorktreeEntry> {
+        #[cfg(windows)]
+        let path = check_abs(path.into())?;
+        #[cfg(not(windows))]
         let path = absolute(path.into());
         expect!(self, RequestBody::AttachWorktree { project, path, slug }, ResponseBody::Worktree(entry) => entry)
     }
@@ -653,6 +678,9 @@ impl Client {
         project: ProjectId,
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Vec<AttachResult>> {
+        #[cfg(windows)]
+        let paths: Vec<PathBuf> = paths.into_iter().map(check_abs).collect::<Result<_>>()?;
+        #[cfg(not(windows))]
         let paths: Vec<PathBuf> = paths.into_iter().map(absolute).collect();
         let mut out = Vec::with_capacity(paths.len());
         if !self.manifest().serves_method("attach_worktrees") {
