@@ -2019,7 +2019,9 @@ impl Actor {
                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
                 () = sleep_until_opt(exit_deadline) => {
                     tracing::warn!(session = %self.id, "harness did not report exit after close");
-                    Box::pin(self.finish_exit(Some("harness did not confirm exit after close".into()), false, true)).await;
+                    let gone = Box::pin(self.program_is_gone()).await;
+                    let error = (!gone).then(|| "harness did not confirm exit after close".into());
+                    Box::pin(self.finish_exit(error, gone, !gone)).await;
                 }
             }
         }
@@ -2029,6 +2031,16 @@ impl Actor {
         #[cfg(test)]
         self.env.after_actor_mailbox_close.pause(self.id).await;
         Box::pin(self.finish_teardown()).await;
+    }
+
+    /// The report of an end can be lost. The end of the program is proof too.
+    async fn program_is_gone(&self) -> bool {
+        let pid = self.live.handle.os_pid();
+        let Some(program) = pid.and_then(|pid| self.live.bound_harness_process(pid)) else {
+            return false;
+        };
+        crate::broker::look_at_process(program.pid, program.start_time).await
+            == fleet_proc::ProcessLook::Gone
     }
 
     async fn finish_teardown(&mut self) {
@@ -12018,17 +12030,26 @@ impl Actor {
         // close is pending and deliberately does not drain actor commands.
         self.drain_route_notices(true).await;
         self.flush_account_transition().await;
-        let teardown_only = teardown_unconfirmed
-            && self.failed.is_none()
-            && self.closing.as_ref().is_some_and(|closing| {
-                closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
-            });
+        let parking = self.closing.as_ref().is_some_and(|closing| {
+            closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
+        });
+        let teardown_only = teardown_unconfirmed && self.failed.is_none() && parking;
         // Codex's shared process can retain a thread after an adapter error;
         // neither that nor a failed close is safe for a cold endpoint edit.
         // An archive failure with a retired process is a clean adapter exit:
         // keep the native id and park/stop resumably through the normal path.
-        let codex = self.live.row.lock().harness.kind == HarnessKind::Codex;
-        if (self.closing.is_some() || codex)
+        let kind = self.live.row.lock().harness.kind;
+        let codex = kind == HarnessKind::Codex;
+        // A park asks an ACP agent for no close, so an error that the adapter reports
+        // with the end is about the agent or the store: the park did not fail. An
+        // unconfirmed native close still fails; its words send the person to Stop.
+        let parked = parking
+            && kind == HarnessKind::Acp
+            && self.compaction_exit_received
+            && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));
+        if parked && let Some(error) = &error {
+            tracing::warn!(session = %self.id, %error, "the agent ended with an error during a park");
+        } else if (self.closing.is_some() || codex)
             && let Some(error) = &error
         {
             // A handoff park stores and publishes fixed words; the adapter's

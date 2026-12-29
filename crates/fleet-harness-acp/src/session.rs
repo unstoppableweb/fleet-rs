@@ -6985,10 +6985,13 @@ impl Actor {
                 .await
                 .is_err()
             {
-                shared.fail_claim("ACP connection closed during session teardown".into());
+                let reason = "ACP connection closed during session teardown";
+                shared.fail_claim(reason.into());
                 shared.take_turn();
                 shared.release();
                 shared.release_permission_scope();
+                let event = shared.conn.prompts.exit_event(false, Some(reason.into()));
+                sink.end(Some(event));
             }
         } else {
             self.finish(flow, &mut rx).await;
@@ -9378,8 +9381,9 @@ impl Actor {
         if parked {
             self.shared.release_wire();
         }
+        let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
         if emit {
-            let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
+            let event = event.clone();
             emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
                 let conn = &self.shared.conn;
                 let mut sent = false;
@@ -9398,6 +9402,9 @@ impl Actor {
                     Ok(Ok(()))
                 )
             };
+            if emit {
+                self.sink.end(None);
+            }
         }
         if let Some((committed, key, attempt)) = committed {
             let ack_by = if timed_out {
@@ -9428,6 +9435,11 @@ impl Actor {
         }
         if !release_before_drain {
             self.shared.release();
+        }
+        // For a late reader, if the line had no room until now. A watchdog exit keeps
+        // its commit time: after it, no exit goes out.
+        if !silent && !timed_out {
+            self.sink.end(Some(event));
         }
         for waiter in waiters {
             let _ = waiter.send(());

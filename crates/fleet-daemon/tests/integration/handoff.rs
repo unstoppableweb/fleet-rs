@@ -80,6 +80,78 @@ async fn hidden_interrupted_handoff_keeps_reopen_tab_guidance() {
     rig.kernel.shutdown().await;
 }
 
+/// The close was accepted, but its end got lost. If the program is gone, the
+/// Stop worked. This row takes the 10 s that Fleet waits for the end.
+#[tokio::test]
+async fn a_lost_end_is_a_failure_only_while_the_program_may_run() {
+    use std::os::unix::process::CommandExt as _;
+
+    let rig = rig().await;
+    let start = || {
+        let mut program = std::process::Command::new("sleep");
+        program.arg("600").process_group(0).spawn().unwrap()
+    };
+    let (mut ended, mut running) = (start(), start());
+    *rig.log.lost_exit.lock() = Some(ended.id());
+    let stopped = rig.create().await.id;
+    *rig.log.lost_exit.lock() = Some(running.id());
+    let failed = rig.create().await.id;
+    ended.kill().unwrap();
+    ended.wait().unwrap();
+    let sessions = &rig.kernel.sessions;
+    let (stop, _) = tokio::join!(sessions.stop(stopped), sessions.stop(failed));
+    let states = (rig.get(stopped).await.state, rig.get(failed).await.state);
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(stop.is_ok(), "{stop:?}");
+    assert_eq!(states.0, SessionState::Stopped);
+    assert!(
+        matches!(states.1, SessionState::Failed { .. }),
+        "{:?}",
+        states.1
+    );
+    rig.turn(stopped, "hello again").await.unwrap();
+    rig.kernel.shutdown().await;
+}
+
+/// As above for a helper: its parent can end it with its own tool.
+#[tokio::test]
+async fn a_parent_can_stop_a_helper_whose_end_got_lost() {
+    use std::os::unix::process::CommandExt as _;
+
+    let rig = rig().await;
+    let parent = rig.create().await.id;
+    let mut program = std::process::Command::new("sleep");
+    let mut program = program.arg("600").process_group(0).spawn().unwrap();
+    *rig.log.lost_exit.lock() = Some(program.id());
+    let tools = rig.kernel.broker.tool_host(parent);
+    let call =
+        |name: &'static str, args| tools.call(fleet_harness::ToolCallCtx::default(), name, args);
+    let work = serde_json::json!({
+        "agent": "fake:chunks=9000,interval_ms=100", "prompt": "work",
+    });
+    let launched = call("fleet_delegate", work).await;
+    assert!(!launched.is_error, "{}", launched.text);
+    let launched: serde_json::Value = serde_json::from_str(&launched.text).unwrap();
+    let helper: SessionId = serde_json::from_value(launched["delegate"].clone()).unwrap();
+    rig.wait(helper, "the helper works", |row| row.state.is_busy())
+        .await;
+    program.kill().unwrap();
+    program.wait().unwrap();
+    let stop = serde_json::json!({"delegate": helper});
+    let stopped = call("fleet_delegate_stop", stop).await;
+    assert!(!stopped.is_error, "{}", stopped.text);
+    let start = Instant::now();
+    while rig.kernel.broker.tree_stats(parent).active != 0 {
+        assert!(
+            start.elapsed() < WAIT,
+            "the parent still waits for its helper"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rig.kernel.shutdown().await;
+}
+
 type HistoryExitGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
@@ -114,6 +186,9 @@ struct Log {
     /// A harness close takes a second (a slow agent exit).
     slow_close: AtomicBool,
     unconfirmed_close: AtomicBool,
+    /// The next session runs on this process. Its close is accepted, but no
+    /// event says that it ended.
+    lost_exit: Mutex<Option<u32>>,
     confirmed_history_exit: AtomicBool,
     history_exit_gate: Mutex<Option<HistoryExitGate>>,
     steer_input_gate: fleet_harness_acp::agents::SteerInputGate,
@@ -144,6 +219,7 @@ struct Probe {
 struct ProbeSession {
     kind: HarnessKind,
     safe_mentions: bool,
+    lost_exit: Option<u32>,
     inner: Arc<dyn HarnessSession>,
     log: Arc<Log>,
 }
@@ -234,6 +310,10 @@ impl HarnessDriver for Probe {
             entered.send(()).unwrap();
             std::future::pending::<()>().await;
         }
+        let lost_exit = self.log.lost_exit.lock().take();
+        if let Some((pid, bind)) = lost_exit.zip(spec.on_process.as_ref()) {
+            bind(pid);
+        }
         let mut spec = spec;
         // The inner fake is the Fake kind whatever this probe reports.
         spec.harness.kind = HarnessKind::Fake;
@@ -244,6 +324,7 @@ impl HarnessDriver for Probe {
         Ok(Arc::new(ProbeSession {
             kind: self.kind,
             safe_mentions: self.log.safe_mentions.load(Ordering::Acquire),
+            lost_exit,
             inner,
             log: Arc::clone(&self.log),
         }))
@@ -319,6 +400,9 @@ impl HarnessSession for ProbeSession {
 
     async fn close(&self, mode: fleet_harness::CloseMode) -> Result<NativeRef, HarnessError> {
         self.log.live.fetch_sub(1, Ordering::SeqCst);
+        if self.lost_exit.is_some() {
+            return Ok(self.inner.native_ref());
+        }
         if self.log.unconfirmed_close.swap(false, Ordering::AcqRel) {
             let sink = self.log.sinks.lock().last().unwrap().clone();
             sink.send(fleet_harness::HarnessEvent::UnconfirmedExit {
@@ -345,8 +429,11 @@ impl HarnessSession for ProbeSession {
     }
 
     fn os_pid(&self) -> Option<u32> {
-        (self.kind == HarnessKind::Claude && self.log.report_history_pid.load(Ordering::Acquire))
+        self.lost_exit.or_else(|| {
+            (self.kind == HarnessKind::Claude
+                && self.log.report_history_pid.load(Ordering::Acquire))
             .then(std::process::id)
+        })
     }
 }
 
@@ -6256,6 +6343,50 @@ async fn an_exit_inside_a_handoff_close_counts_the_proof_budget_from_the_close_s
     };
     let _ = release_second.send(());
     assert!(one_try, "the proof made a second inline try");
+}
+
+/// The last look before a handoff parks also finds an end that waits beside the
+/// stream, so nothing closes an agent that already ended.
+#[tokio::test]
+async fn a_handoff_finds_the_end_beside_the_stream() {
+    let rig = rig().await;
+    let sessions = &rig.kernel.sessions;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let (reached, release) = sessions.handoff_final_drain_pause().arm(id);
+    let sending = send_guarded(&rig, id, TurnInput::text("go"), None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    let sink = rig.log.sinks.lock().last().unwrap().clone();
+    sink.end(Some(fleet_harness::HarnessEvent::Exited {
+        error: Some("synthetic agent exit".into()),
+    }));
+    release.send(()).unwrap();
+    let sent = tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    let refused = sent.unwrap_err();
+    let reason = "the agent stopped before the handoff could park it";
+    assert!(refused.message.contains(reason), "{refused:?}");
+    rig.wait(id, "parked", |row| row.state == SessionState::Parked)
+        .await;
+    assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 0);
+}
+
+/// A handoff needs a clean park of the old agent, also of an ACP agent.
+#[tokio::test]
+async fn an_acp_handoff_park_with_an_error_fails() {
+    let rig = rig().await;
+    let sessions = &rig.kernel.sessions;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = HarnessRef::new(HarnessKind::Acp);
+    let ctx = RequestCtx::internal();
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    rig.turn(id, "before the handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.log.unconfirmed_close.store(true, Ordering::Release);
+    rig.turn(id, "go").await.unwrap_err();
+    let reason = "the old harness did not park for the harness handoff".into();
+    assert_eq!(rig.get(id).await.state, SessionState::Failed { reason });
+    assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 0);
 }
 
 // An exit with no close starts the proof budget after the process exit wait: two inline tries.
