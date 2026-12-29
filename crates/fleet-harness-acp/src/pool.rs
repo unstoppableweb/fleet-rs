@@ -64,7 +64,7 @@ pub(crate) struct PoolKey {
     command: PathBuf,
     args: Vec<String>,
     env_sig: [u8; 32],
-    dedicated: bool,
+    pub(crate) dedicated: bool,
     pub(crate) routed: bool,
     /// The plugin folder the sessions send, for an agent that reads plugins
     /// from a workspace folder (`agy`): its processes serve one folder only.
