@@ -144,9 +144,11 @@ pub fn approval_text(
         names.extend((!part.is_object()).then(|| named("an entry", part)));
         for (key, value) in part.as_object().into_iter().flatten() {
             let said = value.as_str().is_some_and(|raw| !raw.trim().is_empty());
+            let file = ["oldText", "newText"].contains(&key.as_str());
             let words = match (key.as_str(), value) {
+                ("type", Value::String(_)) => continue,
                 ("path" | "kind" | "movePath", _) if said && name != "MultiEdit" => continue,
-                (_, Value::String(raw)) if long_text(name, key) => {
+                (_, Value::String(raw)) if file || long_text(name, key) => {
                     let n = raw.lines().count();
                     format!(" ({key}, {n} {})", ["lines", "line"][usize::from(n == 1)])
                 }
@@ -221,7 +223,7 @@ pub fn approval_text(
                     _ => {
                         let long = long_text(name, key);
                         let whole = codex && listed;
-                        let listed = listed && name == "apply_patch";
+                        let listed = listed && (name == "apply_patch" || key == "contentInRequest");
                         if let (true, "edits", Some(it)) = (long, key.as_str(), value.as_array()) {
                             sizes.extend(it.iter().map(|edit| entry(edit, &mut names)));
                         } else if long {
@@ -514,6 +516,10 @@ mod tests {
         assert!(text.limited && text.warnings.contains("Write access: \"/out\""));
         assert!(text.targets.starts_with("title: ") && text.warnings.contains("1,153 files are"));
         assert!(text.options.len() == 2 && text.options[0].effect == DecisionEffect::AllowOnce);
+        let edit = json!([{"type":"diff","path":"a","newText":"b\n".repeat(600)}]);
+        let text = show(&approval_with(json!({"contentInRequest":edit})), false);
+        assert!(text.targets.contains("File a (newText, 600 lines)"));
+        assert!(text.warnings.is_empty() && text.options.len() == 3);
         let notice = json!({"filesNotShown":123,"linesNotShown":456});
         let input = json!({"! Not shown":notice,"changes":changes});
         let text = approval_text(&approval_with(input), cwd, false, false);

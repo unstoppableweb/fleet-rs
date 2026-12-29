@@ -1336,8 +1336,8 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
         if rest.get("command").and_then(Value::as_str).map(str::len) != command {
             notice["commandBytes"] = json!(command);
         }
-        fields.insert("! Not shown".into(), notice);
         fields.extend(rest);
+        fields.insert("! Not shown".into(), notice);
     }
     Some(cut)
 }
