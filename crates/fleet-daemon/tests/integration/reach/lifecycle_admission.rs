@@ -1468,7 +1468,7 @@ async fn a_tree_stop_goes_on_when_it_cannot_read_the_tree_again() {
     let first = fixture.rig.child(root, PermissionMode::Ask).await.id;
     let (reached, go) = sessions.close_pauses().observed.arm(root);
     let late = async {
-        reached.await.unwrap();
+        tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
         let late = fixture.rig.child(root, PermissionMode::Ask).await.id;
         // This write waits for each earlier one of the new session.
         let row = fleet_store::WriteCmd::UpsertSession(sessions.get(late).await.unwrap());
@@ -1502,7 +1502,7 @@ async fn a_tree_stop_says_when_it_did_not_see_the_end() {
         let mut last = root;
         for _ in 0..5 {
             let (reached, go) = pause;
-            reached.await.unwrap();
+            tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
             last = fixture.rig.child(last, PermissionMode::Ask).await.id;
             pause = observed.arm(last);
             go.send(()).unwrap();
