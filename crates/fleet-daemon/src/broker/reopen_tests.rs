@@ -33982,6 +33982,81 @@ async fn a_report_does_not_go_out_at_a_limit_that_came_after_the_first_look() {
     }
 }
 
+/// While a claim is in flight, the parent gets a new run, and a late read queues the same report
+/// again, between two new ones. The next turn has the two new ones only.
+#[tokio::test]
+async fn a_report_that_a_late_read_queued_again_blocks_no_later_one() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let parent = finished_delegate(&rig, root).await;
+    let old = story_report(&rig, parent).await;
+    let inner = Arc::clone(rig.inner());
+    let (read, publish) = inner.gates.late_snapshot.arm(parent);
+    let (writing, accept) = inner.gates.report_acceptance_writing.arm(parent);
+    let late = tokio::spawn(async move { inner.reconcile_settlement_report(old, true).await });
+    read.await.unwrap();
+    let ((), new) = tokio::join!(rig.person_writes(parent, "first"), async {
+        writing.await.unwrap();
+        follow_up(&rig, root, parent, "second").await;
+        let one = story_report(&rig, parent).await;
+        publish.send(()).unwrap();
+        late.await.unwrap();
+        let two = story_report(&rig, parent).await;
+        assert_eq!(rig.queued(parent), [one.child, old.child, two.child]);
+        accept.send(()).unwrap();
+        [one, two]
+    });
+    let store = &rig.kernel.deps.store;
+    let taken = wait_for("the new reports", || accepted_test_report(store, new[1])).await;
+    assert_eq!(taken.reports, new);
+    assert_eq!(rig.mentions(parent, old.child).await, 1);
+    rig.kernel.shutdown().await;
+}
+
+/// A helper works on a follow-up. A delivery of its first report ends only after a stop and a
+/// reopen, when a turn already has the report. The next message of the person still works.
+#[tokio::test]
+async fn an_old_delivery_puts_back_no_report_that_the_next_life_used() {
+    for held in ["steer", "delivery", "claim"] {
+        eprintln!("held: {held}");
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let mut steers = rig.probe.gate_report_steers();
+        let agent = "fake:chunks=1,steer=1,report_steer_gate=1";
+        let tab = Box::pin(rig.root_with_harness(HarnessKind::Codex, agent)).await;
+        rig.send_into_wait(tab, "!wait").await;
+        let helper = finished_delegate(&rig, tab).await;
+        let inner = Arc::clone(rig.inner());
+        let claim = (held == "claim").then(|| prepare_mail_carrier(&rig, tab).claim);
+        let gate = match held {
+            "steer" => &inner.gates.steer_answered,
+            _ => &inner.gates.send,
+        };
+        let (reached, go) = gate.arm(tab);
+        let old = tokio::spawn(async move { inner.deliver_now(tab).await });
+        if held == "steer" {
+            let steer = steers.recv().await.unwrap();
+            steer.reply.send(Err(HarnessError::Closed)).unwrap();
+        }
+        if claim.is_none() {
+            reached.await.unwrap();
+        }
+        follow_up(&rig, tab, helper, "!wait").await;
+        rig.kernel.sessions.stop(tab).await.unwrap();
+        rig.resume(tab).await;
+        rig.person_writes(tab, "first").await;
+        // The reopen has read the report, while the old delivery still holds its copy.
+        assert_eq!(rig.mentions(tab, helper).await, 1, "{held}");
+        drop(claim);
+        let _ = go.send(());
+        old.await.unwrap();
+        rig.person_writes(tab, "second").await;
+        assert_eq!(rig.mentions(tab, helper).await, 1, "{held}");
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// The same for a delegate: a message of its parent meets the limit first.
 #[tokio::test]
 async fn a_report_does_not_go_out_at_a_limit_that_a_follow_up_met() {

@@ -1262,6 +1262,10 @@ impl Notices {
     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
         self.read_revision += 1;
         self.unwatch(delivered);
+        // A read during the send can have queued them again.
+        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+        self.entries.retain(|e| !gone.contains(&e.key()));
+        self.keys.retain(|k| !gone.contains(k));
         if let Some(seen) = &mut self.loaded_away {
             seen.extend(delivered.iter().map(NoticeEntry::key));
         }
@@ -1370,9 +1374,6 @@ impl Notices {
     /// went out after all: the reopen loaded the same reports again).
     pub(crate) fn forget(&mut self, delivered: &[NoticeEntry]) {
         self.delivered(delivered);
-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
-        self.entries.retain(|e| !gone.contains(&e.key()));
-        self.keys.retain(|k| !gone.contains(k));
     }
 
     fn unwatch(&mut self, delivered: &[NoticeEntry]) {
