@@ -326,6 +326,7 @@ impl RenderOnce for WorkDrawer {
             None => summary.into_any_element(),
         };
         div()
+            .debug_selector(|| self.id.to_string())
             .id(self.id)
             .w_full()
             .flex_none()

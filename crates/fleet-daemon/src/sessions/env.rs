@@ -384,6 +384,7 @@ pub struct ClosePauses {
     pub job_inspection: TestPause,
     pub job_closing: TestPause,
     pub close_accepted: TestPause,
+    pub tree_stop: TestPause,
     pub job_check: TestPause,
     pub job_start: Arc<TestPause>,
     pub job_reply: TestPause<String>,
@@ -904,6 +905,9 @@ impl Drop for Claim {
             // A reopen dropped while it waited did not take its entry back.
             self.env.queued_opens.lock().remove(&self.id);
             self.env.index.release_opening(self.id, &self.generation);
+            if let Some(hooks) = self.env.hooks() {
+                hooks.claim_released(self.id);
+            }
         }
     }
 }

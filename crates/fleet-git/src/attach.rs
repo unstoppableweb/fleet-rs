@@ -6,7 +6,7 @@
 //! discovery is fenced with `GIT_CEILING_DIRECTORIES` so a directory that is
 //! not itself a checkout never resolves to an enclosing repository.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
@@ -65,6 +65,7 @@ pub fn admin_dir(common: &Path, admin: &str) -> PathBuf {
 pub struct PackedRefsCache {
     stamp: Option<PackedRefsStamp>,
     refs: HashMap<CompactString, CompactString>,
+    malformed: HashSet<CompactString>,
     #[cfg(test)]
     parses: usize,
 }
@@ -160,17 +161,20 @@ fn read_windows_packed_ref(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             cache.stamp = None;
             cache.refs.clear();
+            cache.malformed.clear();
             return LocalRefState::Absent;
         }
         Err(_) => {
             cache.stamp = None;
             cache.refs.clear();
+            cache.malformed.clear();
             return LocalRefState::Unknown;
         }
     };
     let Some(stamp) = PackedRefsStamp::read_file(&file) else {
         cache.stamp = None;
         cache.refs.clear();
+        cache.malformed.clear();
         return LocalRefState::Unknown;
     };
     if cache.stamp.as_ref() != Some(&stamp) {
@@ -178,13 +182,18 @@ fn read_windows_packed_ref(
         {
             cache.parses += 1;
         }
-        let Some(refs) = read_packed_local_refs_file(file, &stamp) else {
+        let Some((refs, malformed)) = read_packed_local_refs_file(file, &stamp) else {
             cache.stamp = None;
             cache.refs.clear();
+            cache.malformed.clear();
             return LocalRefState::Unknown;
         };
         cache.refs = refs;
+        cache.malformed = malformed;
         cache.stamp = Some(stamp);
+    }
+    if cache.malformed.contains(reference) {
+        return LocalRefState::Unknown;
     }
     cache
         .refs
@@ -277,6 +286,7 @@ pub fn read_local_ref_state(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 cache.stamp = None;
                 cache.refs.clear();
+                cache.malformed.clear();
                 return LocalRefState::Absent;
             }
             Err(_) => return LocalRefState::Absent,
@@ -289,11 +299,15 @@ pub fn read_local_ref_state(
             {
                 cache.parses += 1;
             }
-            let Some(refs) = read_packed_local_refs(&packed, &stamp) else {
+            let Some((refs, malformed)) = read_packed_local_refs(&packed, &stamp) else {
                 return LocalRefState::Absent;
             };
             cache.refs = refs;
+            cache.malformed = malformed;
             cache.stamp = Some(stamp);
+        }
+        if cache.malformed.contains(reference) {
+            return LocalRefState::Unknown;
         }
         cache
             .refs
@@ -324,11 +338,13 @@ pub fn read_local_ref_oid(
     }
 }
 
+type ParsedPackedRefs = (
+    HashMap<CompactString, CompactString>,
+    HashSet<CompactString>,
+);
+
 #[cfg(not(windows))]
-fn read_packed_local_refs(
-    path: &Path,
-    stamp: &PackedRefsStamp,
-) -> Option<HashMap<CompactString, CompactString>> {
+fn read_packed_local_refs(path: &Path, stamp: &PackedRefsStamp) -> Option<ParsedPackedRefs> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -347,17 +363,18 @@ fn read_packed_local_refs(
 fn read_packed_local_refs_file(
     packed: std::fs::File,
     stamp: &PackedRefsStamp,
-) -> Option<HashMap<CompactString, CompactString>> {
+) -> Option<ParsedPackedRefs> {
     read_packed_local_refs_inner(packed, stamp)
 }
 
 fn read_packed_local_refs_inner(
     packed: std::fs::File,
     stamp: &PackedRefsStamp,
-) -> Option<HashMap<CompactString, CompactString>> {
+) -> Option<ParsedPackedRefs> {
     use std::io::{BufRead as _, Read as _};
     let mut reader = std::io::BufReader::new(packed);
     let mut refs = HashMap::new();
+    let mut malformed = HashSet::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -371,12 +388,30 @@ fn read_packed_local_refs_inner(
         if u64::try_from(read).ok()? > MAX_GITFILE_BYTES {
             return None;
         }
-        let mut fields = line.trim_ascii().splitn(2, |&byte| byte == b' ');
-        if let (Some(oid), Some(reference)) = (fields.next(), fields.next())
-            && reference.starts_with(b"refs/heads/")
-            && let (Some(oid), Ok(reference)) = (parse_ref_oid(oid), std::str::from_utf8(reference))
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() || matches!(trimmed[0], b'#' | b'^') {
+            continue;
+        }
+        let (oid_raw, ref_raw, space_sep) = match trimmed.iter().position(u8::is_ascii_whitespace) {
+            Some(idx) => {
+                let rest = &trimmed[idx..];
+                let ref_raw = rest.trim_ascii_start();
+                let space_sep = trimmed[idx] == b' ' && rest.len() == ref_raw.len() + 1;
+                (Some(&trimmed[..idx]), ref_raw, space_sep)
+            }
+            None => (None, trimmed, false),
+        };
+        if ref_raw.starts_with(b"refs/heads/")
+            && let Ok(name) = std::str::from_utf8(ref_raw)
         {
-            refs.insert(CompactString::from(reference), oid);
+            if let Some(oid) = oid_raw.filter(|_| space_sep).and_then(parse_ref_oid) {
+                if !malformed.contains(name) {
+                    refs.insert(CompactString::from(name), oid);
+                }
+            } else {
+                refs.remove(name);
+                malformed.insert(CompactString::from(name));
+            }
         }
     }
     #[cfg(not(windows))]
@@ -384,7 +419,7 @@ fn read_packed_local_refs_inner(
         PackedRefsStamp::read(&reader.get_ref().metadata().ok()?).as_ref() == Some(stamp);
     #[cfg(windows)]
     let still_matches = PackedRefsStamp::read_file(reader.get_ref()).as_ref() == Some(stamp);
-    still_matches.then_some(refs)
+    still_matches.then_some((refs, malformed))
 }
 
 fn parse_ref_oid(bytes: &[u8]) -> Option<CompactString> {
@@ -1360,6 +1395,47 @@ mod tests {
             Some(second.as_str())
         );
         assert_eq!(cache.parses, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_packed_ref_returns_unknown_and_keeps_cache() -> std::io::Result<()> {
+        let (tmp, oid) = (tempfile::tempdir()?, "c".repeat(40));
+        let packed = tmp.path().join("packed-refs");
+        let data = format!(
+            "#\n{oid} refs/heads/other\nbad refs/heads/main\n{oid} refs/heads/main\nrefs/heads/no-oid\nbad\trefs/heads/tab-bad\n{oid}\trefs/heads/tab-oid\n{oid} \trefs/heads/space-tab\n{oid}  refs/heads/double-space\n"
+        );
+        std::fs::write(&packed, data)?;
+        let (mut c, st) = (PackedRefsCache::default(), |r, c: &mut _| {
+            read_local_ref_state(tmp.path(), r, c)
+        });
+        assert_eq!(
+            st("refs/heads/other", &mut c),
+            LocalRefState::Present(oid.clone().into())
+        );
+        assert_eq!(c.parses, 1);
+        for bad in [
+            "refs/heads/main",
+            "refs/heads/tab-bad",
+            "refs/heads/tab-oid",
+            "refs/heads/space-tab",
+            "refs/heads/double-space",
+        ] {
+            assert_eq!(st(bad, &mut c), LocalRefState::Unknown, "{bad}");
+        }
+        assert!(c.stamp.is_some() && c.refs.contains_key("refs/heads/other"));
+        assert!(c.malformed.contains("refs/heads/main"));
+        assert_eq!(
+            read_local_ref_oid(tmp.path(), "refs/heads/no-oid", &mut c),
+            None
+        );
+        assert_eq!(c.parses, 1);
+        std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
+        assert_eq!(
+            st("refs/heads/main", &mut c),
+            LocalRefState::Present(oid.into())
+        );
+        assert_eq!(c.parses, 2);
         Ok(())
     }
 }

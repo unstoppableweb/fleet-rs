@@ -3,9 +3,9 @@ use std::io::{Result as IoResult, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fleet_core::event::{ContentBlock, Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
 use fleet_core::session_credential::cut_end;
-use fleet_core::{ItemId, TurnId};
+use fleet_core::{ItemId, SessionId, TurnId};
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +17,20 @@ use crate::sessions::settings::Applied;
 const BYTES: u64 = 1024 * 1024;
 const COUNT: u64 = 64;
 const ONE_ENTRY: u64 = 1 << 32;
+
+/// What the notice of a lost message says of its text.
+pub(super) enum HeldText {
+    /// The session that sent it hears its first words.
+    Agent(SessionId, String),
+    /// A person gets the whole text back in this chat, which does not have it.
+    Person(String),
+    /// The chat has the message, so its first words are enough.
+    InChat(String),
+}
+
+fn first_words(text: &str) -> String {
+    text[..cut_end(text, 80)].to_owned()
+}
 
 #[derive(Default)]
 struct EncodedBytes(u64);
@@ -127,13 +141,14 @@ impl Actor {
         let Some(charge) = Charge::reserve(&self.env, &input, sender.interactive_person) else {
             return false;
         };
-        if let Provenance::Agent { from } = sender.provenance
-            && from != self.id
-            && let Some(ContentBlock::Text { text }) = input.content.first()
-        {
-            let words = text[..cut_end(text, 80)].to_owned();
-            self.held_sent.insert(turn, (from, words));
-        }
+        let text = crate::broker::whole_text(&input);
+        let text = match sender.provenance {
+            Provenance::Agent { from } if from != self.id => {
+                HeldText::Agent(from, first_words(&text))
+            }
+            _ => HeldText::Person(text),
+        };
+        self.held_text.insert(turn, text);
         self.held_input
             .get_or_insert_with(|| {
                 Box::new(Queue {
@@ -152,6 +167,15 @@ impl Actor {
                 applied,
             });
         true
+    }
+
+    /// The chat shows the message of `turn` now: a notice does not repeat the whole text.
+    pub(super) fn held_input_in_chat(&mut self, turn: TurnId) {
+        if let Some(held) = self.held_text.get_mut(&turn)
+            && let HeldText::Person(text) = held
+        {
+            *held = HeldText::InChat(first_words(text));
+        }
     }
 
     pub(super) fn note_held_input_end(&mut self, turn: TurnId, completed: bool) {
@@ -211,8 +235,12 @@ impl Actor {
             if let Err(CallError::Rejected(error)) = result
                 && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
             {
-                self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
-                    .await;
+                self.held_input_notice(
+                    turn,
+                    "held_turn_not_sent",
+                    "The message was not sent. Sender permission changed.",
+                )
+                .await;
                 self.flush_items().await;
                 self.note_held_input_end(turn, true);
             } else {
@@ -232,7 +260,7 @@ impl Actor {
         }
         let rest = queue.into_iter().flat_map(|queue| queue.entries);
         let message = if canceled {
-            "Fleet canceled the message before the next turn started."
+            "The message was not sent. Fleet canceled it before the next turn started."
         } else {
             "The next turn did not start. Fleet did not send the message."
         };
@@ -243,15 +271,22 @@ impl Actor {
         self.flush_items().await;
     }
 
-    /// Also tells the session that sent the message, one time.
+    /// Also tells the session that sent the message, one time. The text of a person goes only
+    /// into this item: `post_notice` would give it to the agent of this chat.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
-        if let Some((from, words)) = self.held_sent.remove(&turn) {
-            let next = crate::scheduled::NEXT_STEP[usize::from(code == "delivery_unknown")];
-            let end = format!("{message} {next}");
-            let told = format!("Message to {}, turn {turn} ({words}): {end}", self.id);
-            let notice = super::super::plugins::notice(Severity::Warning, code, told);
-            let env = Arc::clone(&self.env);
-            tokio::spawn(async move { env.post_notice(from, notice).await });
+        let mut message = message.to_owned();
+        match self.held_text.remove(&turn) {
+            Some(HeldText::Agent(from, words)) => {
+                let next = crate::scheduled::NEXT_STEP[usize::from(code == "delivery_unknown")];
+                let end = format!("{message} {next}");
+                let told = format!("Message to {}, turn {turn} ({words}): {end}", self.id);
+                let notice = super::super::plugins::notice(Severity::Warning, code, told);
+                let env = Arc::clone(&self.env);
+                tokio::spawn(async move { env.post_notice(from, notice).await });
+            }
+            Some(HeldText::Person(text)) => message = format!("{message}\n\n{text}"),
+            Some(HeldText::InChat(words)) => message = format!("{message} It begins: {words}"),
+            None => {}
         }
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
@@ -259,7 +294,7 @@ impl Actor {
             body: ItemBody::Notice(Notice {
                 severity: Severity::Warning,
                 code: code.into(),
-                message: message.into(),
+                message,
                 limit: None,
                 compaction: None,
             }),

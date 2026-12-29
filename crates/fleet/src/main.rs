@@ -192,14 +192,19 @@ fn safe_lines(text: &str) -> String {
         .join("\n")
 }
 
-/// The exit code of a failed command and the line it prints on stderr
-/// (none for a closed stdout pipe, `fleet ... | head`, which is no error).
-fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<String>) {
+fn closed_output(error: &anyhow::Error) -> bool {
+    use fleet_client::ClientError;
     let closed_pipe = error
         .chain()
         .filter_map(|e| e.downcast_ref::<io::Error>())
         .any(|e| e.kind() == io::ErrorKind::BrokenPipe);
-    if closed_pipe {
+    closed_pipe && error.chain().all(|cause| !cause.is::<ClientError>())
+}
+
+/// The exit code of a failed command and the line it prints on stderr
+/// (none for a closed stdout pipe, `fleet ... | head`, which is no error).
+fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<String>) {
+    if closed_output(error) {
         return (0, None);
     }
     let client_error = error
@@ -246,6 +251,18 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::refusal;
+
+    #[test]
+    fn broken_pipe_in_client_error_reports_the_reason() {
+        let error = anyhow::Error::new(fleet_client::ClientError::Io {
+            context: "connection".into(),
+            source: std::io::ErrorKind::BrokenPipe.into(),
+        })
+        .context("handshake");
+        let (code, text) = super::report(&error, false, false);
+        assert_eq!(code, 1);
+        assert!(text.unwrap().contains("connection"));
+    }
 
     /// The `(exit, JSON)` a refusal maps to, or `None` for exit 1.
     fn mapped(error: &ProtoError, delivery: bool) -> Option<(u8, Value)> {

@@ -279,6 +279,26 @@ pub(in crate::broker_delivery) fn apply(
         && matches!(end.evidence, EndEvidence::Waiting(_))
         && current.phase == OwnerPhase::WaitExpiring
         && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
+    // The IDs of one process grow: a turn of the agent since this end began refuses it, also when
+    // that turn is over. An ID above a new one is of a process before the clock was set back.
+    // The plus sign keeps the search on the few newest IDs.
+    if previous_wait.is_some()
+        && current.phase == OwnerPhase::Waiting
+        && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+            if record.status == DelegationStatus::Completed)
+        && conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations
+                 WHERE operation_id BETWEEN ?1 AND ?3
+                   AND +session_id = ?2 AND kind = 'provider_fence')",
+            )?
+            .query_row(
+                params![end.operation, end.session.as_uuid(), Uuid::now_v7()],
+                |row| row.get(0),
+            )?
+    {
+        return Err(refused("provider_turn_busy"));
+    }
     let revision = owner
         .revision
         .checked_add(1)
@@ -347,6 +367,9 @@ pub(in crate::broker_delivery) fn apply(
             ":restarting": restarting,
         })?;
     if changed != 1 {
+        if previous_wait.is_some() && current.provider_fence.is_some() {
+            return Err(refused("provider_turn_busy"));
+        }
         return Err(refused("end_unconfirmed"));
     }
     if matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {

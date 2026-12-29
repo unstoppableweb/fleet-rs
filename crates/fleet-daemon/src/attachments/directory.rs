@@ -15,6 +15,11 @@ use fleet_core::win_fs as w;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 
 #[cfg(windows)]
+#[derive(Debug, thiserror::Error)]
+#[error("ow_locked")]
+pub(super) struct OwLocked;
+
+#[cfg(windows)]
 const STAGED_LOCK: &str = ".staged.lock";
 #[cfg(windows)]
 const LOCK_ACCESS: u32 = w::FILE_GENERIC_READ
@@ -708,7 +713,14 @@ impl Directory {
         if crate::win_fs::long_leaf_name_from_handle(&file)?.eq_ignore_ascii_case(STAGED_LOCK) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
-        crate::win_fs::verify_private_handle(&file, false, true)?;
+        if let Err(err) = crate::win_fs::verify_private_handle(&file, false, true) {
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && crate::win_fs::verify_ow_locked_security(&file, w::FILE_GENERIC_READ).is_ok()
+            {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, OwLocked));
+            }
+            return Err(err);
+        }
         Ok(file)
     }
 
@@ -1203,8 +1215,7 @@ impl Claim {
                         let intact = self.open_file().is_ok()
                             && crate::win_fs::require_dir_flush(&self.private.fd).is_ok()
                             && crate::win_fs::require_dir_flush(&to.fd).is_ok();
-                        if intact {
-                            rec_b_file.remove_best_effort();
+                        if intact && rec_b_file.remove().is_ok() {
                             return Err(err);
                         }
                         return Err(if err.kind() == io::ErrorKind::AlreadyExists {

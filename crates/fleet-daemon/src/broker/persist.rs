@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fleet_core::model::Delegation;
+use fleet_core::model::{Delegation, DelegationStatus};
 use fleet_core::{ReservationId, SessionId, Timestamp};
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::cutover::{SettlementCommit, commit_broker_settlement};
@@ -494,8 +494,10 @@ async fn settle_after_activation(
                 if let Some(next) = next {
                     write_projection(store, bus, next).await;
                 }
-            } else if verdict == SettlementCommit::Refused
-                && proof.and_then(SettlementProof::waiting).is_some()
+            } else if matches!(
+                verdict,
+                SettlementCommit::Refused | SettlementCommit::OwnTurn
+            ) && proof.and_then(SettlementProof::waiting).is_some()
             {
                 ack.send(verdict);
             } else {
@@ -635,6 +637,14 @@ async fn commit_candidate(
     commit_unused(store, operation, record, owner, report).await
 }
 
+fn refusal(record: &Delegation, reason: &str) -> SettlementCommit {
+    if record.status == DelegationStatus::Completed && reason == "provider_turn_busy" {
+        SettlementCommit::OwnTurn
+    } else {
+        SettlementCommit::Refused
+    }
+}
+
 async fn commit_owned(
     store: &Store,
     operation: Uuid,
@@ -654,7 +664,7 @@ async fn commit_owned(
                 if !matches!(proof.evidence, EndEvidence::Waiting(_)) {
                     tracing::warn!(session = %record.child, %reason, "exact end refused");
                 }
-                return SettlementCommit::Refused;
+                return refusal(record, &reason);
             }
             Ok(Err(
                 StoreError::Constraint(_) | StoreError::CommitFailed(_) | StoreError::DiskFull(_),
@@ -794,7 +804,7 @@ async fn recover_receipt(
                             if !matches!(end.evidence, EndEvidence::Waiting(_)) {
                                 tracing::warn!(?generation, %reason, "exact end retry refused");
                             }
-                            return Some(SettlementCommit::Refused);
+                            return Some(refusal(&record, &reason));
                         }
                     } else {
                         let report = !record.notified;

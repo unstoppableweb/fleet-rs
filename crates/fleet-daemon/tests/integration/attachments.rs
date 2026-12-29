@@ -14,6 +14,7 @@ use crate::test_tempdir as tempfile;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fleet_core::attachment::{
@@ -779,7 +780,8 @@ async fn direct_send_keeps_its_staged_upload_until_delivery() {
     let session = r.create(None).await.id;
     let upload = r.stage(session, "direct-send.txt", vec![1]).await.unwrap();
     r.kernel.attachments.set_claim_hook(|path, isolated| {
-        if !isolated && path.to_string_lossy().ends_with("direct-send.txt") {
+        let upload = path.parent().is_some_and(|dir| dir.ends_with("staged"));
+        if !isolated && upload {
             CLAIM.notify_one();
             let wait = RELEASE.get().unwrap().lock().unwrap();
             wait.recv_timeout(WAIT).unwrap();
@@ -788,6 +790,9 @@ async fn direct_send_keeps_its_staged_upload_until_delivery() {
     let send = r.send(session, "note", [AttachmentRequest::new(upload.path)]);
     let discard = async {
         CLAIM.notified().await;
+        // Also not when the session is gone, or its worktree.
+        let removed = r.kernel.attachments.sweep_for_test(None, |_| false);
+        assert_eq!(removed.await, 0, "the folder went during a send");
         let result = r.discard(session).await;
         release.send(()).unwrap();
         result
@@ -1009,6 +1014,22 @@ async fn cleanup_contract_expiry() {
     assert_eq!(std::fs::read(&selected).unwrap(), [4]);
     let previous = store.session_dir(changed).join("previous");
     assert_eq!(std::fs::read(previous.join(leaf)).unwrap(), [3]);
+}
+
+#[tokio::test]
+async fn a_folder_that_goes_takes_no_send() {
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let note = staged_file(&store, SessionId::new(), "note", 1).await;
+    store.set_claim_hook(|path, isolated| {
+        if !isolated && path.join("staged").exists() {
+            let send = std::fs::File::open(path).unwrap().try_lock_shared();
+            LOCKED.store(send.is_err(), Ordering::Relaxed);
+        }
+    });
+    assert_eq!(store.sweep_for_test(None, |_| false).await, 1);
+    assert!(!note.exists() && LOCKED.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

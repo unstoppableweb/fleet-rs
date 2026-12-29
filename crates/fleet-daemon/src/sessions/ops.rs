@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::attachments::{InitialCopies, Resolved};
 use crate::broker::MailClaimHandle;
 use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
-use crate::reach::{Reach, SendGuard};
+use crate::reach::{CallerAuthority, Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
 use fleet_core::event::{Decision, EventKind, Notice, Provenance, TurnInput};
@@ -60,7 +60,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
-    send: Option<super::OwnedSend>,
+    send: Option<super::Waits>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -372,7 +372,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -426,14 +426,24 @@ impl TurnPlan {
     }
 }
 
-async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
-    let auth = reach.authority(caller).await;
+/// Compares a caller with the session that it stops or interrupts: with the mode that the
+/// live harness runs, else with the mode that the row shows. A reopen never runs a higher one.
+pub(super) async fn check_target(
+    env: &Env,
+    auth: &CallerAuthority,
+    id: SessionId,
+    live: Option<&Live>,
+) -> ServiceResult<()> {
+    let Some(live) = live else {
+        let row = env.load(id).await?;
+        return Reach::check_target_mode(auth, id, row.permission_mode);
+    };
     let ceiling = {
         let settings = live.settings.lock();
         let turn = *live.turn_mode.lock();
         super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
     };
-    Reach::check_target_mode(&auth, live.id, ceiling)
+    Reach::check_target_mode(auth, live.id, ceiling)
 }
 
 impl Env {
@@ -485,6 +495,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
+        let mut again = false;
         let place = self.line_up(id, false);
         let notice_until = Instant::now() + NOTICE_WAIT;
         while attempts < MAX_ATTEMPTS {
@@ -493,8 +504,12 @@ impl Env {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let slot = self.slot(id, notice_until).await;
-            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+            if self.is_closing() || ((plan.scheduled || again) && request.caller.is_cancelled()) {
                 return Err(self.send_cancelled());
+            }
+            if again {
+                // The session can have a new life since the refusal.
+                place.may_open()?;
             }
             match slot {
                 Some(Slot::Live(live)) => {
@@ -610,6 +625,17 @@ impl Env {
                     match sent {
                         Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false, life())),
                         Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true, life())),
+                        // Not sent: it goes again at once, without the old reports.
+                        Err(CallError::Rejected(e))
+                            if e.unsent_cause == Some(UnsentCause::ReportsLeft)
+                                && plan.delivery.is_none()
+                                && plan.mail.is_none() =>
+                        {
+                            again = true;
+                            #[cfg(test)]
+                            super::BEFORE_RESEND.pause(id).await;
+                            continue;
+                        }
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
                             if plan.scheduled && options.is_none_or(|o| !o.steer) =>
@@ -1051,9 +1077,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
-        // During the worktree load: refuse before the interruption is dismissed.
-        if let Some(worktree) = session.worktree_id
-            && let Err(error) = self.worktrees.lease(worktree)
+        // Without the worktrees: refuse before an unguarded send dismisses the interruption.
+        let available = match session.worktree_id {
+            Some(worktree) => self.worktrees.lease(worktree).map(drop),
+            None if plan.guard.is_none() => self.worktrees.lease_cwd(&session.cwd).await.map(drop),
+            None => Ok(()),
+        };
+        if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
             return Err(refuse(error));
@@ -1102,7 +1132,7 @@ impl Env {
             }
             SessionState::Failed { reason } => {
                 return Err(refuse(ServiceError::conflict(format!(
-                    "session {id} failed: {reason}"
+                    "session {id} failed: {reason}. Not sent. A person can resume it, then send"
                 ))));
             }
             // A parent's follow-up takes the held reports, too. A retry only repeats
@@ -1272,7 +1302,7 @@ impl Env {
         };
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
-        let announce = first.announce_failure;
+        let (announce, prompt) = (first.announce_failure, first.preflight_input.clone());
         let refused = match self
             .open_again(id, &opened.live.generation, first, request, reopen_guard)
             .await
@@ -1297,7 +1327,8 @@ impl Env {
                 .err()
                 .unwrap_or_else(|| CallError::Reopen.into_service(id)),
         };
-        if announce && let Err(e) = self.post_notice(id, initial_prompt_failed(&refused)).await {
+        let notice = initial_prompt_failed(&refused, &prompt);
+        if announce && let Err(e) = self.post_notice(id, notice).await {
             tracing::warn!(session = %id, error = %e, "the refusal of an initial prompt could not be announced");
         }
         opened.first_turn = Err(refused);
@@ -1443,7 +1474,7 @@ impl Env {
         let saved_row = session.clone();
         let current = super::replay::family(&session.harness);
         let id = session.id;
-        let stopped = matches!(session.state, SessionState::Stopped);
+        let stopped = !session.state.is_live() && session.state != SessionState::Parked;
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
@@ -1791,6 +1822,7 @@ impl Env {
             origin,
             session,
             is_new: false,
+            creation: None,
             existing_acp,
             acp_launch: None,
             acp_deadline: wait.response_deadline(),
@@ -1891,7 +1923,8 @@ impl Env {
         match self.index.get(id) {
             Some(Slot::Live(live)) => {
                 if let Some((reach, caller)) = admission {
-                    check_live_admission(reach, caller, &live).await?;
+                    let auth = reach.authority(caller).await;
+                    check_target(self, &auth, id, Some(&live)).await?;
                 }
                 live.call(make).await.map_err(|e| e.into_service(id))
             }
@@ -2080,12 +2113,12 @@ impl Env {
                             "session {id} was stopped"
                         ))));
                     }
-                    // A failed session cannot be resumed: no open can end
+                    // Only a person's Resume opens a failed session: no open can end
                     // the attempt, so the answer does not wait for one
                     //.
                     SessionState::Failed { reason } => {
                         return Err(failed(ServiceError::conflict(format!(
-                            "session {id} failed ({reason}); a failed session cannot be resumed"
+                            "session {id} failed ({reason}); only a person can resume it"
                         ))));
                     }
                     _ => {}
@@ -2236,7 +2269,10 @@ impl Env {
                         origin,
                     ),
                     None,
-                    TurnPlan::default(),
+                    TurnPlan {
+                        send: Some(super::Waits(None)),
+                        ..TurnPlan::default()
+                    },
                 ))
                 .await
                 .map(|_| ())
@@ -2604,7 +2640,12 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         stopping: Arc<tree::TreeStop>,
+        auth: Option<&CallerAuthority>,
     ) -> ServiceResult<()> {
+        if let Some(auth) = auth {
+            let live = self.index.live(id);
+            check_target(self, auth, id, live.as_deref()).await?;
+        }
         self.close_session(
             id,
             CloseMode::Stop,

@@ -22,6 +22,7 @@ mod typeahead;
 
 use std::collections::HashMap;
 
+use fleet_client::FieldText;
 use fleet_core::SessionId;
 use fleet_core::model::SessionState;
 use fleet_protocol::StopScope;
@@ -145,7 +146,10 @@ pub const fn mode_for(state: &SessionState, facts: Facts) -> Mode {
             None => Mode::Resume,
             Some(why) => Mode::Blocked(why),
         },
-        SessionState::Failed { .. } => Mode::Blocked("This session failed"),
+        SessionState::Failed { .. } => Mode::Blocked(match facts.resume_blocker {
+            None => "This session failed. Resume it to send a message",
+            Some(_) => "This session failed. Start a new session to go on",
+        }),
     }
 }
 
@@ -389,14 +393,14 @@ impl Composer {
         self.sending = None;
         if accepted {
             self.trays.sent(self.session, session);
-            if self.session == Some(session) {
+        }
+        match FieldText::after(accepted, session, self.session) {
+            FieldText::Clear => {
                 self.input.update(cx, TextInput::clear);
                 cx.emit(ComposerEvent::Sent);
-            } else {
-                // The user went to another session meanwhile: the text went
-                // with the draft kept for this one.
-                self.drafts.remove(&session);
             }
+            FieldText::DropDraft => drop(self.drafts.remove(&session)),
+            FieldText::Keep => {}
         }
         // A refusal leaves the text where it was; the page shows the reason.
         cx.notify();
@@ -588,7 +592,10 @@ mod tests {
             mode_for(&SessionState::Stopped, facts),
             Mode::Blocked("no conversation")
         );
-        // The blocker is about a stopped session only.
+        let failed = SessionState::Failed { reason: "x".into() };
+        let mode = mode_for(&failed, facts);
+        assert!(matches!(mode, Mode::Blocked(why) if why.contains("Start a new session")));
+        // The blocker is about an ended session only.
         assert_eq!(mode_for(&SessionState::Parked, facts), Mode::Resume);
     }
 

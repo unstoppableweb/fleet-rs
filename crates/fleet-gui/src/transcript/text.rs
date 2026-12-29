@@ -3,6 +3,7 @@
 use std::hash::{BuildHasher as _, Hash};
 use std::path::Path;
 
+pub use fleet_core::approval::clamp_lines;
 use fleet_core::event::{ContentBlock, PlanEntry, PlanStatus};
 
 /// A fixed-seed hash of `value`, for cache keys (stable within a run).
@@ -57,33 +58,6 @@ fn push_para(out: &mut String, piece: &str) {
         out.push_str("\n\n");
     }
     out.push_str(piece);
-}
-
-/// The first `max_lines` lines of `text` (and at most `max_bytes`, cut on a
-/// character boundary), with how many lines were left out.
-#[must_use]
-pub fn clamp_lines(text: &str, max_lines: usize, max_bytes: usize) -> (&str, usize) {
-    let mut end = text.len().min(max_bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut seen = 0;
-    for (ix, byte) in text.as_bytes()[..end].iter().enumerate() {
-        if *byte == b'\n' {
-            seen += 1;
-            if seen == max_lines {
-                end = ix;
-                break;
-            }
-        }
-    }
-    let kept = &text[..end];
-    let hidden = if end < text.len() {
-        text[end..].lines().filter(|l| !l.is_empty()).count().max(1)
-    } else {
-        0
-    };
-    (kept, hidden)
 }
 
 /// Pretty JSON of a tool input, with a lone string field shown bare (a

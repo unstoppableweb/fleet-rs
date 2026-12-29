@@ -136,19 +136,53 @@ impl GitError {
     }
 }
 
-/// Replaces `user:password@` (or `token@`) in every `scheme://...` URL in
-/// `text` with `***@`, and drops values of auth-looking `-c` style settings.
+/// Hides what can hold a key in every `scheme://...` address in `text`: the
+/// user info, the query and the fragment. An address ends at white space;
+/// closing punctuation after it stays.
+/// shortcut: only these parts are hidden; hide the whole address when a host needs it.
 #[must_use]
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        let from = word.find("://").map_or(word.len(), |at| at + 3);
+        let address = &word[from..];
+        let authority = authority(address);
+        // `user:pa/ss@host`: no port, so a password that was not encoded.
+        let password = !authority.contains('@')
+            && !authority.starts_with('[')
+            && authority
+                .split_once(':')
+                .is_some_and(|(_, port)| port.contains(|c: char| !c.is_ascii_digit()));
+        let cut = match address.find(['?', '#']) {
+            _ if password => from,
+            Some(at) => from + at + 1,
+            None => word.len(),
+        };
+        let (shown, hidden) = word.split_at(cut);
+        hide_user_info(shown, &mut out);
+        let key = hidden.trim_end_matches(closes);
+        out.push_str(if key.is_empty() { "" } else { "***" });
+        out.push_str(&hidden[key.len()..]);
+    }
+    out
+}
+
+fn closes(c: char) -> bool {
+    c.is_whitespace() || "'\"`:,.;)/".contains(c)
+}
+
+/// The user info and the host, without closing marks. A password can hold a quote mark.
+fn authority(address: &str) -> &str {
+    let end = address.find(['/', '?', '#']).unwrap_or(address.len());
+    address[..end].trim_end_matches(closes)
+}
+
+fn hide_user_info(text: &str, out: &mut String) {
     let mut rest = text;
     while let Some(pos) = rest.find("://") {
         let (head, tail) = rest.split_at(pos + 3);
         out.push_str(head);
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\'' | '"' | '?' | '#'))
-            .unwrap_or(tail.len());
-        let (authority, after) = tail.split_at(end);
+        let (authority, after) = tail.split_at(authority(tail).len());
         match authority.rfind('@') {
             Some(at) => {
                 out.push_str("***@");
@@ -159,7 +193,6 @@ pub fn redact(text: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
 }
 
 /// Renders argv for error text: lossy UTF-8, credentials redacted, capped.
@@ -232,6 +265,39 @@ mod tests {
             redact("a https://u:p@h/1 and http://x:y@z/2"),
             "a https://***@h/1 and http://***@z/2"
         );
+    }
+
+    #[test]
+    fn redacts_keys_in_every_part_that_can_hold_one() {
+        for (text, want) in [
+            ("'https://h/r?made-up-key/': why", "'https://h/r?***/': why"),
+            ("https://h/r?made-up-key\nwhy", "https://h/r?***\nwhy"),
+            ("https://h/r.git#made-up-key", "https://h/r.git#***"),
+            ("https://u:p@h/r?a=made@up-key", "https://***@h/r?***"),
+            ("'https://h/r?t=it's-made-up-key/'", "'https://h/r?***/'"),
+            ("https://u:made/up-key@h/r", "https://***"),
+            ("https://u:made?up-key@h/r", "https://***"),
+            ("https://u:made-up-key%40h:1/r", "https://***"),
+            ("https://u:it's-a-key@h/r", "https://***@h/r"),
+            ("'https://it's\"a-key@h/r'", "'https://***@h/r'"),
+            (
+                "'https://a','https://u:p@h/r'",
+                "'https://a','https://***@h/r'",
+            ),
+            (
+                "https://a,http://u:p@h/r?k y",
+                "https://a,http://***@h/r?*** y",
+            ),
+        ] {
+            assert_eq!(redact(text), want);
+        }
+        for text in [
+            "http://h:80, http://h:81: why",
+            "see https://h/docs? (or https://h/x#).",
+            "http://[::1]:80/r",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 
     #[test]
