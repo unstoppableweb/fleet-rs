@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..c686564 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1724,7 +1724,7 @@ impl Inner {
+         self.gates.stuck_acting.pause(child).await;
+         let (id, jobs) = {
+             let mut st = self.state.lock();
+-            if self.stuck(&st, child) != Some(seen) {
++            if !st.runs.contains_key(&child) {
+                 return;
+             }
+             let rec = st.runs[&child].rec.clone();

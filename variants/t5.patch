@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..6350b0d 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -169,6 +169,7 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
+ 
+ /// Looks at all runs until Fleet stops. An event can be lost, so no event starts a look.
+ pub(super) async fn watch_runs(inner: Weak<Inner>, shutdown: CancellationToken) {
++    tokio::time::sleep(LOOK_EVERY * 2).await;
+     let mut looks = tokio::time::interval(LOOK_EVERY);
+     looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+     while shutdown.run_until_cancelled(looks.tick()).await.is_some()
