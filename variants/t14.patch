@@ -1,0 +1,11 @@
+--- a/crates/fleet-harness-codex/src/session.rs
++++ b/crates/fleet-harness-codex/src/session.rs
+@@ -1826,7 +1826,7 @@
+                     state.pending_steers -= 1;
+                 }
+                 match (echo, result) {
+-                    (Some(echo), Err(error)) => {
++                    (Some(echo), Err(error)) if echo == ItemId::default() => {
+                         RpcDone::SteerLost(echo, !turn_may_have_started(&error))
+                     }
+                     (_, result) => RpcDone::Steer(result),

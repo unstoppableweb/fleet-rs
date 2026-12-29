@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -661,7 +661,7 @@
+ pub(crate) fn whole_text(input: &TurnInput) -> String {
+     let blocks = input.content.iter().enumerate();
+     let blocks = blocks.filter_map(|(at, block)| match block {
+-        ContentBlock::Text { text } => text.get(input.meta.authored_start(at)?..),
++        ContentBlock::Text { text } => text.get(input.meta.authored_start(at).map(|_| 0)?..),
+         _ => None,
+     });
+     blocks.collect::<Vec<_>>().join("\n")

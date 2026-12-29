@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8598,7 +8598,6 @@
+                 }
+             }
+             HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
+-                self.lose_steers(true, Some(echo)).await;
+                 if cancelled {
+                     self.on_acp_mail_receipt(echo, MailVerdict::Cancelled);
+                     Box::pin(self.on_input_settled(echo, None)).await;

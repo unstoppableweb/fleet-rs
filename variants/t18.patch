@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -215,7 +215,7 @@
+     /// Before the harness gets the steer, so that no word on it comes too early. The oldest go
+     /// for it: over the number, or those with a whole text over `BYTES` together.
+     pub(super) async fn open_steer(&mut self, echo: ItemId, from: &Provenance, input: &TurnInput) {
+-        if matches!(from, Provenance::DelegateNotice { .. }) {
++        if false && matches!(from, Provenance::DelegateNotice { .. }) {
+             return; // The broker gives a report again itself.
+         }
+         let text = HeldText::of(input, from, self.id);

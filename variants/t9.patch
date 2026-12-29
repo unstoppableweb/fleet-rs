@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -239,7 +239,7 @@
+ 
+     /// The sender of the steer has its answer. After a refusal it needs no notice.
+     pub(super) async fn answer_steer(&mut self, echo: ItemId, sent: bool) {
+-        self.open_steers.retain(|steer| sent || steer.echo != echo);
++        let _ = sent;
+         let steer = self.open_steers.iter_mut().find(|s| s.echo == echo);
+         let lost = steer.and_then(|steer| {
+             steer.answered = true;
