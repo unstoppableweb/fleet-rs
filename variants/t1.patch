@@ -1,0 +1,27 @@
+diff --git a/crates/fleet-daemon/src/broker/continuation.rs b/crates/fleet-daemon/src/broker/continuation.rs
+index 94276da..94a9e6e 100644
+--- a/crates/fleet-daemon/src/broker/continuation.rs
++++ b/crates/fleet-daemon/src/broker/continuation.rs
+@@ -160,8 +160,7 @@ impl Inner {
+         };
+         let inner = Arc::clone(self);
+         tokio::spawn(async move {
+-            let retry_broker = Arc::downgrade(&inner);
+-            {
++            let retry_broker = {
+                 let mut state = inner.state.lock();
+                 if expected.phase == OwnerPhase::Waiting
+                     && let Some(run) = state.runs.get_mut(&session)
+@@ -174,8 +173,11 @@ impl Inner {
+                         return Err(stale());
+                     }
+                     retry.reopening = true;
++                    Arc::downgrade(&inner)
++                } else {
++                    Weak::new()
+                 }
+-            }
++            };
+             if let Err(error) = inner
+                 .deps
+                 .store
