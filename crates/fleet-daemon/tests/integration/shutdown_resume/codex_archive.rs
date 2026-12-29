@@ -1505,7 +1505,7 @@ async fn unconfirmed_process_stop_keeps_quarantined_threads_refused() {
     for (id, native) in natives {
         let row = rig.kernel.sessions.get(id).await.unwrap();
         assert_eq!(row.native.id, native);
-        assert!(rig.resume(id, StopScope::Session).await.is_err());
+        assert!(person_resumes(&rig.kernel, id).await.is_err());
         assert!(
             rig.kernel
                 .sessions
@@ -1550,7 +1550,7 @@ async fn closed_connection_park_waits_for_process_stop_result() {
         if stop_error {
             assert!(result.is_err());
             assert!(matches!(row.state, SessionState::Failed { .. }));
-            assert!(rig.resume(session.id, StopScope::Session).await.is_err());
+            assert!(person_resumes(&rig.kernel, session.id).await.is_err());
         } else {
             result.unwrap();
             assert_eq!(row.state, SessionState::Parked);

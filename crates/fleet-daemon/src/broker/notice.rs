@@ -887,11 +887,10 @@ impl Inner {
             )
         {
             // A reopen holds what it loads (and what settles meanwhile)
-            // while its row still reads `stopped`, however long it waits for
+            // while its row still reads as ended, however long it waits for
             // room or its harness: that batch is not a stopped parent's to
             // drop.
-            let reopening = row.state == SessionState::Stopped
-                && !row.hidden
+            let reopening = !row.hidden
                 && matches!(
                     self.state.lock().away.get(&parent),
                     Some(Away::Reopening(_))

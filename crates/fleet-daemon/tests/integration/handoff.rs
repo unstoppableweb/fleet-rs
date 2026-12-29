@@ -459,6 +459,7 @@ enum AcpFixtureResume {
     Steer,
     LoadOnly,
     Unsupported,
+    WithoutClose,
 }
 
 async fn acp_lifecycle_rig(resume: AcpFixtureResume) -> Rig {
@@ -610,7 +611,9 @@ fn acp_lifecycle_drivers(
                     if [ -f "$2/select" ]; then printf P >> "$2/order"; fi
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
-                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
+                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do
+                        [ ! -f "$2/crash" ] || exit 1; /bin/sleep 0.01
+                    done
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
             esac
         done
@@ -625,6 +628,7 @@ fn acp_lifecycle_drivers(
         }
         AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
         AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
+        AcpFixtureResume::WithoutClose => r#"{"sessionCapabilities":{"resume":{}}}"#,
     };
     let supervisor = Supervisor::new();
     let mut known = KnownAgentCaps::default();
@@ -8686,4 +8690,56 @@ async fn a_task_without_a_run_never_carries_the_force() {
     let row = rig.get(s.id).await;
     assert_eq!(row.harness, FAKE, "not handed off");
     assert_eq!(row.background.len(), 1, "the new task still runs");
+}
+
+/// The real ACP adapter: its program crashes in a turn while a Stop is taken.
+#[tokio::test]
+async fn a_person_resumes_a_failed_session_in_its_conversation_without_a_second_turn() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::WithoutClose).await;
+    let file = |name| rig.cwd.path().join(name);
+    std::fs::write(file("block-prompt"), []).unwrap();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+    let row = sessions.create(&ctx, request).await.unwrap();
+    let id = row.id;
+    let sent = sessions.send_turn(&ctx, id, TurnInput::text("crash")).await;
+    sent.unwrap();
+    let start = Instant::now();
+    let until = async |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(start.elapsed() < WAIT, "the agent program");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    until(&|| file("prompt-was-sent").exists()).await;
+    let (accepted, read) = sessions.close_pauses().job_closing.arm(id);
+    let _ = tokio::join!(sessions.stop(id), async {
+        accepted.await.unwrap();
+        std::fs::write(file("crash"), []).unwrap();
+        until(&|| rig.kernel.deps.supervisor.live_count() == 0).await;
+        read.send(()).unwrap();
+    });
+    assert!(matches!(
+        rig.get(id).await.state,
+        SessionState::Failed { .. }
+    ));
+
+    std::fs::remove_file(file("crash")).unwrap();
+    let scope = fleet_protocol::request::StopScope::Session;
+    let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+    let mut ctx = ctx;
+    ctx.caller = Caller::Person;
+    rig.kernel.handle(&ctx, resume).await.unwrap();
+    let open = rig.get(id).await;
+    assert_eq!(
+        (open.state, open.native.id),
+        (SessionState::Idle, row.native.id)
+    );
+    let prompts = || std::fs::read_to_string(file("prompt-requests")).unwrap();
+    assert_eq!(prompts().lines().count(), 1, "no turn runs again");
+    std::fs::remove_file(file("block-prompt")).unwrap();
+    rig.turn(id, "go on").await.unwrap();
+    assert_eq!(prompts().lines().count(), 2);
+    rig.kernel.shutdown().await;
 }
