@@ -1420,6 +1420,7 @@ Empty text cannot be held. If a sender loses permission, Fleet skips only
 that message. A refused start cancels later holds with a notice for each.
 
 The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
+For a Claude session it also names a message that claude did not confirm before it ended; `steer_dropped` names one that claude cancelled.
 If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
 A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet

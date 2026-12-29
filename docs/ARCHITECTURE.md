@@ -1923,8 +1923,15 @@ daemon restart without a persisted counter or deleted-child records.
     it consumed it (an item the CLI ran as a turn of its own is moved to that
     turn by re-upserting the same item), `command_lifecycle started` with no
     turn running starts that next turn at once, and `cancelled` (after an
-    interrupt, which sends `cancel_queued` while any steering message waits)
-    drops it with a notice. At most 8 wait at once.
+    interrupt, which sends `cancel_queued` only while a steer is unproven and
+    not reported `completed`: it also drops the CLI's own task notices) drops
+    it with a stored notice that has its sender's first words. A close sends the interrupt with `cancel_queued` when
+    a turn runs or an input is unproven, and a Stop always does, so no waiting
+    message starts a turn after a Stop (a CLI without
+    `interrupt_cancel_queued_v1` ignores it). While it closes, the adapter
+    still reads `cancelled` and a `result`'s list; an unproven steer, and a
+    prompt last reported `queued`, get the notice `delivery_unknown` at the
+    exit. At most 8 wait at once.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
