@@ -137,6 +137,9 @@ impl crate::Kernel {
         let (tree, project) = (request.worktree, request.project);
         let index = self.worktrees.clone();
         index.wait_ready().await.map_err(|_| Unconfirmed)?;
+        if index.index_incomplete_for(tree) {
+            return Err(Unconfirmed);
+        }
         let verified = index.verify_checkout(tree).await.ok_or(Missing)?;
         let check = authorize.clone();
         let closed = self.sessions.tab_closed(id);
