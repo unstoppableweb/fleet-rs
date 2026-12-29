@@ -30234,11 +30234,11 @@ async fn look_too_late(stored: bool) {
     assert_eq!(queued, u32::from(!stored), "the line stays");
     assert_eq!(rig.queued(root), [] as [SessionId; 0], "no report");
     native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    third_look(&rig, child).await;
     if !stored {
         return Box::pin(assert_answered(&rig, root, child, "continue")).await;
     }
-    rig.actor_idle(child).await;
-    third_look(&rig, child).await;
     settled_record(&rig, root, child).await;
     assert_eq!(rig.queued(root), [child], "the parent gets the report");
     rig.kernel.shutdown().await;
