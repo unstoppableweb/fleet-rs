@@ -325,7 +325,8 @@ async fn shutdown_after_leader_exit_preserves_the_status() {
         tokio::spawn(async move { resume.send(()).unwrap() });
         child.shutdown(quick_ladder()).await.unwrap()
     };
-    let (first, closed) = tokio::join!(biased; child.shutdown(quick_ladder()), during_drain);
+    let natural = child.shutdown_with(quick_ladder(), || panic!("the leader exited by itself"));
+    let (first, closed) = tokio::join!(biased; natural, during_drain);
     let first = first.unwrap();
     assert_eq!(first.kind(), ExitKind::Code(7));
     assert_eq!(first.stage, ShutdownStage::AlreadyExited);
