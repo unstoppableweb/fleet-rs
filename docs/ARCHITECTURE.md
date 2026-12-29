@@ -13469,7 +13469,9 @@ successful refresh relaxes an observed restriction. `fleet canopy ingest
   `cancelled` for a fleet limit), `provider`, Canopy's fixed `label`,
   `model` (the one the harness ran when the turn started), `startedAt`, `completedAt`, a plausible `durationMs`, `tokens` and
   `totalCostUsd` from turn-scoped usage only, and `subAgentCount` (the
-  delegations the turn started, counted when the broker accepts them). The
+  delegation notes that the parent actor handles while the turn is active;
+  the count can be low, for example when the turn ends during a delegation,
+  and a note without a turn id can count toward another turn). The
   branch name is always redacted to `""`. No prompt, reply, code, path,
   summary, plan, pull request, error text or account field is ever sent.
 - **Capture.** The session manager's second shared tap cell, beside the
