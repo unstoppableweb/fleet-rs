@@ -670,6 +670,7 @@ async fn supervisor_records_children_in_orphan_registry() {
     assert_eq!(on_disk[0].pid, child.pid());
     assert_eq!(on_disk[0].pgid, child.pid());
     assert_eq!(on_disk[0].label, "sleep");
+    assert!(!on_disk[0].job_owned);
     assert!(
         on_disk[0].start_time.is_some() || !cfg!(any(target_os = "linux", target_os = "macos"))
     );
