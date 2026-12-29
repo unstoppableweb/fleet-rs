@@ -1,0 +1,28 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 6eb8046..4aea64a 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1262,10 +1262,6 @@ impl Notices {
+     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
+         self.read_revision += 1;
+         self.unwatch(delivered);
+-        // A read during the send can have queued them again.
+-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+-        self.entries.retain(|e| !gone.contains(&e.key()));
+-        self.keys.retain(|k| !gone.contains(k));
+         if let Some(seen) = &mut self.loaded_away {
+             seen.extend(delivered.iter().map(NoticeEntry::key));
+         }
+@@ -1372,10 +1368,8 @@ impl Notices {
+ 
+     /// [`Notices::restore`], but what the store has `accepted` leaves the queue for good.
+     pub(super) fn put_back(&mut self, mut entries: Vec<NoticeEntry>, accepted: &HashSet<Key>) {
+-        let gone: Vec<_> = (entries.extract_if(.., |e| accepted.contains(&e.key()))).collect();
+-        if !gone.is_empty() {
+-            self.delivered(&gone);
+-        }
++        let _ = accepted;
++        entries.shrink_to_fit();
+         self.restore(entries);
+     }
+ 

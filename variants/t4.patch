@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 6eb8046..75a22a7 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1262,10 +1262,6 @@ impl Notices {
+     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
+         self.read_revision += 1;
+         self.unwatch(delivered);
+-        // A read during the send can have queued them again.
+-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+-        self.entries.retain(|e| !gone.contains(&e.key()));
+-        self.keys.retain(|k| !gone.contains(k));
+         if let Some(seen) = &mut self.loaded_away {
+             seen.extend(delivered.iter().map(NoticeEntry::key));
+         }

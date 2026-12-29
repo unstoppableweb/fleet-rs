@@ -1,0 +1,54 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 4c74118..0918646 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1067,9 +1067,7 @@ impl Inner {
+                     return Delivery::Held;
+                 }
+             } else {
+-                if self.delivery.get().is_none() {
+-                    st.drop_reports(parent, entries);
+-                }
++                st.drop_reports(parent, entries);
+                 return Delivery::Held;
+             }
+             wake_attempt
+@@ -1328,8 +1326,11 @@ impl Inner {
+                     accepted = self.accepted_of(parent, &entries).await;
+                 }
+                 // After a reopen the store decides. It had this release before the reopen read it.
+-                if let Some(batch) = self.state.lock().notices_in(parent, life) {
++                let mut st = self.state.lock();
++                if let Some(batch) = st.notices_in(parent, life) {
+                     batch.put_back(entries, &accepted);
++                } else {
++                    st.drop_reports(parent, entries);
+                 }
+                 if result == ReportSteerOutcome::HeldForProviderEnd {
+                     Delivery::Later
+@@ -2332,7 +2333,7 @@ impl Claim {
+                 if remove {
+                     st.notices.remove(&self.session);
+                 }
+-                if stale && inner.delivery.get().is_none() {
++                if stale {
+                     st.drop_reports(self.session, entries.iter().cloned());
+                 }
+                 if inner.delivery.get().is_some()
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 6eb8046..115bbc4 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1372,10 +1372,8 @@ impl Notices {
+ 
+     /// [`Notices::restore`], but what the store has `accepted` leaves the queue for good.
+     pub(super) fn put_back(&mut self, mut entries: Vec<NoticeEntry>, accepted: &HashSet<Key>) {
+-        let gone: Vec<_> = (entries.extract_if(.., |e| accepted.contains(&e.key()))).collect();
+-        if !gone.is_empty() {
+-            self.delivered(&gone);
+-        }
++        let _ = accepted;
++        entries.shrink_to_fit();
+         self.restore(entries);
+     }
+ 

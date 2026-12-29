@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 4c74118..a80a43d 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1324,7 +1324,7 @@ impl Inner {
+             | ReportSteerOutcome::Refused
+             | ReportSteerOutcome::Resolved(steer::Resolution::Released) => {
+                 let mut accepted = HashSet::new();
+-                if result == ReportSteerOutcome::Refused {
++                if result == ReportSteerOutcome::Refused && self.closing() {
+                     accepted = self.accepted_of(parent, &entries).await;
+                 }
+                 // After a reopen the store decides. It had this release before the reopen read it.

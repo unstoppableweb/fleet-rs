@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 4c74118..56b3c9c 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2514,6 +2514,7 @@ impl TurnClaim for Claim {
+                 cutover::InputCommit::Refused(reason) => {
+                     if reason == NOT_UNREAD {
+                         self.accepted = self.inner.accepted_of(parent, &self.entries).await;
++                        self.entries.retain(|e| !self.accepted.contains(&e.key()));
+                     }
+                     let reports = report_ids(parent, &self.entries).len();
+                     tracing::warn!(session = %parent, %reason, reports, accepted = self.accepted.len(), "the store refused a turn");
