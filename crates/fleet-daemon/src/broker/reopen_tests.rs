@@ -15834,8 +15834,10 @@ async fn cutover_expiry_supersedes_refused_completion() {
     fenced_settlement_with(DelegationStatus::Completed, true, false).await;
 }
 
+/// The store refused the end because of a turn that still ran. The run is not over, so the stop
+/// ends it. The parent stopped it itself and gets no report.
 #[tokio::test]
-async fn cutover_stop_keeps_refused_completion() {
+async fn cutover_stop_ends_the_run_of_a_refused_completion() {
     fenced_settlement_with(DelegationStatus::Completed, false, true).await;
 }
 
@@ -15851,6 +15853,7 @@ async fn wait_for_unsent(rig: &Rig, sender: SessionId, count: usize) {
 }
 
 async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bool) {
+    let newer = status == DelegationStatus::Completed && !expire && !stop;
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
         enable_cutover(&rig).await;
@@ -15907,13 +15910,17 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
             let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
             assert_eq!(stopped["unsent_followups"], json!([held["followup_id"]]));
         } else {
+            if newer {
+                clear_background(&rig, parent).await;
+            }
             say(&rig, parent, turn, &TEXTS[..1]).await;
             native_end(&rig, parent, turn).await;
             rig.actor_idle(parent).await;
         }
         let (trigger, release) = inner.gates.settlement_trigger.arm(parent);
         resume.send(()).unwrap();
-        assert!(trigger.await.unwrap());
+        // After a stop nothing repeats the refused end.
+        assert!(stop || trigger.await.unwrap());
         if expire {
             let proof = inner.state.lock().runs[&parent].owned_wait;
             inner
@@ -15923,21 +15930,35 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
                 .unwrap();
         }
         release.send(()).unwrap();
+        if newer {
+            // The repeat has the answer before that turn, so the store refuses it. The look after
+            // the turn ends the run.
+            waits_again(&rig, parent).await;
+        }
         published.await.unwrap();
         let result = retry_generation(&rig, root, parent).await;
+        if newer {
+            assert_eq!(result.record.results[0].excerpt, TEXTS[0]);
+        }
         if expire {
             check_timeout(&rig, root, parent).await;
             assert!(result.record.results[0].item.is_some());
         } else {
-            assert_eq!(result.record.status, status);
+            let stopped = stop || status == DelegationStatus::Stopped;
+            assert_eq!(result.record.status == DelegationStatus::Stopped, stopped);
+            assert!(stop || result.record.status == status);
         }
+        assert_eq!(result.record.results.len(), 1);
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(record(&rig, root, parent).await.generation, 1);
         // A stop, or the failed start, also ends the send of "continue".
         let unsent = stop || status != DelegationStatus::Completed;
         wait_for_unsent(&rig, root, usize::from(unsent)).await;
-        if status == DelegationStatus::Completed {
+        if stop {
+            assert!(inner.deliver_now(root).await.is_none());
+            assert_eq!(rig.mentions(root, parent).await, 0);
+        } else if status == DelegationStatus::Completed {
             assert_eq!(rig.queued(root), [parent]);
             assert_eq!(inner.deliver_now(root).await, Some(Delivery::Delivered));
             let key = (&result.record).into();
