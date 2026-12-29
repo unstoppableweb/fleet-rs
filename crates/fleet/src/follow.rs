@@ -140,6 +140,7 @@ async fn follow_submission(
     let mut view = View::new();
     let mut turn: Option<TurnId> = None;
     let mut gap = None;
+    let mut approvals_read = Ok(());
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
@@ -172,6 +173,7 @@ async fn follow_submission(
             Ok(None)
         };
         tokio::select! {
+            biased;
             sent = &mut send, if turn.is_none() => {
                 let submission = sent?;
                 if !matches!(submission, TurnSubmission::Started(_) | TurnSubmission::Replayed(_, TurnReplay::Running)) {
@@ -193,16 +195,16 @@ async fn follow_submission(
                     }
                 };
                 turn = Some(accepted);
-                if steering && gap.is_none() {
+                if steering && gap.is_none() && !ended.contains_key(&accepted) {
                     // An existing turn's approval may predate this subscription.
                     // Events after the snapshot remain queued in `events`.
-                    let pending: Vec<_> = client.get_session_detail(session).await
-                        .context("read pending approvals after steering")?
-                        .pending_approvals.into_iter()
+                    let detail = client.get_session_detail(session).await;
+                    let pending: Vec<_> = detail.iter().flat_map(|detail| &detail.pending_approvals)
                         .filter(|request| request.turn == accepted
                             && request.subject.blocks_turn()
                             && !view.offered.contains(&request.id))
-                        .collect();
+                        .cloned().collect();
+                    approvals_read = detail.map(drop).context("read pending approvals after steering");
                     if as_json && !pending.is_empty() {
                         json(&PendingApprovalsLine {
                             r#type: "pending_approvals",
@@ -223,6 +225,10 @@ async fn follow_submission(
                         .disconnect_reason()
                         .map_or_else(|| "the subscription ended".into(), |r| r.to_string())),
                 };
+            }
+            // Last: an event that already arrived can be the turn's end.
+            () = std::future::ready(()), if approvals_read.is_err() => {
+                return approvals_read.map(|()| ExitCode::FAILURE);
             }
         }
     };
@@ -262,6 +268,10 @@ async fn follow_submission(
         note(&render::terminal_safe(&text));
         ExitCode::FAILURE
     };
+    // An older daemon has no such read, so nothing failed.
+    if matches!(detail, Err(fleet_client::ClientError::Unsupported { .. })) {
+        return Ok(code);
+    }
     detail.with_context(|| {
         format!("Cannot read pending approvals. Check `fleet session show {session}`")
     })?;

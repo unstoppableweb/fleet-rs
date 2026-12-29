@@ -465,6 +465,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   connection during the handshake, the CLI reports the reason on stderr
   (`fleet remote --json` writes `{"error":"<message>"}` to stdout instead).
   If a reader such as `head` closes stdout early, the CLI exits 0.
+  If a `fleet remote --json` request fails, the CLI exits 1 even when stdout is closed.
   `fleet run gh` never starts fleetd. If fleetd is down, it exits 70 even with `--no-start`.
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.
@@ -1758,7 +1759,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   anything else queued), so an agent can compact its own session. It prints the
   compaction's turn id and whether it was queued (`--json`: `{session, turn, queued}`, plus
   `own_session: true` when you compact your own session).
-  `--wait` follows the compaction's turn and exits when it ends (0 when it completed). Never
+  `--wait` follows the compaction's turn and exits when it ends (0 when it completed, but 1
+  when Fleet fails to read the pending approvals). Never
   wait on your own session's compaction from your turn: it starts only when your turn ends.
   When you compact your own session while your turn runs, the command prints a warning, and
   `--wait` does not follow the turn (it reports the queued compaction and exits 0). A queued

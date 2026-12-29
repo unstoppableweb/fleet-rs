@@ -4368,22 +4368,79 @@ async fn a_restart_that_runs_out_of_time_names_the_command_that_starts_fleet() {
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_prints_fast_output_without_replay() {
-    session_new_wait_wire(false, false).await;
+    session_new_wait_wire(None, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_uses_two_steps_with_an_old_daemon() {
-    session_new_wait_wire(true, false).await;
+    session_new_wait_wire(Some("create_session_with_turn"), false).await;
 }
 
 #[tokio::test]
 async fn session_new_wait_keeps_result_when_approval_read_disconnects() {
-    session_new_wait_wire(false, true).await;
+    session_new_wait_wire(None, true).await;
+}
+
+#[tokio::test]
+async fn session_new_wait_succeeds_when_daemon_has_no_approval_read() {
+    session_new_wait_wire(Some("get_session_detail"), false).await;
+}
+
+#[tokio::test]
+async fn session_send_steer_wait_keeps_an_outcome_it_received() {
+    use fleet_protocol::{ClientMessage, Manifest, RequestBody, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let id = &fleet_core::SessionId::new().to_string();
+    let turn = fleet_core::TurnId::new();
+    let args = ["--json", "session", "send", id, "hi", "--steer", "--wait"];
+    // The turn ends before the send's reply (only the last read runs), or during the first read.
+    for (ended_first, expected_reads) in [(true, 1), (false, 2)] {
+        let printed = tokio::sync::Notify::new();
+        let run = async |mut command: tokio::process::Command| {
+            let mut child = command.spawn().unwrap();
+            let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let mut text = String::new();
+            stdout.read_line(&mut text).await.unwrap();
+            printed.notify_one();
+            stdout.read_to_string(&mut text).await.unwrap();
+            (child.wait().await.unwrap().code(), text)
+        };
+        let (code, stdout) = run_with_scripted_daemon(&args, Manifest::current(), run, async |mut peer, _| {
+            let end: ServerMessage = serde_json::from_value(json!({"type":"event","data":{"sub":1,"cursor":{"epoch":1,"seq":1},"body":{"type":"session","data":{"event":{
+                "session":id,"seq":1,"at":0,"kind":{"type":"turn_ended","turn":turn,"outcome":{"outcome":"completed"}}}}}}})).unwrap();
+            let mut reads = 0;
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                let result = match request.body {
+                    RequestBody::Subscribe { .. } => json!({"ok":{"type":"subscribed","data":{"sub":1,"cursor":{"epoch":1,"seq":0}}}}),
+                    RequestBody::SendTurn { .. } => {
+                        if ended_first {
+                            peer.send(end.clone()).await.unwrap();
+                            printed.notified().await;
+                        }
+                        json!({"ok":{"type":"turn_started","data":{"turn":turn}}})
+                    }
+                    RequestBody::GetSessionDetail { .. } => {
+                        reads += 1;
+                        peer.send(end.clone()).await.unwrap();
+                        json!({"err":{"code":"unavailable","message":"test"}})
+                    }
+                    _ => break,
+                };
+                peer.send(serde_json::from_value(json!({"type":"response","data":{"id":request.id,"result":result}})).unwrap()).await.unwrap();
+            }
+            assert_eq!(reads, expected_reads);
+        }).await;
+        let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        let outcome = &result["outcome"]["outcome"];
+        assert_eq!((code, outcome), (Some(1), &json!("completed")));
+    }
 }
 
 #[cfg(unix)]
-async fn session_new_wait_wire(legacy: bool, disconnect: bool) {
+async fn session_new_wait_wire(missing: Option<&str>, disconnect: bool) {
     use fleet_core::event::{Delta, EventKind, SessionEvent, TurnOutcome};
     use fleet_core::{ItemId, SessionId, Timestamp, TurnId};
     use fleet_protocol::event::DeltaEntry;
@@ -4397,11 +4454,9 @@ async fn session_new_wait_wire(legacy: bool, disconnect: bool) {
     use tokio::io::AsyncBufReadExt as _;
 
     let mut manifest = Manifest::current();
-    if legacy {
-        manifest
-            .methods
-            .retain(|method| !method.starts_with("create_session_with_turn"));
-    }
+    let legacy = missing == Some("create_session_with_turn");
+    let gone = |method: &str| missing.is_some_and(|name| method.starts_with(name));
+    manifest.methods.retain(|method| !gone(method));
     let args = [
         "session",
         "new",
@@ -4556,7 +4611,7 @@ async fn session_new_wait_wire(legacy: bool, disconnect: bool) {
     assert_eq!(result["outcome"]["outcome"], "completed");
     assert_eq!(
         result.get("pending_approvals"),
-        disconnect.then_some(&Value::Null)
+        (disconnect || missing == Some("get_session_detail")).then_some(&Value::Null)
     );
     if disconnect {
         assert!(stderr.contains("Cannot read pending approvals"), "{stderr}");
