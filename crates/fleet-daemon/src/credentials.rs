@@ -590,7 +590,9 @@ impl Credentials {
             None if binding.is_some() => (Liveness::Gone, "gone"),
             Some((first, _)) if os == Liveness::Current && Some(first) <= binding => (os, ""),
             Some((first, _)) if Some(first) > binding => (Liveness::Unknown, "reused"),
-            Some((_, last)) if Some(last) != binding => (Liveness::Unknown, "changed"),
+            Some((_, last)) if os == Liveness::Gone && Some(last) != binding => {
+                (Liveness::Unknown, "changed")
+            }
             _ => (os, "no answer"),
         };
         if status == Liveness::Gone {
@@ -663,9 +665,12 @@ impl Credentials {
     /// confirmed current with a recorded history (fail closed: such a
     /// process is treated as its own approver, which is refused). One OS
     /// lookup, no history copied.
+    /// Below full access the process may answer nothing, so every session counts.
+    /// One lock for both: a session that just joined is in the floor, too.
     pub(crate) fn served_or_unknown(&self, identity: ProcessIdentity, session: SessionId) -> bool {
         let (inner, status) = self.probed_process(identity);
         status != Liveness::Current
+            || inner.floor(identity) != Some(PermissionMode::FullAccess)
             || inner
                 .served_ever
                 .get(&identity)
@@ -1652,7 +1657,7 @@ mod tests {
         // Approvals ask the history without copying it.
         let stranger = SessionId::new();
         assert!(registry.served_or_unknown(identity, first));
-        assert!(!registry.served_or_unknown(identity, stranger));
+        assert!(registry.served_or_unknown(identity, stranger), "at ask");
 
         // Only a proven exit reclaims it, and that moves the authority
         // generation: a live guard that captured it now reads `plan`.

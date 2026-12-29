@@ -3766,7 +3766,8 @@ that harness is gone or at its usage limit and costs no model call.
     any reopen side effect. Editing a scheduled send folds the editor's floor
     into its recorded creator floor. "Own" sessions, for approvals, are every
     session the caller's harness process has served; a process that is not
-    confirmed current approves nothing it may have served. A socket send or
+    confirmed current, or whose floor is below `full_access` when its history
+    is read, approves nothing. A socket send or
     steer takes its provenance from the caller's class
     (`Caller::provenance`): `Human` for the person (and the daemon acting for
     the person), `Agent { from }` for an attributed agent, `System`

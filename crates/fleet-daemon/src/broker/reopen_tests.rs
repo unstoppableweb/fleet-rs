@@ -18816,14 +18816,40 @@ async fn a_refusal_says_that_the_process_could_not_be_checked() {
         let start = inner.spawn_reach(sender, PermissionMode::FullAccess, &authority);
         let mail = inner.queued_guard(sender, parent, authority.clone());
         let refusals = DURING_LIVENESS.scope(Box::new(move || os), async {
-            let start = start.await.unwrap_err().message;
-            [start, mail().await.unwrap_err().message]
+            let start = start.await.unwrap_err();
+            assert!(start.retryable);
+            [start.message, mail().await.unwrap_err().message]
         });
         for text in refusals.await {
             assert!(text.contains("or its process"), "{text}");
         }
     }
     rig.kernel.shutdown().await;
+}
+
+/// A session joins the process of the caller before or in the last look. `DismissPlan` asks the same.
+#[tokio::test]
+async fn an_approval_counts_a_session_that_just_joined() {
+    use crate::credentials::{DURING_LIVENESS, Liveness};
+    use PermissionMode::{Ask, FullAccess as Full};
+    for (during, joins) in [(true, Ask), (false, Ask), (true, Full), (false, Full)] {
+        let (rig, caller) = delegate_open_fixture(Some(Full)).await;
+        let (target, processes) = (rig.root().await, own_process(false));
+        let (reach, process) = (&rig.inner().reach, processes.identities[0]);
+        let credentials = Arc::clone(&rig.kernel.deps.credentials);
+        let join = move |id, mode| credentials.register_process(process, id, mode);
+        let _caller = join(caller, Full);
+        let auth = reach.session_authority_from(caller, &processes).await;
+        assert_eq!(auth.floor, Some(Full));
+        drop((!during).then(|| join(SessionId::new(), joins)));
+        let look = move || {
+            drop(during.then(|| join(SessionId::new(), joins)));
+            Liveness::Current
+        };
+        let checked = DURING_LIVENESS.scope(Box::new(look), reach.check_approval(&auth, target));
+        assert_eq!(checked.await.is_ok(), joins == Full, "{during}");
+        rig.kernel.shutdown().await;
+    }
 }
 
 async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {

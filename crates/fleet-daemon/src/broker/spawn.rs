@@ -1133,10 +1133,12 @@ impl Inner {
             || "but Fleet could not check the parent or its process, so it was not started; start it again".to_owned(),
             |floor| format!("more than you have now ({floor:?}), so it was not started; ask the person, or start one at your own level"),
         );
-        Err(ToolError::new(
+        let mut error = ToolError::new(
             "policy_blocked",
             format!("the delegate was to start with permission_mode {mode:?}, {why}"),
-        ))
+        );
+        error.retryable = checked.is_none();
+        Err(error)
     }
 
     fn abandon_spawn(

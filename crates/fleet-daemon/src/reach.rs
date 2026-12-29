@@ -388,7 +388,7 @@ impl Reach {
         let row = self.sessions.get(target).await?;
         let ceiling = self.sessions.autonomy(target, row.permission_mode).ceiling;
         let reason = if own {
-            "answer an approval for a session its process has served"
+            "answer an approval (its process served it, or is not at full_access) for session"
         } else {
             "answer an approval without a full_access caller floor for session"
         };
