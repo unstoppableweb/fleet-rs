@@ -82,6 +82,7 @@ impl fmt::Debug for Output {
 #[derive(Clone, Copy)]
 pub(super) enum Lookup<'a> {
     Running,
+    Unproven,
     Complete(&'a Output),
 }
 
@@ -643,7 +644,9 @@ impl SessionManager {
             } else {
                 return Err(ServiceError::not_found("background job"));
             };
-            seat.tx.try_send(command).map_err(|_| full())?;
+            seat.tx.try_send(command).map_err(|_| {
+                ServiceError::unavailable("Fleet did not take this job request. Try again.")
+            })?;
         }
         let answer = result.await.unwrap_or_else(|_| Err(stopped()));
         let (Err(error), Some(started)) = (&answer, receipt) else {
@@ -765,6 +768,13 @@ impl Registry {
         let mut replies = HashMap::<String, Reply>::new();
         loop {
             self.expire();
+            // An exit proof can come after the result of a `fleet bg` job. Tell it one time.
+            for (key, output) in self.results.iter_mut().filter(|(_, output)| !output.agent) {
+                let late = output.pending.as_deref().and_then(Record::confirmed);
+                let Some(status) = late else { continue };
+                (output.status, output.pending) = (status, None);
+                tokio::spawn(sessions.clone().job_finished(key.clone(), status.into()));
+            }
             let cutoff = {
                 let mut owners = self.pool.owners.lock();
                 let jobs = &owners[&session].jobs;
@@ -1124,6 +1134,18 @@ impl Registry {
         }
     }
 
+    /// The answer without a result here. The exit of a job from before a stop can lack its proof.
+    fn unlisted(&self, key: &Key, agent: bool) -> ServiceResult<BackgroundJob> {
+        let earlier = |(old, job): (&Key, &Claim)| {
+            old.id == key.id && old.owner != key.owner && job.agent == agent
+        };
+        let open = |seat: &Seat| seat.jobs.iter().any(earlier);
+        if self.pool.owners.lock().get(&key.owner.0).is_some_and(open) {
+            return Ok(snapshot(key.id.clone(), Lookup::Unproven));
+        }
+        Err(self.setup_error(key, ServiceError::not_found("background job"), Some(agent)))
+    }
+
     fn legacy_jobs(&mut self, limit: Option<usize>) -> impl Iterator<Item = (&Key, Lookup<'_>)> {
         self.expire();
         let running = self
@@ -1151,9 +1173,7 @@ impl Registry {
             .legacy_jobs(None)
             .find(|(candidate, _)| *candidate == key)
             .map(|(_, found)| snapshot(key.id.clone(), found));
-        job.ok_or_else(|| {
-            self.setup_error(key, ServiceError::not_found("background job"), Some(false))
-        })
+        job.map_or_else(|| self.unlisted(key, false), Ok)
     }
 
     fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
@@ -1174,7 +1194,7 @@ impl Registry {
             Some(Lookup::Complete(output)) if output.agent => {
                 Ok(snapshot(key.id.clone(), Lookup::Complete(output)))
             }
-            _ => Err(self.setup_error(key, missing(), Some(true))),
+            _ => self.unlisted(key, true),
         }
     }
 
@@ -1348,8 +1368,8 @@ impl Record {
 
     async fn persist(&self, data: serde_json::Value) {
         let command = self.apply(data);
-        let deadline = Instant::now() + Duration::from_secs(5);
         let mut result = self.store.write(command.clone()).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
         let retry = async {
             while let Err(error) = result {
                 tracing::warn!(%error, job = %self.key.id, "could not save background job state");
@@ -1480,7 +1500,12 @@ async fn shutdown_for(
             None => "closed",
         },
     });
-    let result = child.shutdown(ShutdownLadder::default()).await;
+    let stop = || {
+        if let Some((record, reason)) = record.zip(reason) {
+            let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
+        }
+    };
+    let result = child.shutdown_with(ShutdownLadder::default(), stop).await;
     let prior_exit = match &result {
         Ok(outcome) if outcome.stage == ShutdownStage::AlreadyExited => {
             return Ok(Status::Exit(outcome.kind()));
@@ -1490,9 +1515,6 @@ async fn shutdown_for(
         }
         _ => false,
     };
-    if !prior_exit && let Some((record, reason)) = record.zip(reason) {
-        let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
-    }
     if result.is_err() {
         let Ok(Ok(exit)) = timeout(Duration::from_millis(250), child.wait()).await else {
             return Ok(Status::ReapUnconfirmed);
@@ -1568,6 +1590,7 @@ impl From<Status> for JobStatus {
 fn job_status(found: Lookup<'_>) -> JobStatus {
     match found {
         Lookup::Running => JobStatus::Running,
+        Lookup::Unproven => JobStatus::ReapUnconfirmed,
         Lookup::Complete(out) => out
             .pending
             .as_deref()
@@ -1581,7 +1604,7 @@ fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
     let status = job_status(found);
     let output = match found {
         Lookup::Complete(output) => Some(output),
-        Lookup::Running => None,
+        Lookup::Running | Lookup::Unproven => None,
     };
     let output = output.filter(|_| status != JobStatus::ReapUnconfirmed);
     BackgroundJob {

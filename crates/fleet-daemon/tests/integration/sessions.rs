@@ -18749,14 +18749,20 @@ mod leases {
         }
 
         async fn bg_rig(reaper: fleet_proc::ReaperKind) -> (TempDir, WtRig) {
+            bg_rig_with(reaper, fake(FakeConfig::default())).await
+        }
+
+        async fn bg_rig_with(
+            reaper: fleet_proc::ReaperKind,
+            drivers: DriverRegistry,
+        ) -> (TempDir, WtRig) {
             let home = TempDir::new().unwrap();
             let supervisor = Supervisor::with_config(SupervisorConfig {
                 reaper,
                 orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
                 ..SupervisorConfig::default()
             });
-            let rig =
-                wt_rig_with_supervisor(limits(8, 4), fake(FakeConfig::default()), supervisor).await;
+            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor).await;
             (home, rig)
         }
 
@@ -18968,6 +18974,77 @@ mod leases {
             rig.wait_leases(0).await;
             rig.remove(false).await.unwrap();
             rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_tells_each_exit_proof_one_time() {
+            use fleet_protocol::request::BackgroundAction::Get;
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+            let filter = SubscriptionFilter {
+                include_jobs: true,
+                ..Default::default()
+            };
+            let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
+            let call =
+                |action| (rig.kernel).handle(&ctx, RequestBody::BackgroundJob { session, action });
+            let job = async |action| match call(action).await.unwrap() {
+                ResponseBody::BackgroundJob(job) => job,
+                other => panic!("{other:?}"),
+            };
+            let mut told = async || loop {
+                let event = next_body(&mut events).await;
+                if let EventBody::BackgroundJobFinished { id, status, .. } = event {
+                    break (id, status);
+                }
+            };
+            for late in [true, false, false] {
+                let release = late.then(|| sessions.delay_next_job_reap());
+                let argv = vec!["true".into()];
+                let id = job(Start { argv }).await.id;
+                if let Some(release) = release {
+                    let get = || job(Get { id: id.clone() });
+                    while get().await.status != JobStatus::ReapUnconfirmed {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    release.send(()).unwrap();
+                }
+                // A second notice of an earlier job would come here.
+                assert_eq!(told().await, (id, JobStatus::Exited(0)));
+            }
+            let (_queued, _release) = sessions.close_pauses().job_inspection.arm(session);
+            let reads = (0..6).map(|_| Box::pin(call(Get { id: "job".into() })));
+            let (first, ..) = futures::future::select_all(reads).await;
+            let error = first.unwrap_err();
+            assert!(error.message.contains("Try again"), "{error}");
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_job_without_exit_proof_does_not_hold_the_driver_stop() {
+            let stopping = Arc::new(tokio::sync::Semaphore::new(0));
+            let probe = Arc::new(Probe {
+                driver_shutdown: Some(Arc::clone(&stopping)),
+                ..Probe::default()
+            });
+            let (_home, rig) =
+                bg_rig_with(fleet_proc::ReaperKind::Auto, probe_registry(&probe, true)).await;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let sessions = &rig.kernel.sessions;
+            let created = sessions.create(&RequestCtx::internal(), req).await;
+            let (_binding, agent) = agent_of(&rig.kernel, created.unwrap().id);
+            let release = sessions.delay_next_job_reap();
+            let job = (rig.kernel).run_background_command(&agent, start_true(&rig.path));
+            job.await.unwrap();
+            let stopped = async {
+                let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
+                let early = driver.await.is_ok();
+                release.send(()).unwrap();
+                early
+            };
+            let ((), early) = tokio::join!(rig.kernel.shutdown(), stopped);
+            assert!(early, "the driver stop waited for the job");
         }
 
         enum Race {

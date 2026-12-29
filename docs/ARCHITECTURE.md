@@ -6990,7 +6990,8 @@ The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
 and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
-output or notices. On exit proof, the owner can read up to 4 KiB per stream.
+output or notices. For a `fleet bg` job, the event and the turn come one time at the
+exit proof, while the result is kept. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner writes no log file. Session values are taken out of the output before
 a reply has it. No message comes at the end of an agent command.

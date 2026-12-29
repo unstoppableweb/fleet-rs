@@ -606,6 +606,32 @@ async fn exit_observation_outlives_the_worker() {
 }
 
 #[tokio::test]
+async fn a_worker_lost_after_the_stop_signal_keeps_the_cause() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let store = recorded_pool(&rig).await;
+    jobs.store = Some(store.clone());
+    let script = "trap ': > stopping' TERM; : > ready; while :; do /bin/sleep 0.05; done";
+    let key = start_agent(&rig, &mut jobs, &["/bin/sh", "-c", script]);
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    let seen = async |name| {
+        while !rig.home.path().join(name).exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(5);
+    timeout(limit, seen("ready")).await.unwrap();
+    jobs.agent_snapshot(&key, true).unwrap();
+    timeout(limit, seen("stopping")).await.unwrap();
+    jobs.active[0].worker.abort();
+    assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
+    timeout(limit, rig.pool.drain()).await.unwrap();
+    let rows = store.read(|conn| fleet_store::kv::entries_with_prefix(conn, "agent-job:"));
+    let data: serde_json::Value = serde_json::from_slice(&rows.await.unwrap()[0].1).unwrap();
+    assert_eq!(data["cause"], "stopped");
+}
+
+#[tokio::test]
 async fn shutdown_flushes_exit_proof_through_a_full_queue() {
     use fleet_store::{Store, StoreConfig, WriteCmd};
     let rig = Rig::new();
@@ -751,6 +777,7 @@ async fn completed_child_keeps_its_result_and_record() {
     job.owner_stop.cancel();
     let result = shutdown_for(&child, Ok(Status::Stopped), job.record.as_deref()).await;
     assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
+    assert!(job.record.as_ref().unwrap().cause.get().is_none());
     job.finish(child, &result);
     assert!(recorded(&store).await);
     assert!(rig.pool.blocking_job(rig.owner.0).is_none());
@@ -908,6 +935,12 @@ async fn unconfirmed_reap_outlives_close() {
         jobs.cancel();
         assert!(matches!(event(&mut jobs).await, Event::Closed));
         assert!(claimed());
+        jobs.renew_for_waiters().unwrap();
+        let mut asked = key.clone();
+        asked.owner = jobs.owner;
+        let job = jobs.legacy_snapshot(&asked).unwrap();
+        assert_eq!(job.status, JobStatus::ReapUnconfirmed);
+        assert!(jobs.agent_snapshot(&asked, false).is_err());
         assert_eq!(rig.pool.slots.available_permits(), 63);
         let supervisor = &rig.pool.supervisor;
         assert_eq!(supervisor.live_count(), 1);

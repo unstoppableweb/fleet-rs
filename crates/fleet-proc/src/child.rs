@@ -155,7 +155,11 @@ impl ChildShared {
 
     /// The ladder. What the leader leaves in its group is killed by the reap
     /// path itself (see [`Gate::sweep_and_close`]), before the reap.
-    pub(crate) async fn shutdown(&self, ladder: ShutdownLadder) -> Result<ShutdownOutcome> {
+    pub(crate) async fn shutdown(
+        &self,
+        ladder: ShutdownLadder,
+        mut stopping: impl FnMut(),
+    ) -> Result<ShutdownOutcome> {
         if let Some(r) = self.exit_now() {
             return Ok(ShutdownOutcome {
                 stage: ShutdownStage::AlreadyExited,
@@ -181,6 +185,7 @@ impl ChildShared {
         // ladder (macOS answers EPERM for a group of zombies, which is not an
         // emergency): only a reap timeout is reported.
         let mut stage = if self.signal_best_effort(Sig::Term) {
+            stopping();
             ShutdownStage::Terminated
         } else if closed_stdin {
             ShutdownStage::StdinClosed
@@ -193,6 +198,7 @@ impl ChildShared {
 
         // Step 3: SIGKILL the group, then reap.
         if self.signal_best_effort(Sig::Kill) {
+            stopping();
             stage = ShutdownStage::Killed;
         }
         match self.wait_within(ladder.grace_kill).await {
@@ -354,7 +360,17 @@ impl Child {
     /// are killed (SIGKILL) when the leader exits, before it is reaped.
     /// On Windows, SIGTERM does nothing and the kill step terminates the Job Object.
     pub async fn shutdown(&self, ladder: ShutdownLadder) -> Result<ShutdownOutcome> {
-        self.shared.shutdown(ladder).await
+        self.shutdown_with(ladder, || ()).await
+    }
+
+    /// [`shutdown`](Self::shutdown) that calls `stopping`, with no lock held, after each signal
+    /// that found the leader running and before the wait for its exit.
+    pub async fn shutdown_with(
+        &self,
+        ladder: ShutdownLadder,
+        stopping: impl FnMut(),
+    ) -> Result<ShutdownOutcome> {
+        self.shared.shutdown(ladder, stopping).await
     }
 
     /// Bounded stderr text. After overflow, trim the first partial
