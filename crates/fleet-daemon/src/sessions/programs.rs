@@ -255,8 +255,14 @@ mod tests {
                 finds(&rig, &mut watch, agent, (programs, memory)).await;
             }
         }
-        let count = |text: &str| logs.text().matches(text).count();
-        assert_eq!((count("failed-look"), count("no agent told")), (1, 2));
+        let text = logs.text();
+        // Other tests write to the same log: only these two lines have this number.
+        let own = |line: &&str| line.contains("no agent told") && line.contains("programs=8231");
+        let found = (
+            text.matches("failed-look").count(),
+            text.lines().filter(own).count(),
+        );
+        assert_eq!(found, (1, 2));
         rig.kernel.shutdown().await;
     }
 
