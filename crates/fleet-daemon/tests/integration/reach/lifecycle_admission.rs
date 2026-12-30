@@ -1562,48 +1562,34 @@ async fn a_tree_stop_leaves_a_delegate_that_became_higher() {
     fixture.finish().await;
 }
 
-/// The row of the delegate cannot be read, so the answer has only its ID.
+/// A row cannot be read. For the named session, the second compare ends the stop. For a delegate,
+/// the answer has only its ID.
 #[tokio::test]
-async fn a_tree_stop_gives_the_id_of_a_delegate_that_it_cannot_read() {
-    let fixture = Fixture::new().await;
-    let sessions = &fixture.rig.kernel.sessions;
-    let root = fixture.rig.session(PermissionMode::Ask).await.id;
-    let child = fixture.rig.child(root, PermissionMode::Ask).await.id;
-    sessions.park(child).await.unwrap();
-    break_row(&fixture, child).await;
-    let stopped = sessions.stop_scoped(root, StopScope::Tree).await;
-    let error = stopped.unwrap_err().message;
-    let left = format!("1 of the tree did not stop ({child}), the others had ended");
-    assert!(error.starts_with(&left), "{error}");
-    fixture.finish().await;
-}
-
-/// The row of the named session cannot be read when the stop compares it again.
-#[tokio::test]
-async fn a_tree_stop_ends_when_it_cannot_compare_the_named_session() {
+async fn a_tree_stop_says_which_session_it_cannot_read() {
     let fixture = Fixture::new().await;
     let sessions = &fixture.rig.kernel.sessions;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
     let mut agent = fixture.agent(&owner).await;
-    let root = fixture.rig.session(PermissionMode::Ask).await.id;
-    let child = fixture.rig.child(root, PermissionMode::Ask).await.id;
-    sessions.park(root).await.unwrap();
-    let (reached, go) = sessions.close_pauses().observed.arm(root);
-    send(&mut agent.io, stop_tree(root)).await;
-    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
-    break_row(&fixture, root).await;
-    go.send(()).unwrap();
-    let error = result(&mut agent.io).await.unwrap_err().message;
-    assert!(error.starts_with("Fleet could not compare"), "{error}");
-    assert!(sessions.is_live(child));
+    for named in [true, false] {
+        let root = fixture.rig.session(PermissionMode::Ask).await.id;
+        let child = fixture.rig.child(root, PermissionMode::Ask).await.id;
+        let broken = [child, root][usize::from(named)];
+        sessions.park(broken).await.unwrap();
+        let (reached, go) = sessions.close_pauses().observed.arm(root);
+        send(&mut agent.io, stop_tree(root)).await;
+        tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+        fixture.rig.kernel.deps.store.flush().await.unwrap();
+        let db = rusqlite::Connection::open(Paths::new(fixture.rig.home.path()).db).unwrap();
+        let sql = "UPDATE sessions SET data = '{}' WHERE id = ?1";
+        assert_eq!(db.execute(sql, [broken.as_uuid()]).unwrap(), 1);
+        go.send(()).unwrap();
+        let error = result(&mut agent.io).await.unwrap_err().message;
+        let left = format!("1 of the tree did not stop ({child}), the others had ended");
+        let start = [left.as_str(), "Fleet could not compare"][usize::from(named)];
+        assert!(error.starts_with(start), "{error}");
+        assert_eq!(sessions.is_live(child), named);
+    }
     fixture.finish().await;
-}
-
-async fn break_row(fixture: &Fixture, id: SessionId) {
-    fixture.rig.kernel.deps.store.flush().await.unwrap();
-    let db = rusqlite::Connection::open(Paths::new(fixture.rig.home.path()).db).unwrap();
-    let broken = "UPDATE sessions SET data = '{}' WHERE id = ?1";
-    assert_eq!(db.execute(broken, [id.as_uuid()]).unwrap(), 1);
 }
 
 /// The agent reported a higher mode than Fleet set. A reopen uses the lower one, a stop compares

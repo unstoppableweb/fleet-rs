@@ -11352,7 +11352,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     was its last one: nothing else would ever wake it to end its run, so it
     gets that notice turn like any other. A tree stop's settlement
     (`ancestor_stopped`) stays silent: that parent was asked to stop, too. When it
-    lives on, its run ends all the same.
+    lives on and nothing else is open for it, this end also ends its run.
   - *What is left.* Every notice (a turn of its own or a `[delegate update]`
     lead) ends with how many of the recipient's delegates are still running
     or queued (`(2 of your delegates are still running; …)`, or `(none of your

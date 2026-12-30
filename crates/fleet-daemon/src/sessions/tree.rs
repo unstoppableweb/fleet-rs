@@ -156,6 +156,8 @@ impl Env {
             }
             // The root did not stop. The sessions below it still do.
             failures.push((root, error));
+            // They share the first list, which has the root as stopping. Each round has its own.
+            stopping.announced.call_once(|| {});
         }
         let mut end = None;
         for round in 0..=MAX_ROUNDS {
