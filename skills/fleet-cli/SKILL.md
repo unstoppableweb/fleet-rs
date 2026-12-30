@@ -976,7 +976,7 @@ can change any. Fleet checks the agent's autonomy again at delivery. If the targ
 is then out of reach, the send fails.
 
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
-  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones.
+  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones. An item with `error.code` `unreadable` stands in for a record that Fleet cannot read; `show`, `update` and `cancel` fail for it.
 - `fleet scheduled show <sch> [--json]` shows one send, with its text, options, turn and error.
 - `fleet scheduled update <sch> [--at T | --in D] [--text <text|->]` moves a pending send
   and/or replaces its text. Attachments and options are kept.
@@ -2653,7 +2653,7 @@ An open pairing window shows `link open until <time>` in Unix milliseconds.
 `fleet remote status --json` returns the full `RemoteControl` object.
 The `devices`, `sessions` and `pairing.pending` fields are arrays.
 The `state.kind` field names the state.
-If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off.
+If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off. If saved settings, messaging or devices cannot be read, `state.detail` ends with `_unreadable`, Remote Control stays off, and commands that need them fail.
 
 | Command | Result |
 |---|---|

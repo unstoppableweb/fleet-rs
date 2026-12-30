@@ -232,8 +232,8 @@ impl CanopyService {
             .read(|conn| fleet_store::kv::get(conn, "canopy.device_id"))
             .await?
         {
-            String::from_utf8(bytes)
-                .map_err(|_| ServiceError::internal("invalid Canopy device id"))?
+            // Empty means unreadable: the row stays, and `start` refuses a sign-in.
+            String::from_utf8(bytes).unwrap_or_default()
         } else {
             let id = uuid::Builder::from_random_bytes(rand::random())
                 .into_uuid()
@@ -1088,6 +1088,11 @@ impl CanopyService {
 
     /// Begins one ten-minute attempt, replacing any previous pending attempt.
     pub async fn start(self: &Arc<Self>) -> ServiceResult<CanopySignInStarted> {
+        if self.device_id.is_empty() {
+            return Err(ServiceError::unavailable(
+                "Fleet cannot read its saved device id, so a Canopy sign-in cannot start",
+            ));
+        }
         self.ensure_storable().await?;
         let _commit = self.commit.lock().await;
         if self.shutdown.is_cancelled() {

@@ -923,6 +923,7 @@ impl ScheduledSendService {
         let filter = ScheduledFilter {
             session: Some(session),
             states: Vec::new(),
+            stand_ins: false,
         };
         let mut page = fleet_store::Page::first(500);
         loop {
@@ -962,6 +963,7 @@ impl ScheduledSendService {
         let filter = ScheduledFilter {
             session: Some(session),
             states: Vec::new(),
+            stand_ins: false,
         };
         let mut page = fleet_store::Page::first(500);
         loop {
@@ -3577,7 +3579,11 @@ impl ScheduledSendService {
         states: Vec<ScheduledState>,
         page: PageRequest,
     ) -> ServiceResult<Page<ScheduledSend>> {
-        let filter = ScheduledFilter { session, states };
+        let filter = ScheduledFilter {
+            session,
+            states,
+            stand_ins: true,
+        };
         let page = crate::paging::to_store(&page);
         let paged = self
             .store

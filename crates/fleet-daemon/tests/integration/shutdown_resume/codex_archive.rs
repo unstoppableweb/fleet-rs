@@ -1486,7 +1486,8 @@ async fn shutdown_retirement_keeps_siblings_beyond_the_close_batch_interrupted()
         "hang turn | The fleet daemon restarted and interrupted your last turn. \
          Continue where you left off. If all of that work was already complete, do not do it again: \
          give its result once more. If you are not sure, check the state first \
-         (files, branch, tasks) and then go on. | after restart",
+         (files, branch, tasks) and then go on. A message that you sent and that still waited at the \
+         restart can be gone: look into the chat of its receiver before you send it again. | after restart",
     )
     .await;
     rig.kernel.shutdown().await;
