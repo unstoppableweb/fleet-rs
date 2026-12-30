@@ -2494,7 +2494,7 @@ mod tests {
         use futures::{SinkExt as _, StreamExt as _};
 
         let (a, b) = tokio::io::duplex(64 * 1024);
-        let daemon = tokio::spawn(async move {
+        let silent = |b: tokio::io::DuplexStream| async move {
             let mut io =
                 tokio_util::codec::Framed::new(b, ServerCodec::pre_auth(Codec::MessagePack));
             let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
@@ -2543,7 +2543,8 @@ mod tests {
                     other => panic!("connection ended: {other:?}"),
                 }
             }
-        });
+        };
+        let daemon = tokio::spawn(silent(b));
         let options = fleet_client::ConnectOptions {
             session_credential: None,
             ..crate::ctx::Ctx::connect_options()
@@ -2608,6 +2609,29 @@ mod tests {
         let text = text.unwrap();
         assert!(text.contains("get_session_detail") && text.contains("timed out"));
         assert!(text.contains("unknown") && text.contains("may still run"));
+        // The start of a background command. The clock is real until its request arrived.
+        #[cfg(unix)]
+        {
+            tokio::time::resume();
+            std::fs::create_dir_all(&ctx.paths.run_dir).unwrap();
+            std::fs::write(&ctx.paths.token, "token").unwrap();
+            let found = serde_json::json!({"pid": 4242, "started_at": 0, "version": "older", "protocol": ProtocolRange::CURRENT, "socket": ctx.paths.socket});
+            std::fs::write(&ctx.paths.discovery, found.to_string()).unwrap();
+            let listener = tokio::net::UnixListener::bind(&ctx.paths.socket).unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (mut a, b) = tokio::io::duplex(64 * 1024);
+                let bridge = tokio::io::copy_bidirectional(&mut socket, &mut a);
+                let hold = futures::FutureExt::inspect(silent(b), |_| tokio::time::pause());
+                let _ended = tokio::join!(bridge, hold);
+            });
+            let home = home.path().to_str().unwrap();
+            let args = format!("fleet --home {home} run background-cmd -- true");
+            let run = Box::pin(crate::cmd::run(clap::Parser::parse_from(args.split(' '))));
+            let (code, text) = crate::report(&run.await.unwrap_err(), true, false);
+            let line = r#"{"code":"timeout","message":"Result unknown. The job may have started. Do not retry. Inspect the worktree."}"#;
+            assert_eq!((code, text.as_deref()), (1, Some(line)));
+        }
     }
 
     /// A control character in a requested agent or model never reaches the
