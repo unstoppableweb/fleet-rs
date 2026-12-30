@@ -493,7 +493,7 @@ impl ImportService {
         let plugins: HashMap<_, _> = self
             .deps
             .plugins
-            .list()
+            .list_shown()
             .await?
             .into_iter()
             .map(|entry| (entry.name.to_string(), entry))
@@ -1112,6 +1112,29 @@ pub(crate) mod tests {
         let valid = env.scan().await;
         assert_eq!(valid.item(&migration_id).unwrap().state, ImportState::New);
         assert_eq!(valid.item(&server_id).unwrap().state, ImportState::Conflict);
+    }
+
+    /// An unreadable plugin is not absent: nothing is imported beside or over it.
+    #[tokio::test]
+    async fn an_unreadable_wrapper_refuses_its_skill_server_and_migration() {
+        let env = CanopyEnv::open(&[("search-tool", "Search")], None).await;
+        let server = "mcp:search-tool/default";
+        env.stage_mcp(&env.home.join("imports"), server).await;
+        std::fs::create_dir(env.home.join("imports/canopy/canopy-custom-skills")).unwrap();
+        let db = rusqlite::Connection::open(&env.kernel.deps.paths.db).unwrap();
+        db.execute_batch(
+            "UPDATE plugins SET data = '{}' WHERE name = 'canopy-mcp-search';
+             INSERT INTO plugins VALUES ('canopy-custom-skills', '{}', 0);",
+        )
+        .unwrap();
+        let ids = [
+            "skill:custom:app/demo",
+            server,
+            "mcp_migration:canopy-mcp-search",
+        ]
+        .map(ImportItemId::new);
+        env.assert_conflict(&ids, &["is unreadable"], &["remove", "move it"])
+            .await;
     }
 
     pub(crate) fn write_sample_canopy(root: &Path, server_ids: &[(&str, &str)]) {

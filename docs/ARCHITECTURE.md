@@ -13831,6 +13831,8 @@ import before it accepts a Slack message or checks a session's root mark for a l
 read. The active thread map comes from the imported data.
 
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
+If the daemon stops while a hosted send waits for the worktree index, Fleet answers `Unconfirmed`.
+When the index is ready, Fleet checks sender admission again.
 If the worktree index is incomplete and lacks the requested worktree, Fleet answers `Unconfirmed` for any chat ID from an admitted sender.
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
@@ -13889,6 +13891,8 @@ Each change to the Slack thread map withdraws all queued Slack status replies.
 The host checks access and the checkout again after I/O. At relay admission,
 status needs a live grant, both switches, the same target and an open tab.
 The checkout must still match. A busy checkout index refuses the reply.
+If the worktree index is still not ready when the status task next runs after ten seconds, the read returns `remote_channel_unavailable`.
+If the index is ready when the task runs again, the read proceeds with the usual checks, even after ten seconds.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.

@@ -3191,7 +3191,7 @@ impl Kernel {
                 self.sessions.get(id).await?;
                 Ok(S::SessionRoute(self.deps.endpoints.route_stats(id)))
             }
-            R::ListPlugins => self.deps.plugins.list().await.map(S::Plugins),
+            R::ListPlugins => self.deps.plugins.list_shown().await.map(S::Plugins),
             R::ListExtensionApprovals { .. } | R::EditExtensionApproval { .. }
                 if !matches!(ctx.caller, Caller::Person) =>
             {

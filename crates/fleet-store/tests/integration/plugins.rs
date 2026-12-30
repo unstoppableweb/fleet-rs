@@ -111,16 +111,15 @@ async fn plugin_catalog_reads_report_a_fixed_message_and_code() {
         [r#"{"name":"alpha","root":false}"#],
     )
     .unwrap();
-    for error in [
-        plugins::get(&conn, "alpha").unwrap_err(),
-        plugins::list(&conn).unwrap_err(),
-    ] {
-        assert!(matches!(error, StoreError::Serde(_)));
-        assert_eq!(
-            error.to_string(),
-            "serialization error: cannot decode the plugin catalog entry (internal)"
-        );
-    }
+    let error = plugins::get(&conn, "alpha").unwrap_err();
+    assert!(matches!(error, StoreError::Serde(_)));
+    assert_eq!(
+        error.to_string(),
+        "serialization error: cannot decode the plugin catalog entry (internal)"
+    );
+    let (entries, unreadable) = plugins::catalog(&conn).unwrap();
+    assert_eq!(entries, []);
+    assert_eq!(unreadable.into_iter().collect::<Vec<_>>(), ["alpha"]);
 }
 
 #[tokio::test]
