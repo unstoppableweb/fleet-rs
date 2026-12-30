@@ -38,6 +38,10 @@
 //!   kill-on-close job ends the tree with its owner);
 //! - otherwise: stale, if nothing of it ran at the start of the check.
 //!
+//! The file also names the boot of the computer in which it was written. No
+//! process outlives its boot, but a group id can name another program after
+//! it. So [`OrphanRegistry::in_boot`] takes each record of another boot as gone.
+//!
 //! `sweep` keeps the survivor records and replaces exact gone records with
 //! their cessation proofs. A crash before owner recovery commits does not
 //! lose those proofs. Callers acknowledge the proofs only after recovery.
@@ -117,6 +121,8 @@ fn now_ms() -> u64 {
 #[derive(Serialize)]
 struct FileOut<'a> {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
     children: &'a [OrphanRecord],
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     gone: &'a HashSet<(u32, StartTime)>,
@@ -129,6 +135,9 @@ struct FileIn {
     children: Vec<OrphanRecord>,
     #[serde(default)]
     gone: HashSet<(u32, StartTime)>,
+    /// Missing in files written before this field existed.
+    #[serde(default)]
+    boot: Option<String>,
 }
 
 /// Outcome of [`OrphanRegistry::sweep`].
@@ -202,6 +211,7 @@ impl SweepReport {
 struct Inherited {
     children: Vec<OrphanRecord>,
     gone: HashSet<(u32, StartTime)>,
+    boot: Option<String>,
 }
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
@@ -285,6 +295,7 @@ impl OrphanRegistry {
                         #[cfg(windows)]
                         children: f.children,
                         gone: f.gone,
+                        boot: f.boot,
                     },
                     None,
                 ),
@@ -342,6 +353,26 @@ impl OrphanRegistry {
             }
         }
         Self::open(run_dir.as_ref().join("children.json"))
+    }
+
+    /// Names the present boot of the computer: call it before [`Self::sweep`].
+    /// When the file names another boot, all its records are proven gone. When
+    /// one of the two is not known, the sweep looks at each record.
+    pub fn in_boot(&self, boot: Option<String>) {
+        let is_id =
+            |id: &String| id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+        let mut inherited = self.inner.inherited.lock();
+        inherited.boot = inherited.boot.take().filter(is_id);
+        if inherited.boot.is_some() && boot.is_some() && inherited.boot != boot {
+            let ended = std::mem::take(&mut inherited.children);
+            tracing::info!(
+                records = ended.len(),
+                "the computer restarted: no child of the previous run is left"
+            );
+            let gone = ended.iter().filter_map(|r| Some((r.pid, r.start_time?)));
+            inherited.gone.extend(gone);
+        }
+        inherited.boot = boot;
     }
 
     /// Path of the registry file.
@@ -884,13 +915,15 @@ impl Inner {
             }
             return true;
         }
-        let (mut all, gone) = {
+        let (mut all, gone, boot) = {
             let inherited = self.inherited.lock();
-            (inherited.children.clone(), inherited.gone.clone())
+            let boot = inherited.boot.clone();
+            (inherited.children.clone(), inherited.gone.clone(), boot)
         };
         all.extend(self.live.lock().values().map(|(_, rec)| rec.clone()));
         let result = serde_json::to_vec(&FileOut {
             version: FILE_VERSION,
+            boot,
             children: &all,
             gone: &gone,
         })
@@ -1103,6 +1136,32 @@ mod tests {
             "the sweep signals nothing: the grandchild runs and is no zombie"
         );
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 1);
+
+        // The same process table after a restart of the computer: the group
+        // id names another program. (boot in the file, boot now, survivors)
+        let named = |boot: &str| Some(format!("{boot}0000000-0000-4000-8000-000000000000"));
+        for (written, now, left) in [
+            (named("a"), named("a"), 1),
+            (None, named("a"), 1),
+            (Some("no ID".to_owned()), named("a"), 1),
+            (named("a"), None, 1),
+            (named("a"), named("b"), 0),
+        ] {
+            let case = format!("{written:?} {now:?}");
+            second.in_boot(written);
+            assert!(second.flush().await);
+            let next = OrphanRegistry::open(&path).unwrap();
+            next.in_boot(now.clone());
+            let report = next.sweep();
+            assert_eq!(report.survivors.len(), left, "{case}: {report:?}");
+            assert_eq!(report.may_be_alive(), left == 1, "{case}");
+            assert_eq!(next.has_unproven_inherited(), left == 1, "{case}");
+            assert_eq!(report.gone.len(), 1 - left, "the proof stays: {case}");
+            // The next file names the boot of its own run.
+            assert!(next.flush().await);
+            let file = OrphanRegistry::open(&path).unwrap();
+            assert_eq!(file.inner.inherited.lock().boot, now, "{case}");
+        }
     }
 
     /// A zombie runs nothing and holds no Codex thread: a record whose only

@@ -8864,6 +8864,57 @@ async fn a_person_resumes_a_failed_session_in_its_conversation_without_a_second_
     rig.kernel.shutdown().await;
 }
 
+/// Keeps the writer of the store busy until the sender answers.
+async fn hold_writer(store: &fleet_store::Store) -> std::sync::mpsc::Sender<()> {
+    let (entered, held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (entered, released) = (Mutex::new(Some(entered)), Mutex::new(released));
+    let store = store.clone();
+    tokio::spawn(async move {
+        let hold = move || {
+            entered.lock().take().unwrap().send(()).unwrap();
+            released.lock().recv_timeout(WAIT).is_ok()
+        };
+        let nothing = fleet_store::WriteCmd::Batch(Vec::new());
+        store.write_if(nothing, hold).await
+    });
+    tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+    release
+}
+
+/// The last write of an ended session can still wait in the queue of the store.
+#[tokio::test]
+async fn a_change_of_a_closed_session_waits_for_the_writes_before_it() {
+    for stop in [false, true] {
+        let rig = rig().await;
+        let (sessions, store) = (&rig.kernel.sessions, &rig.kernel.deps.store);
+        let mut row = rig.create().await;
+        sessions.park(row.id).await.unwrap();
+        let reason = "boom".into();
+        row.state = SessionState::Failed { reason };
+        let release = hold_writer(store).await;
+        let failed = fleet_store::WriteCmd::UpsertSession(row.clone());
+        store.write_nowait(failed).await.unwrap();
+        let change = async {
+            if stop {
+                return sessions.stop(row.id).await;
+            }
+            row.title = "new".into();
+            let title = Some(row.title.clone());
+            sessions.update(row.id, title, None, None).await.map(drop)
+        };
+        let (changed, ()) = tokio::join!(Box::pin(change), async {
+            while store.stats().queue_depth < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            release.send(()).unwrap();
+        });
+        changed.unwrap();
+        let now = rig.get(row.id).await;
+        assert_eq!((now.state, now.title), (row.state, row.title));
+    }
+}
+
 /// The real ACP adapter: a Stop asks again for the close of a failed session.
 #[tokio::test]
 async fn a_second_stop_keeps_the_first_failure() {
@@ -8913,17 +8964,29 @@ async fn a_second_stop_keeps_the_first_failure() {
         if refused {
             std::fs::write(rig.cwd.path().join("refuse-close"), []).unwrap();
         }
-        assert_eq!(sessions.stop(id).await.is_err(), refused);
+        ctx.caller = Caller::Person;
+        let early = sessions.resume(&ctx, id, StopScope::Session).await;
+        let once = "not confirmed. Stop this session, then resume it. \
+                    If that does not help, restart Fleet.";
+        assert_eq!(early.unwrap_err().message, once);
+        let stopped = sessions.stop(id).await;
+        let retried = "ACP native close retry was not confirmed";
+        assert_eq!(stopped.is_err_and(|e| e.message.contains(retried)), refused);
+        let closes = std::fs::read_to_string(rig.cwd.path().join("close-requests"));
+        assert_eq!(closes.unwrap().lines().count(), 1, "refused: {refused}");
         assert_eq!(rig.get(id).await.state, row.state, "refused: {refused}");
         let count = "SELECT count(*) FROM session_dispatch_failure WHERE session_id = ?1";
         let marks = store.read(move |conn| {
             let repair: i64 = conn.query_row(count, [id.as_bytes()], |row| row.get(0))?;
-            Ok((state::operation(conn, &key)?.is_some(), repair))
+            let failed = |state| matches!(state, state::OperationState::Failed { .. });
+            let left = state::operation(conn, &key)?;
+            let left = left.map(|op| (op.attempt != attempt, failed(op.state)));
+            Ok((left, repair))
         });
-        // No repair parks it later.
-        assert_eq!(marks.await.unwrap(), (refused, 0));
+        // No repair parks it later. The refusal belongs to the new attempt.
+        let left = refused.then_some((true, true));
+        assert_eq!(marks.await.unwrap(), (left, 0));
 
-        ctx.caller = Caller::Person;
         let opened = sessions.resume(&ctx, id, StopScope::Session).await;
         assert_eq!(opened.is_err(), refused, "{opened:?}");
         if !refused {

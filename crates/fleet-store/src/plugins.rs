@@ -1,6 +1,6 @@
 //! Read helpers for the `plugins` catalog and `plugin_selections` tables.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use fleet_core::plugins::{
     ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry, SelectionRecord,
@@ -12,8 +12,10 @@ use rusqlite::types::Value;
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::repo::{blob, json_col, query_opt, query_rows};
+use crate::repo::{blob, fixed_json_col, query_opt, query_rows};
 use crate::types::SelectionScope;
+
+const CATALOG_DECODE_MESSAGE: &str = "cannot decode the plugin catalog entry (internal)";
 
 /// Fetches a catalog plugin by name.
 pub fn get(conn: &Connection, name: &str) -> Result<Option<PluginEntry>> {
@@ -21,19 +23,49 @@ pub fn get(conn: &Connection, name: &str) -> Result<Option<PluginEntry>> {
         conn,
         "SELECT data FROM plugins WHERE name = ?1",
         vec![Value::Text(name.to_owned())],
-        |row| json_col(row, 0),
+        |row| fixed_json_col(row, 0, CATALOG_DECODE_MESSAGE),
     )
 }
 
-/// Every catalog plugin, ordered by name. The catalog is small (a handful of
-/// plugins), so it is not paged.
+/// `None` for a row that does not decode; every other error stays an error.
+pub fn readable<T>(row: Result<T>) -> Result<Option<T>> {
+    match row {
+        Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => Ok(None),
+        row => row.map(Some),
+    }
+}
+
+/// Every readable catalog plugin, ordered by name. The catalog is small (a
+/// handful of plugins), so it is not paged.
 pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
-    query_rows(
-        conn,
-        "SELECT data FROM plugins ORDER BY name",
-        Vec::new(),
-        |row| json_col::<PluginEntry>(row, 0),
-    )
+    Ok(catalog(conn)?.0)
+}
+
+/// [`list`] and the names of the unreadable plugins.
+pub fn catalog(conn: &Connection) -> Result<(Vec<PluginEntry>, BTreeSet<String>)> {
+    let mut unreadable = BTreeSet::new();
+    let sql = "SELECT data, name FROM plugins ORDER BY name";
+    let entries = query_rows(conn, sql, Vec::new(), |row| {
+        let entry = readable(fixed_json_col(row, 0, CATALOG_DECODE_MESSAGE))?;
+        if entry.is_none() {
+            unreadable.insert(row.get(1)?);
+        }
+        Ok(entry)
+    })?;
+    Ok((entries.into_iter().flatten().collect(), unreadable))
+}
+
+pub(crate) fn register_selection_check(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
+    conn.create_scalar_function("selection_decodes", 1, flags, |ctx| {
+        Ok(ctx
+            .get_raw(0)
+            .as_str()
+            .is_ok_and(|text| serde_json::from_str::<SelectionRecord>(text).is_ok()))
+    })?;
+    Ok(())
 }
 
 pub(crate) fn revoke_pending(
@@ -52,8 +84,10 @@ pub(crate) fn revoke_pending(
     while let Some(row) = ids.next()? {
         let mut update = conn.prepare_cached(
             "UPDATE plugin_selections AS pending SET data=json_set(json_remove(pending.data, copy.fullkey),
-                '$.generation', (pending.data->>'generation')+1)
-             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+                '$.generation', coalesce(pending.data->>'generation',0)+1)
+             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p,
+                   json_each(CASE WHEN json_valid(p.data) AND selection_decodes(p.data) THEN p.data END,
+                             '$.selection.extensions') item
                    WHERE p.scope='session' AND instr(p.data,'pending_from')
                    AND item.value->>'pending_from'=?1 AND item.value->>'id'=?2) copy
              WHERE pending.scope='session' AND pending.scope_id=copy.scope_id RETURNING scope_id")?;
@@ -105,7 +139,7 @@ fn visit_approvals(
         let SelectionRecord {
             mut selection,
             generation,
-        } = json_col(row, 2)?;
+        } = selection_col(row, 2)?;
         for approval in std::mem::take(&mut selection.extensions) {
             if approval.stale {
                 stale_count += 1;
@@ -262,19 +296,30 @@ pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {
     Ok(counts)
 }
 
+fn selection_col(row: &rusqlite::Row<'_>, index: usize) -> Result<SelectionRecord> {
+    fixed_json_col(row, index, "cannot decode the plugin selection (internal)")
+}
+
 /// The stored selection of `scope`, if one was ever set.
 pub fn selection(conn: &Connection, scope: SelectionScope) -> Result<Option<SelectionRecord>> {
     query_opt(
         conn,
         "SELECT data FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2",
         vec![Value::Text(scope.tag().to_owned()), blob(&scope.id_bytes())],
-        |row| json_col(row, 0),
+        |row| selection_col(row, 0),
     )
 }
+
+type SelectionRow = (String, [u8; 16], SelectionRecord);
 
 /// Every stored selection of the given kind with the plugins it enables
 /// (used to scrub a removed plugin out of all selections).
 pub fn selections(conn: &Connection) -> Result<Vec<(String, [u8; 16], SelectionRecord)>> {
+    selections_for(conn, false)
+}
+
+/// [`selections`]; the daemon `start` skips and logs each unreadable one.
+pub fn selections_for(conn: &Connection, start: bool) -> Result<Vec<SelectionRow>> {
     query_rows(
         conn,
         "SELECT scope, scope_id, data FROM plugin_selections",
@@ -287,7 +332,13 @@ pub fn selections(conn: &Connection) -> Result<Vec<(String, [u8; 16], SelectionR
                     "plugin_selections.scope_id is not 16 bytes".into(),
                 )
             })?;
-            Ok((scope, id, json_col::<SelectionRecord>(row, 2)?))
+            let record = selection_col(row, 2);
+            if start && record.is_err() {
+                tracing::warn!(%scope, id = %Uuid::from_bytes(id), "unreadable plugin selection");
+                return Ok(None);
+            }
+            Ok(Some((scope, id, record?)))
         },
     )
+    .map(|rows| rows.into_iter().flatten().collect())
 }

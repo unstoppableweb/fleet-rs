@@ -80,8 +80,8 @@ pub(crate) struct QueuedAuthority {
     pub(crate) processes: HarnessProcesses,
     /// Every session whose text is in the queued item: one, until messages
     /// from several senders are merged. Each one's current row floor counts
-    /// at delivery (see [`Reach::queued_sender_floor`]).
-    pub(crate) senders: Vec<SessionId>,
+    /// at delivery (see [`Reach::queued_sender_floor`]). With the first words of its own follow-up.
+    pub(crate) senders: Vec<(SessionId, String)>,
     pub(crate) followups: Vec<uuid::Uuid>,
 }
 
@@ -90,7 +90,7 @@ impl QueuedAuthority {
     /// authority: any one of them refused refuses the whole item.
     pub(crate) fn merge(&mut self, other: Self) {
         for sender in other.senders {
-            if !self.senders.contains(&sender) {
+            if !self.senders.iter().any(|(id, _)| *id == sender.0) {
                 self.senders.push(sender);
             }
         }
@@ -248,18 +248,19 @@ impl Reach {
 
     /// Queued work keeps its recorded cap, lowered by the sender's current
     /// autonomy and current captured processes. A proven exit contributes no
-    /// authority; an unresolved or unknown identity fails closed.
+    /// authority; an unresolved or unknown identity fails closed (`None`,
+    /// held to `plan`).
     pub(crate) async fn queued_sender_floor(
         &self,
         sender: SessionId,
         auth: &QueuedAuthority,
-    ) -> PermissionMode {
+    ) -> Option<PermissionMode> {
         // Every sender whose text the item holds: the one it was queued
         // under and any merged in after it. A sender that is gone is `plan`.
         let mut floor = auth.floor;
-        for sender in std::iter::once(sender).chain(auth.senders.iter().copied()) {
+        for sender in std::iter::once(sender).chain(auth.senders.iter().map(|s| s.0)) {
             let Ok(row) = self.sessions.get(sender).await else {
-                return PermissionMode::Plan;
+                return None;
             };
             floor = lower(
                 floor,
@@ -267,16 +268,16 @@ impl Reach {
             );
         }
         if auth.processes.unresolved {
-            return PermissionMode::Plan;
+            return None;
         }
         for &identity in &auth.processes.identities {
             match self.credentials.queued_process_floor(identity) {
                 (Liveness::Current, Some(sticky)) => floor = lower(floor, sticky),
                 (Liveness::Gone, _) => {}
-                (Liveness::Current | Liveness::Unknown, _) => return PermissionMode::Plan,
+                (Liveness::Current | Liveness::Unknown, _) => return None,
             }
         }
-        floor
+        Some(floor)
     }
 
     /// Cheap extra filter under the broker lock. This can only refuse more;
@@ -387,7 +388,7 @@ impl Reach {
         let row = self.sessions.get(target).await?;
         let ceiling = self.sessions.autonomy(target, row.permission_mode).ceiling;
         let reason = if own {
-            "answer an approval for a session its process has served"
+            "answer an approval (its process served it, or is not at full_access) for session"
         } else {
             "answer an approval without a full_access caller floor for session"
         };

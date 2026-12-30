@@ -16,7 +16,7 @@ fleet-core.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
 rmp-serde.workspace = true
-rusqlite = { workspace = true, features = ["backup", "hooks", "uuid"] }
+rusqlite = { workspace = true, features = ["backup", "functions", "hooks", "uuid"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
