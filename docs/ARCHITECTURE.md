@@ -14338,9 +14338,12 @@ controller code over the stub relay.
 
 ## 11. Interfaces
 
-- **CLI `fleet`**: thin client; human and `--json` output. `out.rs` writes all
-  text, also to a pipe or a file, with `?` for control codes and direction marks
-  (line breaks and tabs stay); `--json` keeps every character. With `--json`, an
+- **CLI `fleet`**: thin client; human and `--json` output. `out.rs` writes the
+  text, also to a pipe or a file, with `?` for control codes and direction marks.
+  Line breaks and tabs stay, but not in one-line places (table cells, the first
+  line of `attach`, `watch` events). Help, version and two prompts are written
+  directly; the prompts use the same rule for their values. A new direct write
+  must use it, too. `--json` keeps every character. With `--json`, an
   error that ends a command is one JSON line on stderr with `code` (the
   protocol's `ErrorCode`, or `unknown` when the command has no code) and `message`;
   `skills/fleet-cli` lists the exceptions. After the fact, a

@@ -4146,6 +4146,20 @@ async fn run_model_guard_cli(
     run_scripted_cli(args, [(expected, result)]).await
 }
 
+/// A JSON error keeps every character, with its control codes escaped.
+#[tokio::test]
+async fn a_json_error_keeps_every_character() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody::ListExtensionApprovals as List};
+    let words = "a\u{1b}\u{9b}\u{7f}\u{202e}b";
+    let error = ProtoError::new(ErrorCode::StateMismatch, words);
+    let replies = [(List { after: None }, serde_json::json!({ "err": error }))];
+    let out = run_scripted_cli(&["--json", "plugin", "approvals"], replies).await;
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(!text.contains(['\u{1b}', '\u{9b}', '\u{7f}']), "{text:?}");
+    let error: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error["message"], words, "{text:?}");
+}
+
 #[cfg(unix)]
 async fn run_scripted_cli(
     args: &[&str],
