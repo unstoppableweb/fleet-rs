@@ -2547,6 +2547,32 @@ async fn restart_recovers_create_under_a_linked_project_directory() -> TestResul
 }
 
 #[tokio::test]
+async fn restart_keeps_registrations_after_linking_a_moved_project_directory() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ready = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&ready.path, &["rev-parse", "--absolute-git-dir"])?);
+    let ctx = Env::ctx(Some("moved"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let creating = entry.worktree;
+    rewind_create(&env.kernel, "moved", &creating).await?;
+    let folder = creating.path.parent().unwrap();
+    let moved = folder.with_extension("moved");
+    std::fs::rename(folder, &moved)?;
+    std::os::unix::fs::symlink(&moved, folder)?;
+    std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, creating.id).await?;
+    let recovered = kernel.worktrees.get(creating.id).await?;
+    assert_eq!(recovered.state, WorktreeState::Ready);
+    let name = kernel.worktrees.indexed_admin(ready.id).await?;
+    assert_eq!(name.as_deref(), admin.file_name().unwrap().to_str());
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_refuses_a_create_linked_to_another_mirror() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;

@@ -65,10 +65,11 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
     }
     let raw = tokio::fs::read_to_string(dir.join("gitdir")).await.ok()?;
     let back = dir.join(raw.trim_end_matches(['\r', '\n']));
-    if !back.ends_with(".git") {
+    if back.file_name()? != ".git" {
         return None;
     }
-    let same = tokio::fs::canonicalize(back).await.ok()? == row.path.join(".git");
+    let parent = back.parent()?;
+    let same = parent == row.path || tokio::fs::canonicalize(parent).await.ok()? == row.path;
     same.then(|| (row.path.clone(), name.into()))
 }
 
