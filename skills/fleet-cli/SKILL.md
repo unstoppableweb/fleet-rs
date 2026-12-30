@@ -108,8 +108,18 @@ project   a repository fleet knows (it keeps its own bare mirror)
     stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
     A wrong time value exits 2.
   - If the job still runs, `--stop` prints `Stop requested` or adds `"stop_requested": true` in JSON.
-  - **No message comes at the end, and nothing wakes you.** Look with `--get` in a later turn.
-    For work whose end must wake you, use the background tool of your harness.
+  - **One message comes at the end:** the program, the ID, and the exit code, the signal or the
+    time limit. It starts a turn when your session is idle. Jobs that end together share one turn.
+    A session that the person parked gets it with the next message of the person.
+  - The message never has the output. Read it with `--get <id>` in time. For more output, or if
+    your turn can take longer than 15 minutes, let the command write to a file.
+    Agents that the person paired on the web can read the messages of a chat. So they can
+    read what you write about the output in your answer, as for each command.
+  - No message comes when your own `--stop` or a stop of the session ended the command, or when
+    Fleet could not confirm the end at once. None comes when delegation is off in the settings
+    of Fleet.
+    **No message after a restart of Fleet: ask with `--get`.** It then answers
+    `background job not found`: the result is lost, and this does not say how the command ended.
   - A result stays for at most 15 minutes after the end, and only the last 16 of your session
     stay. A stop of the session or a lower mode loses them. A restart of Fleet stops the command and
     loses the result. You read this at your next turn. After a crash the program can still run.

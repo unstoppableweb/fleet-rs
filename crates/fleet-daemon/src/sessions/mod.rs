@@ -933,6 +933,14 @@ impl SessionManager {
         }
     }
 
+    /// New activity of the live session `id`: the last resort for room waits again.
+    pub(crate) fn touch(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            let now = fleet_core::Timestamp::now().as_millis();
+            live.last_active.store(now, Ordering::Relaxed);
+        }
+    }
+
     /// Starts a turn (resuming a parked session first if needed; a stopped
     /// session that can resume is reopened by a message from a person).
     ///
