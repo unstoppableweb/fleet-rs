@@ -3738,7 +3738,8 @@ that harness is gone or at its usage limit and costs no model call.
     - `send_turn` and `steer`;
     - `resume_interrupted`, for every target it expands to, before any;
     - `schedule_send`;
-    - `update_session_settings`, with any new mode also within the floor;
+    - `update_session_settings`, with any new mode also within the floor. Both
+      are compared at the request, and again right before the edit is applied;
     - `update_session_endpoint` and the session plugin methods;
     - `stop_session` and `interrupt`. With tree scope, for each session of the
       tree (an interrupt: each live one), before any.
