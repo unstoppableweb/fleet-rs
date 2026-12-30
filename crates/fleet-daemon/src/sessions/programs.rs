@@ -165,14 +165,22 @@ impl SessionManager {
 
 #[cfg(test)]
 impl SessionManager {
-    /// Looks that find one command of `agent`: the programs, and the memory.
-    pub(crate) async fn looks_find(&self, agent: SessionId, looks: &[(usize, u32)]) {
-        let mut watch = Watch::default();
-        for (programs, memory) in looks {
+    /// Looks that find one command of `agent`: the programs, and the memory. Gives
+    /// the number of lines after each look.
+    pub(crate) async fn looks_find<const N: usize>(
+        &self,
+        agent: SessionId,
+        looks: [(usize, u32); N],
+        lines: impl Fn() -> usize,
+    ) -> [usize; N] {
+        let (mut watch, mut found) = (Watch::default(), [0; N]);
+        for ((programs, memory), found) in looks.into_iter().zip(&mut found) {
             let command = watch.commands.entry(42).or_default();
-            (command.programs, command.note.agent) = (*programs, Some(agent));
-            Box::pin(self.warn_of_programs(&mut watch, Ok(Some(*memory)))).await;
+            (command.programs, command.note.agent) = (programs, Some(agent));
+            Box::pin(self.warn_of_programs(&mut watch, Ok(Some(memory)))).await;
+            *found = lines();
         }
+        found
     }
 }
 
