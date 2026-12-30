@@ -235,7 +235,14 @@ mod tests {
             let att = attachment_paths(&[r"C:\tmp\a.txt".into(), "C:/tmp/b.txt".into()]).unwrap();
             assert_eq!(att.len(), 2);
             assert!(attachment_paths(&["/tmp/a.txt".into()]).is_err());
+            for raw in [r"C:\work\repo ", r"\\server\share", "https://tok@h/r"] {
+                let e = absolute_path("path", raw).unwrap_err();
+                let m = e.message();
+                assert!(["tok", "server", "repo"].iter().all(|s| !m.contains(s)));
+            }
         }
+        #[cfg(not(windows))]
+        assert!(absolute_path("p", "/tmp/a@b:1.").is_ok_and(|p| p.as_os_str() == "/tmp/a@b:1."));
     }
 
     #[test]
@@ -244,22 +251,5 @@ mod tests {
         assert_eq!(non_empty("text", "hi".into()).unwrap(), "hi");
         assert_eq!(opt_text(Some(" ".into())), None);
         assert_eq!(opt_text(Some("x".into())), Some("x".into()));
-    }
-
-    #[test]
-    fn absolute_path_checks_windows_pre_trim_and_keeps_non_windows() {
-        #[cfg(windows)]
-        for raw in [r"C:\work\repo ", r"\\server\share", "https://tok@h/r"] {
-            let (e, b) = (
-                absolute_path("path", raw).unwrap_err(),
-                ["tok", "server", "repo"],
-            );
-            assert!(b.iter().all(|s| !e.message().contains(s)));
-        }
-        #[cfg(not(windows))]
-        assert_eq!(
-            absolute_path("path", "/tmp/a@b:1.").unwrap(),
-            PathBuf::from("/tmp/a@b:1.")
-        );
     }
 }

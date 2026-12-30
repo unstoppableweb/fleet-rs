@@ -128,21 +128,3 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Bench(args) => bench::run(&ctx, args).await,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-    #[test]
-    fn cli_path_checks_windows_and_keeps_non_windows() {
-        #[cfg(windows)]
-        for raw in [r"\\s\sh", "https://tok@h/r", r"C:\w\r.", r"C:\w\r "] {
-            let e = super::cli_abs(Path::new(raw)).unwrap_err().to_string();
-            assert!(["tok", r"\s\", r"\r"].iter().all(|s| !e.contains(s)), "{e}");
-        }
-        #[cfg(not(windows))]
-        assert_eq!(
-            super::cli_abs("/tmp/a@b:1.".as_ref()).unwrap(),
-            Path::new("/tmp/a@b:1.")
-        );
-    }
-}

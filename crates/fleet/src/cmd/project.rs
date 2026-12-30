@@ -388,6 +388,7 @@ fn project_source(arg: &str) -> Result<ProjectSource> {
 mod tests {
     use fleet_test_tempdir as tempfile;
 
+    use super::super::cli_abs;
     use super::*;
 
     #[test]
@@ -423,8 +424,11 @@ mod tests {
         assert!(project_source(&format!("{}.", repo.display())).is_err());
         for bad in [r"\\server\share", "C://foo", r"C:\w\CON"] {
             let e = project_source(bad).unwrap_err().to_string();
-            let ok = ["server", "foo", "CON"].iter().all(|s| !e.contains(s));
-            assert!(ok, "{e}");
+            assert!(["server", "foo", "CON"].iter().all(|s| !e.contains(s)));
+        }
+        for raw in [r"\\s\sh", "https://tok@h/r", r"C:\w\r.", r"C:\w\r "] {
+            let s = cli_abs(raw.as_ref()).unwrap_err().to_string();
+            assert!(["tok", r"\s\", r"\r"].iter().all(|k| !s.contains(k)), "{s}");
         }
         for u in ["https://host./r.git", "git@host.:org/r.git"] {
             let r = project_source(u).unwrap();
@@ -435,5 +439,7 @@ mod tests {
     #[test]
     fn anything_else_is_an_error() {
         assert!(project_source("definitely/not/here").is_err());
+        #[cfg(not(windows))]
+        assert!(cli_abs("/tmp/a@b:1.".as_ref()).is_ok_and(|p| p.as_os_str() == "/tmp/a@b:1."));
     }
 }

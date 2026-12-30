@@ -4957,10 +4957,11 @@ mod tests {
             std::fs::write(d.join("projects.json"), "{}").unwrap();
             let (path, root) = (d.clone(), None);
             let ps = PluginSource::Path { path, root };
-            k.deps.plugins.add(ps.clone()).await.unwrap();
+            k.deps.plugins.add(ps).await.unwrap();
             std::fs::create_dir_all(d.join("m/.claude-plugin")).unwrap();
             std::fs::write(d.join("m/.claude-plugin/plugin.json"), r#"{"name":"mp"}"#).unwrap();
-            let pl = &k.deps.plugins;
+            let (pl, path, root) = (&k.deps.plugins, d.clone(), None);
+            let ps = PluginSource::Path { path, root };
             pl.preview_marketplace(ps.clone()).await.unwrap();
             pl.add_marketplace(ps, &[]).await.unwrap();
             let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
@@ -4977,10 +4978,7 @@ mod tests {
             k.projects.update(pid, Some(d.clone())).await.unwrap();
             assert!(k.worktrees.attach(&ctx, pid, d.clone(), None).await.is_ok());
             let many = k.worktrees.attach_many(&ctx, pid, vec![d.clone()]).await;
-            assert!(matches!(
-                many.unwrap().as_slice(),
-                [row] if !matches!(row.outcome, Failed(_))
-            ));
+            assert!(matches!(many.unwrap().as_slice(), [x0] if !matches!(x0.outcome, Failed(_))));
             k.imports.detect(None, vec![d.clone()]).await.unwrap();
             let kind = fleet_core::import::ImportSourceKind::Canopy;
             k.imports.scan(kind, &d).await.unwrap();
