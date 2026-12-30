@@ -4362,13 +4362,13 @@ that harness is gone or at its usage limit and costs no model call.
     the resolved path). Removing it does not prove that the leftovers are
     gone, so do it only after step 1; (5) run `fleet --home <home> daemon
     start`, with the same home (the text names it, quoted for the shell).
-    Connections opened during the limit must reconnect after it lifts. fleet
-    starts fleetd on demand as a detached process; it is not a system
-    service, and `fleet daemon stop` and `restart` stay person-only, so they
-    are refused during the limit. An agent reports the leftovers to its
-    person or lead and stops nothing. fleet never signals a saved pid. No
-    recheck re-reads the registry file: removing it only clears what the
-    next start reads.
+    After the limit lifts, the app connects again by itself; the text says
+    to repeat what was refused. fleet starts fleetd on demand as a detached
+    process; it is not a system service, and `fleet daemon stop` and
+    `restart` stay person-only, so they are refused during the limit. An
+    agent reports the leftovers to its person or lead and stops nothing.
+    fleet never signals a saved pid. No recheck re-reads the registry file:
+    removing it only clears what the next start reads.
   - A worktree removal reads the records, too. Without force, a leftover that
     works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.

@@ -710,8 +710,8 @@ fn leftover_lines(status: &DaemonStatus, home: &str, tz: &jiff::tz::TimeZone) ->
     }
     if status.outside_callers_limited {
         lines.push(format!(
-            "warning: {} Connections opened during the limit must reconnect after it lifts (each \
-             fleet command does).",
+            "warning: {} After the limit lifts, the app connects again by itself. Then repeat \
+             what was refused.",
             fleet_protocol::leftover_recovery(status.daemon.pid, &safe(home))
         ));
     }
@@ -877,7 +877,7 @@ mod tests {
         let recovery = &lines[5];
         assert!(recovery.contains(&fleet_protocol::leftover_recovery(1, "/srv/fleet-b")));
         assert!(recovery.contains("(5) run `fleet --home /srv/fleet-b daemon start`"));
-        assert!(recovery.contains("must reconnect"), "{recovery}");
+        assert!(recovery.contains("connects again by itself"), "{recovery}");
         // Nothing left: nothing printed.
         let mut clear = limited_status();
         clear.outside_callers_limited = false;
