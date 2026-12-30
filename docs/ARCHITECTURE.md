@@ -751,7 +751,7 @@ daemon restart without a persisted counter or deleted-child records.
     stopped descendants, but only as `parked`: starting a process per
     delegate of a large tree at once is what admission exists to prevent, and
     a parked delegate resumes on its first message anyway; those that cannot
-    be reopened are listed in the answer (`refused`), not failed.
+    be reopened, and each failed one, are listed in the answer (`refused`), not failed.
   - *Fork* (`fork_session`, `fleet session fork`, `fleet_session_fork`, the
     GUI's **Fork** in the session's `…` menu) makes a **new top-level session
     in the same worktree** (or cwd) from a settled one, with the source's
@@ -9461,7 +9461,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
     pair as a parked choice. It does not open the harness or send a prompt.
   - *Operations while unresolved.* Send, compaction, normal close, park,
     stop and idle parking check the stored attempt, not the retry timer.
-    The root passes this check before a tree stop cancels broker work.
+    The root passes this check before its close cancels its broker work.
+    When it does not pass, a tree stop ends only what is below it.
     They wait or refuse while it owns work; an orphan cannot send or
     compact until reaffirmed. Keep both the prior confirmation and a new
     edit intent in the store until the edit settles. A rejection with the
@@ -10742,8 +10743,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Each stop that an agent session asks for first compares the agent with the session:
   with the mode that a live harness runs, else with the mode that the row shows. A
   tree stop compares each session of the tree before the first one changes, a tree
-  interrupt each live one, so a refusal changes nothing. When a tree stop cannot
-  stop each session, the answer gives their number and at most 20 IDs. When it did
+  interrupt each live one, so a refusal changes nothing. When the named session does
+  not close for another reason, the sessions below it are stopped all the same. From
+  then on it is only their parent: its own start and what waits for it go on. When Fleet
+  cannot compare it any more, the stop ends there and says so. When a
+  tree stop cannot stop each session, the answer gives their number, the title of the
+  first one and at most 20 IDs. When it did
   not see the end of the tree, the answer is an error that says so. A stop takes
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with
@@ -11265,9 +11270,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       agent whose `fleet_delegate_stop` runs has no line. A successful stop answer
       names the follow-up (`unsent_followups`). After a stop that failed, only the
       notice in the transcript names a follow-up that was dropped.
-      There is also no line at a tree stop of the
-      delegate for a text in the queue, or after a restart. Fleet sends nothing
-      again by itself.
+      There is also no line after a restart, or for a retry that waits in the
+      queue: the agent had its text. A tree stop tells the senders as each other
+      stop does. Fleet sends nothing again by itself.
     - A line about a lost message starts a turn in an idle tab only if Fleet
       did not start the last turn of the tab with a line, and only if the tab is
       not in plan mode and has no open plan, question or interruption
@@ -11376,7 +11381,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
     gets that notice turn like any other. A tree stop's settlement
-    (`ancestor_stopped`) stays silent: that parent is going away too.
+    (`ancestor_stopped`) stays silent: that parent was asked to stop, too. When it
+    lives on and nothing else is open for it, this end also ends its run.
   - *What is left.* Every notice (a turn of its own or a `[delegate update]`
     lead) ends with how many of the recipient's delegates are still running
     or queued (`(2 of your delegates are still running; …)`, or `(none of your

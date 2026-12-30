@@ -2929,7 +2929,7 @@ impl Actor {
                     self.closing_ancestor = true;
                     self.emit_ancestor_notice(
                         "ancestor_stopped",
-                        "an ancestor session was stopped",
+                        "a stop of an ancestor session was requested",
                     );
                 }
                 self.stop_accepted = accepted;

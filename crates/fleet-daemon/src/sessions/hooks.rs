@@ -523,9 +523,10 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     /// A tree stop is about to stop `sessions` (the named session and all its
     /// descendants known so far), all of them in the session tree rooted at
-    /// `tree`. Called again for the sessions found by each re-walk.
-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
-        let _ = (tree, sessions);
+    /// `tree`. Called again for the sessions found by each re-walk. `stays` did not close:
+    /// only the starts below it end.
+    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId], stays: Option<SessionId>) {
+        let _ = (tree, sessions, stays);
     }
 
     /// `session`'s running turn entered its harness's native wait for its

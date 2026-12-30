@@ -7958,8 +7958,9 @@ async fn assert_tree_stop_reason(refuse: bool) {
     let expected = if refuse {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
-        let left = format!("1 of the tree did not stop ({child})");
-        let text = format!("{left}, the others are stopped: close not accepted");
+        let title = rig.kernel.sessions.get(child).await.unwrap().title;
+        let left = format!("1 of the tree did not stop (see \"{title}\" {child})");
+        let text = format!("{left}, the others had ended when this was read: close not accepted");
         assert_eq!(error.message, text);
         assert!(matches!(
             rig.state(child).await,
@@ -15736,12 +15737,10 @@ async fn stop_with_a_queued_message(stop: QueuedStop) {
             let texts = rig.user_texts(child).await.concat();
             assert!(!texts.contains("too late"), "{stop:?}");
         }
-        if stop != QueuedStop::Tree {
-            // The parent that stops it itself has the answer of its call, and no line.
-            let line = format!("Follow-up to {child} (too late) was not sent.");
-            let want = vec![line; usize::from(stop == QueuedStop::Person)];
-            assert_eq!(own_lines(&rig, root), want, "{stop:?}");
-        }
+        // The parent that stops it itself has the answer of its call, and no line.
+        let line = format!("Follow-up to {child} (too late) was not sent.");
+        let want = vec![line; usize::from(matches!(stop, QueuedStop::Person | QueuedStop::Tree))];
+        assert_eq!(own_lines(&rig, root), want, "{stop:?}");
         rig.kernel.shutdown().await;
     })
     .await
@@ -32393,6 +32392,11 @@ async fn a_stop_whose_caller_leaves_before_the_end_is_read_keeps_the_note() {
     Box::pin(stop_without_its_caller("ended")).await;
 }
 
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_in_a_tree_stop_ends_the_run() {
+    Box::pin(stop_without_its_caller("tree")).await;
+}
+
 async fn stop_without_its_caller(case: &str) {
     let rig = Rig::with(quiet()).await;
     enable_cutover(&rig).await;
@@ -32403,7 +32407,8 @@ async fn stop_without_its_caller(case: &str) {
     let noted = || inner.state.lock().intents.contains_key(&child);
     let stop = || {
         let (host, ctx) = (broker.tool_host(root), ToolCallCtx::default());
-        let args = json!({"delegate": child});
+        let scope = ["session", "tree"][usize::from(case == "tree")];
+        let args = json!({"delegate": child, "scope": scope});
         tokio::spawn(async move { host.call(ctx, "fleet_delegate_stop", args).await })
     };
     let leave = async |call: tokio::task::JoinHandle<fleet_harness::ToolOutput>| {
@@ -32455,6 +32460,19 @@ async fn stop_without_its_caller(case: &str) {
             close.send(()).unwrap();
             wait_for("the note to go", async || (!noted()).then_some(())).await;
             return rig.kernel.shutdown().await;
+        }
+        "tree" => {
+            // The session refuses, the walk stops the last delegate, and then the caller leaves.
+            let (refused, _go) = inner.gates.stop_refused.arm(child);
+            *refusal.lock() = Some(child);
+            close.send(()).unwrap();
+            let call = stop();
+            mail_step("the refused stop", refused).await.unwrap();
+            let ended = || inner.state.lock().kids_of(child) == 0;
+            wait_for("the last end", async || ended().then_some(())).await;
+            assert!(noted());
+            leave(call).await;
+            want = (DelegationStatus::Completed, None);
         }
         "closes" => {
             let call = stop();
@@ -32576,6 +32594,102 @@ async fn silent_last_end(case: &str, refused_first: bool) {
         expire_background(&rig, child);
         check_timeout(&rig, root, child).await;
     }
+    rig.kernel.shutdown().await;
+}
+
+/// The harness refuses the close of an idle delegate that waits for its own one. That one still
+/// stops. The end is stored before the refusal arrives, and then the first run ends, too.
+/// A message that waits in line is refused and holds nothing.
+#[tokio::test]
+async fn a_refused_tree_stop_ends_the_delegates_below_and_the_wait_for_them() {
+    for case in ["nothing else", "a message in line"] {
+        mail_step(case, Box::pin(refused_tree_stop(case))).await;
+    }
+}
+
+async fn refused_tree_stop(case: &str) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    // With nothing below the session, the error stays as it is.
+    *refusal.lock() = Some(root);
+    let alone = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+    assert_eq!(alone.await.unwrap_err().message, "close not accepted");
+    let child = rig.idle_waiting_delegate(root).await;
+    let page = rig.kernel.broker.list(child, PageRequest::default()).await;
+    let below = page.unwrap().items[0].child;
+    if case == "a message in line" {
+        let state = || rig.inner().state.lock();
+        state().trees.get_mut(&root).unwrap().running = u32::MAX;
+        drop(retry_person_send_input(&rig, child, "too late"));
+        let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+        wait_for("the message in line", async || queued().then_some(())).await;
+    }
+    *refusal.lock() = Some(child);
+    let (asked, go) = rig.inner().gates.stop_refused.arm(child);
+    let (read, walk) = rig.kernel.sessions.close_pauses().tree_stop.arm(child);
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let args = json!({"delegate": child, "scope": "tree"});
+    let stop = host.call(ctx, "fleet_delegate_stop", args);
+    let meanwhile = async {
+        mail_step("the first read", read).await.unwrap();
+        assert_eq!(rig.inner().state.lock().waits_changed.len(), 0);
+        walk.send(()).unwrap();
+        mail_step("the refused stop", asked).await.unwrap();
+        assert_eq!(rig.state(below).await, SessionState::Stopped);
+        let ended = || rig.inner().state.lock().kids_of(child) == 0;
+        wait_for("the end below", async || ended().then_some(())).await;
+        go.send(()).unwrap();
+    };
+    let (stopped, ()) = tokio::join!(stop, meanwhile);
+    let left = format!("{child}), the others had ended when this was read: close not accepted");
+    assert!(stopped.text.contains(&left), "{}", stopped.text);
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    let end = settled_record(&rig, root, child).await;
+    assert_eq!(end.status, DelegationStatus::Completed);
+    rig.kernel.shutdown().await;
+}
+
+/// A tree stop names a delegate that starts, or that opens again while its own one runs. It is
+/// refused. The start goes on. The follow-up in line stays there, and only its answer ends the run.
+#[tokio::test]
+async fn a_tree_stop_leaves_the_start_and_the_follow_up_of_the_session_that_it_names() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (root, inner) = (rig.root().await, rig.inner());
+    let refused = async |id: SessionId| {
+        let stop = Box::pin(rig.kernel.sessions.stop_scoped(id, StopScope::Tree));
+        let error = stop.await.unwrap_err().message;
+        assert!(error.contains("is starting"), "{error}");
+    };
+    let (starting, start) = rig.kernel.sessions.starting_gate().arm_any();
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let args = json!({"prompt": "goes on", "agent": LONG});
+    let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate", args).await });
+    mail_step("the start", starting).await.unwrap();
+    let page = rig.kernel.broker.list(root, PageRequest::default()).await;
+    refused(page.unwrap().items[0].child).await;
+    start.send(()).unwrap();
+    let started = call.await.unwrap();
+    assert!(!started.is_error, "{}", started.text);
+    let child = rig.idle_waiting_delegate(root).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    let slots = |n| inner.state.lock().trees.get_mut(&root).unwrap().running = n;
+    slots(u32::MAX);
+    follow_up(&rig, root, child, "goes on").await;
+    let (opens, open) = rig.probe.opening.arm(child);
+    let stopped = async {
+        mail_step("the open", opens).await.unwrap();
+        refused(child).await;
+        assert_eq!(inner.state.lock().queue_position(root, child), Some(1));
+        open.send(()).unwrap();
+    };
+    tokio::join!(rig.resume(child), stopped);
+    slots(0);
+    let granted = inner.pump(&mut inner.state.lock(), root, 1);
+    inner.launch(granted);
+    assert_one_result(&rig, root, child, "echo: goes on").await;
     rig.kernel.shutdown().await;
 }
 

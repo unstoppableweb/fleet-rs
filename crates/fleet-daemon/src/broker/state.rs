@@ -297,7 +297,10 @@ impl Job {
     /// The senders of a follow-up, each with its own words.
     pub(super) fn senders(&self) -> &[(SessionId, String)] {
         match self {
-            Self::Resume(j) => j.authority.as_ref().map_or(&[], |auth| &auth.senders),
+            // Before a retry, the agent had the text.
+            Self::Resume(j) if j.retry.is_none() => {
+                j.authority.as_ref().map_or(&[], |auth| &auth.senders)
+            }
             _ => &[],
         }
     }
@@ -2314,31 +2317,39 @@ impl State {
     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
     /// in the tree rooted at `root`): cancels the spawns of the tree that are
     /// starting a session under them, and removes the queued work of those
-    /// sessions. Returns the cancelled work of delegations (to settle); a
+    /// sessions. `false`: this one did not close, so its own start and work stay.
+    /// Returns the cancelled work of delegations (to settle); a
     /// queued notice turn just never happens.
-    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
+    pub(crate) fn cancel_in(
+        &mut self,
+        root: SessionId,
+        in_tree: &HashMap<SessionId, bool>,
+    ) -> Vec<Job> {
         let Some(tree) = self.trees.get_mut(&root) else {
             return Vec::new();
         };
+        let ends = |id: &SessionId| in_tree.get(id) == Some(&true);
         for (child, spawn) in &tree.spawning {
-            if in_tree.contains(&spawn.parent) || in_tree.contains(child) {
+            if in_tree.contains_key(&spawn.parent) || ends(child) {
                 spawn.cancel_for_stop(*child, &mut self.intents);
             }
         }
         let mut doomed = Vec::new();
         let mut keep = VecDeque::with_capacity(tree.queue.len());
         for job in tree.queue.drain(..) {
-            let hit = match &job {
-                Job::Spawn(j) => in_tree.contains(&j.parent) || in_tree.contains(&j.child),
-                Job::Resume(j) => in_tree.contains(&j.child),
-                Job::Person(j) => in_tree.contains(&j.generation.child),
-                Job::Wake { parent } => in_tree.contains(parent),
-            };
-            if !hit {
+            let below = matches!(&job, Job::Spawn(j) if in_tree.contains_key(&j.parent));
+            if !below && !ends(&job.owner()) {
                 keep.push_back(job);
                 continue;
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+            // Its run does not wait for a job that is gone.
+            if let Some(run) = self.runs.get_mut(&job.owner()) {
+                run.wake_queued = false;
+                run.rec.waiting_on = None;
+                self.waits_changed.push(job.owner());
+                self.waiting.remove(&job.owner());
+            }
             match job {
                 Job::Person(send) => send.refused("a stop of the session tree was requested"),
                 Job::Wake { .. } => {}
@@ -3046,7 +3057,7 @@ mod tests {
         assert!(st.take_queued(root, other).is_some());
         assert!(st.take_followup(d).is_some());
         assert_eq!(st.take_mail(me).len(), 1);
-        let doomed = st.cancel_in(root, &HashSet::from([me]));
+        let doomed = st.cancel_in(root, &HashMap::from([(me, true)]));
         assert_eq!(doomed.len(), 1, "the spawn of a stopped parent");
         assert_eq!(st.queued_bytes, 0);
         // Restoring taken mail puts it (and its bytes) back, in order.
@@ -3086,18 +3097,55 @@ mod tests {
         assert_eq!(st.pump(root, 8, &reservation_issuer()).len(), 2);
         let (ta, tb) = (token(&st, a), token(&st, b));
         st.note_intent(a, "launch_failed", true);
-        assert_eq!(st.cancel_in(root, &HashSet::from([under])).len(), 0);
+        assert_eq!(st.cancel_in(root, &HashMap::from([(under, true)])).len(), 0);
         assert!(ta.is_cancelled() && !tb.is_cancelled());
         assert_eq!(st.intents[&a].reason, "ancestor_stopped");
         assert!(st.intents[&a].silent);
         // Another tree's state is not looked at.
         let ts = token(&st, b);
         assert_eq!(
-            st.cancel_in(SessionId::new(), &HashSet::from([elsewhere]))
+            st.cancel_in(SessionId::new(), &HashMap::from([(elsewhere, true)]))
                 .len(),
             0
         );
         assert!(!ts.is_cancelled());
+    }
+
+    /// `stays` did not close: its work goes on, the start below it ends. `ends` waits no more. Its
+    /// retry follows a text that the agent had, so nobody reads that the text was lost.
+    #[test]
+    fn a_tree_stop_keeps_the_work_of_a_session_that_did_not_close() {
+        let (root, mut st) = (SessionId::new(), State::default());
+        let (stays, ends) = (idle_delegate(&mut st, root), idle_delegate(&mut st, root));
+        for parent in [stays, ends] {
+            st.runs.get_mut(&parent).unwrap().wake_queued = true;
+            st.push_job(root, Job::Wake { parent }, false);
+        }
+        st.push_job(root, spawn_job(SessionId::new(), stays, root, "p"), false);
+        let mut retry = resume(ends, "again");
+        if let Job::Resume(job) = &mut retry {
+            job.retry = Some(RetryWait {
+                capacity: None,
+                id: Uuid::now_v7(),
+                cancel: CancellationToken::new(),
+                reopening: false,
+            });
+            job.authority = Some(QueuedAuthority {
+                floor: PermissionMode::Ask,
+                processes: crate::reach::HarnessProcesses::default(),
+                senders: vec![(root, "sent before".into())],
+                followups: Vec::new(),
+            });
+        }
+        st.push_job(root, retry, false);
+        st.waits_changed.clear();
+        let doomed = st.cancel_in(root, &HashMap::from([(stays, false), (ends, true)]));
+        assert_eq!((doomed.len(), st.trees[&root].queue.len()), (2, 1));
+        assert_eq!(doomed.iter().flat_map(Job::senders).count(), 0);
+        assert!(st.runs[&stays].wake_queued && !st.runs[&ends].wake_queued);
+        assert_eq!(st.runs[&ends].rec.waiting_on, None);
+        assert_eq!(st.waiting, BTreeSet::from([stays]));
+        assert!(st.waits_changed.contains(&ends));
     }
 
     #[test]

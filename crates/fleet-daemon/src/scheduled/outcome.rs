@@ -54,6 +54,7 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
                 | UnsentCause::WaitExpiryCheck
                 | UnsentCause::ReopenStopped
                 | UnsentCause::HeldSenderRefused
+                | UnsentCause::CallerRefused
                 | UnsentCause::ReportsLeft
                 | UnsentCause::WakeOpenRefused
                 | UnsentCause::OpeningInProgress

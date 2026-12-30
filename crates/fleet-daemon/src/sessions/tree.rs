@@ -9,7 +9,8 @@
 //!   level (`sessions::descendants`): O(subtree), iterative, no recursion,
 //!   capped at [`MAX_TREE`] sessions;
 //! - the named session goes first (so it can start nothing new), then its
-//!   descendants, with at most [`TREE_CONCURRENCY`] in flight;
+//!   descendants, with at most [`TREE_CONCURRENCY`] in flight. They are stopped
+//!   also when the named session does not close, unless the caller may not stop it;
 //! - a descendant is told why before it goes: a stopped one gets an
 //!   `ancestor_stopped` notice, an interrupted one `ancestor_interrupted`;
 //! - a stop re-walks the tree for sessions created while it was running
@@ -28,7 +29,7 @@ use super::actor::{CallError, ClosePolicy, Command};
 use super::ops::check_target;
 use super::{SessionManager, env::Env};
 use crate::ctx::Caller;
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::reach::{CallerAuthority, Reach};
 
 /// Largest subtree a tree operation accepts.
@@ -46,6 +47,8 @@ pub(super) struct TreeStop {
     announced: std::sync::Once,
     tree: SessionId,
     ids: Vec<SessionId>,
+    /// The named session, when it did not close: only the starts below it end.
+    stays: Option<SessionId>,
 }
 
 impl TreeStop {
@@ -57,13 +60,14 @@ impl TreeStop {
             ids: std::iter::once(root)
                 .chain(nodes.iter().map(|node| node.id))
                 .collect(),
+            stays: None,
         }
     }
 
     pub(super) fn announce(&self, env: &Env) {
         if let Some(hooks) = env.hooks() {
             self.announced
-                .call_once(|| hooks.tree_stopping(self.tree, &self.ids));
+                .call_once(|| hooks.tree_stopping(self.tree, &self.ids, self.stays));
         }
     }
 }
@@ -135,7 +139,7 @@ impl Env {
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
         let auth = &self.check_targets(admission, &stopping.ids).await?;
-        self.close_session(
+        let closed = self.close_session(
             root,
             CloseMode::Stop,
             ClosePolicy::Stop,
@@ -143,14 +147,24 @@ impl Env {
             Some(Arc::clone(&stopping)),
             admission,
             None,
-        )
-        .await?;
+        );
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<(SessionId, ServiceError)> = Vec::new();
+        if let Err(error) = closed.await {
+            if error.unsent_cause == Some(UnsentCause::CallerRefused) {
+                return Err(error);
+            }
+            // The root did not stop. The sessions below it still do.
+            failures.push((root, error));
+            // They share the first list, which has the root as stopping. Each round has its own.
+            stopping.announced.call_once(|| {});
+        }
         let mut end = None;
         for round in 0..=MAX_ROUNDS {
             // In this order a start that is too early to be ended here has a row below.
-            TreeStop::new(tree, root, &nodes).announce(self);
+            let mut found = TreeStop::new(tree, root, &nodes);
+            found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
+            found.announce(self);
             #[cfg(feature = "test-support")]
             self.close_pauses.tree_stop.pause(root).await;
             // After a failed read the last list counts, and the next round reads again.
@@ -182,13 +196,18 @@ impl Env {
         }
         let ids = failures.iter().take(20).map(|(id, _)| id.to_string());
         let ids = ids.collect::<Vec<_>>().join(", ");
+        let first = self.get_session(failures.first().map_or(root, |(id, _)| *id));
+        let see = first.await.map(|row| format!("see \"{}\" ", row.title));
+        let see = see.unwrap_or_default();
         let left = match failures.len() {
             0 => "The root is stopped".to_owned(),
-            n => format!("{n} of the tree did not stop ({ids})"),
+            n => format!("{n} of the tree did not stop ({see}{ids})"),
         };
         let (error, rest) = match (end, failures.into_iter().next()) {
             (None, None) => return Ok(()),
-            (None, Some((_, first))) => (first, "the others are stopped"),
+            // Nothing is below the root.
+            (None, Some((_, first))) if attempted.is_empty() => return Err(first),
+            (None, Some((_, first))) => (first, "the others had ended when this was read"),
             (Some(end), _) => (end, "more can still run below, so stop the tree again"),
         };
         let text = format!("{left}, {rest}: {}", error.message);
