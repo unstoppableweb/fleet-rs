@@ -3580,8 +3580,10 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     let foreign = env.create_wt(second.id).await?.worktree;
     let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
     let name = admin.file_name().expect("admin name").to_string_lossy();
-    let blocked = project.mirror_path.join("worktrees/blocked");
-    std::fs::create_dir_all(blocked.join("gitdir"))?;
+    let backlink = admin.join("gitdir");
+    let saved = admin.join("saved");
+    std::fs::rename(&backlink, &saved)?;
+    std::fs::create_dir(&backlink)?;
     assert!(
         fleet_git::worktree::list_admin_dirs(&project.mirror_path)
             .await
@@ -3589,9 +3591,18 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     );
     let (kernel, paths, _tmp) = restart(env).await?;
     let service = &kernel.worktrees;
-    eventually("initial scan", || async { service.status(wt.id).is_some() }).await?;
+    eventually("initial scan", || async {
+        service.status(other.id).is_some()
+    })
+    .await?;
+    assert!(service.observe_checkout(other.id, || {}).await);
+    service.change_admin(other.id, None);
+    service.catch_up_project(project.id).await;
+    assert!(service.observe_checkout(other.id, || {}).await);
     assert!(!service.observe_checkout(wt.id, || {}).await);
-    std::fs::rename(blocked, paths.home.join("blocked"))?;
+    assert_eq!(service.get(wt.id).await?.state, WorktreeState::Ready);
+    std::fs::rename(&backlink, paths.home.join("blocked"))?;
+    std::fs::rename(&saved, &backlink)?;
 
     let dotgit = wt.path.join(".git");
     let forward = std::fs::read(&dotgit)?;
@@ -3600,8 +3611,6 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     std::fs::write(&dotgit, forward)?;
     assert!(!service.observe_checkout(wt.id, || {}).await);
 
-    let backlink = admin.join("gitdir");
-    let saved = admin.join("saved");
     std::fs::rename(&backlink, &saved)?;
     service.catch_up_project(project.id).await;
     std::fs::rename(saved, &backlink)?;
