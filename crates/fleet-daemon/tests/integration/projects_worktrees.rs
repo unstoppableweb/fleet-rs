@@ -1945,6 +1945,30 @@ async fn restart_keeps_a_checkout_that_returned_after_its_removal() -> TestResul
 }
 
 #[tokio::test]
+async fn restart_keeps_a_removing_checkout_beside_an_unreadable_registration() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Removing {
+        op: fleet_core::OperationId::new(),
+    };
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
+        .await?;
+    std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    assert!(
+        matches!(state, WorktreeState::Failed { reason } if reason.contains("removal interrupted"))
+    );
+    assert_eq!(std::fs::read_to_string(wt.path.join("README"))?, "hello\n");
+    Ok(())
+}
+
+#[tokio::test]
 async fn second_removal_finishes_the_row_cleanup() -> TestResult {
     for force in [false, true] {
         let env = Env::new().await?;
@@ -2520,6 +2544,7 @@ async fn restart_adopts_complete_create_with_relative_registration() -> TestResu
     let edit = wt.path.join("later");
     std::fs::write(&edit, "keep")?;
     rewind_create(&env.kernel, "relative", &wt).await?;
+    std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
     let (kernel, _paths, _tmp) = restart(env).await?;
     eventually("create settled", || async {
         let state = kernel.worktrees.get(wt.id).await.unwrap().state;
@@ -3654,6 +3679,12 @@ async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
     })
     .await?;
 
+    let other = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&other.path, &["rev-parse", "--absolute-git-dir"])?);
+    let backlink = admin.join("gitdir");
+    let saved = admin.join("saved");
+    std::fs::rename(&backlink, &saved)?;
+    std::fs::create_dir(&backlink)?;
     // The stream is up, but nothing proved it: it never delivers here.
     fake(&env.paths).set_dead(true);
     let (kernel, _paths, _tmp) = restart(env).await?;
@@ -3674,6 +3705,13 @@ async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
         "staged, found by the sweep of an unproven mirror",
         is_status_for(wt.id, |s| s.staged == 1),
     )
+    .await?;
+    assert!(!kernel.worktrees.observe_checkout(other.id, || {}).await);
+    std::fs::rename(&backlink, admin.join("blocked"))?;
+    std::fs::rename(saved, backlink)?;
+    eventually("sweep restores the registration", || async {
+        kernel.worktrees.observe_checkout(other.id, || {}).await
+    })
     .await?;
     Ok(())
 }
