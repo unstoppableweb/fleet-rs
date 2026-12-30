@@ -15169,6 +15169,18 @@ async fn a_lost_message_opens_no_stopped_parked_closed_or_deleted_sender() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// A message of two text blocks, and the end of its notice: the text of its cleaned blocks.
+fn message_of_two_blocks() -> (TurnInput, String) {
+    use fleet_core::session_credential::SessionCredential;
+
+    let value = SessionCredential::generate(SessionId::new()).to_env_value();
+    let ((head, tail), (id, _)) = (value.split_at(40), value.split_once('.').unwrap());
+    let blocks = [format!("one {head}"), format!("{tail} two")];
+    let blocks = blocks.map(|text| ContentBlock::Text { text });
+    let shown = format!("\n\none {id}.[redacted]\n two");
+    (TurnInput::blocks(blocks.into()), shown)
+}
+
 /// A lost message of the person shows only its notice in the chat. The agent
 /// that also sent one is told, and that line stops no held message of a person.
 #[tokio::test]
@@ -15187,20 +15199,20 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
         harness: None,
         evidence: Evidence::Credential,
     });
-    for (caller, text) in [
-        (Caller::Person, "from the person"),
-        (agent, "from an agent"),
+    let (input, shown) = message_of_two_blocks();
+    for (caller, input) in [
+        (Caller::Person, input),
+        (agent, TurnInput::text("from an agent")),
     ] {
         let mut ctx = RequestCtx::internal();
         ctx.caller = caller;
-        let input = TurnInput::text(text);
         let options = fleet_protocol::request::SendOptions::default();
         let policy = (HoldPolicy::NextTurn, None);
         let sent = rig
             .kernel
             .sessions
             .submit_send(&ctx, busy, input, options, None, policy);
-        assert!(Box::pin(sent).await.unwrap().1, "{text} waits");
+        assert!(Box::pin(sent).await.unwrap().1, "the message waits");
     }
     rig.kernel.sessions.interrupt(busy).await.unwrap();
     let codes = ["held_turn_not_sent"];
@@ -15211,7 +15223,7 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
     }))
     .await;
     let chat = stored_notices(&rig, busy, &codes).await;
-    assert!(chat[0].1.ends_with("\n\nfrom the person"), "{chat:?}");
+    assert!(chat[0].1.ends_with(&shown), "{chat:?}");
     assert!(!chat[1].1.contains("from an agent"), "{chat:?}");
     assert_eq!(rig.queued(busy).len(), 0, "the person has the notice");
     assert_eq!(rig.queued(sender).len(), 1);
@@ -25050,6 +25062,27 @@ async fn queue_texts(
     }
 }
 
+/// The notice of a queued text has the text of its cleaned blocks.
+#[tokio::test]
+async fn a_queued_text_comes_back_from_its_cleaned_blocks() {
+    let (rig, [_, child, _], _attempts) = Box::pin(queue_rig()).await;
+    let (input, shown) = message_of_two_blocks();
+    let sent = person_send_input(&rig, child, input, true, false).await;
+    let sent = sent.unwrap();
+    assert!(
+        matches!(sent, Ok(ResponseBody::TurnQueued { .. })),
+        "{sent:?}"
+    );
+    rig.kernel.broker.end_queued_texts();
+    let told = wait_for("the notice", async || {
+        let mut told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+        told.pop()
+    })
+    .await;
+    assert!(told.1.ends_with(&shown), "{told:?}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// A queued text of the person that does not go is in the chat, whole and in order.
 #[tokio::test]
 async fn a_queued_text_that_does_not_go_is_in_the_chat() {
@@ -26042,9 +26075,10 @@ async fn first_prompts_with_no_known_start(
         (HarnessError::Timeout("no"), unknown),
     ] {
         let events = bus.subscribe(SubscriptionFilter::default(), None);
+        let (input, shown) = message_of_two_blocks();
         let request = serde_json::from_value(json!({
             "harness": {"kind": "fake", "agent": "fake:dispatch_gate=1"},
-            "worktree": rig.worktree, "initial_prompt": TurnInput::text("hello"),
+            "worktree": rig.worktree, "initial_prompt": input,
         }));
         let ctx = RequestCtx::internal();
         let create = Box::pin(sessions.create(&ctx, request.unwrap()));
@@ -26055,7 +26089,7 @@ async fn first_prompts_with_no_known_start(
         attempt.unwrap();
         created.unwrap();
         let told = mail_step("the notice", notice(events.unwrap())).await;
-        assert_eq!(told, format!("{words}no\n\nhello"));
+        assert_eq!(told, format!("{words}no{shown}"));
         assert!(attempts.try_recv().is_err(), "a second try: {words}");
     }
     // The start of a delegate drops the class for its broker. The notice still has it.
