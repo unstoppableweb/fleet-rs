@@ -234,7 +234,7 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
         Action::Call { extension, .. } | Action::Tools { extension }
             if extension == "checklist" =>
         {
-            "Fleet saves this list in its database and backups. The limit is 1 MiB."
+            "This version of Fleet cannot run the checklist or save a list."
         }
         _ => EXT_WARNING,
     };

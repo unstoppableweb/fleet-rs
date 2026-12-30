@@ -309,7 +309,7 @@ pub struct PluginService {
     memo: Mutex<HashMap<String, Arc<EffectivePlugin>>>,
     /// Serializes catalog changes (held across clones: take it first).
     catalog_lock: Arc<AsyncMutex<()>>,
-    // Lock order: catalog, lists, selection. Saves skip the catalog lock during clones.
+    // Lock order: catalog, MCP server, lists, selection. Saves skip the catalog lock.
     pub(crate) list_lock: AsyncMutex<()>,
     #[cfg(test)]
     pub(crate) before_clone: crate::test_gate::Gate,

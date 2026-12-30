@@ -485,7 +485,7 @@ fn change_of(toggles: PluginToggles) -> Change {
     }
     if enable_extension.iter().any(|item| item.id == "checklist") {
         crate::out::note(
-            "This version can read the saved checklist for each session that approves it.",
+            "Even with approval, this version cannot run the checklist or read saved lists.",
         );
     }
     let patch = PluginPatch {

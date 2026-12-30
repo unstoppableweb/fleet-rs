@@ -238,7 +238,7 @@ async fn person_can_call_help_with_escaped_stdin() {
 }
 
 #[tokio::test]
-async fn saved_list_reports_storage_before_the_call() {
+async fn checklist_notice_says_that_saving_is_not_available() {
     let action = json!({"kind":"call","extension":"checklist","tool":"add","arguments":{}});
     let answer = json!({"kind":"result","text":"saved","is_error":false,"temporary":false});
     let output = run_scripted_cli(
@@ -253,7 +253,7 @@ async fn saved_list_reports_storage_before_the_call() {
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stderr).unwrap(),
-        json!({"code":0,"message":"Fleet saves this list in its database and backups. The limit is 1 MiB."})
+        json!({"code":0,"message":"This version of Fleet cannot run the checklist or save a list."})
     );
 }
 
