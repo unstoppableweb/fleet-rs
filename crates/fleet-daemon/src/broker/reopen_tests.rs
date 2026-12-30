@@ -19227,10 +19227,10 @@ async fn an_approval_counts_a_session_that_just_joined() {
 /// live and a parked session, another one and its own. A refusal changes nothing.
 #[tokio::test]
 async fn a_settings_change_is_compared_with_the_current_limit_of_its_caller() {
-    for kind in ["raise", "lower", "own", "model", "model and raise"] {
+    for kind in ["raise", "lower", "own", "model", "model and raise", GONE] {
         for (parked, falls) in [(false, true), (true, true), (false, false), (true, false)] {
             // The limit falls in the model step, which only a live session has.
-            if parked && kind == "model and raise" {
+            if parked && kind.starts_with("model and raise") {
                 continue;
             }
             let case = format!("{kind}, parked {parked}, falls {falls}");
@@ -19239,6 +19239,9 @@ async fn a_settings_change_is_compared_with_the_current_limit_of_its_caller() {
         }
     }
 }
+
+/// The program of the caller ends in the model step, and nothing but a new look finds that.
+const GONE: &str = "model and raise, program of the caller ends";
 
 async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
     use crate::ctx::{Caller, Evidence, SessionCaller};
@@ -19262,7 +19265,15 @@ async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
     if parked {
         sessions.park(id).await.unwrap();
     }
-    let process = own_process(false).identities[0];
+    let mut program = tokio::process::Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = program.id().unwrap();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let process = crate::ctx::ProcessIdentity { pid, start_time };
     let credentials = &rig.kernel.deps.credentials;
     let _bound = credentials.register_process(process, caller, Full);
     let mut ctx = RequestCtx::internal();
@@ -19280,7 +19291,7 @@ async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
         handoff: None,
     };
     let gate = match kind {
-        "model and raise" => &rig.probe.edit.model_step,
+        "model and raise" | GONE => &rig.probe.edit.model_step,
         _ => sessions.before_settings_edit(),
     };
     let (ready, resume) = gate.arm(id);
@@ -19289,7 +19300,11 @@ async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
         ended = &mut request => panic!("{case}: ended before the edit: {ended:?}"),
         reached = ready => reached.unwrap(),
     }
-    if falls {
+    if falls && kind == GONE {
+        let before = credentials.authority_generation();
+        program.wait().await.unwrap();
+        assert_eq!(credentials.authority_generation(), before, "{case}");
+    } else if falls {
         credentials.lower_floor(process, Ask);
     }
     resume.send(()).unwrap();

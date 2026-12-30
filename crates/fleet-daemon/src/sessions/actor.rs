@@ -2790,7 +2790,7 @@ impl Actor {
                         // right before the patch is applied.
                         Some(guard) => {
                             match self.env.deps.credentials.settled_check(|| guard()).await {
-                                Ok(seen) => self.edit(&patch, mode_edit, Some((guard, seen))).await,
+                                Ok(_) => self.edit(&patch, mode_edit, Some(guard)).await,
                                 Err(e) => Err(CallError::Rejected(e)),
                             }
                         }
@@ -3241,7 +3241,7 @@ impl Actor {
         &mut self,
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
-        guard: Option<(crate::reach::SendGuard, u64)>,
+        guard: Option<crate::reach::SendGuard>,
     ) -> Result<Session, CallError> {
         {
             let row = self.live.row.lock();
@@ -3275,9 +3275,7 @@ impl Actor {
                 }
             }
             // This step can wait. Compared again before the edit has any effect.
-            if let Some((guard, seen)) = guard
-                && !self.env.deps.credentials.authority_settled(seen)
-            {
+            if let Some(guard) = guard {
                 self.env.deps.credentials.settled_check(|| guard()).await?;
             }
         }
