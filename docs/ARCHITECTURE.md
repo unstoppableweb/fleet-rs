@@ -14255,7 +14255,7 @@ controller code over the stub relay.
 
 - **CLI `fleet`**: thin client; human and `--json` output. With `--json`, an
   error that ends a command is one JSON line on stderr with `code` (the
-  protocol's `ErrorCode`, or `unknown` without a daemon answer) and `message`;
+  protocol's `ErrorCode`, or `unknown` when the command has no code) and `message`;
   `skills/fleet-cli` lists the exceptions. After the fact, a
   turn that failed or was interrupted reads in `session transcript` as `turn
   failed: <message>` / `turn interrupted` (and an error notice as `error:

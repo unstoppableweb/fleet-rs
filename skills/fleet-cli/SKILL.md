@@ -710,11 +710,11 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   - `code` is the daemon's word, such as `not_found`, `invalid_request`, `unauthorized`, `conflict`, `unavailable`,
     `resource_exhausted`, `unsupported`, `internal` and `timeout`. A busy session is `conflict`, and its `message` names the commands to steer or wait.
   - `timeout`: the result is unknown. Check it before you retry.
-  - `unknown`: no daemon answer gives a code, for example when the CLI refuses its input or cannot connect. Read `message`.
+  - `unknown`: the CLI has no code for the error, for example when it refuses its input or cannot connect. It can also mean that the daemon answered or that a time limit ended (for example in `fleet run mcp`, the start of a background command, or the first prompt of `session new`). Read `message`, and look at the state before you try again.
   - `state_mismatch`, `unsupported_feature`, `daemon_not_running` and some `conflict` errors have their own exit code or more fields; their sections tell you.
-  - These errors do not use this object: invalid syntax (exit `2`, text), `fleet run gh` (text), `fleet run ext` (`code` is a number),
+  - These errors do not use this object: invalid syntax (exit `2`, text), a refusal inside of a background command (text), `fleet run gh` (text), `fleet run ext` (`code` is a number),
     and commands that put the error in their JSON on stdout (such as `fleet remote`, `fleet pin`, `fleet canopy login`, `fleet mcp-server login`).
-    A `--wait` turn that fails has its `result` line on stdout and text on stderr.
+    A `--wait` turn that fails has its `result` line on stdout and text on stderr. `fleet wt attach` with a failed path has its report on stdout and this object on stderr.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
   With `--no-start` and no fleetd, `fleet run tool`, `fleet run mcp` and `fleet run background-cmd` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
   Request errors, including `unauthorized`, use the error object on stderr with `--json`.
