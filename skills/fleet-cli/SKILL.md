@@ -2746,6 +2746,8 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
 
 - `fleet serve mcp` serves fleet's tools over stdio. The host starts it.
   `fleet serve mcp --http` serves loopback HTTP and prints the URL and bearer-token file path.
+  The HTTP endpoint is for reading, and for sending to and controlling sessions in `plan` mode;
+  when the person needs all rights, use `fleet serve mcp` over stdio.
   With `--token-file`, Unix writes the file with mode `0600` and replaces an existing file on
   startup; Windows restricts the file to the current user and refuses to replace an existing
   file on startup (remove any leftover file before restarting with the same path).
