@@ -13470,10 +13470,17 @@ async fn cutover_reserved_restart_ignores_an_unrelated_cold_permission_lowering(
         let text = "restart during permission change";
         let send = retry_person_send_input(&rig, receiver, text);
         parking.await.unwrap();
-        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The edit waits for earlier writes, so the writer stops after the read.
+        let (loaded, apply) = crate::sessions::BEFORE_RESTORE_APPLY.arm(other);
         let lowering = sessions.update_settings(other, Keep, Keep, Some(PermissionMode::Ask), None);
         tokio::pin!(lowering);
+        tokio::select! {
+            result = &mut lowering => panic!("the cold edit missed the gate: {result:?}"),
+            result = loaded => result.unwrap(),
+        }
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        apply.send(()).unwrap();
         let credentials = &rig.kernel.deps.credentials;
         tokio::select! {
             result = &mut lowering => panic!("cold edit did not wait for the writer: {result:?}"),
@@ -32061,6 +32068,162 @@ async fn a_refused_stop_starts_a_follow_up_that_the_person_held_back() {
     })
     .await;
     assert_eq!(rig.user_texts(child).await.len(), 2);
+    rig.kernel.shutdown().await;
+}
+
+/// The caller of `fleet_delegate_stop` leaves, or its call is over before the broker reads the end.
+/// The note of the stop stays only for a call that runs and for an end that comes.
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_ends_the_run_after_its_last_delegate() {
+    Box::pin(stop_without_its_caller("last")).await;
+}
+
+#[tokio::test]
+async fn a_refused_stop_ends_the_run_after_its_last_delegate() {
+    Box::pin(stop_without_its_caller("stays")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_keeps_no_note_after_a_refusal() {
+    Box::pin(stop_without_its_caller("refused")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_still_says_who_stopped_it() {
+    Box::pin(stop_without_its_caller("closes")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_keeps_the_note_of_another_call() {
+    Box::pin(stop_without_its_caller("two")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_before_the_end_is_read_keeps_the_note() {
+    Box::pin(stop_without_its_caller("ended")).await;
+}
+
+async fn stop_without_its_caller(case: &str) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (inner, broker) = (rig.inner(), &rig.kernel.broker);
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let noted = || inner.state.lock().intents.contains_key(&child);
+    let stop = || {
+        let (host, ctx) = (broker.tool_host(root), ToolCallCtx::default());
+        let args = json!({"delegate": child});
+        tokio::spawn(async move { host.call(ctx, "fleet_delegate_stop", args).await })
+    };
+    let leave = async |call: tokio::task::JoinHandle<fleet_harness::ToolOutput>| {
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+    };
+    let observed = &rig.kernel.sessions.close_pauses().observed;
+    let (closing, close) = rig.probe.close_without_exit.arm(child);
+    let mut want = (DelegationStatus::Stopped, Some("stopped_by_parent"));
+    match case {
+        "last" => {
+            // The call waits. A tree stop from above ends the last delegate, and the child refuses.
+            let (asked, _go) = observed.arm(child);
+            let call = stop();
+            mail_step("the stop", asked).await.unwrap();
+            *refusal.lock() = Some(child);
+            close.send(()).unwrap();
+            let above = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+            above.await.unwrap_err();
+            let ended = || inner.state.lock().kids_of(child) == 0;
+            wait_for("the last end", async || ended().then_some(())).await;
+            assert!(noted());
+            leave(call).await;
+            want = (DelegationStatus::Completed, None);
+        }
+        "stays" => {
+            // The caller stays, and the last delegate ends before the tool gives its error.
+            let (refused, go) = inner.gates.stop_refused.arm(child);
+            *refusal.lock() = Some(child);
+            close.send(()).unwrap();
+            let call = stop();
+            mail_step("the refused stop", refused).await.unwrap();
+            *refusal.lock() = Some(child);
+            let above = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+            above.await.unwrap_err();
+            let ended = || inner.state.lock().kids_of(child) == 0;
+            wait_for("the last end", async || ended().then_some(())).await;
+            assert!(noted());
+            go.send(()).unwrap();
+            assert!(call.await.unwrap().is_error);
+            want = (DelegationStatus::Completed, None);
+        }
+        "refused" => {
+            *refusal.lock() = Some(child);
+            let call = stop();
+            mail_step("the close", closing).await.unwrap();
+            leave(call).await;
+            assert!(noted());
+            close.send(()).unwrap();
+            wait_for("the note to go", async || (!noted()).then_some(())).await;
+            return rig.kernel.shutdown().await;
+        }
+        "closes" => {
+            let call = stop();
+            mail_step("the close", closing).await.unwrap();
+            leave(call).await;
+            close.send(()).unwrap();
+        }
+        "two" => {
+            // The later call leaves. The first one still stops the session.
+            let (first, go) = observed.arm(child);
+            let call = stop();
+            mail_step("the first stop", first).await.unwrap();
+            let (second, _go) = observed.arm(child);
+            let later = stop();
+            mail_step("the second stop", second).await.unwrap();
+            leave(later).await;
+            assert!(noted());
+            go.send(()).unwrap();
+            close.send(()).unwrap();
+            assert!(!call.await.unwrap().is_error);
+        }
+        _ => {
+            let (end, read) = inner.gates.end.arm(child);
+            close.send(()).unwrap();
+            assert!(!stop().await.unwrap().is_error);
+            mail_step("the end", end).await.unwrap();
+            read.send(()).unwrap();
+        }
+    }
+    let end = settled_record(&rig, root, child).await;
+    assert_eq!((end.status, end.reason.as_deref()), want);
+    rig.kernel.shutdown().await;
+}
+
+/// As before, but the caller of the stop leaves before the session is asked. The note refused the
+/// person, and the follow-up starts.
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_starts_a_follow_up_that_the_person_held_back() {
+    let (rig, root, child) = job_over(1).await;
+    let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    drop(retry_person_send_input(&rig, child, "from the person"));
+    let queued = |count| rig.kernel.broker.tree_stats(root).queued == count;
+    wait_for("the person waits", async || queued(1).then_some(())).await;
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    native_end(&rig, child, turn).await;
+    let (asked, _go) = (rig.kernel.sessions.close_pauses().observed).arm(child);
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let args = json!({"delegate": child});
+    let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate_stop", args).await });
+    mail_step("the stop", asked).await.unwrap();
+    release_retry_holder(&rig, holder).await;
+    wait_for("the line is empty", async || queued(0).then_some(())).await;
+    call.abort();
+    wait_for("the message of the parent", async || {
+        let texts = rig.user_texts(child).await;
+        (texts.last()? == "first").then_some(())
+    })
+    .await;
     rig.kernel.shutdown().await;
 }
 

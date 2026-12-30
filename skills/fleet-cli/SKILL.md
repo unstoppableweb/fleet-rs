@@ -185,7 +185,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   and native work have stopped. `session show` displays the repair receipt.
   Other checkpoints stay untouched. Repair parks a teardown-only failure
   only with no other blocking checkpoint; sends then resume under normal rules.
-  A failed session is `parked` after it, so an agent can open it again.
+  If the repair parks a failed session, an agent can open it again. After a Stop, the
+  repair leaves it `failed`.
   Until an adapter proves native history agreement, forks require
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
@@ -333,7 +334,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
-If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
 Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
@@ -679,6 +680,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
+- Most requests to Fleet have a 10-minute limit. Long Git and batch requests have a 3-hour limit.
+  These limits do not stop event streams or sign-in waits. A timeout does not cancel the work.
+  The result is unknown. Check it before you retry.
 - Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
@@ -1886,7 +1890,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but
+  `fleet session interrupted resume` can.
 
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
