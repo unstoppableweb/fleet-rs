@@ -2241,6 +2241,7 @@ dependencies = [
  "fleet-mcp",
  "fleet-proc",
  "fleet-protocol",
+ "fleet-store",
  "fleet-test-tempdir",
  "futures",
  "http",

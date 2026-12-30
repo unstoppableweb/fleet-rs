@@ -13588,7 +13588,7 @@ origin before opening the page. The key Canopy web then lists is named "Fleet
   no token and no key. Refresh adds the entitlements and the persisted `expired`
   flag to the same public snapshot.
 - Fleet's device id is `kv` `canopy.device_id`. Fleet mints it, and it is not
-  Canopy desktop's.
+  Canopy desktop's. If it is unreadable, only a new sign-in is refused and the row stays.
 - `start_canopy_sign_in` checks that the vault can write before the browser
   opens, and refuses with `storage_unavailable` if it cannot. So no key is
   minted that fleet could not keep.
@@ -13896,6 +13896,7 @@ The OS keychain must be available to seal or read the identity key.
 If storage is unavailable, `get_remote_control` reports `enabled: false` and
 `state: {kind: error, reason: storage_unavailable}`.
 The saved enable preference remains. A late keychain answer can start the host.
+If the settings, messaging or devices row does not decode, fleetd starts, Remote Control stays off (`detail: <row>_unreadable`) and no save replaces that row.
 No private identity key or per-run remote secret appears in a public answer or event.
 
 **Pairing.** This phase accepts `browser` and `hosted` controllers.
