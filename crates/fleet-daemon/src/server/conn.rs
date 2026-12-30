@@ -1312,8 +1312,8 @@ fn earlier_run_limit_hint(fleetd_pid: u32, home: &str) -> String {
         "This caller was not treated as the person because processes left by an earlier \
          fleetd run may still be running (it stopped without cleaning up); until every one is \
          gone, no caller outside fleetd's own processes is the person. List them with `fleet \
-         daemon status`. {} Connections opened during the limit must reconnect after it lifts \
-         (each CLI command does).",
+         daemon status`. {} After the limit lifts, the app connects again by itself. Then \
+         repeat what was refused.",
         fleet_protocol::leftover_recovery(fleetd_pid, home)
     )
 }
@@ -1399,6 +1399,7 @@ async fn queued_reply(
     const WAIT: Duration = Duration::from_secs(30);
     let caller = ctx.caller.clone();
     let (out, pending) = mpsc::channel(1);
+    let queue = out.clone();
     let (close, mode) = watch::channel(None);
     let shutdown = CloseMode::Goodbye(GoodbyeReason::Shutdown);
     let understands = Understands {
@@ -1536,6 +1537,17 @@ async fn queued_reply(
             },
         ),
     );
+    // Without a goodbye the writer ends when the mode's sender is gone: after
+    // it took the reply.
+    let writer = async {
+        let end = async {
+            if !goodbye {
+                let _ = queue.reserve().await;
+                drop(close);
+            }
+        };
+        tokio::join!(writer, end).0
+    };
     if scripted {
         let mut writes = futures::stream::FuturesUnordered::new();
         writes.push(Box::pin(tokio::task::unconstrained(writer)));
@@ -3171,7 +3183,7 @@ mod earlier_run_limit_tests {
             "(5) run `fleet --home /srv/fleet-b daemon start`",
             "An agent reports the leftovers to its person or lead and stops nothing",
             "fleet never signals a saved process id",
-            "must reconnect",
+            "the app connects again by itself. Then repeat what was refused",
         ];
         let mut at = 0;
         for step in steps {
