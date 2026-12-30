@@ -221,7 +221,10 @@ reported background work, or a retry. An optional `notice_overdue` diagnostic is
 delegate's row: that delegate is still owed a completion notice from one of its
 own children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. This does not mark the report read or change the
-delegate's status or queue place. A queued one (status or
+delegate's status or queue place. An optional `no_sign_of_work` says that the delegate has shown none
+for 4 hours (no turn started or ended, no approval, no output in a turn) and that Fleet sees no
+reason. It stands only here: Fleet sends no notice about it and ends nothing. Look at the
+transcript, then wait, write to the delegate or stop it. A queued one (status or
 phase `queued`) carries `waiting_on`: `max_tree_concurrency` (a slot of your tree) or
 `max_live_sessions` (a free session of the daemon), and its `queue_position`
 (far back in the daemon's queue, `queue_position_over: 1000` instead). The tools

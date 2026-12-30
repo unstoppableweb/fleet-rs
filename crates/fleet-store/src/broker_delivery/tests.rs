@@ -4145,6 +4145,64 @@ async fn assert_restart_transport(
     close(store).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stored_process_of_another_boot_is_gone() {
+    let (pid, start_time, other) = (11, 101, Uuid::from_u128(1));
+    let leader = TransportProcess { pid, start_time };
+    let process = DispatchTransport::Process(leader);
+    assert_eq!(process.of_boot(Some(other), None), process);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (store, mut claim) = accepted_dispatch_fixture(&path).await;
+    claim.update = DispatchUpdate::SubmitWithTransport(process);
+    let fence = ProviderFence {
+        operation: Uuid::now_v7(),
+        session: claim.session,
+        owner: claim.owner,
+        turn: TurnId::new(),
+        update: ProviderFenceUpdate::Start(Some(process)),
+    };
+    let (claimed, fenced) = (Box::new(claim), Box::new(fence));
+    write(&store, Write::DispatchOwner(claimed)).await.unwrap();
+    write(&store, Write::ProviderFence(fenced)).await.unwrap();
+    let db = Connection::open(&path).unwrap();
+    let none = std::collections::HashSet::new();
+    let later = || cutover::process_recovery_write(&db, claim.session, &none, Timestamp(20));
+    assert!(later().unwrap().is_none());
+    let sql = "UPDATE broker_delivery_owner_operations SET outcome = replace(outcome, ?1, ?2)
+        WHERE instr(outcome, ?1)";
+    let owner = owner_snapshot(&db, claim.session).unwrap().unwrap();
+    let named = |boot: Uuid| format!("\"boot\":\"{boot}\"");
+    let mut stored = named(crate::kv::BOOT.unwrap());
+    for (boot, left) in [
+        ("\"old row\":1".to_owned(), Some(leader)),
+        ("\"boot\":7".to_owned(), Some(leader)),
+        ("\"boot\":\"no ID\"".to_owned(), Some(leader)),
+        (named(Uuid::nil()), Some(leader)),
+        (named(other), None),
+    ] {
+        let changed = db.execute(sql, (&stored, &boot));
+        assert_eq!(changed.unwrap(), 2, "each record names its boot");
+        for provider_fence in [None, owner.provider_fence] {
+            let record = OwnerSnapshot {
+                provider_fence,
+                ..owner
+            };
+            let read = cutover::owner_process(&db, claim.session, record);
+            assert_eq!(read.unwrap(), left, "{boot} {provider_fence:?}");
+        }
+        stored = boot;
+    }
+    assert!(later().unwrap().is_some());
+    let import = cutover::activate_store(&store).await.unwrap();
+    let start = cutover::recover_generations_after_restart(&store, import, Timestamp(20), []);
+    assert_eq!(start.await.unwrap(), []);
+    let owner = owner_snapshot(&db, claim.session).unwrap().unwrap();
+    assert!(!owner.has_execution_fence(), "{owner:?}");
+    close(store).await;
+}
+
 #[tokio::test]
 async fn charged_timeout_cannot_use_the_ordinary_retirement_transition() {
     let directory = tempfile::tempdir().unwrap();

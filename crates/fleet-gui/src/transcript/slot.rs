@@ -648,7 +648,7 @@ impl SessionSlot {
             TranscriptUpdate::Plan(plan) => self.plan = plan,
             TranscriptUpdate::Failed(error) => self.phase = Phase::Failed(error),
             TranscriptUpdate::Closed => {
-                if self.phase == Phase::Ready {
+                if matches!(self.phase, Phase::Ready | Phase::Failed(_)) {
                     self.phase = Phase::Stale;
                 }
             }

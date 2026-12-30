@@ -308,6 +308,8 @@ pub(crate) struct Gates {
     pub(crate) late_lookup: crate::test_gate::FailOnce,
     pub(crate) late_read: crate::test_gate::Gate,
     pub(crate) late_snapshot: crate::test_gate::Gate,
+    /// A notice delivery, before it asks for a slot, and again before it takes its entries.
+    pub(crate) slot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
     /// The same, after its last look at the life of the batch.
@@ -1416,7 +1418,11 @@ impl Broker {
     ) -> ServiceResult<Page<fleet_protocol::DelegationRow>> {
         let page = self.list(parent, page).await?;
         let overdue = self.inner.overdue_receivers(&page.items).await;
+        let silent = self.inner.silent_delegates(&page.items);
         Ok(page.map_items(|delegation| fleet_protocol::DelegationRow {
+            no_sign_of_work: silent
+                .contains(&delegation.child)
+                .then(|| read::NO_SIGN_OF_WORK.to_owned()),
             notice_overdue: overdue
                 .contains(&delegation.child)
                 .then(|| read::NOTICE_OVERDUE.to_owned()),

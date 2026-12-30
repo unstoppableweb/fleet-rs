@@ -431,12 +431,12 @@ async fn recover_provider_fences(
 
 fn ceased(transport: DispatchTransport, gone: &HashSet<TransportProcess>) -> bool {
     match transport {
-        DispatchTransport::InProcess => true,
+        DispatchTransport::InProcess | DispatchTransport::Ended => true,
         DispatchTransport::Process(identity) => gone.contains(&identity),
     }
 }
 
-/// The process that ran the open turn of `owner`, if it was recorded.
+/// The process that ran the open turn of `owner`, if one was recorded that can still run.
 pub fn owner_process(
     conn: &Connection,
     session: SessionId,
@@ -499,8 +499,11 @@ pub fn process_recovery_write(
     let Some(owner) = owner_snapshot(conn, session)? else {
         return Ok(None);
     };
-    let proved =
-        |transport| matches!(transport, DispatchTransport::Process(id) if gone.contains(&id));
+    let proved = |transport| match transport {
+        DispatchTransport::InProcess => false,
+        DispatchTransport::Process(id) => gone.contains(&id),
+        DispatchTransport::Ended => true,
+    };
     let operation = Uuid::now_v7();
     if let Some(fence) = owner.provider_fence {
         return Ok(provider_transport(conn, session, owner)?
