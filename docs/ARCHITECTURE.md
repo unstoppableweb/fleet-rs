@@ -10390,8 +10390,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   An unverified caller that shows a session proof counts as one. The proof can
   be valid or unknown: a credential ends with its session, and a command can go
   on longer. The proof that a daemon inherited does not count here. The person's
-  app and terminals show no proof. They keep stop, interrupt and park while
-  processes of an earlier fleetd run may be alive. The same caller is compared
+  app and terminals keep stop, interrupt and park while processes of an earlier
+  fleetd run may be alive. The same caller is compared
   for a forced worktree request (`check_worktree`). The refusal tells such a
   caller to use the fleet app or a new terminal window.
   A refused request sends no interrupt or close to the actor that failed
