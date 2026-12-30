@@ -153,13 +153,9 @@ pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
 #[test]
 fn a_database_failure_is_not_an_unreadable_row() {
-    use ErrorCode::{DatabaseBusy, DiskFull, SystemIoFailure};
-    for code in [DatabaseBusy, SystemIoFailure, DiskFull] {
-        let extended_code = 0;
-        let failure = rusqlite::ffi::Error {
-            code,
-            extended_code,
-        };
+    use rusqlite::ffi::{Error, SQLITE_BUSY, SQLITE_FULL, SQLITE_IOERR};
+    for code in [SQLITE_BUSY, SQLITE_IOERR, SQLITE_FULL] {
+        let failure = Error::new(code);
         let failure = rusqlite::Error::SqliteFailure(failure, Some("failure".into()));
         let error = StoreError::from(failure);
         let before = error.to_string();
