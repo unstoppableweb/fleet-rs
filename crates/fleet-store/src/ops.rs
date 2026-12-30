@@ -3123,6 +3123,8 @@ impl Op {
                     "INSERT INTO extension_state(session, plugin, revision, data, digest)
                      VALUES (?1,?2,?3+1,?4,?5) ON CONFLICT(session,plugin) DO NOTHING"
                 } else {
+                    crate::plugins::extension_state(conn, *session, plugin)?
+                        .ok_or(StoreError::GuardRefused)?;
                     "UPDATE extension_state SET revision=revision+1,data=?4,digest=?5
                      WHERE session=?1 AND plugin=?2 AND revision=?3 AND version=1"
                 };

@@ -178,6 +178,21 @@ async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
     let error = store.read(read).await.unwrap_err();
     assert!(matches!(error, StoreError::Corrupt(_)));
     assert_eq!(error.to_string(), "corrupt row: invalid extension state");
+    assert!(matches!(
+        store.write(save(row.revision, 5)).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    let kept = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT revision = 2 AND data = ?1 FROM extension_state",
+                [b"private list"],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(kept);
     store.write(WriteCmd::DeleteSession(id)).await.unwrap();
     assert!(store.read(read).await.unwrap().is_none());
     assert!(store.write(save(0, 5)).await.is_err());
