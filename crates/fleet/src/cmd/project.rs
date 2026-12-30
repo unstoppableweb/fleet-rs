@@ -42,6 +42,11 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             params.default_branch = branch.map(Into::into);
             params.background = background;
             params.seed_from.clone_from(&seed_from);
+            let client = if background {
+                client
+            } else {
+                client.with_timeout(Some(Ctx::LONG_REQUEST))
+            };
             let project = client.add_project(params).await.context("add project")?;
             if ctx.json {
                 json(&project)?;
@@ -166,6 +171,7 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             let has_source = source.is_some();
             let updated = match (source, reuse) {
                 (Some(source), Some(reuse)) => client
+                    .with_timeout(Some(Ctx::LONG_REQUEST))
                     .set_project_source_with_options(
                         id,
                         source,
@@ -175,6 +181,7 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
                     .await
                     .context("set project source and reuse policy")?,
                 (Some(source), None) => client
+                    .with_timeout(Some(Ctx::LONG_REQUEST))
                     .set_project_source_with_options(id, source, None, allow_unrelated_history)
                     .await
                     .context("set project source")?,

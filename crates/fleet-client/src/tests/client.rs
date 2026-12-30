@@ -3528,6 +3528,7 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
         r"C:\w\repo.",
         r"C:\w\repo ",
         r"C:\w\CON",
+        "C://foo",
         "file://token@host/share/repo?secret=1",
     ] {
         let p = PathBuf::from(bad);
@@ -3539,8 +3540,15 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
         let AttachOutcome::Failed(pe) = &r[0].outcome else {
             panic!("{r:?}")
         };
-        assert!(r.len() == 1 && r[0].path == p && pe.code == ErrorCode::InvalidRequest);
-        assert!(clean(&pe.message));
+        assert!(
+            r.len() == 1
+                && r[0].path.as_os_str().is_empty()
+                && pe.code == ErrorCode::InvalidRequest
+        );
+        assert!(clean(&pe.message) && !pe.message.contains("invalid Windows path"));
+        if bad == "C://foo" {
+            assert!(pe.message.contains("doubled separator") && !pe.message.contains("not a URL"));
+        }
     }
     let (g1, bad, g2) = (abs_work("wt1"), PathBuf::from(r"C:\w\CON"), abs_work("wt2"));
     let (c2, ps) = (cl.clone(), vec![g1.clone(), bad.clone(), g2.clone()]);
@@ -3560,8 +3568,9 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
     fake.respond(req.id, ResponseBody::WorktreesAttached(rs))
         .await;
     let out = call.await.unwrap().unwrap();
+    let empty = PathBuf::new();
     let ps: Vec<_> = out.iter().map(|r| &r.path).collect();
-    assert_eq!(ps, [&g1, &bad, &g2]);
+    assert_eq!(ps, [&g1, &empty, &g2]);
     assert!(out[0].outcome.entry().is_some() && out[2].outcome.entry().is_some());
     assert!(
         matches!(&out[1].outcome, AttachOutcome::Failed(e) if e.code == ErrorCode::InvalidRequest)

@@ -477,6 +477,7 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.set_prepared_statement_cache_capacity(128);
         migrate::run(&mut conn, path, steps)?;
+        crate::plugins::register_selection_check(&conn)?;
         if steps.len() >= migrate::PERSON_WAKE_VERSION {
             crate::broker_delivery::prune_person_wakes(&conn, None)?;
         }
