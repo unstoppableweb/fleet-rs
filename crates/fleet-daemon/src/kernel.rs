@@ -2380,6 +2380,7 @@ impl Kernel {
                 create_if_none,
                 force,
             } => {
+                crate::worktrees::check_reuse_supported()?;
                 if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
                     Ok(S::Worktree(entry))
                 } else {
