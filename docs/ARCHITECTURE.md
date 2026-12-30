@@ -10966,18 +10966,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *A run that shows no sign of work.* The same looks count for each run how often they
     saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
     starts or ends, an approval, or output in a turn. A notice of the agent program outside a
-    turn is none. At 48 equal looks, 4 hours, the line stands as `no_sign_of_work` on the row
-    of the delegate, until a sign comes. The direct parent is told one time for each run, if it
-    has no open run. That line is only advice, so it follows the rule for lines about lost
-    messages: a tab gets one turn for it if nothing waits for the person, and a delegate with
-    an open run gets nothing, also if that run begins during the delivery. A turn could take
-    the place of its answer or end its run as failed. Fleet ends nothing. A run with a reason
-    that Fleet knows is not told: open work
-    (`open_work`), an approval, a retry, a place in line, or a run that did not start yet. In a
-    turn, only an approval, a listed job, a question and an active delegate are a reason: a
-    report waits behind the turn. Fleet does not know a long command, an own timer, a scheduled
-    send, or that a person parked the session, so the line names what can be the reason. After
-    a restart of Fleet the count starts again.
+    turn is none. At 48 equal looks, 4 hours, the row of the delegate has the mark
+    `no_sign_of_work`, until a sign comes. Fleet tells nobody and ends nothing: a turn for
+    such a line could take the place of the answer of a parent that waits, or end its run as
+    failed. A run with a reason that Fleet knows has no mark: open work (`open_work`), an
+    approval, a retry, a place in line, or a run that did not start yet. In a turn, only an
+    approval, a listed job, a question and an active delegate are a reason: a report waits
+    behind the turn. Fleet does not know a long command, an own timer, a scheduled send, or
+    that a person parked the session, so the mark names what can be the reason. After a
+    restart of Fleet the count starts again.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
@@ -11274,16 +11271,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       more.
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
-      refused, and the lines wait for the next turn. That is no try of the
-      delivery: it has no count, and no later report waits for it.
+      refused, and the lines stay.
     - *Delegates.* A delegate with an open run does not hear of a lost message:
       only its transcript has the notice. A turn for it would replace the answer
       that the parent waits for. A line that waits already when a run begins does
       not keep the run open and starts no turn in it (`Notices::holds_run`), also
-      after a reopen. A run can begin during a delivery, so `State::only_advice`
-      is asked three times: at the start, in the lock that takes a slot or a place
-      in line, and in the lock that takes the entries. The line goes with the next
-      turn that starts for another reason.
+      after a reopen. It goes with the next turn that starts for another reason.
       If no such turn comes, or a stop or a restart comes first, the agent never
       reads it: only its transcript has the notice.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a

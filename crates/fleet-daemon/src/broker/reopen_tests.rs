@@ -7368,7 +7368,7 @@ async fn a_notice_counts_a_delegate_that_settles_while_it_is_sent() {
         "{texts:?}"
     );
     assert!(
-        texts[0].contains("(1 of your delegates is still running; its notice comes when it ends)"),
+        texts[0].contains("(1 of your delegates is still running; its notice will come)"),
         "{texts:?}"
     );
     rig.kernel.shutdown().await;
@@ -14615,12 +14615,6 @@ async fn only_a_turn_that_ran_lets_the_next_line_start_one() {
 /// store accepts the turn. The turn does not start, and the line stays.
 #[tokio::test]
 async fn plan_mode_before_the_acceptance_keeps_the_line() {
-    for report in [false, true] {
-        Box::pin(refuse_a_line_in_plan_mode(report)).await;
-    }
-}
-
-async fn refuse_a_line_in_plan_mode(report: bool) {
     use fleet_core::Change::Keep;
 
     let rig = Box::pin(Rig::new()).await;
@@ -14643,19 +14637,8 @@ async fn refuse_a_line_in_plan_mode(report: bool) {
         .update_settings(tab, Keep, Keep, plan, None);
     Box::pin(change).await.unwrap();
     release.send(()).unwrap();
-    // Refused before it was sent. That is no try: no count, and no later report waits for it.
-    assert_eq!(delivery.await.unwrap(), Some(Delivery::Held));
-    let tries = |batch: &super::state::Notices| (batch.retries, batch.retry_at);
-    assert_eq!(tries(&inner.state.lock().notices[&tab]), (0, None));
-    assert!(lines_wait(&rig, tab), "the tab can park");
-    if report {
-        Box::pin(commit_test_report(inner, tab, other)).await;
-        rig.report(tab, other);
-        Box::pin(inner.deliver_now(tab)).await;
-        let texts = texts_of_turns(&rig, tab, 2).await;
-        assert!(texts[1].contains(&line), "the line goes with it: {texts:?}");
-        return Box::pin(rig.kernel.shutdown()).await;
-    }
+    // Refused before it was sent: Fleet looks one more time, and then it waits.
+    assert_eq!(delivery.await.unwrap(), Some(Delivery::Retry));
     assert_eq!(rig.queued(tab).len(), 1);
     let delivery = Box::pin(inner.deliver_now(tab)).await;
     assert_eq!(delivery, Some(Delivery::Held));
@@ -32999,24 +32982,20 @@ async fn a_stuck_run_stays_without_a_proof_or_with_news() {
     mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
 }
 
-/// The lines that wait for `parent`, and the line on the row of its only delegate.
-async fn silent_lines(rig: &Rig, parent: SessionId) -> (Vec<String>, Option<String>) {
+/// Whether the row of the only delegate of `parent` has the mark, for a client and for an agent.
+async fn marked(rig: &Rig, parent: SessionId) -> bool {
     let page = rig.kernel.broker.list_rows(parent, PageRequest::default());
-    let line = page.await.unwrap().items.remove(0).no_sign_of_work;
+    let mark = page.await.unwrap().items.remove(0).no_sign_of_work;
     let rows = rig.tool(parent, "fleet_delegates", json!({})).await;
-    let mark = &rows["delegates"][0]["no_sign_of_work"];
-    assert_eq!(mark.as_str(), line.as_deref());
-    let state = rig.inner().state.lock();
-    let batch = state.notices.get(&parent);
-    let entries = batch.map_or(&[][..], super::state::Notices::entries);
-    let told = |entry: &super::state::NoticeEntry| Some(entry.told.clone()?.0);
-    (entries.iter().filter_map(told).collect(), line)
+    let same = &rows["delegates"][0]["no_sign_of_work"];
+    assert_eq!(same.as_str(), mark.as_deref());
+    mark.is_some()
 }
 
-/// One line for each run, after 4 hours with no sign of work. The run goes on. The row has the line
-/// until a sign comes. The tab of the person gets a turn for it.
+/// The row has the mark after 4 hours with no sign of work, until a sign comes. The run goes on, and
+/// nobody is told.
 #[tokio::test]
-async fn a_silent_run_is_told_one_time() {
+async fn a_silent_run_has_a_mark_until_a_sign_of_work() {
     for case in "a turn|a turn before a report|a wait|a parked wait".split('|') {
         eprintln!("case: {case}");
         mail_step(case, Box::pin(silent_run(case))).await;
@@ -33043,12 +33022,10 @@ async fn silent_run(case: &str) {
         _ => {}
     }
     looks(&rig, 48).await;
-    assert_eq!(silent_lines(&rig, root).await, (vec![], None), "{case}");
+    assert!(!marked(&rig, root).await, "{case}: too early");
     looks(&rig, 1).await;
-    let (told, line) = silent_lines(&rig, root).await;
-    assert_eq!((told.len(), told.first()), (1, line.as_ref()), "{case}");
-    let start = format!("Delegate {child} (");
-    assert!(told[0].starts_with(&start) && told[0].contains("no sign of work for 4 hours"));
+    assert!(marked(&rig, root).await, "{case}: no mark");
+    assert_eq!(rig.queued(root).len(), 0, "{case}: nobody is told");
     if case == "a turn before a report" {
         return rig.kernel.shutdown().await;
     }
@@ -33056,9 +33033,8 @@ async fn silent_run(case: &str) {
     let stamp = sessions.get(child).await.unwrap().last_active_at;
     let later = async || (Timestamp::now() > stamp).then_some(());
     wait_for("a later millisecond", later).await;
-    let next = case == "a turn";
-    if next {
-        // The held text starts the next run, and this run is silent, too.
+    if case == "a turn" {
+        // The held text starts the next run, and this run is silent later, too.
         follow_up(&rig, root, child, "!wait").await;
         release_retry_holder(&rig, child).await;
         let second = || rig.inner().state.lock().runs[&child].rec.generation == 2;
@@ -33072,96 +33048,16 @@ async fn silent_run(case: &str) {
         native_end(&rig, child, turn).await;
         rig.actor_idle(child).await;
     }
-    assert_eq!(silent_lines(&rig, root).await.1, None, "{case}: an event");
+    assert!(!marked(&rig, root).await, "{case}: a sign of work");
     looks(&rig, 60).await;
-    let (told, line) = silent_lines(&rig, root).await;
-    assert_eq!((told.len(), line.is_some()), (1 + usize::from(next), true));
-    if !next {
-        let delivery = rig.inner().deliver_now(root).await;
-        assert_eq!(delivery, Some(Delivery::Delivered), "{case}");
-        let texts = texts_of_turns(&rig, root, 1).await;
-        assert!(texts[0].contains(&told[0]), "{texts:?}");
-    }
+    assert!(marked(&rig, root).await, "{case}: silent again");
     assert!(rig.inner().state.lock().runs.contains_key(&child), "{case}");
     rig.kernel.shutdown().await;
 }
 
-/// The parent is a delegate that waits for the silent run. The line gives it no turn, opens no
-/// session and ends no run: only the row has it. Then the report comes, and its answer is the result.
-/// The same when the run of the parent begins during the delivery of advice: before the slot, or
-/// before the claim. It is the line about the silent run, or one about a lost message.
+/// Fleet knows what the run waits for, so the row has no mark.
 #[tokio::test]
-async fn a_silent_run_changes_no_run_of_its_parent() {
-    for case in "idle|parked|silent, slot|silent, claim|lost, slot|lost, claim".split('|') {
-        eprintln!("case: {case}");
-        mail_step(case, Box::pin(advice_changes_no_run(case))).await;
-    }
-}
-
-async fn advice_changes_no_run(case: &str) {
-    let rig = Rig::with(quiet()).await;
-    enable_cutover(&rig).await;
-    let (inner, agent) = (rig.inner(), "fake:chunks=1,steer=1");
-    let root = rig.root().await;
-    let parent = rig.delegate(root, agent, "!wait").await;
-    let child = rig.delegate(parent, agent, "!wait").await;
-    let (at_claim, mut late) = (case.ends_with("claim"), None);
-    if case.contains(", ") {
-        rig.finish(root, parent).await;
-        rig.actor_idle(parent).await;
-        if case.starts_with("lost") {
-            lose_message(&rig, parent, root, "lost").await;
-        } else {
-            looks(&rig, 49).await;
-        }
-        let (broker, slot) = (Arc::clone(inner), &inner.gates.slot);
-        let (reached, mut go) = slot.arm(parent);
-        let delivery = tokio::spawn(async move { broker.deliver_now(parent).await });
-        reached.await.unwrap();
-        let (mut claim, last) = slot.arm(parent);
-        if at_claim {
-            go.send(()).unwrap();
-            (&mut claim).await.unwrap();
-            go = last;
-        }
-        follow_up(&rig, root, parent, "!wait").await;
-        let runs = async || rig.kernel.sessions.in_native_wait(parent).then_some(());
-        wait_for("the next run", runs).await;
-        late = Some((delivery, go, claim));
-    }
-    let lines = usize::from(late.is_some());
-    rig.end_person_send_wait(parent).await;
-    if case == "parked" {
-        rig.kernel.sessions.park(parent).await.unwrap();
-    }
-    let wait = || inner.state.lock().runs[&parent].owned_wait;
-    let before = wait();
-    looks(&rig, 49).await;
-    let rows = rig.kernel.broker.list_rows(parent, PageRequest::default());
-    assert!(rows.await.unwrap().items[0].no_sign_of_work.is_some());
-    assert_eq!(rig.queued(parent).len(), lines);
-    if let Some((delivery, go, mut claim)) = late {
-        go.send(()).unwrap();
-        let want = [Delivery::Later, Delivery::Held][usize::from(at_claim)];
-        assert_eq!(delivery.await.unwrap(), Some(want), "a turn");
-        assert!(at_claim || claim.try_recv().is_err(), "a slot");
-    } else {
-        assert_eq!(inner.deliver_now(parent).await, None, "a turn");
-    }
-    assert!(before.is_some() && wait() == before);
-    release_retry_holder(&rig, child).await;
-    let report = async || rig.queued(parent).contains(&child).then_some(());
-    wait_for("the report", report).await;
-    inner.deliver_now(parent).await;
-    let results = settled_record(&rig, root, parent).await.results;
-    assert_eq!(results.len(), 1 + lines, "{results:?}");
-    assert!(results[lines].excerpt.contains("finished"), "{results:?}");
-    rig.kernel.shutdown().await;
-}
-
-/// Fleet knows what the run waits for, so nobody is told.
-#[tokio::test]
-async fn a_silent_run_with_a_reason_is_not_told() {
+async fn a_silent_run_with_a_reason_has_no_mark() {
     let work = "a job|a helper|a report|a message in line|a retry|a question|an approval";
     let turns = "a turn before the run|a turn above a helper";
     for case in work.split('|').chain(turns.split('|')) {
@@ -33238,7 +33134,7 @@ async fn silent_with_a_reason(case: &str) {
     }
     looks(&rig, 60).await;
     let silence = rig.inner().state.lock().runs[&child].silence;
-    assert_eq!(silence, (None, 0, 0), "{case}");
+    assert_eq!(silence, (None, 0), "{case}");
     rig.kernel.shutdown().await;
 }
 
