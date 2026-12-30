@@ -1201,8 +1201,9 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
 pub async fn discover_admin_dirs(
     mirror: &Path,
     skipped: &mut Option<String>,
+    warn: bool,
 ) -> io::Result<Vec<(CompactString, PathBuf)>> {
-    read_admin_dirs(mirror, false, Some(skipped)).await
+    read_admin_dirs(mirror, false, Some((skipped, warn))).await
 }
 
 /// [`list_admin_dirs`]; `strict` fails on a registration that names no
@@ -1210,7 +1211,7 @@ pub async fn discover_admin_dirs(
 pub(crate) async fn read_admin_dirs(
     mirror: &Path,
     strict: bool,
-    mut skipped: Option<&mut Option<String>>,
+    mut skipped: Option<(&mut Option<String>, bool)>,
 ) -> io::Result<Vec<(CompactString, PathBuf)>> {
     let mut dir = match tokio::fs::read_dir(mirror.join("worktrees")).await {
         Ok(d) => d,
@@ -1221,8 +1222,12 @@ pub(crate) async fn read_admin_dirs(
     while let Some(entry) = dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = path_for_admin(mirror, &name).await;
-        if !strict && let (Err(error), Some(first)) = (&path, skipped.as_deref_mut()) {
-            tracing::warn!(?mirror, ?name, ?error, "skipping unreadable registration");
+        if !strict && let (Err(error), Some((first, warn))) = (&path, skipped.as_mut()) {
+            if *warn {
+                tracing::warn!(?mirror, ?name, ?error, "skipping unreadable registration");
+            } else {
+                tracing::debug!(?mirror, ?name, ?error, "skipping unreadable registration");
+            }
             first.get_or_insert_with(|| format!("cannot list worktree admin directories: {error}"));
             continue;
         }
@@ -1261,7 +1266,7 @@ mod tests {
 
         std::fs::create_dir_all(admin_dir(&mirror, "other").join("gitdir"))?;
         let mut skipped = None;
-        let entries = discover_admin_dirs(&mirror, &mut skipped).await?;
+        let entries = discover_admin_dirs(&mirror, &mut skipped, true).await?;
         assert_eq!(entries, [(CompactString::from("good"), checkout.clone())]);
         assert!(skipped.is_some_and(|reason| reason.contains("other")));
         assert!(admin_for_path(&mirror, &root.join("other")).await.is_err());

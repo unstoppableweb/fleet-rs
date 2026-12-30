@@ -165,7 +165,8 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             .iter()
             .any(|r| r.origin == WorktreeOrigin::Owned)
         {
-            match worktree::discover_admin_dirs(&project.mirror_path, &mut admin_error).await {
+            match worktree::discover_admin_dirs(&project.mirror_path, &mut admin_error, true).await
+            {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
@@ -336,7 +337,8 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
             let admin = l.admins.get(&row.path).cloned();
-            let admin = l.admin_error.clone().map_or(Ok(admin), Err);
+            let error = l.admin_error.as_ref().filter(|_| admin.is_none());
+            let admin = error.cloned().map_or(Ok(admin), Err);
             inner.recover_row(&l.project, row.id, admin).await;
         }
     }

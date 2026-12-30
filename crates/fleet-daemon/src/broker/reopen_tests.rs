@@ -19198,6 +19198,74 @@ async fn an_approval_counts_a_session_that_just_joined() {
     }
 }
 
+/// A settings change is compared with the limit of its caller right before the edit is applied, for a
+/// live and a parked session, another one and its own.
+#[tokio::test]
+async fn a_settings_change_is_compared_with_the_current_limit_of_its_caller() {
+    use PermissionMode::{Ask, FullAccess as Full};
+    for (own, from) in [(false, Ask), (false, Full), (true, Full)] {
+        for (parked, falls) in [(false, true), (true, true), (false, false), (true, false)] {
+            let case = format!("own {own}, from {from:?}, parked {parked}, falls {falls}");
+            let change = settings_change(&case, own, from, parked, falls);
+            Box::pin(mail_step(&case, change)).await;
+        }
+    }
+}
+
+async fn settings_change(case: &str, own: bool, from: PermissionMode, parked: bool, falls: bool) {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+    use PermissionMode::{AcceptEdits, Ask, FullAccess as Full, Plan};
+    use fleet_core::Change::Keep;
+    use fleet_protocol::ErrorCode::Unauthorized;
+    let to = if from == Ask { AcceptEdits } else { Plan };
+    let rig = Rig::new().await;
+    // Only with `plan=1` does the agent offer `to`.
+    let root = |mode| rig.root_with_mode(HarnessKind::Fake, "fake:chunks=1,plan=1", Some(mode));
+    let caller = root(Full).await;
+    let id = if own { caller } else { root(from).await };
+    let sessions = &rig.kernel.sessions;
+    if parked {
+        sessions.park(id).await.unwrap();
+    }
+    let process = own_process(false).identities[0];
+    let credentials = &rig.kernel.deps.credentials;
+    let _bound = credentials.register_process(process, caller, Full);
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Session(SessionCaller {
+        evidence: Evidence::Tree,
+        session: Some(caller),
+        harness: Some(process),
+    });
+    let change = |permission_mode| RequestBody::UpdateSessionSettings {
+        id,
+        model: Keep,
+        reasoning_effort: Keep,
+        permission_mode,
+        speed: None,
+        handoff: None,
+    };
+    let (ready, resume) = sessions.before_settings_edit().arm(id);
+    let mut request = Box::pin(rig.kernel.handle(&ctx, change(Some(to))));
+    tokio::select! {
+        ended = &mut request => panic!("{case}: ended before the edit: {ended:?}"),
+        reached = ready => reached.unwrap(),
+    }
+    if falls {
+        credentials.lower_floor(process, Ask);
+    }
+    resume.send(()).unwrap();
+    let code = request.await.err().map(|error| error.code);
+    assert_eq!(code, falls.then_some(Unauthorized), "{case}");
+    let mode = sessions.get(id).await.unwrap().permission_mode;
+    assert_eq!(mode, if falls { from } else { to }, "{case}");
+    if falls && from == Full {
+        // Refused before the values are looked at.
+        let empty = rig.kernel.handle(&ctx, change(None)).await;
+        assert_eq!(empty.unwrap_err().code, Unauthorized, "{case}");
+    }
+    rig.kernel.shutdown().await;
+}
+
 async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {
     let rig = Rig::with(Limits {
         max_live_sessions: 2,

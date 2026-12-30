@@ -54,7 +54,7 @@ pub enum End {
 pub enum WorkerError {
     #[error("cannot read the saved extension list")]
     StateUnreadable,
-    #[error("the extension list exceeds 1 MiB")]
+    #[error("the extension list exceeds 1 MiB or a piece exceeds 128 KiB")]
     StateTooLarge,
     #[error("the extension list was not saved")]
     StateNotSaved,
@@ -654,13 +654,12 @@ impl Worker {
         Ok(())
     }
 
-    /// Sends one `open`, `invoke` or `close` and returns the reply, also an error
+    /// Sends one `open`, `restore`, `invoke`, `snapshot` or `close` and returns the reply, also an error
     /// reply of the worker. If this future is dropped, the worker ends.
     pub async fn exchange(&mut self, request: &Value) -> Result<Value, WorkerError> {
         self.guarded(request, None).await
     }
 
-    #[expect(dead_code, reason = "used by the next saved dispatch change")]
     pub(crate) async fn restore(
         &mut self,
         scope: &Value,
@@ -676,6 +675,9 @@ impl Worker {
             let request = json!({"op":"restore","scope":scope,"offset":offset,
                 "data":BASE64.encode(&data[offset..end]),"last":end==data.len()});
             let reply = self.guarded(&request, Some(caller)).await?;
+            if reply["error"] == "trap" {
+                return Err(WorkerError::Refused(reply));
+            }
             if reply["ok"] != true {
                 return Err(WorkerError::StateUnreadable);
             }
@@ -686,7 +688,6 @@ impl Worker {
         }
     }
 
-    #[expect(dead_code, reason = "used by the next saved dispatch change")]
     pub(crate) async fn snapshot(
         &mut self,
         scope: &Value,
@@ -699,6 +700,9 @@ impl Worker {
                 .guarded(&request, Some(caller))
                 .await
                 .map_err(|_| WorkerError::StateNotSaved)?;
+            if reply["error"] == "trap" {
+                return Err(WorkerError::Refused(reply));
+            }
             if reply["error"] == "state_size" {
                 return Err(WorkerError::StateTooLarge);
             }
