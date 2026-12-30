@@ -106,11 +106,22 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
             }
         }
         PluginCommand::Rm { name } => {
+            // Only an unreadable entry has no root.
+            let unreadable = client.list_plugins().await.is_ok_and(|entries| {
+                let same = |e: &PluginEntry| e.name == name && e.root.is_empty();
+                entries.iter().any(same)
+            });
             client
                 .remove_plugin(name.as_str())
                 .await
                 .context("remove plugin")?;
             super::project::removed(ctx, "plugin", &name)?;
+            if unreadable {
+                crate::out::note(&format!(
+                    "Fleet could not read the entry of `{name}`, so the plugin's files stay in the Fleet home. \
+                     If the folder `imports/canopy/{name}` exists, it can hold the only copy of the source. Keep it."
+                ));
+            }
         }
         PluginCommand::Skills { plugin } => {
             let entries = client.list_plugins().await.context("list plugins")?;

@@ -57,7 +57,9 @@ fleet plugin rm ud-rust                                # also removes it from ev
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
 - VERSION `unreadable` in `fleet plugin list` marks a stored entry that Fleet cannot read.
-  Fleet keeps it, and refuses its update, removal, replacement and import. A new session that
+  Fleet refuses its update, replacement and import. The person can remove it with
+  `fleet plugin rm` and the exact name. Its files stay; a folder `imports/canopy/<name>`
+  can hold the only copy of the source, so keep it. A new session that
   selects the plugin is refused. An existing session runs without it, and the chat says so at
   the start of each turn.
 - `fleet plugin skills` marks a valid extension as `executable`. In JSON,
