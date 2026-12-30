@@ -64,7 +64,7 @@ mod files;
 #[cfg(any(unix, windows))]
 mod handshake;
 #[cfg(any(unix, windows))]
-const EXTENSION_SOCKET: bool = false;
+const EXTENSION_SOCKET: bool = true;
 #[cfg(any(unix, windows))]
 mod idle;
 #[cfg(any(unix, windows))]
