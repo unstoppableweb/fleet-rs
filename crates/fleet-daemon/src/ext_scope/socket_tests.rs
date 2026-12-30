@@ -165,6 +165,7 @@ impl Lab {
             panic!("welcome")
         };
         wire.advertised = welcome.manifest.serves_method("run_extension");
+        assert!(!wire.advertised || matches!(kind, ClientKind::Cli | ClientKind::Gui));
         wire
     }
 
@@ -428,7 +429,7 @@ impl Wire {
     }
 }
 
-fn tools() -> ExtensionAction {
+pub(super) fn tools() -> ExtensionAction {
     ExtensionAction::Tools {
         extension: "probe".into(),
     }
@@ -750,14 +751,14 @@ async fn discovery_rechecks_even_an_empty_selection_before_release() {
 #[tokio::test]
 async fn unrelated_selection_change_makes_discovery_busy() {
     let lab = Lab::ready().await;
-    for codec in CODECS {
+    for (codec, change) in CODECS.into_iter().zip(["enable", "disable"]) {
         let mut wire = lab.agent(codec).await;
         let request = RunExtension {
             session: None,
             action: tools(),
         };
         let result = pending(&lab, &mut wire, &FIRST_BYTE, request, async |rig| {
-            rig.kernel.sessions.invalidate_mcp_list(rig.id);
+            rig.change(json!({change:["notes"]})).await;
         })
         .await;
         assert_eq!(result, ExtensionOutcome::Busy);
@@ -1091,9 +1092,12 @@ async fn a_partial_frame_finishes_without_a_second_response() {
                 temporary: true
             }
         );
+        // A new ID: a second response to the first request must not pass as this one.
+        let next = Request::new(8, RequestBody::RunExtension(own_call()));
+        wire.send(ClientMessage::Request(next)).await;
         assert_eq!(
-            wire.request(None, probe_call()).await,
-            ExtensionOutcome::Refused
+            wire.response(8).await.unwrap(),
+            ResponseBody::ExtensionOutcome(ExtensionOutcome::Refused)
         );
         assert_eq!(INVOKES.lock().remove(&lab.rig.id), Some(1));
         lab.finish().await;
@@ -1226,4 +1230,40 @@ async fn audit_and_daemon_log_exclude_guest_output_and_each_credential() {
         );
         lab.finish().await;
     }
+}
+
+#[tokio::test]
+async fn an_invalid_request_leaves_one_audit_record_without_its_input() {
+    use tokio::io::AsyncWriteExt as _;
+    let lab = Lab::ready().await;
+    let request = Request::new(7, RequestBody::RunExtension(own_call()));
+    let mut metadata = json!(ClientMessage::Request(request));
+    let mut payload = metadata.clone();
+    metadata["data"]["meta"] = json!({"trace_id": "marker".repeat(32)});
+    payload["data"]["body"]["params"] = json!("marker");
+    let path = lab.rig.dir.path().join("invalid.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&path).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    for codec in CODECS {
+        let mut wire = lab.person(codec, ClientKind::Cli).await;
+        for frame in [&metadata, &payload] {
+            let mut bytes = bytes::BytesMut::new();
+            fleet_protocol::encode_message_into(&mut bytes, codec, frame, 4096).unwrap();
+            wire.frames.get_mut().write_all(&bytes).await.unwrap();
+            let code = wire.response(7).await.unwrap_err().code;
+            assert_eq!(code, ErrorCode::InvalidRequest);
+        }
+    }
+    let log = fs::read_to_string(path).unwrap();
+    assert!(!log.contains("marker"));
+    let rows = log.lines().filter(|line| line.contains("fleet::audit"));
+    let fields = rows.map(|line| line.parse::<Value>().unwrap()["fields"].take());
+    let record =
+        json!({"message":"run_extension","caller":"person","phase":"request","result":"invalid"});
+    assert_eq!(fields.collect::<Vec<_>>(), vec![record; 4]);
+    lab.finish().await;
 }

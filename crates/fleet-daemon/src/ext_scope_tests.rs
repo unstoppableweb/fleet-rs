@@ -1160,17 +1160,23 @@ async fn service_returns_the_same_refusal_before_install_and_without_approval() 
         .finish();
     test_tempdir::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
-    let absent = rig.run(&ctx, probe_call()).await;
+    let ask = async || {
+        let mut replies = vec![];
+        for action in [probe_call(), socket::tools(), ExtensionAction::List] {
+            replies.push(json!(rig.run(&ctx, action).await));
+        }
+        replies
+    };
+    let absent = ask().await;
     let entry = install_unapproved_probe(&rig).await;
-    let never_approved = rig.run(&ctx, probe_call()).await;
+    let never_approved = ask().await;
     enable_probe(&rig, &entry).await;
     rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
         .await;
-    let unapproved = rig.run(&ctx, probe_call()).await;
+    let unapproved = ask().await;
     drop(capture);
-    assert_eq!(json!(absent), json!({"kind":"refused"}));
-    assert_eq!(json!(never_approved), json!(absent));
-    assert_eq!(json!(unapproved), json!(absent));
+    assert_eq!(absent[..2], vec![json!({"kind":"refused"}); 2]);
+    assert_eq!([never_approved, unapproved], [absent.clone(), absent]);
     let audit: Vec<_> = fs::read_to_string(output)
         .unwrap()
         .lines()
@@ -1183,7 +1189,29 @@ async fn service_returns_the_same_refusal_before_install_and_without_approval() 
     let fields = json!({
         "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
     });
-    assert_eq!(audit, [fields.clone(), fields.clone(), fields]);
+    assert_eq!(audit[0], fields);
+    assert_eq!(audit, [&audit[..3]; 3].concat());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_before_the_call_is_unavailable_not_refused() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let workers = crate::ext_worker::tests::built();
+    rig.kernel.queue().workers.set(workers).unwrap();
+    for gate in [&DURING_READ, &BEFORE_WRITE] {
+        let ctx = rig.ctx();
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(rig.run(&ctx, probe_call()));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("early reply: {result:?}"),
+        }
+        ctx.cancel.cancel();
+        release.send(()).unwrap();
+        assert_eq!(call.await, ExtensionOutcome::Unavailable);
+    }
     rig.kernel.shutdown().await;
 }
 

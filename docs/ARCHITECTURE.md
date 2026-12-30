@@ -3621,7 +3621,9 @@ that harness is gone or at its usage limit and costs no model call.
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
     `call` is a change and requires an extension, a tool and an arguments object.
-    Neither policy category grants remote access. Debug output and decode
+    Neither policy category grants remote access. A request with invalid
+    metadata or an undecodable payload leaves one `fleet::audit` record with
+    `result` `invalid` and none of its input. Debug output and decode
     errors omit payloads. The `extension_outcome` response distinguishes
     discovery, tool results, invalid input, unavailability, refusal and an
     unknown outcome. Discovery and tool results include `temporary`.
@@ -12421,6 +12423,7 @@ full access or a replaced credential refuses the call before the first
 `invoke` byte. After that byte, discard the reply and return `Unknown`.
 If the target still qualifies but the authority check cannot finish, return
 `Busy` before the call or `ReplyBusy` after it. Do not repeat a sent call.
+A daemon stop before the call is not a refusal.
 Check the root mark under the same lock that orders hosted input. Keep the
 lock for one nonblocking action. If the action must wait, release the lock
 and check the mark again on wake. For each check, limit the wait to three
