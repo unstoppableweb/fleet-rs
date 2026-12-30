@@ -3423,7 +3423,10 @@ that harness is gone or at its usage limit and costs no model call.
     readiness, byte `4097` instance ownership) are required from initial
     Windows `fleetd` enablement alongside server `TokenUser` SID, discovery
     PID, `Challenge.daemon_pid`, and `Welcome.daemon.pid` (stop any earlier
-    Windows build with its matching client before starting a new binary). On
+    Windows build with its matching client before starting a new binary).
+    Fleet's daemon on Windows is a preview for development. Not all checks
+    for Windows are complete. Starting `fleetd` on Windows requires
+    `FLEET_WINDOWS_DAEMON_PREVIEW=1`. On
     Unix, proofs are verified whenever present while pre-upgrade daemons omit
     the new fields),
     `server::peer::classify_with_peer` (Unix) and
