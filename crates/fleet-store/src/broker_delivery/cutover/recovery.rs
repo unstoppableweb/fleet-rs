@@ -25,6 +25,9 @@ const RUN_STARTED_KEY: &str = "broker.run-started";
 /// The age limit of a wait that is still news while no such start is recorded.
 const UNRECORDED_RUN_MS: i64 = 24 * 60 * 60 * 1000;
 const SETTLEMENT_STEP_BUDGET: Duration = Duration::from_secs(5);
+/// The parent reads this text as the reason of the failure.
+const NO_WAKE_RECEIPT: &str =
+    "Fleet cannot read its record of the last message to this delegate, which was not sent";
 
 /// The bounded verdict for an individual settlement operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -776,16 +779,33 @@ async fn interrupt(
         owner.phase == OwnerPhase::Reserved && owner.slot_held && owner.provider_fence.is_none()
     }) {
         let session = record.child;
-        if reserved.turn.is_none() && reserved.wait.is_none() {
-            let Ok(again) = read(store, move |conn| continuation_cut(conn, session, None)).await
-            else {
-                return false;
-            };
+        let id = GenerationId::from(&record);
+        let turn = reserved.turn.map(|turn| turn.turn);
+        let Ok((wake, unresolved, again)) = read(store, move |conn| {
+            let wake = reserved_wake(conn, session, reserved)?;
+            let unresolved = steer::unresolved_for_run(conn, id, turn)?;
+            Ok((wake, unresolved, continuation_cut(conn, session, None)?))
+        })
+        .await
+        else {
+            return false;
+        };
+        // The phase alone proves that the agent did not get the input of this slot.
+        let Some(wake) = wake else {
+            let mut record = interrupted_record(record, now, unresolved, again);
+            if turn.is_some() {
+                tracing::error!(%session, "storage_error: a wake receipt in broker_delivery_owner_operations is missing or unreadable");
+                record.status = DelegationStatus::Failed;
+                record.reason = Some(NO_WAKE_RECEIPT.into());
+                if let Some(result) = record.results.last_mut() {
+                    (result.status, result.reason) = (record.status, record.reason.clone());
+                }
+            }
             return retry(
                 store,
                 Write::SettleUnused {
                     operation: Uuid::now_v7(),
-                    record: interrupted_record(record, now, None, again),
+                    record,
                     owner: reserved.key,
                     report: true,
                     restart: true,
@@ -794,10 +814,6 @@ async fn interrupt(
                 "recover unused charged reservation",
             )
             .await;
-        }
-        let Ok(Some(wake)) = read(store, move |conn| reserved_wake(conn, session, reserved)).await
-        else {
-            return false;
         };
         if !retry(
             store,
