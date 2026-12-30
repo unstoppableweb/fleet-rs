@@ -856,7 +856,8 @@ impl Render for ConfirmRemovePlugin {
                     .child("No project default or session has it on."),
             );
         }
-        if let Some(count) = self.lists {
+        // Consent that was sent cannot be taken back, so no tick stays then.
+        if let Some(count) = self.lists.filter(|_| self.waiting.is_none()) {
             disabled |= !self.delete_lists;
             let label = format!("Delete all saved lists of this plugin ({count} now)");
             dialog = dialog.body(
@@ -899,7 +900,7 @@ impl Render for ConfirmRemovePlugin {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::cell::Cell;
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowAppearance};
 
@@ -920,13 +921,11 @@ mod tests {
             state.update(cx, |s, cx| s.request_remove_plugin("notes".into(), cx));
             let window = cx.add_window(|_, cx| ConfirmRemovePlugin::new(state.clone(), cx));
             let dialog = window.root(cx).unwrap();
-            let closed = Rc::new(Cell::new(false));
-            let seen = closed.clone();
-            let seen = move |_, _: &DismissEvent, _: &mut gpui::App| seen.set(true);
+            let closed: &'static Cell<bool> = Box::leak(Box::default());
+            let seen = |_, _: &DismissEvent, _: &mut gpui::App| closed.set(true);
             cx.update(|cx| cx.subscribe(&dialog, seen).detach());
             let mut cx = VisualTestContext::from_window(window.into(), cx);
             let click = |cx: &mut VisualTestContext, id: &'static str| {
-                cx.run_until_parked();
                 let at = cx.debug_bounds(id).expect(id).center();
                 cx.simulate_click(at, Modifiers::default());
             };
@@ -940,6 +939,7 @@ mod tests {
                     assert!(s.manager.finish(id, result));
                     cx.notify();
                 });
+                cx.run_until_parked();
             };
 
             click(&mut cx, "confirm-remove-plugin");
@@ -954,12 +954,12 @@ mod tests {
                 click(&mut cx, "confirm-remove-plugin");
                 let (id, delete_lists) = sent(&mut cx).expect("a second removal");
                 assert!(delete_lists);
+                assert_eq!(cx.debug_bounds("delete-saved-lists"), None, "no live tick");
                 answer(&mut cx, id, Ok(PluginDone::Removed("notes".into())));
             } else {
                 click(&mut cx, "cancel-remove-plugin");
                 assert_eq!(sent(&mut cx), None, "Cancel keeps everything");
             }
-            cx.run_until_parked();
             assert!(closed.get(), "the dialog closed");
         }
     }
