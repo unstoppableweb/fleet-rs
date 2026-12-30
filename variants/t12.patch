@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index c91e5afda..99565b10f 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -811,7 +811,6 @@ impl SessionHooks for Hooks {
+             // A look can have met the close that failed.
+             inner.ask_hour(&mut inner.state.lock(), session);
+             inner.after_idle(session);
+-            inner.stop_over(session);
+         }
+     }
+ 
