@@ -301,7 +301,7 @@ struct State {
     inherited: HashMap<String, ProcIdentity>,
     /// The log exists but could not be read: which threads it held is not
     /// known, so every load of an existing thread is refused (and nothing
-    /// is written over it) until the file is repaired or removed.
+    /// is written over it).
     log_unreadable: Option<String>,
     /// App-servers of an earlier daemon run that may still exist (see
     /// [`Pool::expect_gone`]). Pruned as they are confirmed gone.
@@ -758,7 +758,7 @@ impl Pool {
             );
         }
         if let Some(err) = &unreadable {
-            warn!(path = %path.display(), %err, "codex quarantine log unreadable; every resume and fork of a codex thread stays refused until it is repaired or removed");
+            warn!(path = %path.display(), %err, "codex quarantine log unreadable; every resume and fork of a codex thread stays refused");
         }
         if !inherited.is_empty() {
             warn!(

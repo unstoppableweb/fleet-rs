@@ -494,7 +494,8 @@ daemon restart without a persisted counter or deleted-child records.
     write retires the process, and the thread stays refused (in memory) until
     that stop is confirmed, so no waiting open loads it in between; a log that cannot be read refuses every load
     of an existing Codex thread (retryable `unavailable`) and is not written
-    over until it is repaired or removed; a process whose existence cannot
+    over: an agent asks the person at the computer and removes nothing, and
+    the log of fleetd names the file; a process whose existence cannot
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
@@ -4331,8 +4332,8 @@ that harness is gone or at its usage limit and costs no model call.
   - Lifting it: `fleetd` looks again every 10 seconds, read only (no signal,
     not even a signal-0 probe), at the records it kept, and lifts the limit
     when every recorded identity is proven gone (a pid that now names
-    another process is gone for its record). A damaged registry lifts only
-    when the person removes `run/children.json` by hand and fleetd restarts.
+    another process is gone for its record). A damaged registry does not lift
+    by itself.
     A connection is placed once, when it connects, and never changes its
     place. When the limit lifts, fleetd ends (`Goodbye{Reconnect}`) each
     connection that only the limit held back: a caller outside with no
@@ -4346,29 +4347,15 @@ that harness is gone or at its usage limit and costs no model call.
     process that runs now and its own start second (as `ps -o lstart=` shows
     it, in the CLI's time zone), as `still running`; anything else as `cannot be confirmed`,
     never as something to stop by its pid. A person-only action refused
-    because of the limit carries the cause and the same recovery (one
-    function, `fleet_protocol::leftover_recovery`, with the daemon's pid and
-    its resolved home): (1) for each `still running` row, check that `ps -o
-    lstart=,command= -p <pid>` shows exactly the start time and the program
-    that the row shows, then stop it yourself; never stop a row that
-    cannot be confirmed. The limit lifts by itself within about 10 seconds
-    once every row is gone. Only if a row that cannot be confirmed, or a
-    damaged registry, remains: (2) send SIGTERM once to fleetd's own pid:
-    `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the
-    limit); (3) wait until that fleetd process has exited (`ps -p <fleetd
-    pid>` lists nothing): fleetd closes its socket before it writes the
-    registry, so `fleet daemon status` saying it is not running is too
-    early; (4) only then remove `<home>/run/children.json` (the text names
-    the resolved path). Removing it does not prove that the leftovers are
-    gone, so do it only after step 1; (5) run `fleet --home <home> daemon
-    start`, with the same home (the text names it, quoted for the shell).
-    After the limit lifts, the app connects again by itself; the text says
-    to repeat what was refused. fleet starts fleetd on demand as a detached
-    process; it is not a system service, and `fleet daemon stop` and
-    `restart` stay person-only, so they are refused during the limit. An
-    agent reports the leftovers to its person or lead and stops nothing.
-    fleet never signals a saved pid. No recheck re-reads the registry file:
-    removing it only clears what the next start reads.
+    because of the limit carries the cause and whom to ask. An agent can read
+    each of these texts, this document too, so they name no way to end the
+    limit: an agent asks the person at the computer and stops nothing, and the
+    person runs `fleet daemon status` directly in a terminal. After the limit
+    ends, the app connects again by itself; the text says to repeat what was
+    refused. fleet starts fleetd on demand as a detached process; it is not a
+    system service, and `fleet daemon stop` and `restart` stay person-only, so
+    they are refused during the limit. fleet never signals a saved pid. No
+    recheck reads the registry file again.
   - A worktree removal reads the records, too. Without force, a leftover that
     works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
