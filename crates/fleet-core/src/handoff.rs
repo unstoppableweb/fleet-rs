@@ -17,6 +17,7 @@ use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
 use crate::background::BackgroundTask;
+use crate::event::ContentBlock;
 use crate::ids::ItemId;
 use crate::model::{HarnessKind, HarnessRef, NativeRef};
 use crate::time::Timestamp;
@@ -415,6 +416,28 @@ impl InputOrigin {
     pub const fn keeps_text(self) -> bool {
         matches!(self, Self::Person | Self::Requester)
     }
+}
+
+/// Heads the delegate reports that fleet puts in front of another input.
+/// Stored transcripts hold both marks: after a new wording, find these, too.
+pub const HELD_NOTICE_MARK: &str = "[delegate update]";
+/// Starts the header of an agent message; the sender's id and `]` follow.
+pub const MAIL_MARK: &str = "[message from agent session ";
+
+/// Splits a user message into the text of the reports and agent messages that
+/// fleet put in front of it, and the message itself. The last block is always
+/// the message, so a report or a typed mark that stands alone stays one.
+#[must_use]
+pub fn split_held(mut content: &[ContentBlock]) -> (String, &[ContentBlock]) {
+    let mut held = String::new();
+    while let [ContentBlock::Text { text }, rest @ ..] = content
+        && !rest.is_empty()
+        && (text.starts_with(HELD_NOTICE_MARK) || text.starts_with(MAIL_MARK))
+    {
+        held.push_str(text);
+        content = rest;
+    }
+    (held, content)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

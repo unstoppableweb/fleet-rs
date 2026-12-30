@@ -115,6 +115,16 @@ step is the same quiet row.
   session. It is taken down when the window resets, and it stays up across turns
   until then. The threshold state is the daemon's (`sessions/usage.rs`), so every
   client and `fleet follow` agree.
+- What fleet puts in front of a user message (delegate reports, messages from
+  other agents) is not in its bubble: it is one `Info` `InlineNote` above the
+  bubble and its "Sent from" line. It folds like the bubble, and the "Show more"
+  of the bubble opens both. Its words say where the hidden lines are: "Show 80
+  more lines above", or "Show 80 more lines above and 16 here". The
+  focus view leaves the note out. The app
+  finds these blocks by the marks it shares with the daemon
+  (`fleet_core::handoff::split_held`), so older transcripts look the same. The
+  last block is always the message: a report that is a message of its own, or
+  a mark that a person types, stays in the bubble.
 - User bubbles use the assistant's CommonMark/GFM renderer and bounded document
   cache. Markdown is parsed only when the shown source changes; the preview's
   cut and hidden-line count are cached per item revision. Expanding and folding
@@ -261,6 +271,7 @@ view would hide some of it), and it stays pinned while the turn runs, too.
   retains the existing height cap and fading edge; Markdown block spacing
   counts toward that cap. It has an opaque background, so the text under it does not show
   through. Its links and tables remain part of the single reveal-message target.
+- **What fleet put in front** of the message is not in the pinned copy.
 - **Its sender**: in the whole history it shows the same "Sent from" line as
   the row ([Focus Mode](#focus-mode)), so an agent's message never pins as the
   person's own. The line is cached with the copy's text.
