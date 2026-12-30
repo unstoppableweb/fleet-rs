@@ -600,6 +600,11 @@ impl Worker {
         self.shared.end(End::Stopped);
     }
 
+    /// Records a normal stop before dispatch releases the worker.
+    pub(crate) fn plan_stop(&self) -> End {
+        *self.shared.state.lock().ended.get_or_insert(End::Stopped)
+    }
+
     pub(crate) fn end_cause(&self) -> Option<End> {
         self.shared.judge().or_else(|| {
             self.shared
