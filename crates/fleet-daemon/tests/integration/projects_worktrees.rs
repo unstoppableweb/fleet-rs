@@ -2558,6 +2558,32 @@ async fn restart_adopts_complete_create_with_relative_registration() -> TestResu
 }
 
 #[tokio::test]
+async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("creating"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let wt = entry.worktree;
+    rewind_create(&env.kernel, "creating", &wt).await?;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let stale = project.mirror_path.join("worktrees/stale");
+    std::fs::create_dir(&stale)?;
+    std::fs::rename(admin.join("gitdir"), stale.join("gitdir"))?;
+    std::fs::create_dir(admin.join("gitdir"))?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    let WorktreeState::Failed { reason } = state else {
+        panic!("expected a failed creation, got {state:?}");
+    };
+    assert!(reason.contains("cannot list worktree admin directories"));
+    assert!(wt.path.join("README").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_create_preserves_checkout_on_read_error() -> TestResult {
     for admin in [false, true] {
         let env = Env::new().await?;

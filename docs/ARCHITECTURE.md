@@ -5533,7 +5533,10 @@ updates instead:
   lock says that the add never ended (`initializing`, and no index). It never deletes a
   folder: without the link nothing proves that Fleet made it. The row becomes
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
-  A lookup error fails the row, too.
+  At startup, an unreadable registration does not prevent recovery of an
+  interrupted creation if the checkout and a readable registration point to
+  each other. Otherwise the listing error fails the row. A keyed retry still
+  fails the row on a lookup error.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
@@ -6374,7 +6377,9 @@ Implementation notes:
   run whose future is dropped (a client disconnected, the last worktree of a
   repository was detached) frees its scope, so the scope can catch up again.
   The slow starts of a batch are logged as one summary line. Each catch-up also
-  tries to restore the registration name of a managed worktree that has none. It
+  tries to restore the registration name of a managed worktree that has none.
+  Fleet logs a skipped unreadable registration at warning level during startup
+  discovery and at debug level during restoration. The restore step
   reads files only, starts no git process, and takes a name only after it has
   checked both Git links, the project and that the name is free. This runs at
   the start, at a late catch-up and with the sweep below. With a watcher that
