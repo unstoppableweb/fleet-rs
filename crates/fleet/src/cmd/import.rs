@@ -26,6 +26,8 @@ pub(crate) async fn run(ctx: &Ctx, command: ImportCommand) -> Result<ExitCode> {
 async fn canopy(ctx: &Ctx, args: ImportCanopyArgs) -> Result<ExitCode> {
     let selection = Selection::from_args(&args);
     #[cfg(windows)]
+    args.from.as_deref().map_or(Ok(()), super::check_cli_path)?;
+    #[cfg(windows)]
     if let Some(dir) = args.from.as_deref()
         && open_verified_local_dir(dir).is_err()
     {
@@ -833,6 +835,11 @@ mod tests {
                 Chosen::None
             ));
         }
+        let a = ["f", "import", "canopy", "--from", r"\\192.0.2.1\s\sec"];
+        let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(a).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let e = rt.block_on(super::super::run(cli)).unwrap_err().to_string();
+        assert!(e.contains("UNC") && !e.contains("sec"), "{e}");
     }
 
     #[test]

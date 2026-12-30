@@ -4296,7 +4296,8 @@ that harness is gone or at its usage limit and costs no model call.
     file names the boot of the computer in which it was written (macOS and
     Linux). After another boot every record is proven gone without a look at
     the process table, because a group id can name another program then. A
-    file without a boot is checked record by record. A child of a crashed daemon gets the EOF of the stdin its daemon held, and every
+    file without a boot is checked record by record. The store names the boot
+    with the process of a turn, for the same rule. A child of a crashed daemon gets the EOF of the stdin its daemon held, and every
     agent fleet runs exits on it.
 - Callers while an earlier run's processes may be alive (the owner's design
   B, "limit outside callers until leftovers are gone").
@@ -4314,8 +4315,11 @@ that harness is gone or at its usage limit and costs no model call.
     when every recorded identity is proven gone (a pid that now names
     another process is gone for its record). A damaged registry lifts only
     when the person removes `run/children.json` by hand and fleetd restarts.
-    A connection is placed once, when it connects: one made during the limit
-    stays unverified until it reconnects (each CLI command does).
+    A connection is placed once, when it connects, and never changes its
+    place. When the limit lifts, fleetd ends (`Goodbye{Reconnect}`) each
+    connection that only the limit held back: a caller outside with no
+    session proof. Its client connects again and is placed anew. Every other
+    connection made during the limit keeps its place until it reconnects.
   - What the person sees: `fleet daemon status` (and `--json`:
     `outside_callers_limited`, `earlier_children` with `reason` `survivor`
     or `unknown` and `why`, `earlier_children_total`,
@@ -6348,7 +6352,12 @@ Implementation notes:
   same scope that arrive while one runs are folded into one more run, and a
   run whose future is dropped (a client disconnected, the last worktree of a
   repository was detached) frees its scope, so the scope can catch up again.
-  The slow starts of a batch are logged as one summary line.
+  The slow starts of a batch are logged as one summary line. Each catch-up also
+  tries to restore the registration name of a managed worktree that has none. It
+  reads files only, starts no git process, and takes a name only after it has
+  checked both Git links, the project and that the name is free. This runs at
+  the start, at a late catch-up and with the sweep below. With a watcher that
+  delivers there is no further try until `fleetd` starts again.
 
   **A stream not known to deliver is swept.** A user repository cannot be
   probed per root (nothing may be written into it) and its control directory
@@ -6359,7 +6368,8 @@ Implementation notes:
   if a linked worktree is attached and the common directory if the main
   checkout is: a commit in the main checkout says nothing about `worktrees/`),
   the daemon re-reads those worktrees' fingerprints (stats only, no git
-  process; a scan only for those that moved): once about 5 s and once about 30 s
+  process; a scan only for those that moved; a managed worktree without a
+  registration name also gets the restore step above): once about 5 s and once about 30 s
   after the stream is up, then about every 60 s (with jitter), and on an
   explicit refresh of one of the repository's worktrees. The cost is about four
   `stat`s per covered worktree per minute while unproven. A mirror whose probe
@@ -10965,6 +10975,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     again by itself. The session stays as it is, so its chat takes messages again. Each
     act, and each try without a proof, writes one log line `stuck run` with the session,
     the state, the count of looks and the proof, and with no text.
+  - *A run that shows no sign of work.* The same looks count for each run how often they
+    saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
+    starts or ends, an approval, or output in a turn. A notice of the agent program outside a
+    turn is none. At 48 equal looks, 4 hours, the row of the delegate has the mark
+    `no_sign_of_work`, until a sign comes. Fleet tells nobody and ends nothing: a turn for
+    such a line could take the place of the answer of a parent that waits, or end its run as
+    failed. A run with a reason that Fleet knows has no mark: open work (`open_work`), an
+    approval, a retry, a place in line, or a run that did not start yet. In a turn, only an
+    approval, a listed job, a question and an active delegate are a reason: a report waits
+    behind the turn. Fleet does not know a long command, an own timer, a scheduled send, or
+    that a person parked the session, so the mark names what can be the reason. After a
+    restart of Fleet the count starts again.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
@@ -11261,20 +11283,26 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       more.
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
-      refused, and the lines stay.
+      refused, and the lines wait for the next turn. That is no try of the
+      delivery: it has no count, and no later report waits for it.
     - *Delegates.* A delegate with an open run does not hear of a lost message:
       only its transcript has the notice. A turn for it would replace the answer
       that the parent waits for. A line that waits already when a run begins does
       not keep the run open and starts no turn in it (`Notices::holds_run`), also
       after a reopen. It goes with the next turn that starts for another reason.
+      A run can begin during a delivery, so Fleet looks again (`State::run_hears`)
+      in the lock that takes a slot or a place in line, and in the lock that takes
+      the entries. A delivery whose batch ended with a stop or a reopen gets
+      nothing there.
       If no such turn comes, or a stop or a restart comes first, the agent never
       reads it: only its transcript has the notice.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a
       report does, also in plan mode and in an open run. A parked delegate with
       an open run is opened for it.
-    - The text lists reports first, then lines that may start a turn, then the
-      others: at most 32 entries with lines. A line that it does not list stays
-      in the batch. More than 32 reports are all accepted, and the text names
+    - The text lists reports first, then answers to a call
+      (`delegate_not_started`), then lines about lost messages, also after a
+      reopen: at most 32 entries with lines. So lines never push out the answer
+      that a run needs. A line that it does not list stays in the batch. More than 32 reports are all accepted, and the text names
       `fleet_delegates`.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
@@ -11855,9 +11883,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | Session deletion, including a parent with live children (i22, i24) | `DeleteOwnedSession` checks the exact session incarnation and `K`. The low-level `DeleteSession` names the current row by ID and takes `K` inside the same writer transaction; there is no daemon deletion request. If deletion wins before any input commitment and the charge is already resolved, later acceptance refuses. If the owner has committed input, an unresolved submission or a live provider turn, refuse or defer deletion as `dispatch_in_flight` until an independent end, confirmed cessation or non-submission resolves it. Find unmaterialized grants by the pending-only journal index on `(parent_id, parent_incarnation)` and cancel each with its exact grant CAS in the deletion transaction. A grant requires non-null `parent_id`, `parent_incarnation`, `root_id`, `root_incarnation` and `generation` in the journal; other operations can omit these fields. | Deletion cleans up only the exact incarnation and records a minimal receipt; it is not End, settlement or release proof. Exact replay never touches a recreated row. Each cancelled grant releases once through its own receipt. Existing child owners and charges remain until their own exact outcomes. Each child settles normally but writes no report if its recorded parent incarnation is gone. Do not reparent, admit new grants to the deleted incarnation or deliver its reports to a recreated parent with the same ID. |
     | Fork open, publication and retirement (ruling #21) | Before opening the adapter, the writer journals one `provisional_fork_life` for the exact private fork reservation. Migration `0028` adds the nullable `fork_reservation_id` to the operations journal, requires it for that kind, and links it to the reservation's private child ID. The journal sequence is the incarnation; revision and initial life are both one. Publication checks the exact operation and the committed copy, then registers the session, materializes that incarnation and life, publishes the copied inputs and removes the reservation in one transaction. | Before publication there is no session row, owner, send or report authority, or slot charge. A repeat publication cannot install a second life. Cancellation and restart retire the provisional life with the reservation; if native cleanup still needs the reservation, it remains private and grants no authority. |
     | Upgrade and first activation (i25) | `0028` seeds a fresh incarnation at revision zero for every existing session, without inventing a life, turn or grant. For each unambiguous legacy active generation, capture `legacy_harness_session` once: harness family and agent, endpoint ID, and native session ID. Never copy a URL, credential, or provider extra data. The snapshot is immutable. A generation-bound `recovery_only` owner must have it; a missing native ID is not proof. Treat a `session_history_pending` checkpoint that can represent submitted work as potentially executing, even if the session row is `Idle` and there is no open turn. Bind potentially executing admitted work by exact child, parent and active generation, never by an admission-history grant. Preserve its charge when one was held. Keep orphan refusals and refuse ambiguous ownership such as multiple active generations for one child. | Retire legacy work for inspection and reconcile each parent's wait. Do not replay prompts or import runnable legacy reports. An owner without a potentially executing legacy turn stays idle. Ordinary turns and compactions without a generation stay uncharged in `recovery_only` and have no generation snapshot. An ordinary `recovery_only` owner may block resume or automatic restart continuation until exact proof or a person Stop. After activation, rebuild from durable owners, not from legacy rows. |
-    | Restart or recovery (i23, i25) | Acquire the instance fence; use the stored incarnation, `K`, `T`, attempt and receipts. Reconcile journal-only grants and both reserved-owner windows below before admitting work. `input_committed` without a submission claim proves no enqueue. `submitting` proves only that it might have enqueued. Receipt read failure proves neither. Match cessation **per turn**: the submission journal records the process `(pid, start_time)` or explicit in-process execution. The read-only orphan sweep returns the set of proven-gone identities. Keep each proved-gone identity durable until recovery commits for every matching owner and provider fence that needs it; a crash between sweep and recovery must not erase that evidence. A later sweep recheck feeds exact recovery as well as leftover status. Compare only, never signal. Only the turn's own identity in this set proves process cessation; an unrelated survivor fences no other turn. For an explicitly in-process turn, the instance fence proves the old execution ended. The registry write window after spawn and an empty or missing registry after power loss can leave children unrecorded; absence is not proof. For a legacy owner, provider-confirmed cessation must match the exact stored harness session, incarnation, generation, revision and null turn stamp. | Resume import before activation. Resolve `input_committed` as definitely unsent, preserving accepted reports and handoff debt. Never resend `submitting`. With exact cessation proof, settle an ordinary interrupted delegate once as `Stopped/daemon_restarted`. Settle an unresolved report wait once as `Failed/resume_failed` with every exact unresolved report ID. A surviving child or missing identity leaves its turn fenced without changing any charge. Witness unresolved-wait recovery with actual sweep evidence; a surviving or mismatched identity must not release the wait or drop its exact IDs. Show stale owners in session detail and let unrelated work proceed. Rebuild charges and reconcile pending effects before admitting work, then seed wakes from committed eligible unread IDs. |
+    | Restart or recovery (i23, i25) | Acquire the instance fence; use the stored incarnation, `K`, `T`, attempt and receipts. Reconcile journal-only grants and both reserved-owner windows below before admitting work. `input_committed` without a submission claim proves no enqueue. `submitting` proves only that it might have enqueued. Receipt read failure proves neither. Match cessation **per turn**: the submission journal records the process `(pid, start_time)` or explicit in-process execution. The read-only orphan sweep returns the set of proven-gone identities. Keep each proved-gone identity durable until recovery commits for every matching owner and provider fence that needs it; a crash between sweep and recovery must not erase that evidence. A later sweep recheck feeds exact recovery as well as leftover status. Compare only, never signal. Only the turn's own identity in this set proves process cessation; an unrelated survivor fences no other turn. The record can also name the boot of the computer in an optional key: a process of another boot is gone without an entry in this set, and a missing, nil or unreadable boot counts as none, so the set decides. For an explicitly in-process turn, the instance fence proves the old execution ended. The registry write window after spawn and an empty or missing registry after power loss can leave children unrecorded; absence is not proof. For a legacy owner, provider-confirmed cessation must match the exact stored harness session, incarnation, generation, revision and null turn stamp. | Resume import before activation. Resolve `input_committed` as definitely unsent, preserving accepted reports and handoff debt. Never resend `submitting`. With exact cessation proof, settle an ordinary interrupted delegate once as `Stopped/daemon_restarted`. Settle an unresolved report wait once as `Failed/resume_failed` with every exact unresolved report ID. A surviving child or missing identity leaves its turn fenced without changing any charge. Witness unresolved-wait recovery with actual sweep evidence; a surviving or mismatched identity must not release the wait or drop its exact IDs. Show stale owners in session detail and let unrelated work proceed. Rebuild charges and reconcile pending effects before admitting work, then seed wakes from committed eligible unread IDs. |
     | Restart of a reserved owner before input commitment | Use the exact owner, phase and journal receipts after the instance fence, not a missing read. Window A: a launch or `StartOwned` committed but there is no input commitment or submission; CAS `SettleUnused` for the exact unused reservation. Window B: a charged `ClaimWake` committed but its input did not; CAS `UndoWake` for that exact claim and its recorded predecessor `T` and `wait_id`. A committed input or unknown verdict does not qualify. | In A settle only the unused reservation and return its charge once. In B return only the wake charge and restore the predecessor waiting phase, `T`, `wait_id` and exact unread report eligibility; rerun wait reconciliation without the old charge. Witness both crash windows. |
-    | Stale fenced owner, later proof, or person Stop | Reevaluate a stale owner after later exact proof using its current `K`, and applicable `T`, attempt or provider fence. The existing Stop request can override lack of proof only for an authenticated person stopping the named stale owner, charged or uncharged. CAS the exact fence and audit who released it and why in the same transaction. Agent and internal stops cannot override it. Before a person Stop releases the fence, the broker asks the system for the exact process that the submission recorded (its pid, its start time and its process group). While that process is seen running, the Stop is refused: the text names the program and its pid. If it is gone, or if there is no answer within 2 s, the Stop releases the fence. The sessions of Codex share a process, so there it refuses nothing. Fleet signals nothing here. A process that ends during such a check proves nothing about the ones that it started: Fleet looks again at once, at most three times, and then counts it as not proven. A start asks in the same way for the process of each turn without an end (not for an expiring wait of an older version). It asks for 5 s and goes on after 6 s at the latest: one that is gone counts as swept, also when no list of children names it. | Show the stale state even with no charge. A mismatched proof or replay cannot release a successor; a successful release clears only the matching fence and returns any charge once. An audited override is not evidence that input was unsent and cannot authorize a resend. |
+    | Stale fenced owner, later proof, or person Stop | Reevaluate a stale owner after later exact proof using its current `K`, and applicable `T`, attempt or provider fence. The existing Stop request can override lack of proof only for an authenticated person stopping the named stale owner, charged or uncharged. CAS the exact fence and audit who released it and why in the same transaction. Agent and internal stops cannot override it. Before a person Stop releases the fence, the broker asks the system for the exact process that the submission recorded (its pid, its start time and its process group). While that process is seen running, the Stop is refused: the text names the program and its pid. If it is gone, or if there is no answer within 2 s, the Stop releases the fence. If the record names another boot of the computer in its optional key, the process is gone and the broker does not ask; a missing, nil or unreadable boot counts as none, so it asks. The sessions of Codex share a process, so there it refuses nothing. Fleet signals nothing here. A process that ends during such a check proves nothing about the ones that it started: Fleet looks again at once, at most three times, and then counts it as not proven. A start asks in the same way for the process of each turn without an end (not for an expiring wait of an older version). It asks for 5 s and goes on after 6 s at the latest: one that is gone counts as swept, also when no list of children names it. | Show the stale state even with no charge. A mismatched proof or replay cannot release a successor; a successful release clears only the matching fence and returns any charge once. An audited override is not evidence that input was unsent and cannot authorize a resend. |
     | Terminal delegation inspection and lifetime count | Listing and output resolve the same committed terminal projection, including retired legacy dispositions. Count terminal descendants by the original root lineage independently of parent visibility. | Never promise a completion notice for retired work. Listing and output are read-only; deletion of a middle parent does not reduce the original root’s lifetime count. |
 
     **Dispatch and shutdown.** A lost submitting acknowledgement is not a
@@ -13005,7 +13033,8 @@ content**: nothing refers to the other tool's files afterwards.
   at `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Import ignores these
   folders; the user may delete them by hand. A failed catalog removal
   restores the original name without replacing another folder. If that
-  fails, the error identifies the preserved folder.
+  fails, the error identifies the preserved folder. If Fleet cannot read the
+  catalog entry, the removal leaves the wrapper folder in its place.
 * Import adds to the catalog only. Only the owner can change project defaults
   (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
   when the user, task or brief requests a per-session override.
@@ -13799,6 +13828,8 @@ The host verifies the signed handshake and presents its six-digit code to the da
 The person compares that code in `fleet remote pair` and approves the request.
 Pending requests expire after three minutes and remain in memory only.
 Approval saves the device pin before the host sends its approval answer.
+Pairing the same device again replaces its pin even if the key is unchanged.
+Existing sessions lose access, so the controller must reconnect after approval.
 A later control session must match the pinned device, public key and kind.
 Removal epochs stop an in-flight approval from restoring a removed device.
 Remove ends the device's sessions with `session.ended{revoked}`.

@@ -3570,6 +3570,59 @@ async fn a_change_right_after_a_restart_is_reported_for_owned_worktrees() -> Tes
     Ok(())
 }
 
+#[tokio::test]
+async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 4)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let other = env.create_wt(project.id).await?.worktree;
+    let second = env.add_project(&env.source("second", 4)?).await?;
+    let foreign = env.create_wt(second.id).await?.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let name = admin.file_name().expect("admin name").to_string_lossy();
+    let blocked = project.mirror_path.join("worktrees/blocked");
+    std::fs::create_dir_all(blocked.join("gitdir"))?;
+    assert!(
+        fleet_git::worktree::list_admin_dirs(&project.mirror_path)
+            .await
+            .is_err()
+    );
+    let (kernel, paths, _tmp) = restart(env).await?;
+    let service = &kernel.worktrees;
+    eventually("initial scan", || async { service.status(wt.id).is_some() }).await?;
+    assert!(!service.observe_checkout(wt.id, || {}).await);
+    std::fs::rename(blocked, paths.home.join("blocked"))?;
+
+    let dotgit = wt.path.join(".git");
+    let forward = std::fs::read(&dotgit)?;
+    std::fs::write(&dotgit, std::fs::read(foreign.path.join(".git"))?)?;
+    service.catch_up_project(project.id).await;
+    std::fs::write(&dotgit, forward)?;
+    assert!(!service.observe_checkout(wt.id, || {}).await);
+
+    let backlink = admin.join("gitdir");
+    let saved = admin.join("saved");
+    std::fs::rename(&backlink, &saved)?;
+    service.catch_up_project(project.id).await;
+    std::fs::rename(saved, &backlink)?;
+    assert!(!service.observe_checkout(wt.id, || {}).await);
+
+    let original = std::fs::read(&backlink)?;
+    std::fs::write(&backlink, format!("{}/.git\n", other.path.display()))?;
+    service.catch_up_project(project.id).await;
+    std::fs::write(&backlink, original)?;
+    assert!(!service.observe_checkout(wt.id, || {}).await);
+
+    service.change_admin(other.id, Some(&name));
+    service.catch_up_project(project.id).await;
+    assert!(!service.observe_checkout(wt.id, || {}).await);
+    service.change_admin(other.id, None);
+    service.catch_up_project(project.id).await;
+    assert!(service.observe_checkout(wt.id, || {}).await);
+    assert!(service.observe_checkout(other.id, || {}).await);
+    Ok(())
+}
+
 /// A mirror watcher whose start-up probe gave up (three dead streams, or
 /// nothing heard in the time allowed) is a watcher that may be dead, and nothing
 /// would ever rescan the mirror. The daemon re-reads its worktrees' fingerprints

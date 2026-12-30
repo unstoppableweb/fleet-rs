@@ -1455,6 +1455,50 @@ async fn the_daemon_starts_with_unreadable_plugin_rows() {
     assert_eq!(kept, (BAD.into(), "{pending_from".into()));
 }
 
+/// The person removes an unreadable plugin by its exact name; its stored files stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_person_removes_an_unreadable_plugin_and_its_files_stay() {
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
+    use fleet_protocol::request::RequestBody as R;
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let mut person = RequestCtx::internal();
+    person.caller = Caller::Person;
+    let remove = |name: &str| R::RemovePlugin { name: name.into() };
+    // The readable round shows that its removal still releases the files.
+    for unreadable in [true, false] {
+        let root = install_notes(&rig.kernel, &rig.cwd.join("notes")).await;
+        let session = rig.create(Some(vec!["notes"]), &[]).await.id;
+        if unreadable {
+            let sql = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+            let bad = "UPDATE plugins SET data = '{}' WHERE name = 'notes'";
+            assert_eq!(sql.execute(bad, []).unwrap(), 1);
+        }
+        let mut agent = person.clone();
+        agent.caller = Caller::Session(SessionCaller {
+            session: Some(session),
+            harness: None,
+            evidence: Evidence::Tree,
+        });
+        for (ctx, name, code) in [
+            (&agent, "notes", ErrorCode::Unauthorized),
+            (&person, "Notes", ErrorCode::NotFound),
+        ] {
+            let refused = rig.kernel.handle(ctx, remove(name)).await.unwrap_err();
+            assert_eq!(refused.code, code);
+        }
+        assert_eq!(rig.info(session).await.selection, sel(&["notes"], &[]));
+        rig.kernel.handle(&person, remove("notes")).await.unwrap();
+        let gone = plugins.get("notes").await.unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+        assert_eq!(rig.info(session).await.selection, sel(&[], &[]));
+        plugins.gc_older_than(Duration::ZERO).await.unwrap();
+        let roots = plugins.store().list().unwrap();
+        let kept = roots.iter().any(|id| id.to_hex() == root);
+        assert_eq!(kept, unreadable);
+    }
+}
+
 pub(super) async fn install_notes(kernel: &Kernel, dir: &Path) -> String {
     std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
     std::fs::write(

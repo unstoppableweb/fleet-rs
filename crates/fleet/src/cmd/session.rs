@@ -362,7 +362,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
                     .into_iter()
-                    .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+                    .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
@@ -444,7 +444,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
                     .into_iter()
-                    .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+                    .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
@@ -1064,7 +1064,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     let cwd = args
         .cwd
         .as_deref()
-        .map(std::path::absolute)
+        .map(super::cli_abs)
         .transpose()
         .context("resolve --cwd")?;
     let prompt = args.prompt.map(TurnInput::text);
@@ -1673,7 +1673,7 @@ async fn delegates(ctx: &Ctx, client: &Client, parent: SessionId) -> Result<()> 
     }
     table.print("no delegates (an agent starts them with the fleet_delegate tool)")?;
     for row in &delegations {
-        if let Some(diagnostic) = &row.notice_overdue {
+        for diagnostic in row.notice_overdue.iter().chain(&row.no_sign_of_work) {
             line(&format!("{} {diagnostic}", row.delegation.child))?;
         }
     }
@@ -1869,7 +1869,7 @@ fn print_tree(nodes: &[TreeNode], prefix: &str) -> std::io::Result<()> {
                 .map_or_else(String::new, |r| format!(" ({r})")),
         ))?;
         let next = format!("{prefix}{}", if last { "   " } else { "│  " });
-        if let Some(diagnostic) = &node.row.notice_overdue {
+        for diagnostic in (node.row.notice_overdue.iter()).chain(&node.row.no_sign_of_work) {
             line(&format!("{next}{diagnostic}"))?;
         }
         for task in render::background_lines(&node.background) {

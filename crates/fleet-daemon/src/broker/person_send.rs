@@ -486,7 +486,7 @@ impl Broker {
                     if let Some(receipt) = state.person_receipts.get(&key).cloned() {
                         (receipt, Vec::new())
                     } else {
-                        let uploads = uploads?;
+                        let uploads = uploads.map_err(ServiceError::not_sent)?;
                         let Some(record) = waiting(&state, child) else {
                             return Err(ServiceError::conflict("reservation_stale").not_sent());
                         };

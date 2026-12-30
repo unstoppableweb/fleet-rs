@@ -632,6 +632,7 @@ impl SweepCtx<'_> {
         is_dir: bool,
         expected: w::StableFileId,
         acc: u32,
+        ow_sec: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Option<OpenTarget>, (&'static str, String)> {
         let open = || open_existing(dir, name, acc, w::SHARE_NO_DELETE, Ck::Any);
         let z_sid = || sid_or_nt(self.vol, dir, name, 0);
@@ -665,19 +666,34 @@ impl SweepCtx<'_> {
         if let Some(reason) = check_info(&info, is_dir, Some(expected)) {
             return Err((reason, sid));
         }
-        let is_priv = if verify_private_handle(&h, is_dir, true).is_ok() {
-            true
-        } else if verify_ow_locked_security(&h, w::FILE_GENERIC_READ).is_ok() {
-            false
-        } else {
-            return Err(("dacl_mismatch", sid));
+        let is_priv = match verify_private_handle(&h, is_dir, true) {
+            Ok(()) => true,
+            Err(e) if !crate::win_fs::is_policy_mismatch(&e) => {
+                return Err(("probe_failed", sid));
+            }
+            Err(_) => match ow_sec(&h) {
+                Ok(()) => false,
+                Err(e) if crate::win_fs::is_policy_mismatch(&e) => {
+                    return Err(("dacl_mismatch", sid));
+                }
+                Err(_) => return Err(("probe_failed", sid)),
+            },
         };
         Ok(Some((h, is_priv)))
     }
     fn dispose_target(&self, dir: &File, name: &OsStr, is_dir: bool, expected: Sid) -> Outcome {
+        let ow = |h: &File| verify_ow_locked_security(h, w::FILE_GENERIC_READ);
+        self.dispose_target_with((dir, name), (is_dir, expected), ow)
+    }
+    fn dispose_target_with(
+        &self,
+        (dir, name): (&File, &OsStr),
+        (is_dir, expected): (bool, Sid),
+        ow_sec: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Outcome {
         let dir_b = if is_dir { w::FILE_LIST_DIRECTORY } else { 0 };
         let acc = dir_b | w::DELETE | w::FILE_READ_ATTRIBUTES | w::READ_CONTROL | w::SYNCHRONIZE;
-        let (h, _) = match self.open_target(dir, name, is_dir, expected, acc) {
+        let (h, _) = match self.open_target(dir, name, is_dir, expected, acc, ow_sec) {
             Ok(Some(v)) => v,
             Ok(None) => return Outcome::Absent,
             Err((r, s)) => return Outcome::Kept(r, s),
@@ -711,8 +727,9 @@ impl SweepCtx<'_> {
         if !is_absent(home_fd, home_name) {
             return Outcome::Kept("restore_conflict", sid);
         }
+        let ow = |h: &File| verify_ow_locked_security(h, w::FILE_GENERIC_READ);
         let (h, is_priv) =
-            match self.open_target(src_fd, OsStr::new(src_name), false, rec.id, DEL_RD) {
+            match self.open_target(src_fd, OsStr::new(src_name), false, rec.id, DEL_RD, ow) {
                 Ok(Some(v)) => v,
                 Ok(None) => return Outcome::Absent,
                 Err((r, s)) => return Outcome::Kept(r, s),
@@ -2545,5 +2562,30 @@ mod tests {
         assert_eq!(tally(s8, &d8), (0, 0, 0, 1, 1));
         assert!(t8.contains("probe_failed") && t8.contains("PermissionDenied"));
         assert_eq!(tally(env8.sweep(), &d8), (0, 0, 1, 0, 0));
+        let env9 = Env::new().await;
+        let ((d9, _, o9), stg9) = (env9.sess3(), new_stage_name());
+        plant_move(&d9, &stg9, b"ow", true);
+        let _ = sess_disp(&o9, id_f(&d9, &stg9), OpDir::Session, &stg9);
+        crate::win_fs::arm_verify_private_failure(1);
+        let (s9, t9) = sw(&env9);
+        assert_eq!(tally(s9, &d9), (0, 0, 0, 1, 1));
+        assert!(t9.contains("probe_failed") && ex(&d9, &stg9));
+        assert_eq!(tally(env9.sweep(), &d9), (1, 0, 1, 0, 0));
+        plant_move(&o9, CL, b"ow2", true);
+        let id9 = id_f(&o9, CL);
+        let _ = sd(&o9, id9);
+        let mut sum9 = AttachmentSweepSummary::default();
+        let ctx9 = SweepCtx::new(id9.0, &o9.fd, &mut sum9);
+        let err_ow = |_: &File| Err(io::Error::other("ow-probe"));
+        let out9 = ctx9.dispose_target_with((&o9.fd, OsStr::new(CL)), (false, id9), err_ow);
+        let r9 = match out9 {
+            Outcome::Kept(r, _) => r,
+            _ => "",
+        };
+        assert!(
+            r9 == "probe_failed" && ex(&o9, CL) && ops_count(&d9) == 2,
+            "{r9}"
+        );
+        assert_eq!(tally(env9.sweep(), &d9), (1, 0, 1, 0, 0));
     }
 }

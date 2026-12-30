@@ -52,7 +52,7 @@ fn absolute(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn check_client_path(path: &std::path::Path) -> Result<()> {
+pub(crate) fn check_client_path(path: &std::path::Path) -> Result<()> {
     fleet_core::check_local_path(path, false, false).map_err(|e| ClientError::io(e.to_string(), e))
 }
 
