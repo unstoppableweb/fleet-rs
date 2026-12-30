@@ -12361,8 +12361,11 @@ the component. `wit/fleet-extension.wit` defines the guest interface.
 **Saved extension state.** Fleet keeps one versioned BLOB of at most 1 MiB
 per session UUID and catalog name in its private database. A read checks the
 length before copying and verifies the digest. Only a missing row means first
-use. A save compares the revision in the writer transaction. It never creates
-a missing parent. Session and plugin deletion cascade. Disable, update and
+use. Each row has a random 16-byte mark. The writer checks the mark and
+revision together. A new installation cannot reuse the old mark. A save
+never creates a missing parent. Session and plugin deletion cascade.
+Fleet refuses a change of catalog source while the plugin has saved lists.
+An update from the same source can change the content digest. Disable, update and
 close keep the row. A fork gets a new key. Database backups include the lists.
 This keeps removal atomic and avoids a second set of files to recover.
 
@@ -12370,7 +12373,8 @@ This keeps removal atomic and avoids a second set of files to recover.
 An explicit saved open also requires both `saved-extension` exports. Use a
 fresh instance per saved edit. Omit restore only if no row exists. A false
 restore result rejects the data. Never invoke the tool after a refusal.
-Only a successful tool reply or button action permits a snapshot. Transfer
+The worker permits a snapshot only after it encodes a successful tool reply
+or button action within the frame limit. Transfer
 at most eight consecutive 128 KiB pieces per direction. Only the last can
 be short. The offset counts
 bytes. A final empty first piece means empty data, not a missing list.
@@ -12449,10 +12453,14 @@ Only tests dispatch saved `checklist` edits. There is no production pin.
 
 Under exclusive dispatch, read the committed list, then use a fresh guest
 for one edit. Close it even on failure. This avoids a second mutable copy
-after rollback or loss of a reply. A single 3 s deadline covers open through
-close. Equal bytes cause no write. Otherwise authorize one save before the
-reply. Recheck retirement, cancellation, shutdown, authority and deadline
-at the writer. Keep dispatch through commit. A later refusal to release the
+after rollback or loss of a reply. One 3 s deadline covers open through
+writer admission. Equal bytes cause no write. Otherwise take the catalog lock
+before the final caller check and keep it through commit. Removal and import
+check for saved lists under this lock before they move a wrapper or retire
+a scope. Recheck retirement, cancellation, shutdown, authority and deadline
+at the writer. A change to the global authority number can refuse a save
+even if another session caused the change. Count the refusal without retry.
+Keep dispatch through commit. A later refusal to release the
 reply cannot undo a commit. Eviction never starts a save. A new instance
 restores the committed bytes even after a failed withdrawal.
 
@@ -12492,8 +12500,9 @@ discovery or 60 seconds for a call. Use a shorter client limit if present.
 The target lookup, package read and all waits use this same deadline.
 Check it before submitting the read and before returning the admission.
 Check it again at the first byte of each `open`, `restore`, `invoke` and
-`snapshot`. An expired request cannot start another action. Let a sent exchange finish and
-discard a late reply. Never repeat the call.
+`snapshot`. After expiry, start no new tool or transfer. Let a sent frame
+finish within its own worker limit. Discard a late reply and close the saved
+instance. The caller deadline alone does not end the worker. Never repeat the call.
 
 Serve admitted calls in submission order. Only the head can reserve dispatch.
 The head gives up its turn at handoff, not at reply. A call cannot pass the
@@ -12601,7 +12610,9 @@ After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,
 quarantine the pair for 60 seconds. The person sees `Busy, try again.` without
 the reason. Try again after the wait or use another approved digest. Fleet
-never retries automatically. A completed invoke clears the pair. A daemon
+never retries automatically. An ordinary invoke clears the pair when it
+returns a non-protocol reply. A saved edit must also finish its save, if
+required, before it clears the pair. A daemon
 restart clears all records.
 
 An approved new root of the same extension replaces the old worker between
@@ -12691,8 +12702,9 @@ argument, an empty environment, `/` as its directory and no stderr.
 - **Time.** A start has 10 seconds, with the upload and the compile. The daemon
   checks cancellation and the deadline before each spawn attempt, including
   retries when the executable is busy. Each `open`, `restore`, `invoke`,
-  `snapshot` and `close` has at most 3 seconds. A saved edit shares one
-  3-second limit across all five operations. The two-second limit of the worker must
+  `snapshot` and `close` has at most 3 seconds. A saved edit has 3 seconds
+  to reach the writer. A sent frame and cleanup can finish after that deadline.
+  The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
@@ -12859,6 +12871,7 @@ approval inactive. The earlier approval stays valid, so an agent can switch
 on an approved extension. Catalog removal clears it. A changed root or grant set, or
 loss of the executable member, marks it stale until the person approves again.
 This includes changes outside the extension files and a return to old content.
+A change of source makes the approval stale even if the content is identical.
 Fleet publishes the catalog and affected selections in one store batch under
 the selection lock. Each changed selection advances one generation. Sessions
 publish `session_plugins`. Projects publish `catalog_changed` for `project_plugins`.

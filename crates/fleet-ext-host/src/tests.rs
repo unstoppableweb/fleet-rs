@@ -162,6 +162,25 @@ fn saved_transfers_refuse_bad_offsets_sizes_and_failed_tools() {
 }
 
 #[test]
+fn saved_output_overflow_forbids_a_snapshot_but_allows_close() {
+    let source = STATE.replace(
+        "      i32.const 0)",
+        "      (i32.store (i32.const 8) (i32.const 200000)) i32.const 0)",
+    );
+    let replies = saved(
+        &source,
+        [
+            call(1, 1),
+            json!({"op":"snapshot","offset":0}),
+            json!({"op":"close"}),
+        ],
+    );
+    assert_eq!(replies[1]["error"], "output");
+    assert_eq!(replies[2]["error"], "protocol");
+    assert_eq!(replies[3]["ok"], true);
+}
+
+#[test]
 fn saved_traps_discard_only_the_failed_store() {
     let restore = json!({"op":"restore","offset":0,"data":"IQ==","last":true});
     let fetch = json!({"op":"snapshot","offset":0});

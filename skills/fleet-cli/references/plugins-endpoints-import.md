@@ -117,7 +117,8 @@ The person can use these repeatable flags on `fleet session plugins` and
   `declared` uses the manifest grants. `tools_only` requires `tools`.
   `panel_only` requires `ui.session_panel`.
 - `--disable-extension ID` removes only the approval. A changed digest or grant
-  makes an approval stale. Review the current member before enabling it again.
+  makes an approval stale. A different source also makes the approval stale,
+  even for identical content. Review the current member before enabling it again.
 
 For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
 `fleet plugin approvals` reads all pages without marking rows seen. It shows the
