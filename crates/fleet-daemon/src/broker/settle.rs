@@ -7,7 +7,7 @@
 //! run `settling` so that no other path settles it in between.
 //! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -2780,8 +2780,8 @@ impl Inner {
         let continues = Self::continues(run, outcome.status);
         // A silent settlement (the parent stopped it) still wakes a parent
         // waiting for its delegates when it was the last: nothing else would
-        // ever end that parent's run. Not a tree stop's: that parent is going
-        // away too, and the stop stays silent.
+        // ever end that parent's run. Not a tree stop's: that parent was asked to
+        // stop, too. If it lives on, `reconcile_parent_wait_locked` ends its wait.
         let last_for_waiting = !continues
             && outcome.reason.as_deref() != Some("ancestor_stopped")
             && st.kids_of(parent) == 1
@@ -3043,14 +3043,16 @@ impl Inner {
     /// rooted at `tree`: cancel the delegations of those sessions that are
     /// still waiting in the queue, and the spawns that are starting a session
     /// under them right now (they would otherwise start under a stopped
-    /// ancestor, past the stop's walk). Only that tree's state is touched.
-    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
-        let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
+    /// ancestor, past the stop's walk). Only that tree's state is touched. `false`: this
+    /// session did not close, so its own start and work go on.
+    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &HashMap<SessionId, bool>) {
         let doomed = {
             let mut st = self.state.lock();
-            let doomed = st.cancel_in(tree, &in_tree);
+            let doomed = st.cancel_in(tree, ids);
+            self.publish_waits(&mut st);
             for job in &doomed {
                 self.report_unsent(&st, job.owner(), job.followups());
+                self.tell_lost(&st, job.owner(), job.senders());
             }
             doomed
         };

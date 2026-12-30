@@ -1776,7 +1776,7 @@ impl AppState {
         };
         // A new connection has none of our subscriptions: reopen the session.
         if fresh && let Some(slot) = &mut self.session {
-            slot.apply(crate::transcript::TranscriptUpdate::Closed);
+            slot.connection_replaced();
             self.opened_at = None;
         }
         // The harness list comes with every new connection (a restarted
@@ -2918,6 +2918,56 @@ fn changes_usage(model: &Model, body: &EventBody) -> bool {
 mod tests {
     use super::*;
     use fleet_protocol::RateLimit;
+
+    /// However often the queue overflows, a page that failed to open waits for
+    /// the person. A loaded page opens again.
+    #[gpui::test]
+    fn an_overflow_never_opens_a_failed_page(cx: &mut gpui::TestAppContext) {
+        use crate::transcript::{TranscriptUpdate as Told, sample};
+        use gpui::AppContext as _;
+
+        let (mailbox, defaults) = (Mailbox::new(1), ExpandDefaults::default());
+        let state = cx.new(|cx| AppState::new(cx, Arc::clone(&mailbox), defaults, true));
+        let id = state.update(cx, |s, cx| {
+            s.model = Model::from_snapshot(crate::bridge::DemoWorld::new(80).snapshot(), defaults);
+            s.conn = ConnState::Connected(crate::bridge::demo_daemon_summary());
+            let mut rows = s.model.rows().iter();
+            let row = rows.find(|row| matches!(row.key, NodeKey::Session(_)));
+            let key = row.unwrap().key;
+            s.model.select_key(key);
+            s.sync_session(cx);
+            s.session.as_ref().unwrap().id()
+        });
+        let tell = |cx: &mut gpui::TestAppContext, told| {
+            state.update(cx, |s, _| s.session.as_mut().unwrap().apply(told));
+        };
+        // Two events for a queue of one, and no wait since the last open.
+        let overflow = |cx: &mut gpui::TestAppContext| {
+            state.update(cx, |s, _| s.opened_at = None);
+            let id = ProjectId::new();
+            let event = || Update::Event(EventBody::ProjectRemoved { id });
+            mailbox.push_batch(&mut vec![event(), event()]);
+            cx.executor().advance_clock(DRAIN_INTERVAL);
+            cx.run_until_parked();
+            let slot = state.read_with(cx, |s, _| s.session.as_ref().unwrap().serial());
+            (
+                slot,
+                state.read_with(cx, |s, _| s.session.as_ref().unwrap().phase().clone()),
+            )
+        };
+        let serial = state.read_with(cx, |s, _| s.session.as_ref().unwrap().serial());
+        tell(cx, Told::Failed("refused".into()));
+        for _ in 0..10 {
+            assert_eq!(overflow(cx), (serial, Phase::Failed("refused".into())));
+        }
+        let idle = fleet_core::model::SessionState::Idle;
+        let loaded = sample::model_in(id, idle, sample::showcase(), None);
+        tell(cx, Told::Opened(Box::new(loaded)));
+        let (again, phase) = overflow(cx);
+        assert_ne!(again, serial);
+        assert_eq!(phase, Phase::Loading);
+        assert_eq!(mailbox.dropped(), 22, "each one was an overflow");
+    }
 
     #[test]
     fn page_error_preconditions_change_only_with_relevant_events() {

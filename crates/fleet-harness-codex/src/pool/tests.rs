@@ -981,7 +981,16 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
     drop(hung);
     assert!(waits.await.is_err());
     assert_eq!(connector.shutdowns.load(Ordering::SeqCst), 0);
-    std::fs::remove_dir(tmp).unwrap();
+    std::fs::remove_dir(&tmp).unwrap();
+    // Nor does a file that takes each write and refuses the sync.
+    #[cfg(unix)]
+    {
+        let before = std::fs::read(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &tmp).unwrap();
+        assert!(first.inner.persist().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&tmp).unwrap();
+    }
     // A write after the shutdown began does not replace the file.
     first.shutdown().await;
     first.inner.state.lock().quarantined.clear();

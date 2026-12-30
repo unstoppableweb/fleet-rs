@@ -27,7 +27,7 @@ use crate::perf::Perf;
 use crate::picker::{FixedPicker, set_picker};
 use crate::state::{AppState, DRAIN_INTERVAL, OverlayRequest};
 use crate::theme::{Theme, ThemeMode};
-use crate::transcript::{SessionSlot, TranscriptUpdate, sample};
+use crate::transcript::{Phase, SessionSlot, TranscriptUpdate, sample};
 use crate::ui::{MENU_DIVIDER_MARGIN, MENU_PADDING, MENU_ROW_HEIGHT};
 use crate::views::Workspace;
 use crate::views::session_menu::{MENU_GAP, MenuProbe, SESSION_MENU_WIDTH};
@@ -351,6 +351,31 @@ fn edit_label_puts_the_keyboard_in_the_title_field(cx: &mut TestAppContext) {
         })
         .expect("the window is open");
     assert!(typing, "the rename field has the keyboard");
+    cx.simulate_input(gui.window.into(), "typed");
+    let mut daemon = demo_daemon_summary();
+    daemon.connection += 1; // The page opens again, and the text stays.
+    gui.mailbox.push(Update::Conn(ConnState::Connected(daemon)));
+    gui.settle(cx);
+    gui.keys(cx, "enter");
+    let title = "typed".into();
+    let renamed = Action::Rename { session: id, title };
+    assert_eq!(gui.sent(cx).last(), Some(&renamed));
+    let other = gui.select(cx, |_, other| other != id); // No page gets another's text.
+    for (to, own) in [(id, None), (other, Some(other))] {
+        gui.open_menu(cx);
+        gui.click_row(cx, 0, 0);
+        cx.simulate_input(gui.window.into(), "typed");
+        gui.state.update(cx, |s, cx| {
+            s.select_session(to);
+            s.renaming = own.or(s.renaming); // The tab menu does both at once.
+            cx.notify();
+        });
+        gui.settle(cx);
+        gui.keys(cx, "enter");
+        let sent = format!("{:?}", gui.sent(cx));
+        assert_eq!(sent.contains("Rename"), own.is_some(), "{sent}");
+        assert!(!sent.contains("typed"), "{sent}");
+    }
 }
 
 #[gpui::test]
@@ -645,6 +670,63 @@ fn fork_forks_at_once_and_opens_the_new_session_ready_to_type(cx: &mut TestAppCo
         gui.composer_focused(cx),
         "the new session's composer has the keyboard"
     );
+}
+
+/// Whichever comes first, the failure of the old open or the new connection,
+/// and also when one drain brings both.
+#[gpui::test]
+fn a_new_connection_opens_an_unloaded_session_one_time(cx: &mut TestAppContext) {
+    let mut gui = Gui::boot(cx);
+    let page = |gui: &Gui, cx: &TestAppContext| {
+        gui.state.read_with(cx, |s, _| {
+            let slot = s.session.as_ref().expect("an open session");
+            (slot.serial(), slot.phase().clone())
+        })
+    };
+    let fail = |gui: &Gui, serial| {
+        gui.mailbox.push(Update::Transcript {
+            session: gui.session,
+            serial,
+            update: TranscriptUpdate::Failed("refused".into()),
+        });
+    };
+    let connect = |gui: &Gui, connection| {
+        let mut daemon = demo_daemon_summary();
+        daemon.connection += connection;
+        gui.mailbox.push(Update::Conn(ConnState::Connected(daemon)));
+    };
+    let orders = [(true, false), (false, false), (true, true), (false, true)];
+    for (connection, (failure_first, one_drain)) in (1..).zip(orders) {
+        gui.state.update(cx, AppState::retry_session);
+        let (old, phase) = page(&gui, cx);
+        assert_eq!(phase, Phase::Loading);
+        if failure_first {
+            fail(&gui, old);
+        } else {
+            connect(&gui, connection);
+        }
+        if !one_drain {
+            gui.settle(cx);
+        }
+        if failure_first {
+            connect(&gui, connection);
+        } else {
+            fail(&gui, old);
+        }
+        gui.settle(cx);
+        let (new, phase) = page(&gui, cx);
+        let order = format!("failure first: {failure_first}, one drain: {one_drain}");
+        assert_eq!(phase, Phase::Loading, "{order}");
+        assert_ne!(new, old, "{order}");
+
+        // The second open fails too: the page says so, and there is no third.
+        fail(&gui, new);
+        gui.settle(cx);
+        connect(&gui, connection);
+        gui.settle(cx);
+        let failed = Phase::Failed("refused".into());
+        assert_eq!(page(&gui, cx), (new, failed), "{order}");
+    }
 }
 
 #[gpui::test]

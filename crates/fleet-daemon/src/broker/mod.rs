@@ -1115,9 +1115,10 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
+    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId], stays: Option<SessionId>) {
         if let Some(inner) = self.0.upgrade() {
-            inner.tree_stopping(tree, sessions);
+            let ends = sessions.iter().map(|id| (*id, Some(*id) != stays));
+            inner.tree_stopping(tree, &ends.collect());
         }
     }
 }

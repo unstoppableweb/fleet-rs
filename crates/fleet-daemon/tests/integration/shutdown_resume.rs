@@ -1050,8 +1050,11 @@ async fn resume_with_tree_reopens_stopped_descendants_and_reports_the_rest() {
     let mut want = vec![root.id, grandchild.id];
     want.sort_by_key(ToString::to_string);
     assert_eq!(resumed, want, "the child was already reopened");
-    assert_eq!(all.refused.len(), 1);
+    assert_eq!(all.refused.len(), 2);
     assert_eq!(all.refused[0].session, nameless.id);
+    assert_eq!(all.refused[1].session, failed.id);
+    let reason = &all.refused[1].reason;
+    assert!(reason.contains("failed (boom); only a person"), "{reason}");
     assert!(
         all.refused[0].reason.contains("no native conversation id"),
         "{}",

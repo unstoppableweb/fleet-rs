@@ -262,7 +262,8 @@ more autonomy than you, or its mode cannot be verified), `conflict` (delegate is
 const STOP_DESC: &str = "\
 Stop one of your delegates. With `scope: session` (default) only that delegate is stopped: any delegates \
 it started keep running and will still report to it. With `scope: tree` the delegate and everything below \
-it is stopped. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
+it is stopped. When the delegate itself does not stop, the call fails, but the delegates below it can \
+have ended all the same. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
 Stopping a delegate is final (it \
 cannot be resumed); its result so far stays readable with `fleet_delegate_output`. Stopping is \
 idempotent.
