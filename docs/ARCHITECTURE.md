@@ -3078,7 +3078,11 @@ Two rules hold at every step:
   released it; an actor that owns the session by then keeps its row, and
   only the marker is written); a crash after the commit
   on a target that cannot resume leaves it parked with its debt (a fresh
-  open, the full history), never `Failed`.
+  open, the full history), never `Failed`. An ACP target differs: at the
+  daemon start its answer is not known, so the row also keeps its native ID and
+  the next turn starts the agent. If the agent then says no, Fleet does not open
+  it fresh: this turn and later ones are refused and not sent, and the row stays
+  parked with its debt and its history. The person goes on in a new session.
 
 **Apply invariants.** Every apply path keeps these; a change to one is
 checked against all ten:
@@ -8799,7 +8803,7 @@ The store owns the durable intent and outcome described above.
 
 | Runtime state | Owner and transition | Resume action |
 |---|---|---|
-| Closed | No live claim and no unresolved intent. A restore claims the saved key before selecting a connection. | Resume the active ACP adapter's saved ID even without any turns. If that adapter cannot resume, refuse before opening and keep the row unchanged. If the saved conversation cannot be opened, report the failure and keep the record; do not replay history into a new conversation. A row with no saved ACP ID, or with an ID saved by a different harness or adapter, keeps the existing fresh-open and handoff rules. |
+| Closed | No live claim and no unresolved intent. A restore claims the saved key before selecting a connection. | Resume the active ACP adapter's saved ID even without any turns. If that adapter cannot resume, refuse before opening and keep the row unchanged. An adapter that has not started since the daemon start counts as able: start it, and let its `initialize` answer decide before any session request. If it says no, refuse, send nothing and keep the saved ID. If the saved conversation cannot be opened, report the failure and keep the record; do not replay history into a new conversation. A row with no saved ACP ID, or with an ID saved by a different harness or adapter, keeps the existing fresh-open and handoff rules. |
 | Opening | A restore or a checked creation target owns the key through attach and publication. Close can revoke readiness before publication. | Wait for readiness or retirement. Reuse only the same Fleet session's ready actor. |
 | Open | A ready attachment owns the key. Reuse and close acceptance check the same claim. | Reuse the ready actor only if that check wins against close. |
 | Forking | One fork holds the source reservation and claims the checked target before publication. The commit claim, not native open, decides its order against teardown. | Wait for the source claim to change, then recheck the actor and intent. |
