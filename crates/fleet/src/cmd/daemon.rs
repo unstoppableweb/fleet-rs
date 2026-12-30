@@ -795,7 +795,7 @@ mod tests {
     fn a_shutdown_timeout_keeps_the_restart_instructions() {
         let timeout = fleet_client::ClientError::Timeout {
             method: "shutdown",
-            after: Duration::from_secs(900),
+            after: Duration::from_mins(15),
         };
         let error = restart_error(timeout.into(), std::path::Path::new("home"));
         let (code, text) = crate::report(&error, false, false);
