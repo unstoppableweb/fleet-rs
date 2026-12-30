@@ -556,7 +556,7 @@ async fn an_approved_session_is_admitted_once() {
     let before = rig.record().await;
     let admission = rig.call(&rig.ctx()).await.unwrap();
     assert_eq!(
-        Some(admission.target.generation),
+        Some(admission.target.binding.generation),
         rig.ctx().tool_credential_generation
     );
     assert_ne!(admission.scope.activation, 0);
@@ -4285,7 +4285,7 @@ async fn a_second_binding_blocks_both_callers_before_start() {
     let chosen = rig.selected(&person, Some(rig.id)).await.unwrap();
     let own = rig.call(&agent).await.unwrap();
     let _binding = rig.kernel.deps.credentials.register_process(
-        own.target.process,
+        own.target.binding.process,
         SessionId::new(),
         PermissionMode::FullAccess,
     );
