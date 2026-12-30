@@ -13880,6 +13880,7 @@ stopped it, the turn starts in a new chat. If Fleet cannot prove that no attempt
 the record stays and Fleet refuses the retry. A new Slack message is not affected. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` confirms that Fleet accepted the command. It omits `delivery` and does not return the turn.
+After input closes, Fleet can still confirm an accepted Slack command only if the connection has not ended and the controller still has access at relay admission.
 `rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.

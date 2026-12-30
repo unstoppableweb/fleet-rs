@@ -661,8 +661,16 @@ impl<E: HostEnv> HostHandler<E> {
     }
 }
 
-#[tokio::test]
-async fn input_ends_before_the_queue_closes() {
+#[cfg(test)]
+mod slack_reply_tests;
+
+#[cfg(test)]
+async fn test_session() -> (
+    fleet_relay::testing::stub_relay::StubRelay,
+    fleet_relay::testing::controller::Controller,
+    fleet_relay::testing::controller::Controller,
+    manager::SecureSession,
+) {
     use fleet_relay::testing::{controller::Controller, stub_relay::StubRelay};
     struct Admit;
     impl Authorizer for Admit {
@@ -681,7 +689,12 @@ async fn input_ends_before_the_queue_closes() {
     let client = Controller::new(&stub, kind).await.unwrap();
     let open = client.connect_raw(host.device_id().clone(), Purpose::Control, None);
     let incoming = open.await.unwrap();
-    let session = incoming.secure_session;
+    (stub, host, client, incoming.secure_session)
+}
+
+#[tokio::test]
+async fn input_ends_before_the_queue_closes() {
+    let (_stub, _host, _client, session) = test_session().await;
     let closed = HostInput::default();
     assert!(input_open(&session, &closed));
     *lock(&closed.closed) = true;
@@ -811,7 +824,12 @@ async fn first_party_reply(
             sent
         };
         match host.env.deliver_slack(owner, id, command, active).await {
-            Ok(value) => return Ok(Reply::Value(value)),
+            Ok(value) => {
+                return Ok(match value.get("outcome").and_then(Value::as_str) {
+                    Some("applied" | "already_applied") => Reply::AcceptedSlack(value),
+                    _ => Reply::Value(value),
+                });
+            }
             Err(reason) => reason,
         }
     } else {
@@ -833,6 +851,10 @@ fn channel_unavailable() -> RemoteError {
 }
 
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Ok(now) = slack_reply_tests::NOW.try_with(|now| *now) {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -873,8 +895,14 @@ impl<E: HostEnv> Handler for BudgetedHandler<E> {
         };
         // Loading a snapshot and waiting for outbound space can cross a
         // removal or expiry. Re-check before handing data to the writer.
-        if !revoke && self.handler.purpose == Purpose::Control && !self.handler.still_authorized() {
-            result = Err(refused());
+        if !revoke && self.handler.purpose == Purpose::Control {
+            let allowed = match result {
+                Ok(Reply::AcceptedSlack(_)) => self.handler.authorized_for_write(),
+                _ => self.handler.still_authorized(),
+            };
+            if !allowed {
+                result = Err(refused());
+            }
         }
         let result = match result {
             Ok(Reply::Prepared(prepared)) => {
@@ -882,7 +910,7 @@ impl<E: HostEnv> Handler for BudgetedHandler<E> {
                     RemoteError::new("remote_unavailable", "This connection has ended.")
                 });
             }
-            Ok(Reply::Value(value)) => Ok(value),
+            Ok(Reply::Value(value) | Reply::AcceptedSlack(value)) => Ok(value),
             Err(error) => Err(error),
         };
         answer.ready();
