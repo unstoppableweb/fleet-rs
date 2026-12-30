@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index c4139a9..6ec572e 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -635,7 +635,7 @@ impl Inner {
+         for (sender, words) in senders {
+             if stops.is_none_or(|(_, callers)| !callers.contains(sender)) {
+                 let (inner, sender) = (Arc::clone(self), *sender);
+-                let (open, close) = [(" (", ")"), ("", "")][usize::from(words.is_empty())];
++                let (open, close) = [(" (", ")"), ("", "")][0];
+                 let line = format!("Follow-up to {child}{open}{words}{close} was not sent.");
+                 tokio::spawn(async move { inner.told(sender, line, true) });
+             }
