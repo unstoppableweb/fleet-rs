@@ -111,16 +111,15 @@ async fn plugin_catalog_reads_report_a_fixed_message_and_code() {
         [r#"{"name":"alpha","root":false}"#],
     )
     .unwrap();
-    for error in [
-        plugins::get(&conn, "alpha").unwrap_err(),
-        plugins::list(&conn).unwrap_err(),
-    ] {
-        assert!(matches!(error, StoreError::Serde(_)));
-        assert_eq!(
-            error.to_string(),
-            "serialization error: cannot decode the plugin catalog entry (internal)"
-        );
-    }
+    let error = plugins::get(&conn, "alpha").unwrap_err();
+    assert!(matches!(error, StoreError::Serde(_)));
+    assert_eq!(
+        error.to_string(),
+        "serialization error: cannot decode the plugin catalog entry (internal)"
+    );
+    let (entries, unreadable) = plugins::catalog(&conn).unwrap();
+    assert_eq!(entries, []);
+    assert_eq!(unreadable.into_iter().collect::<Vec<_>>(), ["alpha"]);
 }
 
 #[tokio::test]
@@ -148,6 +147,85 @@ async fn session_selection_reads_report_a_fixed_message_and_code() {
             error.to_string(),
             "serialization error: cannot decode the plugin selection (internal)"
         );
+    }
+}
+
+#[tokio::test]
+async fn restart_discards_only_decodable_pending_copies() {
+    check_pending_copies(false).await;
+}
+
+#[tokio::test]
+async fn withdrawal_checks_the_project_and_revokes_both_readable_copies() {
+    check_pending_copies(true).await;
+}
+
+async fn check_pending_copies(withdraw: bool) {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let project = project("alpha").id;
+    let valid = session().id;
+    let approvals =
+        ["a", "b"].map(|id| json!({"id":id, "mode":"declared", "digest":"ab", "grants":[]}));
+    let mut data = json!({"selection":{"extensions":approvals}});
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    let insert = |scope: &str, id: &[u8], text: &str| {
+        let sql = "INSERT OR REPLACE INTO plugin_selections VALUES (?1, ?2, ?3, 0)";
+        conn.execute(sql, (scope, id, text)).unwrap();
+    };
+    let original = data.to_string();
+    for index in 0..2 {
+        data["selection"]["extensions"][index]["pending_from"] = json!(project);
+    }
+    let copy = data.to_string();
+    insert("session", valid.as_bytes(), &copy);
+    data["selection"]["enabled"] = json!(false);
+    let nested = format!("{}0{}", "[".repeat(1001), "]".repeat(1001));
+    let preserved = [
+        data.to_string(),
+        format!(r#"{{"pending_from":{nested}}}"#),
+        json!({"selection":{"extensions":["pending_from"]}}).to_string(),
+        "{pending_from".to_owned(),
+    ];
+    let rows = preserved.map(|text| (session().id, text));
+    for (id, text) in &rows {
+        insert("session", id.as_bytes(), text);
+    }
+    let read = |id: &[u8]| {
+        let sql = "SELECT data FROM plugin_selections WHERE scope_id=?1";
+        conn.query_row(sql, [id], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    let record = record(&[], 2);
+    if withdraw {
+        let unreadable = r#"{"selection":{"enabled":false}}"#;
+        insert("project", project.as_bytes(), unreadable);
+        let update = WriteCmd::UpdatePluginSelection {
+            scope: SelectionScope::Project(project),
+            record: record.clone(),
+            required: true,
+        };
+        let batch = WriteCmd::Batch(vec![WriteCmd::DiscardPendingCopies, update]);
+        let error = store.write(batch).await.unwrap_err();
+        assert!(matches!(error, StoreError::Serde(_)));
+        assert_eq!(read(project.as_bytes()), unreadable);
+        assert_eq!(read(valid.as_bytes()), copy);
+        insert("project", project.as_bytes(), &original);
+        let affected = store
+            .update_project_selection(project, &record)
+            .await
+            .unwrap();
+        assert_eq!(affected, [valid]);
+    } else {
+        store.write(WriteCmd::DiscardPendingCopies).await.unwrap();
+    }
+    store.close().await.unwrap();
+    let saved: SelectionRecord = serde_json::from_str(&read(valid.as_bytes())).unwrap();
+    assert_eq!(saved.generation, if withdraw { 2 } else { 1 });
+    assert_eq!(saved.selection, PluginSelection::default());
+    for (id, text) in rows {
+        assert_eq!(read(id.as_bytes()), text);
     }
 }
 

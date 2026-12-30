@@ -1020,6 +1020,13 @@ impl std::fmt::Debug for SecureSession {
 }
 
 impl SecureSession {
+    #[cfg(feature = "testing")]
+    pub fn hold_drain_for_test(&self) -> Option<impl Send + use<>> {
+        let decoder = lock(&self.inner.state).decoder.clone()?;
+        self.close_after_received(CloseReason::PeerClosed);
+        Some(decoder)
+    }
+
     pub fn is_closing(&self) -> bool {
         self.inner.closing.load(Ordering::Acquire)
     }

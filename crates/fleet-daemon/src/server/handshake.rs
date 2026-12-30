@@ -382,7 +382,7 @@ const UNVERIFIED_CONFLICT: Caller = Caller::Unverified {
     conflicting_session_evidence: true,
 };
 
-fn policy_caller(caller: &Caller, kind: fleet_protocol::ClientKind) -> Caller {
+pub(super) fn policy_caller(caller: &Caller, kind: fleet_protocol::ClientKind) -> Caller {
     if !matches!(caller, Caller::Remote(_)) && kind == fleet_protocol::ClientKind::McpHttp {
         UNVERIFIED_OTHER
     } else {

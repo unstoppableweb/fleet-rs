@@ -293,6 +293,19 @@ async fn typed_failures_have_fixed_diagnostics() {
                 json!({"code":code,"message":message})
             ]
         );
+        if matches!(kind, "refused" | "session_override") {
+            for name in ["probe", "absent"] {
+                let action = json!({"kind":"call","extension":name,"tool":"read","arguments":{}});
+                let output = run_scripted_cli(
+                    &["run", "ext", name, "read", "{}"],
+                    [(request(&action), reply(&json!({"kind":kind})))],
+                )
+                .await;
+                assert_eq!(output.status.code(), Some(4));
+                assert_eq!(output.stdout, b"");
+                assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+            }
+        }
     }
 }
 

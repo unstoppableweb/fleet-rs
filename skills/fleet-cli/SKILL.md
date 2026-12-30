@@ -357,7 +357,8 @@ Exit codes for `fleet run gh`:
 
 ## List extensions and call a tool
 
-The daemon does not yet offer this method. A valid command exits `3`.
+The local socket offers `run_extension` with `ext-host` on Linux and macOS.
+Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
 Extension data is temporary. A store can reopen empty.
@@ -2188,6 +2189,9 @@ This view does not accept reports or change their wakes. A separate
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. The diagnostic does not change the run or queue place.
+A line `No sign of work for 4 hours` (optional `no_sign_of_work` in `--json`) names a delegate
+for which Fleet sees no reason. A sign is a turn that starts or ends, an approval, or output in
+a turn. It can still work. The line goes away with the next sign. Fleet tells nobody about it.
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
