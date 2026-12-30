@@ -20291,7 +20291,7 @@ mod leases {
             };
             let drivers = fake(FakeConfig::default());
             let rig = wt_rig_with_supervisor(limits, drivers, supervisor).await;
-            let mut req = rig.create_in_worktree(Some("fake:chunks=1,steer=1"));
+            let mut req = rig.create_in_worktree(Some("fake:chunks=1,steer=1,plan=1"));
             req.permission_mode = Some(PermissionMode::FullAccess);
             let ctx = RequestCtx::internal();
             let session = rig.kernel.sessions.create(&ctx, req).await;
@@ -20329,7 +20329,7 @@ mod leases {
             )
         }
 
-        /// The agent stopped the first job, so it reads only the end of the second.
+        /// The agent stopped the first job, so it reads only the ends of the two later ones.
         #[tokio::test]
         async fn the_message_at_the_end_of_a_job_never_has_its_output() {
             let (_home, rig, id, _binding, agent) = end_rig(8).await;
@@ -20351,6 +20351,44 @@ mod leases {
             assert!(!all.contains("job-std"), "{all}");
             let read = run(BackgroundCommand::Get(job)).await.unwrap();
             assert_eq!(read.stdout + &read.stderr, "job-stdout\njob-stderr\n");
+            // The last turn was one for a job. The next end starts one, too.
+            let next = start_sh(&rig, &agent, "exit 0", WAIT).await;
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let last = texts(&rig, id).await.pop().unwrap();
+            assert!(last.contains(&end_line(&next, "exit code 0")), "{last}");
+            rig.kernel.shutdown().await;
+        }
+
+        /// A job ends beside an open question: a turn starts, and the question stays open. Plan
+        /// mode stops the job, so no message comes.
+        #[tokio::test]
+        async fn a_job_ends_beside_an_open_question_or_in_plan_mode() {
+            use fleet_core::Change::Keep;
+
+            let (_home, rig, id, _binding, agent) = end_rig(8).await;
+            let (sessions, person) = (&rig.kernel.sessions, hold_person());
+            let filter = SubscriptionFilter::default();
+            let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
+            let ask = TurnInput::text(format!("go\n!ask-async {ASK_ASYNC}"));
+            sessions.send_turn(&person, id, ask).await.unwrap();
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let job = start_sh(&rig, &agent, "exit 0", WAIT).await;
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let last = texts(&rig, id).await.pop().unwrap();
+            assert!(last.contains(&end_line(&job, "exit code 0")), "{last}");
+            assert_eq!(sessions.get(id).await.unwrap().open_questions, 1);
+
+            let free = rig.leases();
+            start_sh(&rig, &agent, "cat gate", WAIT).await;
+            let plan = Some(PermissionMode::Plan);
+            let change = sessions.update_settings(id, Keep, Keep, plan, None);
+            Box::pin(change).await.unwrap();
+            rig.wait_leases(free).await;
+            let turn = sessions.send_turn(&person, id, TurnInput::text("go on"));
+            turn.await.unwrap();
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let last = texts(&rig, id).await.pop().unwrap();
+            assert!(!last.contains("A background command"), "{last}");
             rig.kernel.shutdown().await;
         }
 

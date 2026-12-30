@@ -7088,8 +7088,8 @@ stay open in a marked chat.
 
 | End or event | Job | Slots and checkout | Record | Session |
 | --- | --- | --- | --- | --- |
-| Exit | The result stays for at most 15 minutes, and only the last 16 of each owner stay. | Free at the exit proof. | `finished`, exit | Can park. |
-| Time limit or `stop` | Supervised shutdown. | Free at the exit proof. | `finished`, `timed_out` or `stopped` | Can park at the exit proof. |
+| Exit | The result stays for at most 15 minutes, and only the last 16 of each owner stay. | Free after the session is told, at most 250 ms after the exit proof. | `finished`, exit | Can park. |
+| Time limit or `stop` | Supervised shutdown. | Free after the session is told, at most 250 ms after the exit proof. | `finished`, `timed_out` or `stopped` | Can park when the slot is free. |
 | Session stop, handoff, lower mode, end of the harness | Supervised shutdown. The result is gone. | Free at the exit proof. | `finished`, first cause | As the event says. |
 | Exit without proof | `end not known`, no output | Kept until the proof, or until fleetd exits. | Open | Can park 15 minutes after the time limit. |
 | Idle park, eviction, agent park | Goes on. | Kept. | Open | Not parked. |
@@ -7114,7 +7114,8 @@ A refused park does not cancel a fork that already captured the session.
 After a permission downgrade, Fleet closes the old command channel. If an
 exit is unconfirmed, the pool keeps the timer and tracks the waiter by
 its original epoch and job ID, separate from new requests.
-A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
+A confirmed end stops blocking after the session is told, at most 250 ms after
+the exit proof. At cutoff Fleet logs the job ID
 and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
@@ -11293,7 +11294,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       in the batch. More than 32 reports are all accepted, and the text names
       `fleet_delegates`.
     - The end of an agent command is such a line, too, but has no notice (see "Message at
-      the end of an agent command"). It starts a turn as a report does.
+      the end of an agent command"). It stands behind an answer to a call, and it always starts
+      a turn, also after a turn that a line started, in plan mode, with an open plan or
+      question, and when it comes during a reopen (`Inner::tell`).
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn

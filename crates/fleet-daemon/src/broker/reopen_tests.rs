@@ -14699,6 +14699,40 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// 33 jobs end and a delegate does not start while the person opens the session again. A turn
+/// starts, also in plan mode, and the answer goes before the jobs. A later end starts a turn, too.
+#[tokio::test]
+async fn jobs_that_end_in_a_reopen_start_a_turn_behind_the_answer() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let (agent, plan) = ("fake:chunks=1,plan=1", Some(PermissionMode::Plan));
+    let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
+    let hooks = super::Hooks(Arc::downgrade(inner));
+    let job = |n: usize| super::SessionHooks::told(&hooks, tab, format!("job {n}."), false);
+    Box::pin(rig.kernel.sessions.park(tab)).await.unwrap();
+    let (loading, load) = inner.gates.load.arm(tab);
+    let ends = async {
+        loading.await.unwrap();
+        (1..=33).for_each(job);
+        inner.told(tab, "Delegate x did not start.".into(), false);
+        load.send(()).unwrap();
+    };
+    tokio::join!(Box::pin(rig.resume(tab)), ends);
+    let first = "32 updates from Fleet:\n- Delegate x did not start.\n- job 1.\n";
+    let second = "2 updates from Fleet:\n- job 32.\n- job 33.";
+    for (turn, start) in [first, second, "job 34."].into_iter().enumerate() {
+        if turn == 2 {
+            job(34);
+        }
+        let delivery = Box::pin(inner.deliver_now(tab)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "turn {turn}");
+        let texts = texts_of_turns(&rig, tab, turn + 1).await;
+        assert!(texts[turn].starts_with(start), "{texts:?}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// 32 lost messages wait in plan mode when a delegate does not start. That line
 /// may start a turn, so it comes first, and the turn is not refused.
 #[tokio::test]
