@@ -4236,7 +4236,9 @@ that harness is gone or at its usage limit and costs no model call.
   From 200 programs the agent gets one steer. From 50, with less than 15 % of
   the memory available, the steer is urgent. Each comes at most one time for a
   command. If no turn runs, Fleet starts none: the log gets one line, and a
-  later look can still warn. Failed looks give one log line until a look
+  later look can still warn. At the second look with 200 programs and less than
+  15 % of the memory available, the parent of the agent gets one line, as for a
+  delegate that did not start. Failed looks give one log line until a look
   succeeds. It reads no argument and no environment, and it signals nothing.
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
   - Both stop paths close spawn admission before taking the child snapshot.
