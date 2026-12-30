@@ -4076,7 +4076,7 @@ async fn idle_reports_a_steer_that_ended_without_a_proof() {
         let prompt = send_echoed(&mut r, "go", true).await;
         let steer = send_echoed(&mut r, "and the tests", false).await;
         let taken = [prompt.as_str(), steer.as_str()];
-        let taken = &taken[..1 + usize::from(listed)];
+        let taken = &taken[..=usize::from(listed)];
         r.cli.send(&result_listing(taken)).await;
         r.cli.send(&lifecycle(&steer, state)).await;
         r.cli.send(IDLE).await;
