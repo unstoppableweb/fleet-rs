@@ -33114,6 +33114,162 @@ async fn a_stuck_run_stays_without_a_proof_or_with_news() {
     mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
 }
 
+/// Whether the row of the only delegate of `parent` has the mark, for a client and for an agent.
+async fn marked(rig: &Rig, parent: SessionId) -> bool {
+    let page = rig.kernel.broker.list_rows(parent, PageRequest::default());
+    let mark = page.await.unwrap().items.remove(0).no_sign_of_work;
+    let rows = rig.tool(parent, "fleet_delegates", json!({})).await;
+    let same = &rows["delegates"][0]["no_sign_of_work"];
+    assert_eq!(same.as_str(), mark.as_deref());
+    mark.is_some()
+}
+
+/// The row has the mark after 4 hours with no sign of work, until a sign comes. The run goes on, and
+/// nobody is told.
+#[tokio::test]
+async fn a_silent_run_has_a_mark_until_a_sign_of_work() {
+    for case in "a turn|a turn before a report|a wait|a parked wait".split('|') {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(silent_run(case))).await;
+    }
+}
+
+async fn silent_run(case: &str) {
+    let (rig, root, child) = job_over(2).await;
+    let sessions = &rig.kernel.sessions;
+    let runs = || sessions.in_native_wait(child).then_some(());
+    match case {
+        "a turn" | "a turn before a report" => {
+            follow_up(&rig, root, child, "!wait").await;
+            wait_for("the turn", async || runs()).await;
+            if case != "a turn" {
+                rig.report(child, root);
+            }
+        }
+        "a parked wait" => {
+            // After the last job only an own turn that leaves none lets the session park.
+            let_park(&rig, child).await;
+            sessions.park(child).await.unwrap();
+        }
+        _ => {}
+    }
+    looks(&rig, 48).await;
+    assert!(!marked(&rig, root).await, "{case}: too early");
+    looks(&rig, 1).await;
+    assert!(marked(&rig, root).await, "{case}: no mark");
+    assert_eq!(rig.queued(root).len(), 0, "{case}: nobody is told");
+    if case == "a turn before a report" {
+        return rig.kernel.shutdown().await;
+    }
+    // The stamp of an event has milliseconds, so the event comes in a later one.
+    let stamp = sessions.get(child).await.unwrap().last_active_at;
+    let later = async || (Timestamp::now() > stamp).then_some(());
+    wait_for("a later millisecond", later).await;
+    if case == "a turn" {
+        // The held text starts the next run, and this run is silent later, too.
+        follow_up(&rig, root, child, "!wait").await;
+        release_retry_holder(&rig, child).await;
+        let second = || rig.inner().state.lock().runs[&child].rec.generation == 2;
+        wait_for("the next run", async || second().then_some(())).await;
+        wait_for("its turn", async || runs()).await;
+    } else {
+        if case == "a parked wait" {
+            rig.resume(child).await;
+        }
+        let turn = native_start(&rig, child).await;
+        native_end(&rig, child, turn).await;
+        rig.actor_idle(child).await;
+    }
+    assert!(!marked(&rig, root).await, "{case}: a sign of work");
+    looks(&rig, 60).await;
+    assert!(marked(&rig, root).await, "{case}: silent again");
+    assert!(rig.inner().state.lock().runs.contains_key(&child), "{case}");
+    rig.kernel.shutdown().await;
+}
+
+/// Fleet knows what the run waits for, so the row has no mark.
+#[tokio::test]
+async fn a_silent_run_with_a_reason_has_no_mark() {
+    let work = "a job|a helper|a report|a message in line|a retry|a question|an approval";
+    let turns = "a turn before the run|a turn above a helper";
+    for case in work.split('|').chain(turns.split('|')) {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(silent_with_a_reason(case))).await;
+    }
+}
+
+async fn silent_with_a_reason(case: &str) {
+    let ask = r#"[{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    let rig = Rig::with(Limits {
+        max_tree_concurrency: if case == "a message in line" { 1 } else { 2 },
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let mut prompt = "!background shell job".to_owned();
+    if case == "a turn before the run" {
+        prompt = "go".to_owned();
+    }
+    if case == "a question" {
+        prompt = format!("{prompt}\n!ask-async {ask}");
+    }
+    let mut args = json!({"agent": "fake:chunks=1,steer=1", "prompt": prompt});
+    let approval = case == "an approval";
+    if approval {
+        // Not a question: that one is a reason by itself.
+        args =
+            json!({"agent": "fake:tools=1,approval=1", "permission_mode": "ask", "prompt": "go"});
+    }
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    if approval {
+        let asks = |state: SessionState| matches!(state, SessionState::AwaitingApproval { .. });
+        wait_for(case, async || asks(rig.state(child).await).then_some(())).await;
+    } else {
+        background_idle(&rig, root, child).await;
+    }
+    if case != "a job" && !approval {
+        clear_background(&rig, child).await;
+    }
+    match case {
+        "a helper" | "a turn above a helper" => {
+            rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+            if case != "a helper" {
+                native_start(&rig, child).await;
+            }
+        }
+        "a report" => rig.report(child, root),
+        "a message in line" => {
+            rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+            follow_up(&rig, root, child, "next").await;
+        }
+        "a turn before the run" => {
+            // A turn of the person belongs to no run. The next run is in line behind it.
+            settled_record(&rig, root, child).await;
+            let turn = rig.send_into_wait(child, "!wait").await;
+            follow_up(&rig, root, child, "next").await;
+            let state = rig.inner().state.lock();
+            assert_eq!(state.uncharged_turns.get(&child), Some(&turn));
+        }
+        "a retry" => {
+            let retry = super::state::RetryWait {
+                capacity: None,
+                id: uuid::Uuid::now_v7(),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                reopening: false,
+            };
+            let mut state = rig.inner().state.lock();
+            state.runs.get_mut(&child).unwrap().retry_wait = Some(retry);
+        }
+        _ => {}
+    }
+    looks(&rig, 60).await;
+    let silence = rig.inner().state.lock().runs[&child].silence;
+    assert_eq!(silence, (None, 0), "{case}");
+    rig.kernel.shutdown().await;
+}
+
 /// The most important rule of the net: nothing is ended that works. Ten looks at each work that can
 /// last for long, with a full disk and a slow worktree, too. Then the work goes on to its end.
 #[tokio::test]

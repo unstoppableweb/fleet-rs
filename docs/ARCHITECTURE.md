@@ -10969,6 +10969,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     again by itself. The session stays as it is, so its chat takes messages again. Each
     act, and each try without a proof, writes one log line `stuck run` with the session,
     the state, the count of looks and the proof, and with no text.
+  - *A run that shows no sign of work.* The same looks count for each run how often they
+    saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
+    starts or ends, an approval, or output in a turn. A notice of the agent program outside a
+    turn is none. At 48 equal looks, 4 hours, the row of the delegate has the mark
+    `no_sign_of_work`, until a sign comes. Fleet tells nobody and ends nothing: a turn for
+    such a line could take the place of the answer of a parent that waits, or end its run as
+    failed. A run with a reason that Fleet knows has no mark: open work (`open_work`), an
+    approval, a retry, a place in line, or a run that did not start yet. In a turn, only an
+    approval, a listed job, a question and an active delegate are a reason: a report waits
+    behind the turn. Fleet does not know a long command, an own timer, a scheduled send, or
+    that a person parked the session, so the mark names what can be the reason. After a
+    restart of Fleet the count starts again.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
