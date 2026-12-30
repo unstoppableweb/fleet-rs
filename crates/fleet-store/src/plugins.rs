@@ -55,6 +55,19 @@ pub fn catalog(conn: &Connection) -> Result<(Vec<PluginEntry>, BTreeSet<String>)
     Ok((entries.into_iter().flatten().collect(), unreadable))
 }
 
+pub(crate) fn register_selection_check(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
+    conn.create_scalar_function("selection_decodes", 1, flags, |ctx| {
+        Ok(ctx
+            .get_raw(0)
+            .as_str()
+            .is_ok_and(|text| serde_json::from_str::<SelectionRecord>(text).is_ok()))
+    })?;
+    Ok(())
+}
+
 pub(crate) fn revoke_pending(
     conn: &Connection,
     project: ProjectId,
@@ -72,7 +85,8 @@ pub(crate) fn revoke_pending(
         let mut update = conn.prepare_cached(
             "UPDATE plugin_selections AS pending SET data=json_set(json_remove(pending.data, copy.fullkey),
                 '$.generation', (pending.data->>'generation')+1)
-             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p,
+                   json_each(CASE WHEN selection_decodes(p.data) THEN p.data END, '$.selection.extensions') item
                    WHERE p.scope='session' AND instr(p.data,'pending_from')
                    AND item.value->>'pending_from'=?1 AND item.value->>'id'=?2) copy
              WHERE pending.scope='session' AND pending.scope_id=copy.scope_id RETURNING scope_id")?;

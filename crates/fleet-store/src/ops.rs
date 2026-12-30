@@ -3148,7 +3148,7 @@ impl Op {
                         FROM json_each(plugin_selections.data,'$.selection.extensions') item
                         WHERE item.value->>'pending_from' IS NULL)))
                  WHERE scope='session' AND instr(data,'pending_from') AND EXISTS (
-                    SELECT 1 FROM json_each(CASE WHEN json_valid(data) THEN data END,
+                    SELECT 1 FROM json_each(CASE WHEN selection_decodes(data) THEN data END,
                         '$.selection.extensions') item
                     WHERE item.value->>'pending_from' IS NOT NULL)", [])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
@@ -3173,6 +3173,11 @@ impl Op {
             }
             Self::UpdatePluginSelection { scope, data, updated_at, required, affected } => {
                 if let SelectionScope::Project(project) = scope {
+                    match crate::plugins::selection(conn, *scope) {
+                        Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => return Ok(0),
+                        Err(error) => return Err(error),
+                        Ok(_) => {}
+                    }
                     let sessions = crate::plugins::revoke_pending(conn, *project, data)?;
                     if let Some(affected) = affected {
                         *affected.lock() = sessions;

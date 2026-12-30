@@ -151,6 +151,65 @@ async fn session_selection_reads_report_a_fixed_message_and_code() {
 }
 
 #[tokio::test]
+async fn restart_discards_only_decodable_pending_copies() {
+    check_pending_copies(false).await;
+}
+
+#[tokio::test]
+async fn withdrawal_revokes_only_decodable_pending_copies() {
+    check_pending_copies(true).await;
+}
+
+async fn check_pending_copies(withdraw: bool) {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    open(&dir).close().await.unwrap();
+    let project = project("alpha").id;
+    let valid = session().id;
+    let approval = json!({"id":"a", "mode":"declared", "digest":"ab".repeat(32), "grants":[]});
+    let mut data = json!({"generation":1, "selection":{"extensions":[approval]}});
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    let insert = |scope: &str, id: &[u8], text: &str| {
+        let sql = "INSERT INTO plugin_selections VALUES (?1, ?2, ?3, 0)";
+        conn.execute(sql, (scope, id, text)).unwrap();
+    };
+    insert("project", project.as_bytes(), &data.to_string());
+    data["selection"]["extensions"][0]["pending_from"] = json!(project);
+    insert("session", valid.as_bytes(), &data.to_string());
+    data["selection"]["enabled"] = json!(false);
+    let preserved = [
+        data.to_string(),
+        json!({"selection":{"extensions":["pending_from"]}}).to_string(),
+        "{pending_from".to_owned(),
+    ];
+    let rows = preserved.map(|text| (session().id, text));
+    for (id, text) in &rows {
+        insert("session", id.as_bytes(), text);
+    }
+    let store = open(&dir);
+    if withdraw {
+        let affected = store
+            .update_project_selection(project, &record(&[], 2))
+            .await
+            .unwrap();
+        assert_eq!(affected, [valid]);
+    } else {
+        store.write(WriteCmd::DiscardPendingCopies).await.unwrap();
+    }
+    store.close().await.unwrap();
+    let scope = SelectionScope::Session(valid);
+    let saved = plugins::selection(&conn, scope).unwrap().unwrap();
+    assert_eq!(saved.generation, 2);
+    assert!(saved.selection.extensions.is_empty());
+    for (id, text) in rows {
+        let sql = "SELECT data FROM plugin_selections WHERE scope_id=?1";
+        let saved = conn.query_row(sql, [id.as_bytes()], |row| row.get::<_, String>(0));
+        assert_eq!(saved.unwrap(), text);
+    }
+}
+
+#[tokio::test]
 async fn ordinary_selection_edits_round_trip_newer_rows() {
     use serde_json::{Value, json};
 
