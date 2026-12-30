@@ -21957,15 +21957,14 @@ async fn a_tree_stop_without_a_time_limit_is_answered_at_its_end() {
     req.harness.kind = HarnessKind::Acp;
     let ctx = hold_person();
     let id = rig.kernel.sessions.create(&ctx, req).await.unwrap().id;
+    // The close of a live one has a limit of its own, which this jump would meet.
+    rig.kernel.sessions.park(id).await.unwrap();
     let (held, go) = rig.kernel.sessions.close_pauses().tree_stop.arm(id);
     let scope = StopScope::Tree;
     let body = RequestBody::StopSession { id, scope };
     let stop = Box::pin(rig.kernel.handle(&ctx, body));
     let later = async {
         held.await.unwrap();
-        // Its own close has a time limit, so it ends first.
-        rig.wait_state(id, "stopped", |s| *s == SessionState::Stopped)
-            .await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(45)).await;
         tokio::time::resume();
