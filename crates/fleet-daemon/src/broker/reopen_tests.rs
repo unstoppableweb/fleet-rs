@@ -6256,6 +6256,23 @@ async fn the_worktree_goes(way: &str) {
         wait_for("the recovery", async || waits().then_some(())).await;
         guarded_mail(&rig, to, sender, "held note");
         drop(order);
+    } else if cfg!(windows) && way == "reuse" {
+        Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
+        assert!(!send_removal_mail(&rig, sender, to).await.is_error);
+        for force in [false, true] {
+            let p = json!({"project": project, "worktree": id, "force": force});
+            let req = serde_json::from_value(json!({"method": "reuse_worktree", "params": p}));
+            let err = Box::pin(rig.kernel.handle(&ctx, req.unwrap()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
+            assert!(err.message.contains("Windows"), "{}", err.message);
+        }
+        assert!(worktrees.get(id).await.unwrap().recyclable_since.is_some());
+        assert_eq!(mail_queue(&rig, to).len(), 1);
+        assert_eq!(Box::pin(all_mail_notices(&rig, sender)).await, Vec::new());
+        Box::pin(rig.kernel.shutdown()).await;
+        return;
     } else if way == "reuse" {
         Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
         assert!(!send_removal_mail(&rig, sender, to).await.is_error);

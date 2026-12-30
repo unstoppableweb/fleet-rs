@@ -128,6 +128,13 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
     }
 }
 
+pub(crate) fn check_reuse_supported() -> ServiceResult<()> {
+    const MSG: &str = "Fleet can't reuse a worktree on Windows yet. Create a new one.";
+    (!cfg!(windows))
+        .then_some(())
+        .ok_or_else(|| ServiceError::unsupported(MSG))
+}
+
 type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
 type PackedRefCaches = HashMap<std::path::PathBuf, Arc<status::RepoRefCache>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
@@ -713,6 +720,7 @@ impl WorktreeService {
         origin: WorktreeCreation,
         req: ReuseRequest,
     ) -> ServiceResult<WorktreeEntry> {
+        check_reuse_supported()?;
         let inner = Arc::clone(&self.inner);
         let key = ledger::ledger_key(reuse::KIND, ctx);
         ledger::detached(async move { inner.reuse(key, origin, req).await }).await

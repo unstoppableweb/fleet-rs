@@ -3617,6 +3617,7 @@ impl Kernel {
         req: crate::worktrees::ReuseRequest,
         admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
+        crate::worktrees::check_reuse_supported()?;
         if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
             return Ok(entry);
         }
