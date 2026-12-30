@@ -201,7 +201,7 @@ async fn check_pending_copies(withdraw: bool) {
     let scope = SelectionScope::Session(valid);
     let saved = plugins::selection(&conn, scope).unwrap().unwrap();
     assert_eq!(saved.generation, 2);
-    assert!(saved.selection.extensions.is_empty());
+    assert_eq!(saved.selection, PluginSelection::default());
     for (id, text) in rows {
         let sql = "SELECT data FROM plugin_selections WHERE scope_id=?1";
         let saved = conn.query_row(sql, [id.as_bytes()], |row| row.get::<_, String>(0));
