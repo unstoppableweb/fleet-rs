@@ -723,6 +723,7 @@ async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
         },
         program: Some("test".into()),
         pool: rig.pool.clone(),
+        hooks: None,
         store: store.clone(),
     };
     record.write().await.unwrap();

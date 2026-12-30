@@ -14754,6 +14754,40 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// 33 jobs end and a delegate does not start while the person opens the session again. A turn
+/// starts, also in plan mode, and the answer goes before the jobs. A later end starts a turn, too.
+#[tokio::test]
+async fn jobs_that_end_in_a_reopen_start_a_turn_behind_the_answer() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let (agent, plan) = ("fake:chunks=1,plan=1", Some(PermissionMode::Plan));
+    let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
+    let hooks = super::Hooks(Arc::downgrade(inner));
+    let job = |n: usize| super::SessionHooks::told(&hooks, tab, format!("job {n}."), false);
+    Box::pin(rig.kernel.sessions.park(tab)).await.unwrap();
+    let (loading, load) = inner.gates.load.arm(tab);
+    let ends = async {
+        loading.await.unwrap();
+        (1..=33).for_each(job);
+        inner.told(tab, "Delegate x did not start.".into(), false);
+        load.send(()).unwrap();
+    };
+    tokio::join!(Box::pin(rig.resume(tab)), ends);
+    let first = "32 updates from Fleet:\n- Delegate x did not start.\n- job 1.\n";
+    let second = "2 updates from Fleet:\n- job 32.\n- job 33.";
+    for (turn, start) in [first, second, "job 34."].into_iter().enumerate() {
+        if turn == 2 {
+            job(34);
+        }
+        let delivery = Box::pin(inner.deliver_now(tab)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "turn {turn}");
+        let texts = texts_of_turns(&rig, tab, turn + 1).await;
+        assert!(texts[turn].starts_with(start), "{texts:?}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// 32 lost messages wait in plan mode when a delegate does not start. That line
 /// may start a turn, so it comes first, and the turn is not refused.
 #[tokio::test]
@@ -14993,27 +15027,32 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// Not with enough memory, below 200 programs, or at the first look.
+/// Not with enough memory, below 200 programs, or at the first look. A turn starts,
+/// also for a parent that waits in a run of its own.
 #[tokio::test]
 async fn a_parent_hears_one_time_of_a_large_command_with_little_memory() {
     let rig = Box::pin(Rig::new()).await;
     Box::pin(enable_cutover(&rig)).await;
     let root = Box::pin(rig.root()).await;
-    let child = Box::pin(rig.idle_waiting_delegate(root)).await;
-    for (looks, lines) in [
-        (&[(729, 90), (729, 90), (729, 90)][..], 0),
-        (&[(199, 9), (199, 9), (199, 9)], 0),
-        (&[(960, 9)], 0),
-        (&[(960, 9), (960, 9), (960, 9)], 1),
-    ] {
-        Box::pin(rig.kernel.sessions.looks_find(child, looks)).await;
-        assert_eq!(rig.queued(root).len(), lines, "{looks:?}");
+    let waiting = Box::pin(rig.idle_waiting_delegate(root)).await;
+    let working = *rig.inner().state.lock().kids[&waiting].first().unwrap();
+    for (parent, agent) in [(root, waiting), (waiting, working)] {
+        for (looks, lines) in [
+            (&[(729, 90), (729, 90), (729, 90)][..], 0),
+            (&[(199, 9), (199, 9), (199, 9)], 0),
+            (&[(960, 9)], 0),
+            (&[(960, 9), (960, 9), (960, 9)], 1),
+        ] {
+            Box::pin(rig.kernel.sessions.looks_find(agent, looks)).await;
+            assert_eq!(rig.queued(parent).len(), lines, "{parent}: {looks:?}");
+        }
+        let turns = rig.user_texts(parent).await.len() + 1;
+        let delivery = Box::pin(rig.inner().deliver_now(parent)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "{parent}");
+        let texts = texts_of_turns(&rig, parent, turns).await;
+        let line = format!("({agent}) had 960 programs");
+        assert!(texts[turns - 1].contains(&line), "{texts:?}");
     }
-    let delivery = Box::pin(rig.inner().deliver_now(root)).await;
-    assert_eq!(delivery, Some(Delivery::Delivered));
-    let texts = texts_of_turns(&rig, root, 1).await;
-    let line = format!("({child}) had 960 programs");
-    assert!(texts[0].contains(&line), "{texts:?}");
     Box::pin(rig.kernel.shutdown()).await;
 }
 

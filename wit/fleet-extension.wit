@@ -31,3 +31,9 @@ world extension {
     export render: func(tab: string) -> list<panel-node>;
     export on-event: func(tab: string, handle: u32);
 }
+
+world saved-extension {
+    include extension;
+    export restore: func(offset: u32, data: list<u8>, last: bool) -> bool;
+    export snapshot: func(offset: u32) -> tuple<list<u8>, bool>;
+}

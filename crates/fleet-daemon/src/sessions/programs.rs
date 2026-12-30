@@ -117,7 +117,7 @@ impl SessionManager {
                  fleet_delegate_message about it, or fleet_delegate_stop to stop the delegate.",
                 row.title
             );
-            hooks.told(parent, text, false);
+            hooks.told_of_delegate(parent, text);
         }
     }
 

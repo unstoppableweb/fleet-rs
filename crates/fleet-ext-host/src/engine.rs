@@ -3,11 +3,11 @@ use std::thread;
 use std::time::Duration;
 
 use fleet_protocol::extension::{
-    DEADLINE_MS, FUEL, MAX_CORE_INSTANCES, MAX_LIFT, MAX_MEMORIES, MAX_MEMORY, MAX_STORES,
-    MAX_TABLE_ELEMENTS, MAX_TABLES, TICK_MS,
+    DEADLINE_MS, FUEL, MAX_CORE_INSTANCES, MAX_LIFT, MAX_MEMORIES, MAX_MEMORY, MAX_STATE,
+    MAX_STORES, MAX_TABLE_ELEMENTS, MAX_TABLES, STATE_CHUNK, TICK_MS,
 };
 use serde::{Deserialize, Serialize};
-use wasmtime::component::{Component, HasSelf, Linker};
+use wasmtime::component::{Component, HasSelf, Linker, TypedFunc};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::{Failure, Reply, preflight};
@@ -18,7 +18,7 @@ wasmtime::component::bindgen!({
     additional_derives: [serde::Serialize],
 });
 
-#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scope {
     session: u64,
@@ -69,6 +69,35 @@ impl ExtensionImports for State {
 struct Guest {
     store: Store<State>,
     bindings: Extension,
+    saved: Option<Saved>,
+}
+
+type Restore = TypedFunc<(u32, Vec<u8>, bool), (bool,)>;
+type Snapshot = TypedFunc<(u32,), ((Vec<u8>, bool),)>;
+
+struct Saved {
+    restore: Restore,
+    snapshot: Snapshot,
+    phase: Phase,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Restore(u32),
+    Ready,
+    Snapshot(u32),
+    Done,
+}
+
+fn next(offset: u32, len: usize, last: bool) -> Result<u32, Failure> {
+    let end = offset as usize + len;
+    if len > STATE_CHUNK || end > MAX_STATE || (!last && end == MAX_STATE) {
+        return Err(Failure::StateSize);
+    }
+    if (!last && len != STATE_CHUNK) || (offset > 0 && len == 0) {
+        return Err(Failure::Protocol);
+    }
+    u32::try_from(end).map_err(|_| Failure::StateSize)
 }
 
 fn budget(store: &mut Store<State>) -> wasmtime::Result<()> {
@@ -77,7 +106,7 @@ fn budget(store: &mut Store<State>) -> wasmtime::Result<()> {
 }
 
 impl Guest {
-    fn new(pre: &ExtensionPre<State>) -> wasmtime::Result<Self> {
+    fn new(pre: &ExtensionPre<State>, saved: bool) -> wasmtime::Result<Self> {
         let limits = StoreLimitsBuilder::new()
             .memories(MAX_MEMORIES)
             .memory_size(MAX_MEMORY)
@@ -96,13 +125,29 @@ impl Guest {
         store.limiter(|state| &mut state.limits);
         store.set_hostcall_fuel(MAX_LIFT);
         budget(&mut store)?;
-        let bindings = pre.instantiate(&mut store)?;
-        Ok(Self { store, bindings })
+        let instance = pre.instance_pre().instantiate(&mut store)?;
+        let bindings = Extension::new(&mut store, &instance)?;
+        let saved = if saved {
+            Some(Saved {
+                restore: instance.get_typed_func(&mut store, "restore")?,
+                snapshot: instance.get_typed_func(&mut store, "snapshot")?,
+                phase: Phase::Restore(0),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            store,
+            bindings,
+            saved,
+        })
     }
 
     fn invoke(&mut self, operation: Operation) -> wasmtime::Result<Response> {
         let store = &mut self.store;
-        budget(store)?;
+        if self.saved.is_none() {
+            budget(store)?;
+        }
         let output = match operation {
             Operation::CallTool {
                 name,
@@ -169,22 +214,88 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn open(&mut self, scope: Scope) -> Result<(), Failure> {
+    pub(crate) fn open(&mut self, scope: Scope, saved: bool) -> Result<(), Failure> {
         if self.guests.contains_key(&scope) {
             return Err(Failure::Scope);
         }
         if self.guests.len() == MAX_STORES {
             return Err(Failure::Capacity);
         }
-        let guest = Guest::new(&self.pre).map_err(|_| Failure::Instantiate)?;
+        let guest = Guest::new(&self.pre, saved).map_err(|_| Failure::Instantiate)?;
         self.guests.insert(scope, guest);
         Ok(())
     }
 
+    pub(crate) fn restore(
+        &mut self,
+        scope: Scope,
+        offset: u32,
+        data: Vec<u8>,
+        last: bool,
+    ) -> Result<(), Failure> {
+        let guest = self.guests.get_mut(&scope).ok_or(Failure::Scope)?;
+        let saved = guest.saved.as_mut().ok_or(Failure::Contract)?;
+        if saved.phase != Phase::Restore(offset) {
+            return Err(Failure::Protocol);
+        }
+        saved.phase = Phase::Done;
+        let end = next(offset, data.len(), last)?;
+        if !saved
+            .restore
+            .call(&mut guest.store, (offset, data, last))
+            .map_err(|_| Failure::StateInvalid)?
+            .0
+        {
+            return Err(Failure::StateInvalid);
+        }
+        saved.phase = if last {
+            Phase::Ready
+        } else {
+            Phase::Restore(end)
+        };
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&mut self, scope: Scope, offset: u32) -> Result<Reply, Failure> {
+        let guest = self.guests.get_mut(&scope).ok_or(Failure::Scope)?;
+        let saved = guest.saved.as_mut().ok_or(Failure::Contract)?;
+        if saved.phase != Phase::Snapshot(offset) {
+            return Err(Failure::Protocol);
+        }
+        saved.phase = Phase::Done;
+        let ((bytes, last),) = saved
+            .snapshot
+            .call(&mut guest.store, (offset,))
+            .map_err(|_| Failure::StateInvalid)?;
+        let end = next(offset, bytes.len(), last)?;
+        if !last {
+            saved.phase = Phase::Snapshot(end);
+        }
+        Ok(Reply::State {
+            scope,
+            offset,
+            data: data_encoding::BASE64.encode(&bytes),
+            last,
+        })
+    }
+
     pub(crate) fn invoke(&mut self, scope: Scope, operation: Operation) -> Result<Reply, Failure> {
         let guest = self.guests.get_mut(&scope).ok_or(Failure::Scope)?;
+        if let Some(saved) = &mut guest.saved {
+            if !matches!(saved.phase, Phase::Restore(0) | Phase::Ready) {
+                return Err(Failure::Protocol);
+            }
+            saved.phase = Phase::Done;
+        }
         match guest.invoke(operation) {
-            Ok(response) => Ok(Reply::Result(response)),
+            Ok(response) => {
+                if let Some(saved) = &mut guest.saved
+                    && matches!(&response.output, Output::Tool(Ok(_)) | Output::Event)
+                {
+                    saved.phase = Phase::Snapshot(0);
+                }
+                Ok(Reply::Result(response))
+            }
             Err(error) => {
                 let invalidated = guest.store.data().invalidated;
                 self.guests.remove(&scope);
@@ -241,7 +352,7 @@ mod tests {
     fn guest() -> Guest {
         let bytes = include_bytes!("../fixtures/guest.wasm");
         let runtime = Runtime::compile(bytes).ok().unwrap();
-        Guest::new(&runtime.pre).unwrap()
+        Guest::new(&runtime.pre, false).unwrap()
     }
 
     #[test]
