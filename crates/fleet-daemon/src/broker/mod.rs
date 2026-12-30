@@ -816,8 +816,8 @@ impl SessionHooks for Hooks {
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
             inner.resume_held(session);
-            // A look can have met the close that failed.
-            inner.ask_hour(&mut inner.state.lock(), session);
+            // A look, the last delegate or a stop of the last message can have met the close.
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
             inner.after_idle(session);
             inner.stop_over(session);
         }
@@ -1053,13 +1053,13 @@ impl SessionHooks for Hooks {
     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
         if let Some(inner) = self.0.upgrade() {
             inner.release_idle_grant(session, life);
-            inner.ask_hour(&mut inner.state.lock(), session);
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
         }
     }
 
     fn claim_released(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            inner.ask_hour(&mut inner.state.lock(), session);
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
         }
     }
 

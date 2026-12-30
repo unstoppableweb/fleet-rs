@@ -23,6 +23,7 @@ use crate::{Kernel, ServiceError, ServiceResult};
 
 mod queue;
 mod run;
+mod state;
 pub(crate) use queue::Queue;
 pub(crate) use run::Audit;
 
@@ -892,7 +893,11 @@ impl Dispatch {
                 stores: Vec::new(),
             })
         };
-        let result = self.exchange(running, caller, key, &request).await;
+        let result = if cfg!(test) && approval.id == state::CHECKLIST {
+            state::edit(&mut running.worker, &caller, &key, &request).await
+        } else {
+            self.exchange(running, caller, key, &request).await
+        };
         if result
             .as_ref()
             .is_ok_and(|reply| reply["error"] != "protocol")

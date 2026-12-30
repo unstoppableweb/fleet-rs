@@ -451,6 +451,11 @@ async fn serve_inner(
                         break CloseMode::Goodbye(GoodbyeReason::ProtocolViolation);
                     }
                     Some(Ok(Err(failure))) => {
+                        if let fleet_protocol::Salvage::Request { method, .. } = &failure.salvage
+                            && method.as_deref() == Some("run_extension")
+                        {
+                            conn.audit_invalid_extension();
+                        }
                         decode_failures += 1;
                         tracing::debug!(
                             error = %failure,
@@ -573,6 +578,10 @@ impl Conn {
         }
     }
 
+    fn audit_invalid_extension(&self) {
+        tracing::info!(target: "fleet::audit", caller = self.caller.kind(), phase = "request", result = "invalid", "run_extension");
+    }
+
     async fn on_request(&mut self, request: Request) -> Flow {
         #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
         let received = Instant::now();
@@ -580,6 +589,9 @@ impl Conn {
         self.requests += 1;
         self.shared.metrics.requests.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = meta.validate() {
+            if matches!(body, RequestBody::RunExtension(_)) {
+                self.audit_invalid_extension();
+            }
             return self.reply(id, Err(error)).await;
         }
         // Every request is audited and gated here, once, before any method is
@@ -1170,8 +1182,7 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
-    // Not for a tree: when its time runs out below an ACP session, the rest
-    // of it can run on.
+    // Not for a tree: its stop goes on, but a session of it can still refuse.
     let one_session = matches!(
         body,
         RequestBody::StopSession {
@@ -1179,6 +1190,7 @@ async fn run_request(
             ..
         }
     );
+    let tree = matches!(&body, RequestBody::StopSession { scope, .. } if !scope.is_session());
     let receipt = (deadline.is_some() && one_session)
         .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
@@ -1219,10 +1231,11 @@ async fn run_request(
                         if observing || listing {
                             ctx.cancel.cancel();
                         }
-                        let mut error = ProtoError::new(
-                            fleet_protocol::ErrorCode::Timeout,
-                            format!("deadline of {} ms exceeded", limit.as_millis()),
-                        );
+                        let mut text = format!("deadline of {} ms exceeded", limit.as_millis());
+                        if tree {
+                            text = "Fleet still stops the tree. Stop it again to read the result.".into();
+                        }
+                        let mut error = ProtoError::new(fleet_protocol::ErrorCode::Timeout, text);
                         error.stop_accepted = receipt.is_some_and(|flag| flag.load(Ordering::Acquire));
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
                         if listing {

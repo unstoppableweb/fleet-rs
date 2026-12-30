@@ -441,6 +441,8 @@ struct Inner {
     generation: u64,
     host_state: RemoteState,
     storage_failed: bool,
+    // Saved rows that do not decode: the host stays off and no save replaces them.
+    unreadable: Vec<&'static str>,
     stopped: bool,
 }
 
@@ -479,17 +481,18 @@ impl RemoteService {
         hostname: &str,
         catalogs: CatalogEvents,
     ) -> ServiceResult<Arc<Self>> {
-        let settings = load(&store, format!("remote.settings/{}", origin.key()))
+        let mut unreadable = Vec::new();
+        let settings = load_row(&store, &origin, "settings", &mut unreadable)
             .await?
             .unwrap_or(Settings {
                 enabled: false,
                 name: format!("{hostname} (fleet)"),
             });
-        let messaging = load(&store, format!("remote.messaging/{}", origin.key()))
+        let messaging = load_row(&store, &origin, "messaging", &mut unreadable)
             .await?
             .unwrap_or_default();
         let pins: Vec<PinRecord> =
-            load::<Vec<StoredPin>>(&store, format!("remote.devices/{}", origin.key()))
+            load_row::<Vec<StoredPin>>(&store, &origin, "devices", &mut unreadable)
                 .await?
                 .unwrap_or_default()
                 .into_iter()
@@ -547,6 +550,7 @@ impl RemoteService {
                 generation: 0,
                 host_state: RemoteState::Connecting,
                 storage_failed: false,
+                unreadable,
                 stopped: false,
             }),
         });
@@ -1245,6 +1249,7 @@ impl RemoteService {
         let owner = Arc::clone(self);
         self.finish(async move {
             let _commit = owner.commit.lock().await;
+            owner.readable("messaging")?;
             let mut settings = owner.get_remote_messaging();
             settings.apply(change);
             if settings == owner.inner.lock().messaging {
@@ -1309,7 +1314,11 @@ impl RemoteService {
         self.catalogs.announce(Catalog::RemoteControl);
     }
     fn live(inner: &Inner) -> bool {
-        inner.settings.enabled && inner.identity.is_some() && inner.auth.is_some() && !inner.stopped
+        inner.settings.enabled
+            && inner.unreadable.is_empty()
+            && inner.identity.is_some()
+            && inner.auth.is_some()
+            && !inner.stopped
     }
     fn cancel_inactive(&self) {
         let inner = self.inner.lock();
@@ -1498,7 +1507,17 @@ impl RemoteService {
         Ok((identity, pkcs8))
     }
 
+    fn readable(&self, row: &str) -> ServiceResult<()> {
+        if self.inner.lock().unreadable.contains(&row) {
+            return Err(ServiceError::unavailable(format!(
+                "Fleet cannot read the saved Remote Control {row} row, so it does not change it"
+            )));
+        }
+        Ok(())
+    }
+
     async fn save<T: Serialize + Sync>(&self, kind: &str, value: &T) -> ServiceResult<()> {
+        self.readable(kind)?;
         let value = serde_json::to_vec(value)
             .map_err(|_| ServiceError::internal("Remote Control state could not be encoded"))?;
         self.store
@@ -1521,6 +1540,11 @@ impl RemoteService {
                 reason: RemoteErrorReason::StorageUnavailable,
                 detail: Some("removal_not_saved".to_owned()),
             }
+        } else if !inner.unreadable.is_empty() {
+            RemoteState::Error {
+                reason: RemoteErrorReason::StorageUnavailable,
+                detail: Some(format!("{}_unreadable", inner.unreadable.join("_and_"))),
+            }
         } else if inner.settings.enabled && inner.storage_failed {
             RemoteState::Error {
                 reason: RemoteErrorReason::StorageUnavailable,
@@ -1536,7 +1560,7 @@ impl RemoteService {
         let mut pending: Vec<_> = inner.pending.values().map(|p| p.display.clone()).collect();
         pending.sort_by(|a, b| a.request.cmp(&b.request));
         RemoteControl {
-            enabled: inner.settings.enabled && !inner.storage_failed,
+            enabled: inner.settings.enabled && !inner.storage_failed && inner.unreadable.is_empty(),
             name: inner.settings.name.clone(),
             state,
             devices: inner
@@ -2111,6 +2135,7 @@ impl RemoteService {
     }
 
     async fn remove(&self, device: &str, except: Option<&str>) -> ServiceResult<()> {
+        self.readable("devices")?;
         let key = {
             let mut inner = self.inner.lock();
             // Removal acts on the current account's pin only.
@@ -2397,6 +2422,24 @@ fn opaque_id() -> String {
         .into_uuid()
         .to_string()
 }
+/// Loads a row, or adds its name to `unreadable`. A database error still fails.
+async fn load_row<T: serde::de::DeserializeOwned>(
+    store: &Store,
+    origin: &Origin,
+    row: &'static str,
+    unreadable: &mut Vec<&'static str>,
+) -> ServiceResult<Option<T>> {
+    let key = format!("remote.{row}/{}", origin.key());
+    let bytes = store
+        .read(move |conn| fleet_store::kv::get(conn, &key))
+        .await?;
+    let value = bytes.map(|bytes| serde_json::from_slice(&bytes));
+    if matches!(value, Some(Err(_))) {
+        tracing::warn!(row, "Remote Control stays off: cannot read a saved row");
+        unreadable.push(row);
+    }
+    Ok(value.and_then(Result::ok))
+}
 async fn load<T: serde::de::DeserializeOwned + Send + 'static>(
     store: &Store,
     key: String,
@@ -2497,6 +2540,7 @@ pub(crate) async fn handle(
         }
         RequestBody::GetRemoteControl => service.get_remote_control(),
         RequestBody::GetRemoteMessaging => {
+            service.readable("messaging")?;
             return Ok(ResponseBody::RemoteMessaging(
                 service.get_remote_messaging(),
             ));

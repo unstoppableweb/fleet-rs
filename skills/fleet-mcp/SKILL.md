@@ -202,7 +202,10 @@ or change the settings or endpoint of another session (`fleet_session_send`,
 only if that session runs with no more autonomy than the agent: modes rank `plan` < `ask` <
 `accept_edits` < `full_access`. It cannot create, resume or fork a session into a mode above
 its own floor (`fleet_session_create`, `fleet_session_resume`, `fleet_session_fork`).
-Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can update its
+Otherwise fleetd refuses with `Unauthorized`: ask the person. A change with
+`fleet_session_set` is checked again right before it takes effect, and a refusal leaves the
+settings as they are. If your own permission fell, ask the person; any other refusal says
+itself what to do. An agent can update its
 own pending sends (`fleet_scheduled_update`) from the original process or, once that
 process stops serving it, from the same session after resume. The target must still
 be within reach. It can cancel (`fleet_scheduled_cancel`) sends its session tree scheduled.
@@ -428,7 +431,7 @@ Create and change things:
   When adding ri creates multiple choices, name the agent
   in the request or set `[acp].default_agent` to keep your previous default.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
-  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
+  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, upload staging, attachment delivery, local file references on local drives, and cleanup sweeps are supported (UNC, device, and non-local drive paths are refused with `InvalidRequest`), while scheduled sends with attachments return `Unsupported`.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Without full access, a caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI. An HTTP MCP client is such a caller. Such a caller can attach again only a copy that Fleet stored for the receiving session. The refusal is the same if the file does not exist.
   Claude and ACP sessions read the image bytes that Fleet checked.
@@ -438,7 +441,7 @@ Create and change things:
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
-  `all`), or get one.
+  `all`), or get one. A listed item with `error.code` `unreadable` stands in for a record that Fleet cannot read; get, update and cancel fail for it.
 - `fleet_scheduled_update`, `fleet_scheduled_cancel` - move or re-text a pending send, or
   cancel it.
 - `fleet_session_approve` - answer a pending approval or question. An agent cannot answer
@@ -603,7 +606,8 @@ Destructive (confirm with the user first):
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
-  With `scope: tree` a timeout is an error: descendants can still run, so stop the tree again.
+  With `scope: tree` a timeout is an error, but Fleet still stops the tree. Stop it again: it
+  joins each close that still runs and gives its own result.
   Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.

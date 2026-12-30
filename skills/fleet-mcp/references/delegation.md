@@ -404,11 +404,12 @@ The last answer of its run goes to its parent, and the turn tells it so. If that
 Other idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
-or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
+or `held_until_next_turn`. For the last two, `note` ends with "A restart of Fleet can lose this message."
+A peer message wakes an eligible parked top-level session by default.
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
-starting, the tool can return `queued` without a `note`: a new session without a first turn starts
+starting, the tool can return `queued` without a reason in `note`: a new session without a first turn starts
 one for the message when its start is complete. While Fleet must still
 continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
 held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.

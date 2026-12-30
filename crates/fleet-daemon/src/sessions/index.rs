@@ -403,16 +403,23 @@ impl Live {
     }
     /// Counts a mode edit to `mode` as received and registers it with the
     /// harness; it stays pending until the returned value is dropped (once
-    /// the actor applied it, or it was refused).
+    /// the actor applied it, or it was refused). A `guarded` edit can be
+    /// refused, so it only holds automatic answers: its switch withdraws them.
     pub(super) fn mode_edit_pending(
         &self,
         mode: fleet_core::model::PermissionMode,
+        guarded: bool,
     ) -> ModeEditPending {
+        let registered = if guarded {
+            PermissionMode::FullAccess
+        } else {
+            mode
+        };
         self.mode_edits.fetch_add(1, Ordering::SeqCst);
         ModeEditPending {
             count: Arc::clone(&self.mode_edits),
             harness: Arc::clone(&self.handle),
-            edit: self.handle.begin_mode_edit(mode),
+            edit: self.handle.begin_mode_edit(registered),
             mode,
         }
     }

@@ -1291,7 +1291,9 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     /// answers permission requests itself
     /// ([`HarnessSession::answers_automatically`]) answers none
     /// automatically, and an edit below full access withdraws its automatic
-    /// authority at once. `None`: the harness keeps no record.
+    /// authority at once. Full access can also mean "only hold the automatic
+    /// answers", for an edit that can still be refused. `None`: the harness
+    /// keeps no record.
     fn begin_mode_edit(&self, mode: PermissionMode) -> Option<ModeEditId> {
         let _ = mode;
         None

@@ -8,9 +8,12 @@
 //! - the subtree is found by walking the store's `parent_id` index level by
 //!   level (`sessions::descendants`): O(subtree), iterative, no recursion,
 //!   capped at [`MAX_TREE`] sessions;
-//! - the named session goes first (so it can start nothing new), then its
-//!   descendants, with at most [`TREE_CONCURRENCY`] in flight. They are stopped
-//!   also when the named session does not close, unless the caller may not stop it;
+//! - the named session is asked first, so a refusal changes nothing. When its close
+//!   begins, its descendants close beside it, at most [`SHUTDOWN_PARALLELISM`] at
+//!   once: no close waits for a slow one. They are stopped also when the named
+//!   session does not close, unless the caller may not stop it;
+//! - a stop has no time limit of its own. When the time of its caller ends, or the
+//!   caller leaves, only the answer ends;
 //! - a descendant is told why before it goes: a stopped one gets an
 //!   `ancestor_stopped` notice, an interrupted one `ancestor_interrupted`;
 //! - a stop re-walks the tree for sessions created while it was running
@@ -24,8 +27,10 @@ use fleet_core::{SessionId, WorktreeId};
 use fleet_harness::CloseMode;
 use fleet_store::sessions::{self, TreeNode};
 use futures::stream::{self, StreamExt as _};
+use tokio_util::sync::CancellationToken;
 
 use super::actor::{CallError, ClosePolicy, Command};
+use super::lifecycle::SHUTDOWN_PARALLELISM;
 use super::ops::check_target;
 use super::{SessionManager, env::Env};
 use crate::ctx::Caller;
@@ -34,7 +39,7 @@ use crate::reach::{CallerAuthority, Reach};
 
 /// Largest subtree a tree operation accepts.
 pub(super) const MAX_TREE: usize = 8192;
-/// Descendants stopped/interrupted at once.
+/// Descendants interrupted or reopened at once.
 pub(super) const TREE_CONCURRENCY: usize = 16;
 /// Re-walks of the tree for sessions that appeared during a stop.
 const MAX_ROUNDS: usize = 4;
@@ -45,9 +50,11 @@ pub(super) type Compared = Option<(CallerAuthority, HashSet<SessionId>)>;
 pub(super) struct TreeStop {
     pub(super) started: tokio::time::Instant,
     announced: std::sync::Once,
+    /// The close of the named session goes on, after its announcement: only its end is open.
+    pub(super) accepted: CancellationToken,
     tree: SessionId,
     ids: Vec<SessionId>,
-    /// The named session, when it did not close: only the starts below it end.
+    /// The named session, until it has closed: only the starts below it end.
     stays: Option<SessionId>,
 }
 
@@ -56,6 +63,7 @@ impl TreeStop {
         Self {
             started: tokio::time::Instant::now(),
             announced: std::sync::Once::new(),
+            accepted: CancellationToken::new(),
             tree,
             ids: std::iter::once(root)
                 .chain(nodes.iter().map(|node| node.id))
@@ -139,7 +147,7 @@ impl Env {
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
         let auth = &self.check_targets(admission, &stopping.ids).await?;
-        let closed = self.close_session(
+        let mut closed = Box::pin(self.close_session(
             root,
             CloseMode::Stop,
             ClosePolicy::Stop,
@@ -147,10 +155,19 @@ impl Env {
             Some(Arc::clone(&stopping)),
             admission,
             None,
-        );
+        ));
+        // Only a root that accepts its close lets the others go. Nobody waits here for its end.
+        let refused = tokio::select! {
+            biased;
+            ended = &mut closed => Some(ended.err()),
+            () = stopping.accepted.cancelled() => None,
+        };
+        #[cfg(feature = "test-support")]
+        self.close_pauses.tree_accepted.pause(root).await;
+        let mut closing = refused.is_none().then_some(closed);
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<(SessionId, ServiceError)> = Vec::new();
-        if let Err(error) = closed.await {
+        if let Some(error) = refused.flatten() {
             if error.unsent_cause == Some(UnsentCause::CallerRefused) {
                 return Err(error);
             }
@@ -163,8 +180,17 @@ impl Env {
         for round in 0..=MAX_ROUNDS {
             // In this order a start that is too early to be ended here has a row below.
             let mut found = TreeStop::new(tree, root, &nodes);
-            found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
+            // Until the root has closed it can still refuse: what waits for it stays.
+            let stays = closing.is_some() || failures.iter().any(|(id, _)| *id == root);
+            found.stays = stays.then_some(root);
             found.announce(self);
+            // It can take the last message that held the run of a session that refused. No close
+            // of that session comes after it.
+            if let Some(hooks) = self.hooks() {
+                for (id, _) in &failures {
+                    hooks.may_start_again(*id);
+                }
+            }
             #[cfg(feature = "test-support")]
             self.close_pauses.tree_stop.pause(root).await;
             // After a failed read the last list counts, and the next round reads again.
@@ -174,13 +200,14 @@ impl Env {
                 .filter(|n| attempted.insert(n.id))
                 .map(|n| n.id)
                 .collect();
-            if victims.is_empty() || round == MAX_ROUNDS {
+            let root_end = closing.take();
+            if root_end.is_none() && (victims.is_empty() || round == MAX_ROUNDS) {
                 let late = || ServiceError::unavailable("new sessions still start in it");
                 end = unread.or_else(|| (!victims.is_empty()).then(late));
                 break;
             }
             let env = Arc::clone(self);
-            let results: Vec<Option<(SessionId, ServiceError)>> = stream::iter(victims)
+            let below = stream::iter(victims)
                 .map(|id| {
                     let env = Arc::clone(&env);
                     let stopping = Arc::clone(&stopping);
@@ -189,10 +216,12 @@ impl Env {
                         stopped.err().map(|error| (id, error))
                     }
                 })
-                .buffer_unordered(TREE_CONCURRENCY)
-                .collect()
-                .await;
-            failures.extend(results.into_iter().flatten());
+                .buffer_unordered(SHUTDOWN_PARALLELISM)
+                .collect::<Vec<Option<(SessionId, ServiceError)>>>();
+            // The next read needs the end of the root: then it can start nothing more.
+            let root_end = async { root_end?.await.err().map(|error| (root, error)) };
+            let (root_end, below) = tokio::join!(root_end, below);
+            failures.extend(root_end.into_iter().chain(below.into_iter().flatten()));
         }
         let ids = failures.iter().take(20).map(|(id, _)| id.to_string());
         let ids = ids.collect::<Vec<_>>().join(", ");

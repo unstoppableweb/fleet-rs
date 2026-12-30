@@ -598,6 +598,15 @@ impl Rig {
             .expect("read durable remote state row")
             .map(|bytes| serde_json::from_slice(&bytes).expect("decode durable remote state JSON"))
     }
+    async fn swap(&self, key: &str, value: &[u8]) -> Vec<u8> {
+        let id = key.to_owned();
+        let old = self.db.read(move |conn| fleet_store::kv::get(conn, &id));
+        let old = old.await.expect("read the row").expect("the row exists");
+        let (key, value) = (key.to_owned(), value.to_vec());
+        let write = fleet_store::WriteCmd::PutKv { key, value };
+        self.db.write(write).await.expect("write the row");
+        old
+    }
     fn fail_saves(&self) {
         let conn = rusqlite::Connection::open(self.temp.path().join("fleet.db"))
             .expect("open fixture connection for failing saves");
@@ -1386,6 +1395,37 @@ async fn a_pin_saved_without_an_account_needs_a_new_approval() {
             .admit(&device.device_id, &device.public_key, device.kind),
         Err(AdmitRefusal::NotPaired)
     ));
+    rig.canopy.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_row_stops_only_what_needs_it_and_stays_unchanged() {
+    let provider = Provider::new().await;
+    let mut rig = Rig::new(provider.origin.clone()).await;
+    rig.sign_in().await;
+    rig.enable().await;
+    let device = request();
+    pair(&rig.remote, device.clone()).await;
+    for row in ["settings", "devices"] {
+        let key = format!("remote.{row}/{}", rig.origin.key());
+        let saved = rig.swap(&key, b"{").await;
+        rig.reopen(provider.origin.clone()).await;
+        let enable = rig.remote.set_remote_control(Some(true), None).await;
+        assert_eq!(enable.is_err(), row == "settings");
+        let control = rig.remote.get_remote_control();
+        assert!(!control.enabled);
+        let state = serde_json::to_value(control.state).unwrap();
+        assert_eq!(state["detail"], format!("{row}_unreadable"));
+        assert!(rig.remote.run().borrow().is_none());
+        assert_eq!(rig.swap(&key, &saved).await, b"{");
+    }
+    rig.swap("canopy.device_id", &[0xff]).await;
+    rig.reopen(provider.origin.clone()).await;
+    assert!(rig.remote.run().borrow().is_some());
+    assert!(rig.remote.pinned(&device.device_id).is_some());
+    let refused = rig.canopy.start().await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Unavailable);
+    assert_eq!(rig.swap("canopy.device_id", &[0xff]).await, [0xff]);
     rig.canopy.shutdown().await;
 }
 

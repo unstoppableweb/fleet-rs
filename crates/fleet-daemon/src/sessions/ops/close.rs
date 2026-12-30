@@ -81,6 +81,7 @@ impl Env {
                                 .is_some_and(|current| Arc::ptr_eq(&current, &live))
                         {
                             stopping.announce(self);
+                            stopping.accepted.cancel();
                         }
                         Some((close.mode, close.result.subscribe()))
                     };
@@ -226,6 +227,8 @@ impl Env {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(self);
+            // From here on it can wait for a job, or ask the agent again.
+            stopping.accepted.cancel();
         }
         // A dispatch repair does not park a failed session that was stopped.
         if mode == CloseMode::Stop && matches!(session.state, SessionState::Failed { .. }) {

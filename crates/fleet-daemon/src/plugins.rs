@@ -411,8 +411,15 @@ impl PluginService {
     /// Catalog lock for the atomic importer migration. Catalog mutations take
     /// this before the shared selection lock, so a migration holds the same
     /// order while it rechecks ownership and commits the replacement.
-    pub(crate) async fn lock_for_import(&self) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock_catalog(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.catalog_lock.clone().lock_owned().await
+    }
+
+    pub(crate) async fn check_removal(&self, name: &str) -> fleet_store::Result<()> {
+        let name = name.to_owned();
+        self.db
+            .read(move |conn| fleet_store::plugins::check_plugin_removal(conn, &name))
+            .await
     }
 
     /// Finishes the non-transactional side effects after a migration batch
@@ -708,6 +715,7 @@ impl PluginService {
 
     async fn remove_inner(&self, name: &str) -> ServiceResult<CatalogChange> {
         let _guard = self.catalog_lock.lock().await;
+        self.check_removal(name).await?;
         let key = name.to_owned();
         let entry = match readable(self.db.read(move |conn| get(conn, &key)).await)? {
             Some(None) => return Err(ServiceError::not_found(format!("plugin `{name}`"))),
@@ -719,7 +727,7 @@ impl PluginService {
             ));
         }
         let Some(entry) = entry else {
-            let change = self.publish_catalog_change(name, None, true).await?;
+            let change = self.publish_catalog_change(name, None, true, false).await?;
             tracing::warn!(plugin = %name, "removed an unreadable catalog entry; its files stay");
             self.catalogs.announce(Catalog::Plugins);
             return Ok(change);
@@ -733,7 +741,7 @@ impl PluginService {
         })
         .await
         .map_err(|error| ServiceError::internal(format!("wrapper task: {error}")))??;
-        let change = match self.publish_catalog_change(name, None, true).await {
+        let change = match self.publish_catalog_change(name, None, true, false).await {
             Ok(change) => change,
             Err(mut error) => {
                 if let Some(retired) = retired
@@ -782,6 +790,10 @@ impl PluginService {
             .db
             .read(move |conn| fleet_store::plugins::get(conn, &name))
             .await?;
+        let new_source = matches!(&previous, Some(old) if old.source != entry.source);
+        if new_source {
+            self.check_removal(&entry.name).await?;
+        }
         // Pin the new root before it can be the only thing referencing it.
         let new_root = plugin_ref(entry)?;
         let store = self.store.clone();
@@ -794,7 +806,7 @@ impl PluginService {
             old.root != entry.root || old.inventory.extension != entry.inventory.extension
         });
         let change = self
-            .publish_catalog_change(&entry.name, Some(entry), changed)
+            .publish_catalog_change(&entry.name, Some(entry), changed || new_source, new_source)
             .await?;
         if matches!(notice, CatalogNotice::Announce) {
             self.catalogs.announce(Catalog::Plugins);
@@ -815,6 +827,7 @@ impl PluginService {
         name: &str,
         replacement: Option<&PluginEntry>,
         refresh: bool,
+        new_source: bool,
     ) -> ServiceResult<CatalogChange> {
         let _guard = self.selection_lock.lock().await;
         let mut change = CatalogChange::default();
@@ -837,7 +850,10 @@ impl PluginService {
             if let Some(entry) = replacement {
                 let mut changed = scope == "session" && selection.is_enabled(name);
                 for approval in &mut selection.extensions {
-                    if approval.id == name && !approval.stale && !approval.matches(entry) {
+                    if approval.id == name
+                        && !approval.stale
+                        && (new_source || !approval.matches(entry))
+                    {
                         approval.stale = true;
                         stamp(approval, None, false);
                         changed = true;

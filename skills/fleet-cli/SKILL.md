@@ -494,8 +494,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
-  codes map to `1`—while full `fleetd.exe` startup remains blocked until
-  Windows attachment-root and file-vault support land). On Windows, IPC checks
+  codes map to `1`). On Windows, IPC checks
   match client and `fleetd` `TokenUser` SIDs under the same user account;
   mixed-elevation setups are not guaranteed to work. On Windows, `fleetd`
   stores a random 128-bit named pipe path (`\\.\pipe\fleetd-<32-hex>`) in
@@ -673,7 +672,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   is out of reach. The floor never rises while the agent's harness process lives. A send
   or steer from an agent is checked when it arrives and again right before the harness
   takes it, so one whose agent was narrowed meanwhile is refused even after it was
-  accepted. The same floor applies to the fleet tools (`fleet_delegate`,
+  accepted. A change with `fleet session set` is checked again right before it takes
+  effect, and a refusal leaves the settings as they are. If the agent's own permission
+  fell, ask the person; any other refusal says itself what to do.
+  The same floor applies to the fleet tools (`fleet_delegate`,
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).
@@ -973,7 +975,7 @@ can change any. Fleet checks the agent's autonomy again at delivery. If the targ
 is then out of reach, the send fails.
 
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
-  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones.
+  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones. An item with `error.code` `unreadable` stands in for a record that Fleet cannot read; `show`, `update` and `cancel` fail for it.
 - `fleet scheduled show <sch> [--json]` shows one send, with its text, options, turn and error.
 - `fleet scheduled update <sch> [--at T | --in D] [--text <text|->]` moves a pending send
   and/or replaces its text. Attachments and options are kept.
@@ -1513,7 +1515,7 @@ and nothing is sent. The transcript shows `[attachment NAME (KIND, SIZE) PATH]`.
 stay while the session's worktree does.
 
 The first prompt and later sends use the same file checks. Protected stores cannot be
-attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
+attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, upload staging, attachment delivery, local file references on local drives, and cleanup sweeps are supported (UNC, device, and non-local drive paths are refused with `InvalidRequest`), while scheduled sends with attachments return `Unsupported`.
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 Without full access, a caller cannot attach a file by path. Write the path into the text, or
@@ -1737,6 +1739,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   A stopped session is resumed by the next `send` (if it can resume).
   `Stopping` means the command is waiting for the result. A second Stop
   joins the active stop. Wait for the result before you resume the session.
+  With `--tree`, the stop goes on when you end the command, or when the command stops to wait
+  after 10 minutes. Run it again: it joins each close that still runs and gives its own result.
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -2650,7 +2654,7 @@ An open pairing window shows `link open until <time>` in Unix milliseconds.
 `fleet remote status --json` returns the full `RemoteControl` object.
 The `devices`, `sessions` and `pairing.pending` fields are arrays.
 The `state.kind` field names the state.
-If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off.
+If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off. If saved settings, messaging or devices cannot be read, `state.detail` ends with `_unreadable`, Remote Control stays off, and commands that need them fail.
 
 | Command | Result |
 |---|---|

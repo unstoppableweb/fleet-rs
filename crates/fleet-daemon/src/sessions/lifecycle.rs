@@ -24,11 +24,11 @@ const MIN_SCAN_PERIOD: Duration = Duration::from_millis(25);
 const IDLE_PARK_CONCURRENCY: usize = 2;
 /// Sessions closed concurrently when a worktree is removed by force.
 const SHUTDOWN_CONCURRENCY: usize = 32;
-/// Sessions closed concurrently at daemon shutdown. Closing is mostly waiting
+/// Sessions closed concurrently at daemon shutdown, and in a tree stop. Closing is mostly waiting
 /// (an interrupt, a process going away), so this is wide: a thousand idle
 /// sessions are parked in a handful of waves, and the sessions with a turn
 /// running, which spend the interrupt grace, go first.
-const SHUTDOWN_PARALLELISM: usize = 256;
+pub(super) const SHUTDOWN_PARALLELISM: usize = 256;
 /// Overall budget for closing sessions at shutdown.
 const SHUTDOWN_SESSIONS_BUDGET: Duration = Duration::from_secs(20);
 /// Longest a forced worktree removal waits for its sessions to let go (a
