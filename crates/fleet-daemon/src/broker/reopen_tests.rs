@@ -15261,6 +15261,8 @@ fn message_of_two_blocks() -> (TurnInput, String) {
 /// that also sent one is told, and that line stops no held message of a person.
 #[tokio::test]
 async fn a_lost_message_of_the_person_starts_no_turn() {
+    use fleet_core::session_credential::SessionCredential;
+
     use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
     use crate::sessions::TurnFrom;
 
@@ -15276,8 +15278,15 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
         evidence: Evidence::Credential,
     });
     let (input, shown) = message_of_two_blocks();
+    // The cleaned front is shorter, and the text behind it stays whole.
+    let value = SessionCredential::generate(SessionId::new()).to_env_value();
+    let front = format!("[{value}]\n");
+    let mut behind = TurnInput::text(format!("{front}behind a front"));
+    let start = std::iter::once(Some(front.len()));
+    behind.meta.prepend_authorship(start);
     for (caller, input) in [
         (Caller::Person, input),
+        (Caller::Person, behind),
         (agent, TurnInput::text("from an agent")),
     ] {
         let mut ctx = RequestCtx::internal();
@@ -15295,12 +15304,13 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
     Box::pin(wait_for("the notices", || async {
         let chat = stored_notices(&rig, busy, &codes).await.len();
         let told = stored_notices(&rig, sender, &codes).await.len();
-        ((chat, told) == (2, 1)).then_some(())
+        ((chat, told) == (3, 1)).then_some(())
     }))
     .await;
     let chat = stored_notices(&rig, busy, &codes).await;
     assert!(chat[0].1.ends_with(&shown), "{chat:?}");
-    assert!(!chat[1].1.contains("from an agent"), "{chat:?}");
+    assert!(chat[1].1.ends_with("\n\nbehind a front"), "{chat:?}");
+    assert!(!chat[2].1.contains("from an agent"), "{chat:?}");
     assert_eq!(rig.queued(busy).len(), 0, "the person has the notice");
     assert_eq!(rig.queued(sender).len(), 1);
 

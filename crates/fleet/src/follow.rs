@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail};
 use fleet_client::{Client, Subscription, SubscriptionItem, TurnSubmission};
 use fleet_core::event::{
-    ApprovalRequest, Delta, EventKind, ItemBody, Role, TurnInput, TurnOutcome,
+    ApprovalRequest, Delta, EventKind, ItemBody, Notice, Role, TurnInput, TurnOutcome,
 };
 use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId, TurnId};
@@ -462,8 +462,8 @@ struct View {
     fresh_line: bool,
     /// Requests already shown.
     offered: HashSet<RequestId>,
-    /// The words of a notice, when it was the last event: its item can follow.
-    noticed: Option<String>,
+    /// A notice, when it was the last event: its item can follow.
+    noticed: Option<Notice>,
 }
 
 impl View {
@@ -558,7 +558,7 @@ impl View {
                     if matches!(
                         notice.code.as_str(),
                         "steer_dropped" | "delivery_unknown" | "held_turn_not_sent"
-                    ) && noticed.as_ref() != Some(&notice.message) =>
+                    ) && noticed.as_ref() != Some(&notice) =>
                 {
                     self.event(EventKind::Notice { notice }, false, ended)?;
                     self.noticed = None;
@@ -585,7 +585,7 @@ impl View {
             EventKind::Notice { notice } if !as_json => {
                 self.break_line()?;
                 note(&format!("  [{:?}] {}", notice.severity, notice.message));
-                self.noticed = Some(notice.message);
+                self.noticed = Some(notice);
             }
             _ => {}
         }
@@ -650,15 +650,23 @@ fn only_a_stored_word_on_a_message_is_printed() {
 #[cfg(test)]
 #[test]
 fn a_notice_with_an_event_and_an_item_is_printed_once() {
-    let notice = serde_json::json!({"type": "notice", "severity": "warning",
-        "code": "delivery_unknown", "message": "words"});
+    let (unknown, dropped) = ("delivery_unknown", "steer_dropped");
     let mut view = View::new();
-    // The later items are of other messages with the same words.
-    for (posted, printed) in [(true, true), (false, false), (false, true), (false, true)] {
+    // The words are always the same. Only the first item belongs to an event.
+    for (posted, code, printed) in [
+        (true, unknown, true),
+        (false, unknown, false),
+        (false, unknown, true),
+        (false, unknown, true),
+        (true, unknown, true),
+        (false, dropped, true),
+    ] {
+        let notice = serde_json::json!({"type": "notice", "severity": "warning",
+            "code": code, "message": "words"});
         let kind = if posted {
-            serde_json::from_value(notice.clone()).map(|notice| EventKind::Notice { notice })
+            serde_json::from_value(notice).map(|notice| EventKind::Notice { notice })
         } else {
-            let item = serde_json::json!({"id": ItemId::new(), "body": notice.clone()});
+            let item = serde_json::json!({"id": ItemId::new(), "body": notice});
             serde_json::from_value(item).map(|item| EventKind::ItemUpserted { item })
         };
         view.fresh_line = false;

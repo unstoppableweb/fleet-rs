@@ -3665,7 +3665,7 @@ async fn interrupting_with_a_steering_message_waiting_cancels_the_cli_queue() {
     let evs = r.events.until_turn_end().await;
     assert_eq!(turn_ends(&evs), [&TurnOutcome::Interrupted]);
     assert!(
-        tags(&evs).contains(&"item:notice:steer_dropped".to_owned()),
+        tags(&evs).contains(&"settled:false".to_owned()),
         "{:?}",
         tags(&evs)
     );
@@ -3886,9 +3886,10 @@ async fn a_close_drops_what_waits_in_a_running_turn() {
     let (started, _) = started_after_close(&mut r, held).await;
     assert_eq!(started.len(), 0, "{started:?}");
     let evs = until_exit(&mut r).await;
-    let said = "Not delivered, cancelled before the agent took it: ";
-    let said = ["older", "next prompt", "newer"].map(|w| format!("{said}{w}"));
-    assert_eq!(words(&evs), said);
+    // The daemon has the words for a steer.
+    let said = "Not delivered, cancelled before the agent took it: next prompt";
+    assert_eq!(words(&evs), [said]);
+    assert_eq!(count(&tags(&evs), "settled:false"), 3);
 }
 
 /// Way 2: the turn has just ended and the message waits. Each order of the
@@ -3916,7 +3917,8 @@ async fn a_close_drops_what_waits_after_the_turn_ended() {
         r.session.close(mode).await.unwrap();
         let (started, _) = started_after_close(&mut r, held).await;
         assert_eq!(started.len(), 0, "{mode:?}, {idle_first}: {started:?}");
-        assert_eq!(words(&until_exit(&mut r).await).len(), 1);
+        let evs = tags(&until_exit(&mut r).await);
+        assert_eq!(count(&evs, "settled:false"), 1);
     }
 }
 
@@ -3983,9 +3985,8 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
         }
         let evs = until_exit(&mut r).await;
         let expected: &[&str] = match case {
-            "taken" => &[],
-            "queued" => &["and the tests", "next prompt"],
-            _ => &["and the tests"],
+            "queued" => &["next prompt"],
+            _ => &[],
         };
         assert_eq!(unknown(&evs), expected, "{case}");
         assert_eq!(words(&evs).len(), expected.len(), "{case}");
@@ -4010,9 +4011,13 @@ async fn the_words_name_the_text_of_the_sender() {
     let long = "x".repeat(70);
     let cut = blocks([&format!("{long} {secret}"), "", ""]);
     let mut r = rig(RigOptions::default());
-    let _ = r.start("go").await;
-    for input in [mail, split, cut, blocks([head, tail, ""])] {
-        r.session.steer(input).await.unwrap();
+    for mut input in [mail, split, cut, blocks([head, tail, ""])] {
+        input.meta.set_echo(fleet_core::ItemId::new());
+        r.session.start_turn(TurnId::new(), input).await.unwrap();
+        let uuid = r.cli.recv().await["uuid"].as_str().unwrap().to_owned();
+        r.cli.send(&lifecycle(&uuid, "queued")).await;
+        r.cli.send(RESULT_OK).await;
+        let _ = r.events.until_turn_end().await;
     }
     let expected = ["hello", "a b", &long, "(no text to show)"];
     assert_eq!(unknown(&until_exit(&mut r).await), expected);
@@ -4051,7 +4056,34 @@ async fn an_interrupt_drops_a_steer_from_before_the_running_turn() {
             r.cli.send(&lifecycle(uuid, "cancelled")).await;
         }
         let evs = until_exit(&mut r).await;
-        assert_eq!(words(&evs).len(), held.len(), "{:?}", words(&evs));
+        let dropped = if asked { held.len() } else { 0 };
+        assert_eq!(count(&tags(&evs), "settled:false"), dropped);
+    }
+}
+
+/// After `idle`, no `result` lists a steer that the CLI already ended: it is reported once. One
+/// that is still queued, or has no receipt, can run later.
+#[tokio::test]
+async fn idle_reports_a_steer_that_ended_without_a_proof() {
+    for (state, listed, told) in [
+        ("", false, 0),
+        ("queued", false, 0),
+        ("started", false, 1),
+        ("completed", false, 1),
+        ("completed", true, 0),
+    ] {
+        let mut r = rig(RigOptions::default());
+        let prompt = send_echoed(&mut r, "go", true).await;
+        let steer = send_echoed(&mut r, "and the tests", false).await;
+        let taken = [prompt.as_str(), steer.as_str()];
+        let taken = &taken[..=usize::from(listed)];
+        r.cli.send(&result_listing(taken)).await;
+        r.cli.send(&lifecycle(&steer, state)).await;
+        r.cli.send(IDLE).await;
+        r.cli.send(IDLE).await;
+        let tags = tags(&until_exit(&mut r).await);
+        let unknown = count(&tags, "input_delivery_unknown");
+        assert_eq!(unknown, told, "{state} {listed}: {tags:?}");
     }
 }
 

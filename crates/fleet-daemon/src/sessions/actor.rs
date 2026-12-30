@@ -1501,6 +1501,7 @@ pub(super) struct Actor {
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
+    open_steers: Vec<held_input::OpenSteer>,
     accepted_start: Option<(TurnId, bool)>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
@@ -1824,6 +1825,7 @@ impl Actor {
             held_input: None,
             held_start: None,
             held_text: std::collections::HashMap::new(),
+            open_steers: Vec::new(),
             accepted_start: None,
             refused_input: None,
             prior_last_turn: None,
@@ -5229,7 +5231,9 @@ impl Actor {
                     if let Some(claim) = legacy_claim {
                         claim.commit();
                     }
-                    self.accepted_start = Some((turn, self.held_start.take().is_some()));
+                    let held = self.held_start.take();
+                    self.accepted_start = Some((turn, held.is_some()));
+                    self.keep_charge(turn, held.map(|(charge, _)| charge));
                     if (self.finished || !self.has_turn(turn))
                         && let Some((_, true)) = self.accepted_start.take()
                     {
@@ -6760,12 +6764,13 @@ impl Actor {
             let mut input = input.clone();
             let echo = ItemId::new();
             input.meta.set_echo(echo);
-            if let Some(turn) = self
+            let into = self
                 .turn
                 .as_ref()
                 .map(|t| t.id)
-                .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
-            {
+                .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id));
+            self.open_steer((echo, into), provenance, &input).await;
+            if let Some(turn) = into {
                 self.expect_echo(turn, &mut input, provenance, EchoKind::Steer);
             }
             let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
@@ -6809,6 +6814,7 @@ impl Actor {
             if steered.is_err() && !unknown {
                 self.forget_echo(echo);
             }
+            self.answer_steer(echo, steered.is_ok()).await;
             let ended = turn.filter(|turn| !self.has_turn(*turn));
             // Nothing went out, so the history of the turn stays complete.
             let unsent = acp && refused || matches!(steered, Err(HarnessError::NotDispatched(_)));
@@ -8600,6 +8606,11 @@ impl Actor {
                     MailVerdict::Refused
                 };
                 self.on_acp_mail_receipt(echo, verdict);
+                if item.is_none() {
+                    self.lose_steers(false, Some(echo)).await;
+                }
+                self.open_steers
+                    .retain(|s| item.is_none() || s.echo != echo);
                 let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
                 if let Some(id) = item {
                     let unsourced = self.unsourced.iter().position(|i| *i == id);
@@ -8615,6 +8626,7 @@ impl Actor {
                 }
             }
             HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
+                self.lose_steers(true, Some(echo)).await;
                 if cancelled {
                     self.on_acp_mail_receipt(echo, MailVerdict::Cancelled);
                     Box::pin(self.on_input_settled(echo, None)).await;
@@ -12091,6 +12103,8 @@ impl Actor {
         if let Some((turn, true)) = self.accepted_start.take() {
             Box::pin(self.settle_held_start(turn)).await;
         }
+        // No word on them can come any more.
+        self.lose_steers(true, None).await;
         // Whatever the harness said last must reach the store before the
         // session leaves the live set.
         self.flush_items().await;
@@ -12879,9 +12893,7 @@ impl Actor {
                 ..
             }
         ) {
-            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
-                self.held_input_in_chat(turn);
-            }
+            self.message_in_chat(&item);
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {
