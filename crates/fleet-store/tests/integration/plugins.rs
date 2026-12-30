@@ -102,6 +102,28 @@ async fn catalog_round_trips_and_is_ordered_by_name() {
 }
 
 #[tokio::test]
+async fn plugin_catalog_reads_report_a_fixed_message_and_code() {
+    let dir = tempfile::tempdir().unwrap();
+    open(&dir).close().await.unwrap();
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    conn.execute(
+        "INSERT INTO plugins VALUES ('alpha', ?1, 0)",
+        [r#"{"name":"alpha","root":false}"#],
+    )
+    .unwrap();
+    for error in [
+        plugins::get(&conn, "alpha").unwrap_err(),
+        plugins::list(&conn).unwrap_err(),
+    ] {
+        assert!(matches!(error, StoreError::Serde(_)));
+        assert_eq!(
+            error.to_string(),
+            "serialization error: cannot decode the plugin catalog entry (internal)"
+        );
+    }
+}
+
+#[tokio::test]
 async fn session_selection_reads_report_a_fixed_message_and_code() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
