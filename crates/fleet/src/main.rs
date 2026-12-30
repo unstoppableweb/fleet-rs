@@ -237,7 +237,8 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
         };
         return (code, Some(text));
     }
-    let mut message = format!("{error:#}");
+    let own = error.downcast_ref::<ProtoError>();
+    let mut message = own.map_or_else(|| format!("{error:#}"), |e| e.message.clone());
     let code = match client_error {
         Some(fleet_client::ClientError::Daemon(e)) => e.code,
         Some(fleet_client::ClientError::Timeout { method, .. })
@@ -246,8 +247,8 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
             message = format!("{message}. {UNKNOWN_RESULT}");
             ErrorCode::Timeout
         }
-        // No daemon answer gives a code.
-        _ => ErrorCode::Unknown,
+        // No code, or the one that `coded` kept.
+        _ => own.map_or(ErrorCode::Unknown, |e| e.code),
     };
     let text = if as_json {
         let body = serde_json::json!({"code": code, "message": message}).to_string();
@@ -256,6 +257,19 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
         safe_lines(&format!("fleet: {message}"))
     };
     (1, Some(text))
+}
+
+/// The code of a failed request: the daemon's, or `timeout` at the client's limit.
+fn code_of(error: &fleet_client::ClientError) -> Option<ErrorCode> {
+    let timeout = matches!(error, fleet_client::ClientError::Timeout { .. });
+    error.code().or(timeout.then_some(ErrorCode::Timeout))
+}
+
+/// An error with its own words and the code of the failed request, for `report`.
+/// Without a code it stays as it is, so `report` still finds a closed pipe in it.
+fn coded(code: Option<ErrorCode>, error: anyhow::Error) -> anyhow::Error {
+    let Some(code) = code else { return error };
+    ProtoError::new(code, format!("{error:#}")).into()
 }
 
 /// The text line of an error. Its words can come from the daemon or a
@@ -281,6 +295,37 @@ mod tests {
         let (code, text) = super::report(&error, false, false);
         assert_eq!(code, 1);
         assert!(text.unwrap().contains("connection"));
+    }
+
+    /// The words of the command stay, in both forms, and the code goes with them.
+    #[test]
+    fn replaced_words_keep_the_code_of_the_request() {
+        use fleet_client::ClientError;
+        let timeout = ClientError::Timeout {
+            method: "background_command",
+            after: std::time::Duration::from_secs(600),
+        };
+        let refused = ClientError::Daemon(ProtoError::conflict("private detail"));
+        for (error, code) in [(timeout, "timeout"), (refused, "conflict")] {
+            let words = || anyhow::anyhow!("own words").context("start");
+            let kept = super::coded(super::code_of(&error), words());
+            let (exit, line) = super::report(&kept, true, true);
+            assert_eq!(exit, 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&line.expect("a line")).expect("JSON"),
+                json!({"code": code, "message": "start: own words"})
+            );
+            assert_eq!(
+                super::report(&kept, false, true),
+                super::report(&words(), false, true)
+            );
+        }
+        // An answer that was no error has no code: a closed stdout pipe is still no error.
+        let closed = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            super::report(&super::coded(None, closed), true, false),
+            (0, None)
+        );
     }
 
     /// The `(exit, JSON)` of a refusal with its own shape, or `None` for the general one.
