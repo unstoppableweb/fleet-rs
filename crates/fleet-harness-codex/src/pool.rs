@@ -1531,7 +1531,9 @@ fn remove_slot(
 fn write_tmp(path: &std::path::Path, file: &QuarantineFile) -> std::io::Result<PathBuf> {
     let bytes = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let mut out = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut out, &bytes)?;
+    out.sync_all()?;
     Ok(tmp)
 }
 

@@ -4290,7 +4290,9 @@ that harness is gone or at its usage limit and costs no model call.
     or lacks its record list, is unknown as a whole and is never written
     over. Survivors and unknown records stay in `children.json`; a check
     scans a copy, so writers keep the last complete set, and writes the file
-    only when the set changed. The Codex quarantine waits for the survivors'
+    only when the set changed. Each write is synced before it replaces the
+    file, so a power loss leaves the old list or the new one.
+    The Codex quarantine waits for the survivors'
     running processes (it treats a zombie as gone) and refuses thread loads
     while an app-server record is unknown or the registry is damaged. The
     file names the boot of the computer in which it was written (macOS and
