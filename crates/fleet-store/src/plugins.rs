@@ -12,8 +12,10 @@ use rusqlite::types::Value;
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::repo::{blob, json_col, query_opt, query_rows};
+use crate::repo::{blob, fixed_json_col, query_opt, query_rows};
 use crate::types::SelectionScope;
+
+const CATALOG_DECODE_MESSAGE: &str = "cannot decode the plugin catalog entry (internal)";
 
 /// Fetches a catalog plugin by name.
 pub fn get(conn: &Connection, name: &str) -> Result<Option<PluginEntry>> {
@@ -21,7 +23,7 @@ pub fn get(conn: &Connection, name: &str) -> Result<Option<PluginEntry>> {
         conn,
         "SELECT data FROM plugins WHERE name = ?1",
         vec![Value::Text(name.to_owned())],
-        |row| json_col(row, 0),
+        |row| fixed_json_col(row, 0, CATALOG_DECODE_MESSAGE),
     )
 }
 
@@ -32,7 +34,7 @@ pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
         conn,
         "SELECT data FROM plugins ORDER BY name",
         Vec::new(),
-        |row| json_col::<PluginEntry>(row, 0),
+        |row| fixed_json_col(row, 0, CATALOG_DECODE_MESSAGE),
     )
 }
 
@@ -263,12 +265,7 @@ pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {
 }
 
 fn selection_col(row: &rusqlite::Row<'_>, index: usize) -> Result<SelectionRecord> {
-    const MESSAGE: &str = "cannot decode the plugin selection (internal)";
-    json_col(row, index).map_err(|error| match error {
-        StoreError::Serde(_) => StoreError::Serde(MESSAGE.into()),
-        StoreError::Corrupt(_) => StoreError::Corrupt(MESSAGE.into()),
-        other => other,
-    })
+    fixed_json_col(row, index, "cannot decode the plugin selection (internal)")
 }
 
 /// The stored selection of `scope`, if one was ever set.
