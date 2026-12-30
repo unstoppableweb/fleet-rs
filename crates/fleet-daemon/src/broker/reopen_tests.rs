@@ -4002,6 +4002,29 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
     rig.kernel.shutdown().await;
 }
 
+/// After a restart of the computer the group of an old process can name another program.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_does_not_stand_for_a_process_of_another_boot() {
+    let rig = Rig::new().await;
+    let mut program = OldProgram::start(0);
+    let process = program.identity();
+    let _member = OldProgram::start(process.pid);
+    program.end();
+    let (child, mut sends) = lost_person_turn(&rig, process).await;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    let sql = "UPDATE broker_delivery_owner_operations SET outcome =
+        json_set(outcome, '$.boot', ?1) WHERE kind = 'dispatch' AND substr(outcome, 1, 1) = '{'";
+    let other = Some(uuid::Uuid::now_v7().to_string());
+    for (boot, free) in [(crate::boot_id(), false), (None, false), (other, true)] {
+        assert_ne!(db.execute(sql, [&boot]).unwrap(), 0);
+        let stop = ask_as_person(&rig, stop_of(child)).await;
+        assert_eq!(stop.is_ok(), free, "{boot:?}: {stop:?}");
+    }
+    opens_with_one_dispatch(&rig, child, &mut sends).await;
+    rig.kernel.shutdown().await;
+}
+
 /// The program runs, but it is not the one that ran the turn.
 #[cfg(unix)]
 #[tokio::test]
@@ -14615,6 +14638,12 @@ async fn only_a_turn_that_ran_lets_the_next_line_start_one() {
 /// store accepts the turn. The turn does not start, and the line stays.
 #[tokio::test]
 async fn plan_mode_before_the_acceptance_keeps_the_line() {
+    for report in [false, true] {
+        Box::pin(refuse_a_line_in_plan_mode(report)).await;
+    }
+}
+
+async fn refuse_a_line_in_plan_mode(report: bool) {
     use fleet_core::Change::Keep;
 
     let rig = Box::pin(Rig::new()).await;
@@ -14637,8 +14666,19 @@ async fn plan_mode_before_the_acceptance_keeps_the_line() {
         .update_settings(tab, Keep, Keep, plan, None);
     Box::pin(change).await.unwrap();
     release.send(()).unwrap();
-    // Refused before it was sent: Fleet looks one more time, and then it waits.
-    assert_eq!(delivery.await.unwrap(), Some(Delivery::Retry));
+    // Refused before it was sent. That is no try: no count, and no later report waits for it.
+    assert_eq!(delivery.await.unwrap(), Some(Delivery::Held));
+    let tries = |batch: &super::state::Notices| (batch.retries, batch.retry_at);
+    assert_eq!(tries(&inner.state.lock().notices[&tab]), (0, None));
+    assert!(lines_wait(&rig, tab), "the tab can park");
+    if report {
+        Box::pin(commit_test_report(inner, tab, other)).await;
+        rig.report(tab, other);
+        Box::pin(inner.deliver_now(tab)).await;
+        let texts = texts_of_turns(&rig, tab, 2).await;
+        assert!(texts[1].contains(&line), "the line goes with it: {texts:?}");
+        return Box::pin(rig.kernel.shutdown()).await;
+    }
     assert_eq!(rig.queued(tab).len(), 1);
     let delivery = Box::pin(inner.deliver_now(tab)).await;
     assert_eq!(delivery, Some(Delivery::Held));
@@ -14826,6 +14866,98 @@ async fn line_waits_in_a_run(case: &str) {
     assert_eq!(delivery, Some(Delivery::Held), "a turn for a line");
     assert_eq!(rig.user_texts(child).await.len(), turns);
     assert_eq!(rig.queued(child).len(), 1, "the line waits");
+    rig.kernel.shutdown().await;
+}
+
+/// A line waits for a delegate without a run, and its next run begins during the delivery: before
+/// the slot, or before the claim. The run gives no slot and no turn for the line. A delivery whose
+/// batch ended with a stop takes no slot of the next run, either.
+#[tokio::test]
+async fn a_run_that_begins_during_a_delivery_gets_no_turn_for_a_line() {
+    for case in ["slot", "claim", "stop"] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(run_begins_in_a_delivery(case))).await;
+    }
+}
+
+async fn run_begins_in_a_delivery(case: &str) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (inner, slot) = (rig.inner(), &rig.inner().gates.slot);
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    release_retry_holder(&rig, child).await;
+    settled_record(&rig, root, child).await;
+    lose_message(&rig, child, root, "lost").await;
+    let (reached, mut go) = slot.arm(child);
+    let broker = Arc::clone(inner);
+    let delivery = tokio::spawn(async move { broker.deliver_now(child).await });
+    reached.await.unwrap();
+    let (mut claim, last) = slot.arm(child);
+    if case == "claim" {
+        go.send(()).unwrap();
+        (&mut claim).await.unwrap();
+        go = last;
+    } else {
+        drop(last); // The second pass does not wait. `claim` says if it came.
+    }
+    if case == "stop" {
+        rig.kernel.sessions.stop(child).await.unwrap();
+        rig.resume(child).await;
+    }
+    follow_up(&rig, root, child, "!background shell job").await;
+    let wait = || {
+        let state = inner.state.lock();
+        let run = state.runs.get(&child)?;
+        run.owned_wait.filter(|_| run.wait_completion.is_some())
+    };
+    let before = wait_for("the next run waits for its job", async || wait()).await;
+    go.send(()).unwrap();
+    let want = [Delivery::Later, Delivery::Held][usize::from(case == "claim")];
+    assert_eq!(delivery.await.unwrap(), Some(want));
+    assert!(case == "claim" || claim.try_recv().is_err(), "a slot");
+    assert_eq!(wait(), Some(before), "the run waits as before");
+    assert_eq!(rig.user_texts(child).await.len(), 3, "a turn for a line");
+    assert_eq!(rig.queued(child).len(), usize::from(case != "stop"));
+    rig.kernel.shutdown().await;
+}
+
+/// 31, 32 or 33 lines wait in an open run when a delegate of it does not start. A park and a reopen
+/// hold them all. The run needs that answer, so it goes before the lines: a turn has 32 entries.
+#[tokio::test]
+async fn after_a_reopen_the_answer_for_a_run_goes_before_the_lines() {
+    for lines in [31, 32, 33] {
+        eprintln!("lines: {lines}");
+        mail_step("the whole case", Box::pin(answer_behind_lines(lines))).await;
+    }
+}
+
+async fn answer_behind_lines(lines: usize) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    release_retry_holder(&rig, child).await;
+    settled_record(&rig, root, child).await;
+    for n in 1..=32 + lines {
+        inner.told(child, format!("line {n}."), true);
+    }
+    // The task takes 32 lines with it.
+    follow_up(&rig, root, child, "!wait").await;
+    let waits = async || sessions.in_native_wait(child).then_some(());
+    wait_for("the task", waits).await;
+    rig.long_delegate(child).await;
+    rig.end_person_send_wait(child).await;
+    assert_eq!(rig.queued(child).len(), lines);
+    inner.told(child, "Delegate x did not start.".into(), false);
+    sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    let delivery = inner.deliver_now(child).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, child, 5).await;
+    assert!(texts[4].contains("Delegate x did not start."), "{texts:?}");
+    assert_eq!(rig.queued(child).len(), lines - 31, "the lines that wait");
     rig.kernel.shutdown().await;
 }
 

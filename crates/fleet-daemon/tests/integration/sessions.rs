@@ -16777,6 +16777,24 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn hosted_send_waits_up_to_ten_seconds_for_worktrees() {
+        let mut web = Box::pin(Web::open(slack_read_drivers())).await;
+        let waiting = web.restart_before_worktrees().await;
+        let mut send = Box::pin(web.send());
+        tokio::time::pause();
+        tokio::select! {
+            result = &mut send => panic!("reply before index wait: {result:?}"),
+            entered = tokio::time::timeout(WAIT, waiting.notified()) => entered.unwrap(),
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(futures::poll!(&mut send).is_pending());
+        let result = tokio::time::timeout(Duration::from_millis(1100), send).await;
+        assert_eq!(result.unwrap(), Err(Unconfirmed));
+        tokio::time::resume();
+        web.rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn hosted_revocation_during_worktree_start() {
         for incomplete in [false, true] {
             let mut web = Box::pin(Web::open(slack_read_drivers())).await;

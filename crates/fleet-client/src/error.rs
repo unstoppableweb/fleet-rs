@@ -36,6 +36,9 @@ impl fmt::Display for DisconnectReason {
             Self::Goodbye(GoodbyeReason::SlowConsumer) => {
                 f.write_str("the daemon dropped this client for reading too slowly")
             }
+            Self::Goodbye(GoodbyeReason::Reconnect) => {
+                f.write_str("the daemon asks this client to connect again")
+            }
             Self::Goodbye(other) => write!(f, "the daemon said goodbye ({other:?})"),
             Self::Eof => f.write_str("the daemon closed the connection"),
             Self::Io(e) => write!(f, "transport error: {e}"),
