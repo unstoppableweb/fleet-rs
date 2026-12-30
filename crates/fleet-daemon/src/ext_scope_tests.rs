@@ -2199,7 +2199,9 @@ async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
     use tokio::time::{Duration, advance, pause, resume, timeout};
 
     let rig = approved().await;
-    let calls = Calls::new();
+    let mut calls = Calls::new();
+    // `advance` moves only the Tokio clock, so the last start needs a later limit.
+    crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
     calls.count(&rig, "1").await;
     let (last, watcher) = calls.watch_idle_store().await;
     let (attempt, released) = {
@@ -2293,6 +2295,8 @@ async fn a_job_that_takes_dispatch_at_idle_expiry_keeps_the_worker() {
     release.send(()).unwrap();
 
     assert_eq!(job.await.unwrap()["output"]["tool"]["Ok"], "2");
+    // The old timer gets the lock after the job. It must leave the worker.
+    calls.count(&rig, "3").await;
     rig.kernel.shutdown().await;
 }
 
