@@ -37,6 +37,9 @@ pub(super) async fn edit(
             return Err(WorkerError::Refused(opened));
         }
         let result = exchange(worker, caller, key, request, old.as_ref()).await;
+        if matches!(&result, Err(WorkerError::Refused(reply)) if reply["error"] == "trap") {
+            return Err(WorkerError::StateNotSaved);
+        }
         let trapped = matches!(&result, Ok((reply, _)) if reply["error"] == "trap");
         if !trapped && worker.end_cause().is_none() {
             let close = worker.exchange(&json!({"op":"close","scope":key})).await;

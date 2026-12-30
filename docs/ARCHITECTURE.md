@@ -12338,9 +12338,11 @@ This keeps removal atomic and avoids a second set of files to recover.
 
 **Standalone extension worker.** `fleet-ext-host` binds the base WIT world.
 An explicit saved open also requires both `saved-extension` exports. Use a
-fresh instance per saved edit. Restore before the tool. Only tool success
-or a button action permits a snapshot. Transfer at most eight consecutive
-128 KiB pieces per direction. Only the last can be short. The offset counts
+fresh instance per saved edit. Omit restore only if no row exists. A false
+restore result rejects the data. Never invoke the tool after a refusal.
+Only a successful tool reply or button action permits a snapshot. Transfer
+at most eight consecutive 128 KiB pieces per direction. Only the last can
+be short. The offset counts
 bytes. A final empty first piece means empty data, not a missing list.
 All steps share the fuel and epoch budget. No guest chooses a storage key.
 The daemon checks the caller at the first byte of each state frame. It
@@ -12412,14 +12414,17 @@ be on. The approval must be current, settled and valid for tools (§10, Extensio
 consent). A project default cannot substitute for a session approval.
 
 Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
-The saved `checklist` path has no production pin yet. It cannot extend admission.
+Only tests dispatch saved `checklist` edits. There is no production pin.
+
 Under exclusive dispatch, read the committed list, then use a fresh guest
 for one edit. Close it even on failure. This avoids a second mutable copy
 after rollback or loss of a reply. A single 3 s deadline covers open through
 close. Equal bytes cause no write. Otherwise authorize one save before the
 reply. Recheck retirement, cancellation, shutdown, authority and deadline
 at the writer. Keep dispatch through commit. A later refusal to release the
-reply cannot undo a commit. Eviction never starts a save.
+reply cannot undo a commit. Eviction never starts a save. A new instance
+restores the committed bytes even after a failed withdrawal.
+
 Consent to a different root cannot replace the pin. The daemon reads the
 complete stored root into a bounded file map. It verifies the digest before
 it reads tool metadata or takes component bytes from that map. Both operations
@@ -12455,8 +12460,8 @@ starting a task. Do not use the generic request timeout. Allow up to 5 seconds f
 discovery or 60 seconds for a call. Use a shorter client limit if present.
 The target lookup, package read and all waits use this same deadline.
 Check it before submitting the read and before returning the admission.
-Check it again at the first byte of each `open` and `invoke`. An expired
-request cannot start another action. Let a sent exchange finish and
+Check it again at the first byte of each `open`, `restore`, `invoke` and
+`snapshot`. An expired request cannot start another action. Let a sent exchange finish and
 discard a late reply. Never repeat the call.
 
 Serve admitted calls in submission order. Only the head can reserve dispatch.
@@ -12492,8 +12497,9 @@ If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
 approval after withdrawal also gets a new, empty store.
 The daemon checks the caller and the scope when it writes the first byte of
-`open` or `invoke` and again when it accepts the tool reply. Start the
-three-second exchange clock after the first guarded write. A wait for the
+`open`, `restore`, `invoke` or `snapshot` and again when it accepts the tool
+reply. For ordinary calls, start the three-second exchange clock after the
+first guarded write. A wait for the
 root lock uses the earlier root or request deadline, not the worker clock.
 A lower permission mode blocks the reply but does not close the store. The
 daemon never repeats a sent call.
@@ -12612,12 +12618,19 @@ code or plugin consent decisions. Its inputs are:
    then one or more `chunk` frames with base64 `data`, then `compile`.
    The worker checks the exact byte count and component digest before its
    single compile attempt. This digest is not the plugin root used for consent.
-2. `open`, `invoke` and `close` with a `scope` of two unsigned 64-bit numbers,
-   `session` and `activation`. The process fixes the component identity.
+2. `open`, `restore`, `invoke`, `snapshot` and `close` with a `scope` of two
+   unsigned 64-bit numbers, `session` and `activation`. The process fixes
+   the component identity.
    An `invoke` carries an `operation` with an `op` of `call-tool`, `render`
    or `on-event` and the WIT arguments (use `arguments_json` for the JSON string).
-3. The worker returns `ok: true`, an `output` with `invalidated`, or a fixed
-   `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
+3. An `open` with `saved: true` selects the saved WIT world. For `restore`,
+   send `offset`, base64 `data` and `last`. For `snapshot`, send `offset`
+   and receive base64 `data` and `last`. Both success replies repeat `scope`
+   and `offset`. A restore also returns `ok: true`. Invalid guest data does
+   not end the worker. Close the instance after a refusal, unless a trap
+   already removed it.
+4. For other requests the worker returns `ok: true`, an `output` with
+   `invalidated`, or a fixed `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
    or the string `event`. A trap removes only the affected store. A closed
    scope loses its state. End of input releases all stores and compiled code.
 
@@ -12646,8 +12659,9 @@ argument, an empty environment, `/` as its directory and no stderr.
   space. On macOS only the watchdog enforces the limit.
 - **Time.** A start has 10 seconds, with the upload and the compile. The daemon
   checks cancellation and the deadline before each spawn attempt, including
-  retries when the executable is busy. Each `open`,
-  `invoke` and `close` has 3 seconds. The two-second limit of the worker must
+  retries when the executable is busy. Each `open`, `restore`, `invoke`,
+  `snapshot` and `close` has at most 3 seconds. A saved edit shares one
+  3-second limit across all five operations. The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
@@ -12674,8 +12688,10 @@ argument, an empty environment, `/` as its directory and no stderr.
 
 One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
-The 256 MiB total bounds linear memory, not process RSS. Instantiation and
-each invocation get 10 million fuel units and a two-second epoch deadline.
+The 256 MiB total bounds linear memory, not process RSS. Ordinary instances
+get 10 million fuel units and a two-second epoch deadline at instantiation
+and again for each invocation. A saved instance gets that budget only once,
+at instantiation. Restore, invocation and snapshot use the remaining budget.
 Guest transfers have a separate 256 KiB lifting budget. The worker compiles
 without memory images and precomputed tables, because their size follows the
 declared sizes and not the upload. Memories and tables get their data at `open`.

@@ -942,6 +942,81 @@ async fn saved_edit(calls: &Calls, rig: &Fixture, arguments: Value) -> Result<Va
 }
 
 #[tokio::test]
+async fn saved_lists_distinguish_missing_empty_and_full_transfers() {
+    use fleet_store::plugins::{ExtensionState, extension_state};
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    let db = &rig.kernel.deps.store;
+    let id = rig.id;
+    let read = || async {
+        db.read(move |conn| extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    saved_edit(&calls, &rig, json!({"same":true}))
+        .await
+        .unwrap();
+    assert_eq!(read().await.data, b"0");
+    for (revision, data) in [(1, vec![]), (2, vec![b'3'; 1_048_576])] {
+        db.write(WriteCmd::SaveExtensionState(
+            id,
+            "checklist".into(),
+            ExtensionState { revision, data },
+        ))
+        .await
+        .unwrap();
+        saved_edit(&calls, &rig, json!({})).await.unwrap();
+        let row = read().await;
+        if revision == 1 {
+            assert_eq!((row.revision, row.data.len()), (2, 0));
+        } else {
+            assert_eq!(row.data.len(), 1_048_576);
+            assert_eq!(row.data[0], b'4');
+            assert!(row.data[1..].iter().all(|byte| *byte == b'3'));
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_skip_snapshot_after_escaped_overflow_and_close_after_failure() {
+    let rig = approved().await;
+    Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    let source = include_str!("../../fleet-ext-host/fixtures/state.wat")
+        .replace("      i32.const 0)", "      (if (i32.eq (local.get 3) (i32.const 7)) (then (i32.store (i32.const 8) (i32.const 200000)))) i32.const 0)")
+        .replace("(local.set $left", "(if (i32.eq (i32.load8_u (i32.const 1024)) (i32.const 50)) (then unreachable)) (local.set $left");
+    fs::write(
+        rig.dir.path().join("checklist/extension.wasm"),
+        wat::parse_str(source).unwrap(),
+    )
+    .unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.update("checklist").await.unwrap();
+    rig.enable(&plugins.get("checklist").await.unwrap()).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({"x":1})).await.unwrap()["error"],
+        "output"
+    );
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await,
+        Err(WorkerError::StateNotSaved)
+    );
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({"same":true}))
+            .await
+            .unwrap()["output"]["tool"]["Ok"],
+        "1"
+    );
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn saved_lists_survive_a_fifth_session_and_eviction_before_a_failed_start() {
     use crate::ext_worker::tests::{block_compile, released, spawned};
     let calls = Calls::new();
@@ -980,7 +1055,7 @@ async fn saved_lists_survive_a_fifth_session_and_eviction_before_a_failed_start(
         .unwrap();
     let mut attempt = Box::pin(calls.workers.invoke(&first.kernel, &ctx, call));
     tokio::select! {
-        () = gone.cancelled() => {}
+        _ = gone => {}
         reply = &mut attempt => panic!("worker did not leave before replacement: {reply:?}"),
     }
     tokio::time::pause();
