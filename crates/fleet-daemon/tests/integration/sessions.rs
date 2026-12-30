@@ -16805,16 +16805,34 @@ mod leases {
 
     #[tokio::test]
     async fn hosted_wait_ends_on_shutdown() {
+        hosted_wait_at_stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn hosted_wait_ends_before_remote_shutdown() {
+        hosted_wait_at_stop(false).await;
+    }
+
+    async fn hosted_wait_at_stop(lease_ends_first: bool) {
         let mut web = Box::pin(Web::open(slack_read_drivers())).await;
         let waiting = web.restart_before_worktrees().await;
+        let kernel = &web.rig.kernel;
         let mut send = Box::pin(web.send());
         tokio::time::timeout(WAIT, async {
             tokio::select! {
                 result = &mut send => panic!("reply before shutdown: {result:?}"),
                 () = waiting.notified() => (),
             }
-            web.rig.kernel.shutdown().await;
-            assert_eq!(send.await, Err(Unauthorized));
+            if lease_ends_first {
+                kernel.shutdown().await;
+                assert!(web.source.0.end().is_some());
+                assert_eq!(send.await, Err(Unconfirmed));
+            } else {
+                kernel.deps.shutdown.cancel();
+                assert_eq!(send.await, Err(Unconfirmed));
+                assert!(web.source.0.end().is_none() && web.source.0.pin_current());
+                kernel.shutdown().await;
+            }
         })
         .await
         .unwrap();

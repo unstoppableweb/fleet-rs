@@ -128,7 +128,8 @@ impl crate::Kernel {
         };
         let (tree, project) = (request.worktree, request.project);
         let index = self.worktrees.clone();
-        let unavailable = index.wait_ready().await.is_err() || index.index_incomplete_for(tree);
+        index.wait_ready().await.map_err(|_| Unconfirmed)?;
+        let unavailable = index.index_incomplete_for(tree);
         {
             let inner = remote.inner.lock();
             if !admitted(&inner) || !active(&mut || {}) {
