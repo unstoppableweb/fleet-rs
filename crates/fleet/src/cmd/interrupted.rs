@@ -68,6 +68,7 @@ pub(crate) async fn run(ctx: &Ctx, client: &Client, args: InterruptedArgs) -> Re
             let sessions = selected_sessions(&args.sessions, args.all)?;
             let cause = args.cause.map(Into::into);
             let outcome = client
+                .with_timeout(Some(Ctx::LONG_REQUEST))
                 .resume_interrupted(sessions, !args.no_continue, cause)
                 .await
                 .context("resume interrupted sessions")?;

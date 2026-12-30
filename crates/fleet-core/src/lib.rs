@@ -22,6 +22,7 @@ pub mod ids;
 pub mod import;
 pub mod label;
 pub mod limits;
+pub mod local_path;
 #[cfg(target_os = "macos")]
 pub mod macos_acl;
 pub mod mcp_servers;
@@ -61,6 +62,7 @@ pub use ids::{
     WorktreeGroupId, WorktreeId,
 };
 pub use label::WorktreeLabel;
+pub use local_path::check_local_path;
 pub use session_credential::SESSION_HOME_ENV;
 pub use slug::Slug;
 pub use speed::SessionSpeed;

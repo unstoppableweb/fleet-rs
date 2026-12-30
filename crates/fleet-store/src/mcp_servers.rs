@@ -6,7 +6,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, Row};
 
 use crate::error::{Result, StoreError};
-use crate::repo::{json_col, query_opt, query_rows};
+use crate::repo::{fixed_json_col, query_opt, query_rows};
 
 /// Fetches a catalog entry by its validated name.
 pub fn get(conn: &Connection, name: &McpServerName) -> Result<Option<McpServerEntry>> {
@@ -32,7 +32,7 @@ pub fn list(conn: &Connection) -> Result<Vec<McpServerEntry>> {
 
 fn entry_from_row(row: &Row<'_>) -> Result<McpServerEntry> {
     let name: String = row.get(0)?;
-    let config = json_col::<McpServerConfig>(row, 1)?;
+    let config: McpServerConfig = fixed_json_col(row, 1, "cannot read the MCP server (internal)")?;
     if config.name.as_str() != name {
         return Err(StoreError::Corrupt(
             "mcp_servers row name does not match its config".into(),

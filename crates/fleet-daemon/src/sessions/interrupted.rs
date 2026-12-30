@@ -1078,8 +1078,10 @@ impl SessionManager {
                                 for _ in 0..row.depth {
                                     let Some(parent) = ancestor else { break };
                                     ancestor = match env.get_optional_session(parent).await? {
-                                        Some(parent) if parent.state != SessionState::Stopped => parent.parent,
-                                        _ => return Err(ServiceError::conflict("This Antigravity delegate stays parked because a session above it in the delegation chain is stopped or missing.")),
+                                        // Below a failed session Fleet opens nothing by itself. A request still can.
+                                        Some(parent) if parent.state != SessionState::Stopped
+                                            && !(automatic && matches!(parent.state, SessionState::Failed { .. })) => parent.parent,
+                                        _ => return Err(ServiceError::conflict("This Antigravity delegate stays parked because a session above it in the delegation chain is stopped, failed or missing.")),
                                     };
                                 }
                                 let before = env.usage_mark(id);
