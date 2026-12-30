@@ -2853,4 +2853,5 @@ pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session aft
 pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
     Continue where you left off. If all of that work was already complete, do not do it again: \
     give its result once more. If you are not sure, check the state first \
-    (files, branch, tasks) and then go on.";
+    (files, branch, tasks) and then go on. A message that you sent and that still waited at the \
+    restart can be gone: look into the chat of its receiver before you send it again.";

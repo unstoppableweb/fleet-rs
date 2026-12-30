@@ -659,7 +659,9 @@ daemon restart without a persisted counter or deleted-child records.
     "The fleet daemon restarted and interrupted your last turn. Continue
     where you left off. If all of that work was already complete, do not do it
     again: give its result once more. If you are not sure, check the state
-    first (files, branch, tasks) and then go on." The record keeps `mid_turn`
+    first (files, branch, tasks) and then go on. A message that you sent and
+    that still waited at the restart can be gone: look into the chat of its
+    receiver before you send it again." The record keeps `mid_turn`
     also when the turn completed during the shutdown, and the text covers this
     case: the outcome does not decide, because without this turn a waiting
     delegate could stay stopped, an unread report would not wake its parent,
@@ -10721,8 +10723,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  `note`. The actor of a new session without a first turn asks the queue when the
-  session leaves `starting`. A hosted chat gets its first turn from its maker.
+  reason in `note`. The `note` of each answer `queued` or `held_until_next_turn`
+  ends with "A restart of Fleet can lose this message." The actor of a new
+  session without a first turn asks the queue when the session leaves
+  `starting`. A hosted chat gets its first turn from its maker.
   For a definite unsent refusal unrelated to policy, the tool can
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds

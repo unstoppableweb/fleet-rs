@@ -53,6 +53,7 @@ use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
 /// A delegate that runs until it is interrupted (about 15 minutes otherwise).
 const LONG: &str = "fake:chunks=9000,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
+const CAN_BE_LOST: &str = "A restart of Fleet can lose this message.";
 
 async fn run_tool_refusal(case: &str) {
     use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
@@ -6083,7 +6084,7 @@ async fn an_agent_message_that_does_not_wake_a_parked_tab_is_held() {
         )
         .await;
     assert_eq!(out["delivery"], "held_until_next_turn", "{out}");
-    assert!(out.get("note").is_none(), "{out}");
+    assert_eq!(out["note"], CAN_BE_LOST, "{out}");
 
     // A wake that fails holds the message too, and says why.
     *rig.probe.fail_open.lock() = Some(root);
@@ -6097,7 +6098,8 @@ async fn an_agent_message_that_does_not_wake_a_parked_tab_is_held() {
     assert_eq!(out["delivery"], "held_until_next_turn", "{out}");
     // The note holds a fixed code.
     assert_eq!(
-        out["note"], "not woken (runtime_error); the message is held for its next turn",
+        out["note"],
+        format!("not woken (runtime_error); the message is held for its next turn. {CAN_BE_LOST}"),
         "{out}"
     );
     assert_eq!(rig.state(root).await, SessionState::Parked);
@@ -6343,7 +6345,7 @@ async fn an_agent_message_to_a_parked_delegate_is_held() {
         )
         .await;
     assert_eq!(out["delivery"], "held_until_next_turn", "{out}");
-    assert!(out.get("note").is_none(), "{out}");
+    assert_eq!(out["note"], CAN_BE_LOST, "{out}");
     assert_eq!(rig.state(child).await, SessionState::Parked);
     assert_eq!(rig.user_texts(child).await.len(), turns, "no turn started");
     rig.kernel.shutdown().await;
@@ -7261,7 +7263,7 @@ async fn a_wake_follows_the_state_after_a_refusal() {
                 .as_ref()
                 .is_some_and(|out| out["delivery"] == "held_until_next_turn"
                     && out["note"]
-                        == "not woken (runtime_error); the message is held for its next turn"),
+                        == format!("not woken (runtime_error); the message is held for its next turn. {CAN_BE_LOST}")),
         "stop: {}; idle then parked: {}",
         to_stopped.text,
         to_parked.text
@@ -7300,7 +7302,7 @@ async fn a_delegate_that_parks_before_a_peer_message_is_not_resumed() {
     assert!(!reply.is_error, "{}", reply.text);
     let out: Value = serde_json::from_str(&reply.text).unwrap();
     assert_eq!(out["delivery"], "held_until_next_turn", "{out}");
-    assert!(out.get("note").is_none(), "{out}");
+    assert_eq!(out["note"], CAN_BE_LOST, "{out}");
     assert_eq!(rig.state(child).await, SessionState::Parked);
     assert_eq!(rig.user_texts(child).await.len(), turns, "no turn started");
     rig.kernel.shutdown().await;
@@ -27101,6 +27103,7 @@ async fn send_mail(rig: &Rig, from: SessionId, to: SessionId, text: &str) {
     let args = json!({"to": to, "message": text, "next_turn": true});
     let out = rig.tool(from, "fleet_send_message", args).await;
     assert_eq!(out["delivery"], "queued");
+    assert_eq!(out["note"], CAN_BE_LOST);
 }
 
 /// A helper asks its waiting parent and gets the answer. The last turn of the run counts.
