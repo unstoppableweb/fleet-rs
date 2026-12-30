@@ -4287,8 +4287,11 @@ that harness is gone or at its usage limit and costs no model call.
     scans a copy, so writers keep the last complete set, and writes the file
     only when the set changed. The Codex quarantine waits for the survivors'
     running processes (it treats a zombie as gone) and refuses thread loads
-    while an app-server record is unknown or the registry is damaged. A child
-    of a crashed daemon gets the EOF of the stdin its daemon held, and every
+    while an app-server record is unknown or the registry is damaged. The
+    file names the boot of the computer in which it was written (macOS and
+    Linux). After another boot every record is proven gone without a look at
+    the process table, because a group id can name another program then. A
+    file without a boot is checked record by record. A child of a crashed daemon gets the EOF of the stdin its daemon held, and every
     agent fleet runs exits on it.
 - Callers while an earlier run's processes may be alive (the owner's design
   B, "limit outside callers until leftovers are gone").
