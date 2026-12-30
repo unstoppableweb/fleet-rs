@@ -835,11 +835,20 @@ struct Calls {
 
 impl Calls {
     fn new() -> Self {
-        let workers = crate::ext_worker::tests::built();
+        Self::with_workers(crate::ext_worker::tests::built())
+    }
+
+    fn with_workers(workers: ExtWorkers) -> Self {
         Self {
             dispatch: workers.dispatch[0].clone(),
             workers,
         }
+    }
+
+    async fn watch_idle_store(&self) -> (Instant, tokio::sync::oneshot::Receiver<()>) {
+        let mut slot = self.dispatch.0.lock().await;
+        let running = slot.as_mut().unwrap();
+        (running.last, running.stores[0].watcher.take().unwrap())
     }
 
     async fn hold_notes(&self) -> OwnedMutexGuard<Option<Running>> {
@@ -2377,6 +2386,138 @@ async fn check_stalled_read(replace: bool) {
     assert_eq!(spawned(&calls.workers), u64::from(replace));
     resume();
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
+    use tokio::time::{Duration, advance, pause, resume, timeout};
+
+    let rig = approved().await;
+    let mut calls = Calls::new();
+    // `advance` moves only the Tokio clock, so the last start needs a later limit.
+    crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
+    calls.count(&rig, "1").await;
+    let (last, watcher) = calls.watch_idle_store().await;
+    let (attempt, recorded, released) = {
+        let slot = calls.dispatch.0.lock().await;
+        let running = slot.as_ref().unwrap();
+        (
+            Arc::clone(&running.attempt),
+            crate::ext_worker::tests::recorded_end(&running.worker),
+            crate::ext_worker::tests::released(&running.worker),
+        )
+    };
+    pause();
+    advance((last + Duration::from_secs(59)).saturating_duration_since(Instant::now())).await;
+    let alive_before_deadline = calls.dispatch.0.lock().await.is_some();
+    advance(Duration::from_secs(1)).await;
+    let closed = timeout(Duration::from_millis(100), watcher).await;
+    // The stop is recorded before the stores go, so before the process can end.
+    let planned = recorded();
+    let blocked = rig.kernel.queue().backoff.blocked(&attempt);
+    resume();
+
+    let leftover = calls.dispatch.0.lock().await.take();
+    let removed = leftover.is_none();
+    if let Some(leftover) = leftover {
+        leftover.worker.stop().await;
+    }
+    let cause = timeout(Duration::from_secs(5), released)
+        .await
+        .expect("the supervisor did not return the worker permit");
+    assert!(alive_before_deadline, "the worker ended before 60 s");
+    closed
+        .expect("the idle worker kept its store after 60 s")
+        .unwrap();
+    assert!(removed, "the idle worker kept its dispatch place");
+    assert_eq!(planned, Some(End::Stopped), "the stop was not recorded");
+    assert_eq!(cause, End::Stopped);
+    assert!(attempt.failure.get().is_none());
+    assert!(!blocked, "a planned idle stop delayed the next start");
+    calls.count(&rig, "1").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_job_resets_the_idle_worker_timer() {
+    use tokio::time::{Duration, advance, pause, resume, timeout};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let (first, mut watcher) = calls.watch_idle_store().await;
+    pause();
+    advance((first + Duration::from_secs(30)).saturating_duration_since(Instant::now())).await;
+    resume();
+    calls.count(&rig, "2").await;
+    let last = calls.dispatch.0.lock().await.as_ref().unwrap().last;
+
+    pause();
+    advance((first + Duration::from_secs(60)).saturating_duration_since(Instant::now())).await;
+    assert!(
+        timeout(Duration::from_millis(100), &mut watcher)
+            .await
+            .is_err(),
+        "the first timer ended a worker that a later job used"
+    );
+    advance((last + Duration::from_secs(60)).saturating_duration_since(Instant::now())).await;
+    timeout(Duration::from_millis(100), watcher)
+        .await
+        .unwrap()
+        .unwrap();
+    resume();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_job_that_takes_dispatch_at_idle_expiry_keeps_the_worker() {
+    use tokio::time::{Duration, advance, pause, resume};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let last = calls.dispatch.0.lock().await.as_ref().unwrap().last;
+    let ctx = rig.ctx();
+    let mut admission = rig.call(&ctx).await.unwrap();
+    admission.target.deadline = last + Duration::from_secs(90);
+    let (reached, release) = CALLER_READ.arm(rig.id);
+    let mut job = std::pin::pin!(calls.workers.invoke(&rig.kernel, &ctx, admission));
+
+    pause();
+    advance((last + Duration::from_millis(59_999)).saturating_duration_since(Instant::now())).await;
+    assert!(futures::poll!(&mut job).is_pending());
+    assert!(calls.dispatch.0.try_lock().is_err());
+    advance(Duration::from_millis(2)).await;
+    resume();
+    reached.await.unwrap();
+    release.send(()).unwrap();
+
+    assert_eq!(job.await.unwrap()["output"]["tool"]["Ok"], "2");
+    // The old timer gets the lock after the job. It must leave the worker.
+    calls.count(&rig, "3").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_releases_an_idle_worker_before_its_timer() {
+    use tokio::time::{Duration, advance, pause, resume, timeout};
+
+    let rig = approved().await;
+    let workers = crate::ext_worker::tests::built_with_stop(rig.kernel.deps.shutdown.clone());
+    let calls = Calls::with_workers(workers);
+    calls.count(&rig, "1").await;
+    let (last, watcher) = calls.watch_idle_store().await;
+    pause();
+    advance((last + Duration::from_secs(30)).saturating_duration_since(Instant::now())).await;
+    resume();
+
+    timeout(Duration::from_secs(10), async {
+        rig.kernel.shutdown().await;
+        watcher.await.unwrap();
+    })
+    .await
+    .expect("shutdown waited for the idle timer");
+    assert!(calls.dispatch.0.lock().await.is_none());
 }
 
 #[tokio::test]

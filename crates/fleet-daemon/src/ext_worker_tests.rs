@@ -23,13 +23,17 @@ fn workers(program: &Path) -> ExtWorkers {
 }
 
 pub(crate) fn built() -> ExtWorkers {
+    built_with_stop(CancellationToken::new())
+}
+
+pub(crate) fn built_with_stop(stop: CancellationToken) -> ExtWorkers {
     let deps = std::env::current_exe().unwrap();
     let program = deps.parent().unwrap().with_file_name(WORKER);
     assert!(
         program.exists(),
         "run `cargo build -p fleet-ext-host` first"
     );
-    workers(&program)
+    ExtWorkers::new(Supervisor::new(), stop, program).unwrap()
 }
 
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
@@ -72,6 +76,24 @@ pub(crate) fn released(worker: &Worker) -> CancellationToken {
 
 pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
+}
+
+pub(crate) fn set_start_limit(workers: &mut ExtWorkers, limit: Duration) {
+    workers.start_limit = limit;
+}
+
+pub(crate) fn released(worker: &Worker) -> impl Future<Output = End> + use<> {
+    let released = worker.released.clone();
+    let shared = Arc::clone(&worker.shared);
+    async move {
+        released.cancelled().await;
+        shared.state.lock().ended.unwrap()
+    }
+}
+
+pub(crate) fn recorded_end(worker: &Worker) -> impl Fn() -> Option<End> + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move || shared.state.lock().ended
 }
 
 pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {

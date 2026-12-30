@@ -25,13 +25,13 @@ use crate::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
 
 const GATE: &str = r#"[{"id":"gate","prompt":"Continue?","input":{"kind":"text"}}]"#;
 
-struct Rig {
-    kernel: Arc<Kernel>,
+pub(super) struct Rig {
+    pub(super) kernel: Arc<Kernel>,
     dir: TempDir,
 }
 
 impl Rig {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let kernel = crate::test_support::open(
             Paths::new(dir.path().join("home")),
@@ -44,7 +44,7 @@ impl Rig {
         Self { kernel, dir }
     }
 
-    async fn session(&self, agent: &str, mode: PermissionMode) -> Session {
+    pub(super) async fn session(&self, agent: &str, mode: PermissionMode) -> Session {
         self.kernel
             .sessions
             .create(

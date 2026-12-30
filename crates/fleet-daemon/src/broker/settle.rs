@@ -7,7 +7,7 @@
 //! run `settling` so that no other path settles it in between.
 //! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -85,6 +85,8 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
+/// After this many looks with no sign of work (`last_active_at`), 4 hours, the row has the mark.
+const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
@@ -1108,11 +1110,15 @@ impl Inner {
         });
     }
 
+    fn own_work(row: Option<&Session>) -> bool {
+        row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0)
+    }
+
     /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
     /// look after an own turn asks for both, and for `waking_mail`. A normal end and
     /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
-        let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
+        let own = Self::own_work(row);
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
         let others = st.fresh_scans.contains_key(&parent)
             || st
@@ -1778,6 +1784,7 @@ impl Inner {
     pub(super) async fn look_at_runs(self: &Arc<Self>) {
         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
         for child in runs {
+            self.look_for_silence(child);
             if let Some(seen) = self.look(child) {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
@@ -1799,6 +1806,42 @@ impl Inner {
         // Without a proof it is tried again later.
         run.stuck = (seen, looks % STUCK_LOOKS);
         seen.filter(|_| looks == STUCK_LOOKS)
+    }
+
+    /// Counts the looks that see no new sign of work. Tells nobody and ends nothing.
+    fn look_for_silence(&self, child: SessionId) {
+        let mut st = self.state.lock();
+        let row = self.sessions.live_row(child);
+        let own = Self::own_work(row.as_ref());
+        let Some(run) = st.runs.get(&child) else {
+            return;
+        };
+        let waits = run.retry_wait.is_some() || run.rec.waiting_on.is_some();
+        // A report behind a turn is no reason for the turn. A run that did not start has none.
+        let reason = match row.as_ref().map(|row| &row.state) {
+            _ if own || run.rec.status == DelegationStatus::Queued => true,
+            Some(SessionState::AwaitingApproval { .. }) => true,
+            Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
+            _ => waits || Self::open_work(&st, child, None).1,
+        };
+        let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+        if let Some(run) = st.runs.get_mut(&child) {
+            let same = seen.is_some() && run.silence.0 == seen;
+            let looks = run.silence.1.saturating_add(1);
+            run.silence = (seen, if same { looks } else { 0 });
+        }
+    }
+
+    /// The delegates in `rows` whose run still shows no sign of work.
+    pub(super) fn silent_delegates(&self, rows: &[Delegation]) -> HashSet<SessionId> {
+        let st = self.state.lock();
+        let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+        let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+        let silent = runs.filter(|run| {
+            run.silence.1 >= SILENT_LOOKS
+                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
+        });
+        silent.map(|run| run.rec.child).collect()
     }
 
     /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes
@@ -2731,8 +2774,8 @@ impl Inner {
         let continues = Self::continues(run, outcome.status);
         // A silent settlement (the parent stopped it) still wakes a parent
         // waiting for its delegates when it was the last: nothing else would
-        // ever end that parent's run. Not a tree stop's: that parent is going
-        // away too, and the stop stays silent.
+        // ever end that parent's run. Not a tree stop's: that parent was asked to
+        // stop, too. If it lives on, `reconcile_parent_wait_locked` ends its wait.
         let last_for_waiting = !continues
             && outcome.reason.as_deref() != Some("ancestor_stopped")
             && st.kids_of(parent) == 1
@@ -2994,14 +3037,16 @@ impl Inner {
     /// rooted at `tree`: cancel the delegations of those sessions that are
     /// still waiting in the queue, and the spawns that are starting a session
     /// under them right now (they would otherwise start under a stopped
-    /// ancestor, past the stop's walk). Only that tree's state is touched.
-    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
-        let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
+    /// ancestor, past the stop's walk). Only that tree's state is touched. `false`: this
+    /// session did not close, so its own start and work go on.
+    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &HashMap<SessionId, bool>) {
         let doomed = {
             let mut st = self.state.lock();
-            let doomed = st.cancel_in(tree, &in_tree);
+            let doomed = st.cancel_in(tree, ids);
+            self.publish_waits(&mut st);
             for job in &doomed {
                 self.report_unsent(&st, job.owner(), job.followups());
+                self.tell_lost(&st, job.owner(), job.senders());
             }
             doomed
         };

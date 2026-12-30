@@ -1720,7 +1720,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   interrupt a session with a higher permission mode than its own. A stop also looks at parked
   and stopped sessions, an interrupt at live ones only. With `--tree`, one such session refuses
   the whole command and nothing changes. When `stop --tree` cannot stop all, the error gives
-  the number and at most 20 session IDs. If it says that more can still run, stop the tree again.
+  the number, the title of the first one and at most 20 session IDs. If it says that more can
+  still run, stop the tree again. The descendants are stopped also when the named session is not: then stop the tree again.
   Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
@@ -1739,7 +1740,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   also clears any interruption record without sending a continuation. What its delegates reported
   meanwhile waits for your next `send`. `--tree` also reopens its stopped descendants, as
   `parked` (each starts on its first message; any that cannot resume are listed on
-  stderr). It is refused, with the reason, when the harness cannot resume or no
+  stderr, also each failed one, which only the person can resume, one by one). It is refused, with
+  the reason, when the harness cannot resume or no
   conversation id was recorded; a live session is left alone. Use it after a
   daemon restart or crash left sessions stopped, and to undo a `stop`. A delegate you
   resume can then be messaged again by its parent.
@@ -2187,6 +2189,9 @@ This view does not accept reports or change their wakes. A separate
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. The diagnostic does not change the run or queue place.
+A line `No sign of work for 4 hours` (optional `no_sign_of_work` in `--json`) names a delegate
+for which Fleet sees no reason. A sign is a turn that starts or ends, an approval, or output in
+a turn. It can still work. The line goes away with the next sign. Fleet tells nobody about it.
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
@@ -2677,6 +2682,8 @@ A browser code request shows `Approve <name> (browser) showing <code>? [y/N]`.
 The person must compare the code with the controller before approval.
 Only `y` or `yes`, without case sensitivity, approves the request.
 Every other answer declines it.
+Pairing the same device again replaces its pin even if the key is unchanged.
+The controller must reconnect after approval.
 EOF or Ctrl-C ends the loop.
 Pair closes the link window on EOF, Ctrl-C or an error.
 A code request that is not answered stays pending until it expires after 3 minutes.

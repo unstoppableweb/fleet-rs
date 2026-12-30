@@ -8,6 +8,7 @@ use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
+use fleet_protocol::extension::IDLE_LIMIT;
 use fleet_protocol::response::ExtensionOutcome;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -699,13 +700,39 @@ impl Dispatch {
         }
     }
 
-    fn watch_end(&self, worker: &Worker) {
+    fn watch_end(&self, worker: &Worker, mut last: Instant) {
         let slot = Arc::downgrade(&self.0);
         let notice = worker.end_notice();
         tokio::spawn(async move {
-            notice.await;
-            if let Some(slot) = slot.upgrade() {
-                Self::remove_ended(&mut *slot.lock().await);
+            tokio::pin!(notice);
+            let idle = loop {
+                let ended = tokio::select! {
+                    biased;
+                    () = &mut notice => true,
+                    () = tokio::time::sleep_until(last + IDLE_LIMIT) => false,
+                };
+                let Some(slot) = slot.upgrade() else { return };
+                let mut slot = slot.lock().await;
+                // A job can replace this worker while the watcher waits for the lock.
+                if ended || futures::FutureExt::now_or_never(notice.as_mut()).is_some() {
+                    Self::remove_ended(&mut slot);
+                    return;
+                }
+                let Some(running) = slot.as_ref() else { return };
+                last = running.last;
+                if last.elapsed() >= IDLE_LIMIT {
+                    if running.worker.end_cause().is_some()
+                        || running.worker.plan_stop() != End::Stopped
+                    {
+                        Self::remove_ended(&mut slot);
+                        return;
+                    }
+                    break slot.take();
+                }
+            };
+            if let Some(idle) = idle {
+                drop(idle.stores);
+                idle.worker.stop().await;
             }
         });
     }
@@ -856,10 +883,11 @@ impl Dispatch {
                         backoff.failed(&attempt);
                     }
                 })?;
-            self.watch_end(&worker);
+            let last = Instant::now();
+            self.watch_end(&worker, last);
             slot.insert(Running {
                 backoff: Arc::clone(backoff),
-                last: Instant::now(),
+                last,
                 attempt,
                 worker,
                 stores: Vec::new(),

@@ -55,7 +55,7 @@ pub(crate) async fn schedule(ctx: &Ctx, client: &Client, args: ScheduleArgs) -> 
     let input = TurnInput::text(super::session::prompt_text(args.text)?).with_attachments(
         args.attach
             .into_iter()
-            .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+            .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
             .collect::<std::io::Result<Vec<_>>>()
             .context("resolve --attach paths")?,
     );

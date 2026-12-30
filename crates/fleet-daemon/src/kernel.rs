@@ -294,7 +294,7 @@ pub struct Kernel {
     pub(crate) extension_queue: OnceLock<Arc<crate::ext_scope::Queue>>,
     /// What the restart sweep, and each read-only recheck after it, found
     /// of an earlier fleetd run: see [`Leftovers`].
-    leftovers: parking_lot::RwLock<Leftovers>,
+    leftovers: tokio::sync::watch::Sender<Leftovers>,
     #[cfg(feature = "test-support")]
     steer_test_gate: SteerTestGate,
     restart_started: std::sync::atomic::AtomicBool,
@@ -416,9 +416,9 @@ struct Leftovers {
     registry_problem: Option<String>,
 }
 
-/// One consistent copy of `lock`, under one read guard.
-fn snapshot(lock: &parking_lot::RwLock<Leftovers>) -> Leftovers {
-    lock.read().clone()
+/// One consistent copy of `leftovers`, under one read guard.
+fn snapshot(leftovers: &tokio::sync::watch::Sender<Leftovers>) -> Leftovers {
+    leftovers.borrow().clone()
 }
 
 /// The leftovers a sweep or recheck reports: survivors and records not
@@ -1733,6 +1733,7 @@ impl Kernel {
         crate::model_catalog::attach(&deps.store, &drivers, &deps.catalogs, saved_models);
         sessions.attach_scheduled(&scheduled);
         sessions.start_idle_parker();
+        sessions.start_program_watch();
         projects.start();
         if start_worktrees {
             worktrees.start();
@@ -1773,7 +1774,7 @@ impl Kernel {
             mcp_http: OnceLock::new(),
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
             extension_queue: OnceLock::new(),
-            leftovers: parking_lot::RwLock::new(Leftovers::default()),
+            leftovers: tokio::sync::watch::Sender::new(Leftovers::default()),
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
             restart_started: std::sync::atomic::AtomicBool::new(false),
@@ -1839,15 +1840,13 @@ impl Kernel {
     /// it with the sweep's report before the server binds, then with each
     /// recheck's.
     pub fn set_leftovers(&self, report: &fleet_proc::SweepReport) {
-        let next = leftovers_from(report);
-        let mut current = self.leftovers.write();
-        if current.may_be_alive && !next.may_be_alive {
+        let before = self.leftovers.send_replace(leftovers_from(report));
+        if before.may_be_alive && !report.may_be_alive() {
             tracing::info!(
                 "every process of the earlier fleetd run is proven gone: callers outside \
                  fleetd's tree are placed as usual again"
             );
         }
-        *current = next;
     }
 
     /// Apply exact process cessation evidence discovered after startup.
@@ -1879,7 +1878,14 @@ impl Kernel {
     /// holds, no caller outside fleetd's own tree and session is the person.
     #[must_use]
     pub fn leftovers_may_be_alive(&self) -> bool {
-        self.leftovers.read().may_be_alive
+        self.leftovers.borrow().may_be_alive
+    }
+
+    /// Waits until [`Self::leftovers_may_be_alive`] is false. Looks at the
+    /// value first, so an end before this call is not missed.
+    pub(crate) async fn leftovers_gone(&self) {
+        let mut leftovers = self.leftovers.subscribe();
+        let _ = leftovers.wait_for(|now| !now.may_be_alive).await;
     }
 
     /// Where the HTTP MCP endpoint is served, if it is.
@@ -4272,14 +4278,14 @@ mod earlier_children_tests {
             ..fleet_proc::SweepReport::default()
         });
         let clear = Leftovers::default();
-        let lock = std::sync::Arc::new(parking_lot::RwLock::new(limited.clone()));
+        let lock = std::sync::Arc::new(tokio::sync::watch::Sender::new(limited.clone()));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer = {
             let (lock, stop, limited) = (lock.clone(), stop.clone(), limited.clone());
             std::thread::spawn(move || {
                 let mut flip = false;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    *lock.write() = if flip { limited.clone() } else { clear.clone() };
+                    lock.send_replace(if flip { limited.clone() } else { clear.clone() });
                     flip = !flip;
                 }
             })

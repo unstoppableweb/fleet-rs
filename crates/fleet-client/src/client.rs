@@ -1355,6 +1355,10 @@ impl Client {
         | RequestBody::CreateSessionWithTurn(params)
         | RequestBody::CreateSessionWithTurnAndSubscribe(params) = body
         {
+            #[cfg(windows)]
+            if let Some(cwd) = &params.cwd {
+                crate::methods::check_client_path(cwd)?;
+            }
             match params.select.as_deref() {
                 Some(HarnessSelection::Acp(_))
                     if !self.manifest().has_feature(feature::SESSION_SELECT) =>

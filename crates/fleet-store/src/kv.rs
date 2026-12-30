@@ -37,17 +37,20 @@ pub fn boot_id() -> Option<String> {
     BOOT.map(|id| id.to_string())
 }
 
+/// A line for each job that can still run. An unreadable record counts as one.
+/// A database error is returned: it must never look like "there is no record".
 pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
     let boot = *BOOT;
     let mut warnings = Vec::new();
     let mut query = conn.prepare_cached(
         "SELECT key,value FROM kv WHERE key GLOB ?1 AND
-         CASE WHEN length(value)<>8 THEN json_extract(CAST(value AS TEXT),'$.state') END IS NOT 'finished'",
+         CASE WHEN length(value)<>8 AND json_valid(CAST(value AS TEXT))
+              THEN json_extract(CAST(value AS TEXT),'$.state') END IS NOT 'finished'",
     )?;
     let mut rows = query.query([pattern])?;
     while let Some(row) = rows.next()? {
         let key: String = row.get(0)?;
-        let bytes: Vec<u8> = row.get(1)?;
+        let bytes: Vec<u8> = row.get(1).unwrap_or_default();
         let data: serde_json::Value = if let Ok(raw) = bytes.as_slice().try_into() {
             let id = key.split(':').nth(1).and_then(|text| text.parse().ok());
             let session = id
@@ -56,8 +59,13 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
                 .flatten();
             let tree = session.and_then(|row| row.worktree_id.or(row.checkout));
             serde_json::json!({"since": i64::from_le_bytes(raw), "worktree": tree})
+        } else if let Ok(data) = serde_json::from_slice(&bytes) {
+            data
         } else {
-            serde_json::from_slice(&bytes)?
+            warnings.push(format!(
+                "Job {key} may still run. Its record is unreadable."
+            ));
+            continue;
         };
         let saved = data["boot"]
             .as_str()

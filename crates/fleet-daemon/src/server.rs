@@ -79,11 +79,7 @@ pub(crate) use peer::ListPeer;
 pub(crate) fn test_peer(root: crate::ctx::ProcessIdentity) -> ListPeer {
     ListPeer(root, u32::MAX - 1)
 }
-#[cfg(all(
-    test,
-    feature = "ext-host",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, unix))]
 tokio::task_local! {
     static EXTENSION_TEST_PID: Option<u32>;
 }
