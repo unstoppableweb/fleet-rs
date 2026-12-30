@@ -280,6 +280,7 @@ async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     };
     let pid = client.daemon().pid;
     client
+        .with_timeout(Some(timeout.max(Ctx::REQUEST_TIMEOUT)))
         .shutdown_and_wait(timeout)
         .await
         .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -440,6 +441,7 @@ where
     }
     let old = client.daemon().pid;
     client
+        .with_timeout(None)
         .shutdown_and_wait(timeout)
         .await
         .with_context(|| format!("stopping fleetd (pid {old})"))?;
@@ -451,7 +453,7 @@ where
 fn restart_error(error: anyhow::Error, home: &std::path::Path) -> anyhow::Error {
     match error.downcast_ref::<fleet_client::ClientError>() {
         Some(fleet_client::ClientError::Timeout {
-            method: "daemon exit",
+            method: "daemon exit" | "shutdown",
             ..
         }) => anyhow::anyhow!(
             "{error:#}; it is still stopping, and this command started no new fleetd. Run \
@@ -474,6 +476,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RestartRunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
+                .with_timeout(None)
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -500,6 +503,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
+                .with_timeout(Some(timeout.max(Ctx::REQUEST_TIMEOUT)))
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -786,6 +790,19 @@ fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shutdown_timeout_keeps_the_restart_instructions() {
+        let timeout = fleet_client::ClientError::Timeout {
+            method: "shutdown",
+            after: Duration::from_secs(900),
+        };
+        let error = restart_error(timeout.into(), std::path::Path::new("home"));
+        let (code, text) = crate::report(&error, false, false);
+        assert_eq!(code, 1);
+        let text = text.unwrap();
+        assert!(text.contains("still stopping") && text.contains("daemon start"));
+    }
 
     /// A status as the daemon sends it (the JSON wire names), with two
     /// leftovers and a damaged registry. No daemon, no process.

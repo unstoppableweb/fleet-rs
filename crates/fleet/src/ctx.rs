@@ -40,6 +40,7 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    pub(crate) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
     pub(crate) const LONG_REQUEST: std::time::Duration = std::time::Duration::from_hours(3);
 
     pub(crate) fn new(cli: &Cli) -> Self {
@@ -70,7 +71,7 @@ impl Ctx {
     fn options() -> ConnectOptions {
         use fleet_protocol::handshake::feature::REPLAYED_TURN_REPLIES;
         let mut options = ConnectOptions::new(ClientKind::Cli, "fleet")
-            .request_timeout(Some(std::time::Duration::from_mins(10)))
+            .request_timeout(Some(Self::REQUEST_TIMEOUT))
             .build_id(crate::BUILD_ID)
             .queued_turn_replies()
             .held_turn_replies();
