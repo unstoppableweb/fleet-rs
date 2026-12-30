@@ -324,8 +324,10 @@ async fn background(ctx: &Ctx, command: BackgroundCommand) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Ok(ResponseBody::BackgroundJob(job)) => print_job(ctx, job),
-        Err(Disconnected(_) | Timeout { .. }) if starts => {
-            bail!("Result unknown. The job may have started. Do not retry. Inspect the worktree.")
+        Err(error @ (Disconnected(_) | Timeout { .. })) if starts => {
+            let words =
+                "Result unknown. The job may have started. Do not retry. Inspect the worktree.";
+            Err(crate::coded(crate::code_of(&error), anyhow::anyhow!(words)))
         }
         Err(error) => Err(error.into()),
         Ok(_) => bail!("unexpected response to background_command"),
@@ -472,7 +474,9 @@ async fn call_mcp(
     });
     let client = connect_mcp_client(ctx, "unavailable: cannot call managed MCP tool").await?;
     let client = client.with_timeout(Some(std::time::Duration::from_secs(75)));
-    match client.request(body).await {
+    let answer = client.request(body).await;
+    let code = answer.as_ref().err().and_then(crate::code_of);
+    let show = || match answer {
         Ok(ResponseBody::SessionMcpToolResult(result)) => {
             out::json(&result)?;
             Ok(if result.is_error == Some(true) {
@@ -497,7 +501,8 @@ async fn call_mcp(
             _ => bail!("unavailable: cannot call managed MCP tool"),
         },
         _ => bail!("unavailable: cannot call managed MCP tool"),
-    }
+    };
+    show().map_err(|error| crate::coded(code, error))
 }
 
 async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
@@ -506,7 +511,13 @@ async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
             connect_mcp_client(ctx, "unavailable: cannot list managed MCP servers").await?;
         Ok::<_, anyhow::Error>(client.request(RequestBody::ListSessionMcpServers).await)
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(5), request).await {
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), request).await;
+    let code = match &answer {
+        Ok(Ok(Err(error))) => crate::code_of(error),
+        Err(_) => Some(ErrorCode::Timeout),
+        _ => None,
+    };
+    let show = || match answer {
         Ok(Ok(Ok(ResponseBody::SessionMcpServers(list))))
             if list.servers.len() <= fleet_core::plugins::MAX_ENABLED_MCP_SERVERS =>
         {
@@ -518,7 +529,8 @@ async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
         }
         Ok(Err(error)) => Err(error),
         _ => bail!("unavailable: cannot list managed MCP servers"),
-    }
+    };
+    show().map_err(|error| crate::coded(code, error))
 }
 
 #[cfg(all(test, windows))]

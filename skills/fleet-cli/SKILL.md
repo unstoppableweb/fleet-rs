@@ -710,7 +710,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   - `code` is the daemon's word, such as `not_found`, `invalid_request`, `unauthorized`, `conflict`, `unavailable`,
     `resource_exhausted`, `unsupported`, `internal` and `timeout`. A busy session is `conflict`, and its `message` names the commands to steer or wait.
   - `timeout`: the result is unknown. Check it before you retry.
-  - `unknown`: the CLI has no code for the error, for example when it refuses its input or cannot connect. It can also mean that the daemon answered or that a time limit ended (for example in `fleet run mcp`, the start of a background command, or the first prompt of `session new`). Read `message`, and look at the state before you try again.
+  - `unknown`: the CLI has no code for the error, for example when it refuses its input or cannot connect. Read `message`. If the connection ended after a request, look at the state before you try again.
+    Two commands also give `unknown` for a daemon error or a time limit: `fleet daemon restart` when the old fleetd does not stop in time, and `fleet wt new --reuse --group` when the group step fails.
   - `state_mismatch`, `unsupported_feature`, `daemon_not_running` and some `conflict` errors have their own exit code or more fields; their sections tell you.
   - These errors do not use this object: invalid syntax (exit `2`, text), a refusal inside of a background command (text), `fleet run gh` (text), `fleet run ext` (`code` is a number),
     and commands that put the error in their JSON on stdout (such as `fleet remote`, `fleet pin`, `fleet canopy login`, `fleet mcp-server login`).

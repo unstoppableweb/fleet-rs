@@ -257,14 +257,16 @@ async fn run_background_cmd_output() {
     }
     // The daemon takes the request and goes away without an answer.
     let lost = run_with_scripted_daemon(
-        &["run", "background-cmd", "--", "true"],
+        &["--json", "run", "background-cmd", "--", "true"],
         fleet_protocol::Manifest::current(),
         async |mut command| command.output().await.unwrap(),
         async |mut peer, _| drop(futures::StreamExt::next(&mut peer).await),
     );
     let lost = lost.await;
     assert_eq!(lost.status.code(), Some(1));
-    let text = String::from_utf8_lossy(&lost.stderr);
+    let error: Value = serde_json::from_slice(&lost.stderr).unwrap();
+    assert_eq!(error["code"], "unknown", "{error}");
+    let text = error["message"].as_str().unwrap();
     assert!(text.contains("may have started. Do not retry"), "{text}");
 }
 
@@ -328,8 +330,14 @@ async fn run_mcp_call_io() {
     }
     for (code, expected) in [
         (ErrorCode::InvalidRequest, "invalid managed MCP payload"),
-        (ErrorCode::Timeout, "timed out"),
-        (ErrorCode::Unavailable, "unavailable"),
+        (
+            ErrorCode::Timeout,
+            "managed MCP call timed out. The tool may have run.",
+        ),
+        (
+            ErrorCode::Unavailable,
+            "unavailable: cannot call managed MCP tool",
+        ),
     ] {
         let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
         let output = run_scripted_cli(
@@ -339,9 +347,10 @@ async fn run_mcp_call_io() {
         .await;
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stdout, b"");
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains(expected));
-        assert!(!error.contains("fixture-detail"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+            json!({"code": code, "message": expected})
+        );
     }
 }
 
@@ -430,8 +439,25 @@ async fn run_mcp_io() {
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(error.contains(expected));
             assert!(!error.contains("fixture-detail"));
+            if args.contains(&"--json") {
+                let error: Value = serde_json::from_str(&error).unwrap();
+                assert_eq!(error["code"], json!(code), "{error}");
+            }
         }
     }
+    // No answer: the command stops at its own limit of 5 seconds.
+    let silent = run_with_scripted_daemon(
+        &["run", "mcp", "--json"],
+        fleet_protocol::Manifest::current(),
+        async |mut command| command.output().await.unwrap(),
+        async |mut peer, _| while let Some(Ok(_)) = futures::StreamExt::next(&mut peer).await {},
+    )
+    .await;
+    assert_eq!(silent.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&silent.stderr).unwrap(),
+        json!({"code": "timeout", "message": "unavailable: cannot list managed MCP servers"})
+    );
 }
 
 #[tokio::test]
@@ -2688,6 +2714,7 @@ fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
             assert_eq!(out.status.code(), Some(1), "{option}: {stdout}\n{stderr}");
             if option == "--json" {
                 let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                assert_eq!(error["code"], ["unsupported", "timeout"][starts], "{error}");
                 stderr = format!("{}\n", error["message"].as_str().unwrap());
             }
             let id = stderr.split("Session ").nth(1).expect(&stderr);
