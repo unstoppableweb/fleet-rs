@@ -599,8 +599,7 @@ async fn new(
     }
     if let WorktreeState::Failed { reason } = &entry.worktree.state {
         let id = entry.worktree.id;
-        let hint = "with --force if files are left at the path";
-        bail!("creating worktree {id} failed: {reason}. Remove: `fleet wt rm {id}`, {hint}");
+        bail!("creating worktree {id} failed: {reason}. Remove: `fleet wt rm {id}`");
     }
     report_new(ctx, &entry)
 }

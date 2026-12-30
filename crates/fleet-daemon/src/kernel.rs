@@ -2337,7 +2337,7 @@ impl Kernel {
                 // covers ones that are only queued or opening.
                 if self.sessions.live_in_project(id) {
                     return Err(ServiceError::conflict(
-                        "sessions are live in this project; stop them first",
+                        "sessions are live in this project; end them when their work is finished, or let the person decide",
                     ));
                 }
                 self.projects.remove_as(id, force, &ctx.caller).await?;
