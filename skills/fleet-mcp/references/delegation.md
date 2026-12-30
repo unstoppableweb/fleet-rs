@@ -363,6 +363,10 @@ for a follow-up that was dropped.
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
+So does a line about a delegate whose command has very many programs while little
+memory is available. Fleet does not stop that command. This line does not resume a
+parked top-level chat. It can resume a parked delegate that has an open run. It never
+comes in the answer of a wait: it waits for the next turn.
 
 With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
 In an open run of a delegate, a line about a lost message starts no turn.

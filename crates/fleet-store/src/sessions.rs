@@ -56,13 +56,17 @@ pub fn cursor_of(filter: &SessionFilter, session: &Session) -> Cursor {
     }
 }
 
+fn decode(row: &rusqlite::Row<'_>) -> Result<Session> {
+    json_col(row, 0).map_err(|e| e.in_table("sessions"))
+}
+
 /// Fetches a session by id.
 pub fn get(conn: &Connection, id: SessionId) -> Result<Option<Session>> {
     query_opt(
         conn,
         "SELECT data FROM sessions WHERE id = ?1",
         vec![blob(id.as_bytes())],
-        |row| json_col(row, 0),
+        decode,
     )
 }
 
@@ -173,7 +177,7 @@ pub fn list(conn: &Connection, filter: &SessionFilter, page: &Page) -> Result<Pa
     });
     let _ = write!(sql, "{}", params.len());
 
-    let rows = query_rows(conn, &sql, params, |row| json_col::<Session>(row, 0))?;
+    let rows = query_rows(conn, &sql, params, decode)?;
     if tabs {
         Ok(Paged::from_overfetched(
             rows,

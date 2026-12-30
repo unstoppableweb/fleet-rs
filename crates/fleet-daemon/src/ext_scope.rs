@@ -893,7 +893,7 @@ impl Dispatch {
                 stores: Vec::new(),
             })
         };
-        let result = if cfg!(test) && approval.id == state::CHECKLIST {
+        let result = if approval.id == state::CHECKLIST {
             state::edit(&mut running.worker, &caller, &key, &request).await
         } else {
             self.exchange(running, caller, key, &request).await

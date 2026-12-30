@@ -631,7 +631,8 @@ fn read_generation(row: &rusqlite::Row<'_>) -> Result<Generation> {
     };
     Ok(Generation {
         state,
-        record: crate::repo::json_col(row, 1)?,
+        record: crate::repo::json_col(row, 1)
+            .map_err(|e| e.in_table("broker_delivery_generations"))?,
         report: row.get(2)?,
         accepted_by: row.get(3)?,
         reservation: row.get::<_, Option<Uuid>>(5)?.map(ReservationId::from_uuid),

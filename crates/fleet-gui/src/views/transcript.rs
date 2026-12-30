@@ -17,7 +17,7 @@ use fleet_core::event::{
     ContentBlock, Item, ItemBody, Notice as EventNotice, PlanStatus, Role, Severity, ToolCall,
     ToolKind, ToolStatus, TurnOutcome,
 };
-use fleet_core::handoff::{HarnessTransition, TransitionOutcome};
+use fleet_core::handoff::{HarnessTransition, TransitionOutcome, split_held};
 use fleet_core::scheduled::ScheduledClient;
 use fleet_core::source::{MessageSource, SentSource, clean_label};
 use fleet_core::{ItemId, SessionId};
@@ -766,6 +766,18 @@ fn message(
     let t = env.theme;
     let element = match role {
         Role::User => {
+            let (held, content) = split_held(content);
+            let text = message_text(content, live);
+            // The focus view shows no notices and no other senders.
+            let (held, cut) = if env.slot.focus() {
+                ("", 0)
+            } else if env.expanded.contains(&item.id) {
+                (held.trim_end(), 0)
+            } else {
+                clamp_lines(held.trim_end(), USER_LINES, CODE_BYTES)
+            };
+            let held = (!held.is_empty())
+                .then(|| note_row(NoteTone::Info, held.to_owned(), row_selection));
             let header = item
                 .source
                 .as_ref()
@@ -778,8 +790,8 @@ fn message(
                         .clone()
                 })
                 .map(|(icon, words)| row_header(Some(icon), words, row_selection, env));
-            let bubble = user_message(ix, item.id, &text, content, row_selection, env);
-            let bubble = with_header(header, bubble);
+            let bubble = user_message(ix, item.id, (&text, cut), content, row_selection, env);
+            let bubble = with_header(held, with_header(header, bubble));
             match env.slot.collapse(item.id) {
                 Some((collapse, expanded)) => div()
                     .w_full()
@@ -1110,10 +1122,21 @@ fn attachment_pills(content: &[ContentBlock]) -> Option<AnyElement> {
     )
 }
 
+/// What "Show more" says: `cut` of the `hidden` lines belong to the note above.
+fn more_words(cut: usize, hidden: usize) -> String {
+    match (cut, hidden - cut) {
+        (0, own) => format!("Show {own} more lines"),
+        (_, 0) => format!("Show {cut} more lines above"),
+        (_, own) => format!("Show {cut} more lines above and {own} here"),
+    }
+    .replace("Show 1 more lines", "Show 1 more line")
+}
+
+/// `cut`: folded lines of the note above, which "Show more" opens as well.
 fn user_message(
     ix: usize,
     id: ItemId,
-    text: &str,
+    (text, cut): (&str, usize),
     content: &[ContentBlock],
     row_selection: &RowSelection<'_>,
     env: &mut RowEnv<'_>,
@@ -1128,7 +1151,7 @@ fn user_message(
             let (shown, hidden) = clamp_lines(text, USER_LINES, CODE_BYTES);
             (shown.len(), hidden)
         });
-        (&text[..end], hidden)
+        (&text[..end], hidden + cut)
     };
     let more = (expanded || hidden > 0).then(|| {
         div()
@@ -1141,7 +1164,7 @@ fn user_message(
             .child(if expanded {
                 "Show less".to_owned()
             } else {
-                format!("Show {hidden} more lines")
+                more_words(cut, hidden)
             })
             .on_click((env.expand)(id, ix))
     });
@@ -2244,6 +2267,62 @@ mod tests {
             frozen: None,
         };
         copy_text(&ends, &[(model_ix, runs.to_vec())])
+    }
+
+    #[test]
+    fn what_fleet_put_in_front_of_a_message_is_not_in_its_bubble() {
+        let report = "[delegate update]\ndelegate a finished: completed\n\n";
+        let mail = "[message from agent session ses_1]\nrebase now\n\n";
+        let typed = "[delegate update]\nmy own words";
+        let typed_mail = "[message from agent session ses_2]\nmy own words";
+        let long = format!("{mail}{}", "line\n".repeat(40));
+        let cases: [(&[&str], usize); 11] = [
+            (&[long.as_str(), "what now?"], 1),
+            (&[report, "what now?"], 1),
+            (&[mail, "what now?"], 1),
+            (&[report, mail, "what now?"], 2),
+            (&[report], 0),
+            (&["what now?"], 0),
+            (&[typed], 0),
+            (&[report, typed], 1),
+            (&[typed_mail], 0),
+            (&[report, typed_mail], 1),
+            (&["a plain first block", "what now?"], 0),
+        ];
+        // Each case again with a file: a file is no text of the person.
+        for ((blocks, held), file) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+            let mut item = crate::transcript::sample::user_blocks(blocks);
+            if let (true, ItemBody::Message { content, .. }) = (file, &mut item.body) {
+                let meta = fleet_core::attachment::Attachment {
+                    name: "a.txt".into(),
+                    kind: AttachmentKind::File,
+                    mime: "text/plain".into(),
+                    size: 1,
+                };
+                content.push(ContentBlock::attached("/files/a.txt", meta));
+            }
+            let (ix, runs) = collect_row(item, false);
+            let (note, bubble) = runs.split_at(held.min(1));
+            for run in note {
+                let text = blocks[..held].concat();
+                let shown: Vec<_> = text.trim_end().lines().take(USER_LINES).collect();
+                assert_eq!(run.text, shown.join("\n"));
+                assert!(run.source.is_none(), "a note, not the bubble: {blocks:?}");
+            }
+            assert!(bubble.iter().all(|run| run.source.is_some()), "{blocks:?}");
+            let own = blocks[held..].join("\n\n");
+            assert_eq!(copy_all(ix, bubble).trim_end(), own.trim_end());
+        }
+    }
+
+    #[test]
+    fn show_more_says_where_the_hidden_lines_are() {
+        assert_eq!(more_words(0, 16), "Show 16 more lines");
+        assert_eq!(more_words(0, 1), "Show 1 more line");
+        assert_eq!(more_words(1, 1), "Show 1 more line above");
+        assert_eq!(more_words(1, 17), "Show 1 more line above and 16 here");
+        assert_eq!(more_words(80, 80), "Show 80 more lines above");
+        assert_eq!(more_words(80, 96), "Show 80 more lines above and 16 here");
     }
 
     #[test]

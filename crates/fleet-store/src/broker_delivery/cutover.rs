@@ -423,7 +423,7 @@ pub async fn recover_launch_grants(store: &Store) -> Result<()> {
             )
             .await
             .map_err(|_| refused("recover launch grants: page deadline expired"))?
-            .map_err(|_| refused("recover launch grants: page read failed"))?;
+            .map_err(|e| e.in_table("broker_delivery_owner_operations"))?;
             if page.is_empty() {
                 return Ok(());
             }
@@ -486,7 +486,7 @@ pub async fn recover_steers(store: &Store) -> Result<()> {
             )
             .await
             .map_err(|_| refused("recover steer submissions: page deadline expired"))?
-            .map_err(|_| refused("recover steer submissions: page read failed"))?;
+            .map_err(|e| e.in_table("broker_delivery_steers"))?;
             let Some((last, _)) = page.last() else {
                 return Ok(());
             };

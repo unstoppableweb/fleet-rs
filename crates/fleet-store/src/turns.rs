@@ -22,6 +22,10 @@ fn usage_col(
 }
 
 fn decode(session: SessionId, row: &rusqlite::Row<'_>) -> Result<TurnRecord> {
+    decode_row(session, row).map_err(|e| e.in_table("turns"))
+}
+
+fn decode_row(session: SessionId, row: &rusqlite::Row<'_>) -> Result<TurnRecord> {
     let turn_bytes: IdBytes = row
         .get_ref(0)?
         .as_blob()

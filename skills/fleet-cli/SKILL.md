@@ -371,7 +371,7 @@ The local socket offers `run_extension` with `ext-host` on Linux and macOS.
 Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
-Extension data is temporary. A store can reopen empty.
+Only the probe is available now. Its data is temporary. A store can reopen empty.
 
 - `fleet run ext` lists approved extension IDs. An empty list is a success.
 - `fleet run ext probe` lists tool names, descriptions and input schemas.
@@ -384,7 +384,10 @@ Extension data is temporary. A store can reopen empty.
   process, Fleet tools and approval for the extension.
 
 Read results on stdout. With `--json`, the object contains `extensions`,
-`tools`, or `text` and `is_error`. Each object also has `temporary: true`.
+`tools`, or `text` and `is_error`. The probe has `temporary: true`.
+For a saved list, `temporary: false` means Fleet saves changes before success.
+An unreadable list stops the call (exit `3`). A failed save keeps the previous
+list (exit `1`). The limits are 1 MiB per list and 128 KiB per part.
 Read the warning and diagnostics on stderr, one `{code,message}` object per
 line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
 input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
@@ -397,7 +400,7 @@ stderr and keeps the tool's exit code. Do not repeat the call in this case.
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
-The call needs the session credential in the environment of the process that runs it. Claude and Codex sessions get it. ACP agent sessions do not, so `fleet run tool` fails there. Fleet prints `Unauthorized: run tool requires a live local session with a matching credential and process tree` to stderr and returns exit `1`, also with `--json`. If the agent lists the Fleet MCP tools, use those tools instead.
+The call needs the session credential in the environment of the process that runs it. Claude and Codex sessions get it. ACP agent sessions do not, so `fleet run tool` fails there. Fleet prints `Unauthorized: run tool requires a live local session with a matching credential and process tree` to stderr and returns exit `1`. With `--json`, this text is the `message` of the error object. If the agent lists the Fleet MCP tools, use those tools instead.
 Pass one JSON object, or pass `-` to read the object from stdin.
 If you omit the arguments, Fleet uses `{}`.
 The read tools are `fleet_sessions`, `fleet_delegates`, `fleet_delegate_output`,
@@ -706,14 +709,21 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   an active turn (`details.feature` says which; see "Conditional sends and steering").
   Unrelated `Unsupported` errors, including a stopped session that cannot resume or
   unsupported attachments, retain exit 1 even with `--if-state`/`--steer`.
-- Most errors use one line on stderr, `fleet: <context>: <daemon message>`, even with
-  `--json`. For a refused conditional send or steer (exit 4 or 5) under `--json`, stderr
-  then carries a JSON error object with `code` `state_mismatch` or `unsupported_feature`,
-  and stdout stays empty. So does a `project rm` refused for local work. Others keep their text. Busy sends remain
-  `Conflict`, exit 1, with commands to steer or wait.
+- Without `--json`, an error is text on stderr: `fleet: <context>: <daemon message>`.
+  With `--json`, it is one JSON object on one line on stderr, with at least `code` and `message`:
+  `{"code":"conflict","message":"send turn: Conflict: session ses_... is already running a turn; ..."}`.
+  The exit code is the same in both forms. Read the last line of stderr: progress and warnings can come before it.
+  - `code` is the daemon's word, such as `not_found`, `invalid_request`, `unauthorized`, `conflict`, `unavailable`,
+    `resource_exhausted`, `unsupported`, `internal` and `timeout`. A busy session is `conflict`, and its `message` names the commands to steer or wait.
+  - `timeout`: the result is unknown. Check it before you retry.
+  - `unknown`: the CLI has no code for the error, for example when it refuses its input or cannot connect. It can also mean that the daemon answered or that a time limit ended (for example in `fleet run mcp`, the start of a background command, or the first prompt of `session new`). Read `message`, and look at the state before you try again.
+  - `state_mismatch`, `unsupported_feature`, `daemon_not_running` and some `conflict` errors have their own exit code or more fields; their sections tell you.
+  - These errors do not use this object: invalid syntax (exit `2`, text), a refusal inside of a background command (text), `fleet run gh` (text), `fleet run ext` (`code` is a number),
+    and commands that put the error in their JSON on stdout (such as `fleet remote`, `fleet pin`, `fleet canopy login`, `fleet mcp-server login`).
+    A `--wait` turn that fails has its `result` line on stdout and text on stderr. `fleet wt attach` with a failed path has its report on stdout and this object on stderr.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
   With `--no-start` and no fleetd, `fleet run tool`, `fleet run mcp` and `fleet run background-cmd` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
-  Request errors, including `Unauthorized`, use stderr even with `--json`.
+  Request errors, including `unauthorized`, use the error object on stderr with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around

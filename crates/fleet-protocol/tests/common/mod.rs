@@ -802,6 +802,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             },
         },
         RequestBody::RemovePlugin {
+            delete_lists: false,
             name: "ud-perf".into(),
         },
         RequestBody::AddMarketplace {

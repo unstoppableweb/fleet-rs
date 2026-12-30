@@ -557,6 +557,12 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn told_of_delegate(&self, parent: SessionId, text: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.told(parent, text, false);
+        }
+    }
+
     fn has_recovered_charge(&self, session: SessionId) -> bool {
         self.0
             .upgrade()

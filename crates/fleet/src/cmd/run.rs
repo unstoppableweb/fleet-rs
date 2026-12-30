@@ -184,7 +184,7 @@ fn extension_input(
 
 pub(crate) fn extension_note(json: bool, code: u8, message: &str) -> ExitCode {
     if json {
-        out::note(&serde_json::json!({"code":code,"message":message}).to_string());
+        out::json_note(&serde_json::json!({"code":code,"message":message}).to_string());
     } else {
         out::note(message);
     }
@@ -209,7 +209,17 @@ async fn extension_reply(ctx: &Ctx, request: RunExtension) -> Ext {
     match answer {
         Ext::Extensions { .. } if !list => lost,
         Ext::Tools { .. } if call || list => lost,
-        Ext::Result { .. } | Ext::Unknown | Ext::ReplyBusy | Ext::NotReleased if !call => lost,
+        Ext::Result { .. }
+        | Ext::StateNotSaved
+        | Ext::StateTooLarge
+        | Ext::StateUnreadable
+        | Ext::Unknown
+        | Ext::ReplyBusy
+        | Ext::NotReleased
+            if !call =>
+        {
+            lost
+        }
         _ => answer,
     }
 }
@@ -220,7 +230,15 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
     let Some(request) = request else {
         return extension_note(ctx.json, 2, EXT_USAGE);
     };
-    extension_note(ctx.json, 0, EXT_WARNING);
+    let warning = match &request.action {
+        Action::Call { extension, .. } | Action::Tools { extension }
+            if extension == "checklist" =>
+        {
+            "This version of Fleet cannot run the checklist or save a list."
+        }
+        _ => EXT_WARNING,
+    };
+    extension_note(ctx.json, 0, warning);
     let answer = extension_reply(ctx, request).await;
     let code = u8::from(matches!(answer, Ext::Result { is_error: true, .. }));
     let failure = "Cannot write extension output. Do not repeat the call.";
@@ -234,6 +252,12 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
     use serde_json::json;
 
     let (code, message) = match answer {
+        Ext::StateUnreadable => (3, "Fleet cannot read the saved list. The tool did not run."),
+        Ext::StateNotSaved => (1, "Fleet did not save the change. Try again."),
+        Ext::StateTooLarge => (
+            1,
+            "The list exceeds 1 MiB or a part exceeds 128 KiB. Fleet kept the previous list. Shorten the edit and try again.",
+        ),
         Ext::InvalidInput => (2, EXT_USAGE),
         Ext::Unavailable => (3, "Extension unavailable. The tool did not run."),
         Ext::Busy => (3, "Busy, try again."),

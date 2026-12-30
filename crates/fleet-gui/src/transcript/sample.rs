@@ -113,6 +113,16 @@ pub fn user(text: &str) -> Item {
     message(Role::User, text)
 }
 
+/// A user message of several text blocks.
+#[must_use]
+pub fn user_blocks(texts: &[&str]) -> Item {
+    let block = |&text: &&str| ContentBlock::Text { text: text.into() };
+    item(ItemBody::Message {
+        role: Role::User,
+        content: texts.iter().map(block).collect(),
+    })
+}
+
 /// A user message the daemon says came from `source` (with `label`).
 #[must_use]
 pub fn user_from(text: &str, source: MessageSource, label: Option<&str>) -> Item {

@@ -140,6 +140,12 @@ With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
 The project command above removes the project approval and pending session copies.
 The list marks a copy `pending` until an Idle successfully settles the copy. JSON uses `approval.pending_from`.
 `fleet plugin rm <name>` removes the plugin and its approvals everywhere.
+If Fleet reports saved lists, stop. Tell the person the number of lists.
+Only the person can confirm with `fleet plugin rm <name> --delete-lists`.
+This deletes all lists under that name, including later saves and reinstalls.
+Disabling a plugin keeps its lists. A new approved version from the same
+source can read them. Fleet compares the stored sources exactly. If an add
+conflicts with saved lists, use the original source. Do not delete the lists.
 If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.

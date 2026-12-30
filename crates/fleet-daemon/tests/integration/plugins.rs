@@ -1464,7 +1464,12 @@ async fn the_person_removes_an_unreadable_plugin_and_its_files_stay() {
     let plugins = &rig.kernel.deps.plugins;
     let mut person = RequestCtx::internal();
     person.caller = Caller::Person;
-    let remove = |name: &str| R::RemovePlugin { name: name.into() };
+    let remove = |name: &str| {
+        serde_json::from_value::<R>(
+            serde_json::json!({"method":"remove_plugin","params":{"name":name}}),
+        )
+        .unwrap()
+    };
     // The readable round shows that its removal still releases the files.
     for unreadable in [true, false] {
         let root = install_notes(&rig.kernel, &rig.cwd.join("notes")).await;
@@ -1474,6 +1479,18 @@ async fn the_person_removes_an_unreadable_plugin_and_its_files_stay() {
             let bad = "UPDATE plugins SET data = '{}' WHERE name = 'notes'";
             assert_eq!(sql.execute(bad, []).unwrap(), 1);
         }
+        let store = &rig.kernel.deps.store;
+        store
+            .write(fleet_store::WriteCmd::SaveExtensionState(
+                session,
+                "notes".into(),
+                fleet_store::plugins::ExtensionState {
+                    data: b"private-list".to_vec(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
         let mut agent = person.clone();
         agent.caller = Caller::Session(SessionCaller {
             session: Some(session),
@@ -1488,7 +1505,35 @@ async fn the_person_removes_an_unreadable_plugin_and_its_files_stay() {
             assert_eq!(refused.code, code);
         }
         assert_eq!(rig.info(session).await.selection, sel(&["notes"], &[]));
-        rig.kernel.handle(&person, remove("notes")).await.unwrap();
+        let refusal = rig
+            .kernel
+            .handle(&person, remove("notes"))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::Conflict);
+        assert!(refusal.message.contains("1 saved list"));
+        assert!(
+            refusal
+                .message
+                .contains("`fleet plugin rm notes --delete-lists`")
+        );
+        assert!(!refusal.message.contains("private-list"));
+        assert_eq!(rig.info(session).await.selection, sel(&["notes"], &[]));
+        let confirmed = serde_json::from_value::<R>(serde_json::json!({"method":"remove_plugin","params":{"name":"notes","delete_lists":true}})).unwrap();
+        let denied = rig
+            .kernel
+            .handle(&agent, confirmed.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::Unauthorized);
+        rig.kernel.handle(&person, confirmed).await.unwrap();
+        assert!(
+            store
+                .read(move |conn| fleet_store::plugins::extension_state(conn, session, "notes"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let gone = plugins.get("notes").await.unwrap_err();
         assert_eq!(gone.code, ErrorCode::NotFound);
         assert_eq!(rig.info(session).await.selection, sel(&[], &[]));
@@ -3222,6 +3267,7 @@ async fn the_wire_requests_reach_the_same_state() {
             .handle(
                 &ctx,
                 R::RemovePlugin {
+                    delete_lists: false,
                     name: CODEWORD.into()
                 }
             )

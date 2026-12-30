@@ -501,9 +501,6 @@ async fn migrate_mcp_atomic(
     expected_root: String,
     source_item: String,
 ) -> Result<MigrationResult, ServiceError> {
-    // Catalog mutations consistently take catalog -> server -> selection.
-    // Holding all three through the batch prevents a plugin replacement,
-    // competing MCP write or selection edit from invalidating the checks.
     let _catalog_guard = deps.plugins.lock_catalog().await;
     let first = match migration_intent(
         Arc::clone(&scan),
@@ -524,6 +521,7 @@ async fn migrate_mcp_atomic(
     };
     let server_lock = deps.mcp_servers.lock_for_migration(&name);
     let _server_guard = server_lock.mutex.lock().await;
+    let _lists = deps.plugins.list_lock.lock().await;
     let selection_lock = deps.plugins.selection_lock();
     let selection_guard = selection_lock.lock().await;
 
