@@ -3084,15 +3084,10 @@ fn is_local_windows_drive(drive: u8) -> bool {
 }
 
 fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
-    require_absolute(path, what)?;
     #[cfg(windows)]
-    if windows_local_drive_letter(path).is_none() {
-        return Err(ServiceError::invalid(format!(
-            "{what} {}: must be a local drive path",
-            fleet_git::error::redact(&path.display().to_string())
-        )));
-    }
-    Ok(())
+    fleet_core::check_local_path(path, true, true)
+        .map_err(|e| ServiceError::invalid(e.to_string()))?;
+    require_absolute(path, what)
 }
 
 #[cfg(windows)]
@@ -4997,13 +4992,11 @@ mod tests {
             .await
             .unwrap_err()
             .message;
-        assert!(lm.contains("dot or space") && lm.contains(r"C:\w\repo."));
-        assert!(
-            require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
-                .unwrap_err()
-                .message
-                .contains(r"\\srv\sh\r")
-        );
+        assert!(lm.contains("dot or space") && !lm.contains(r"C:\w\repo."));
+        let m = require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
+            .unwrap_err()
+            .message;
+        assert!(m.contains("UNC") && !m.contains(r"\\srv\sh\r"));
         let cio = checkout_io_error(Path::new(r"C:\w\r"), &Error::new(K::TimedOut, na_m));
         assert!(cio.message.contains(r"C:\w\r") && cio.message.contains("try again"));
         let (rsrc, git) = (tmp.path().join("rsrc"), &k.deps.git);

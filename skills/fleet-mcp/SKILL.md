@@ -515,7 +515,9 @@ Create and change things:
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but this
+  tool can.
 
   For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
@@ -530,7 +532,7 @@ Create and change things:
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
-  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark.
+  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
   The new row inherits the source's current `labels` map. The copied transcript
   omits all source `session_labels` items.
   A repaired source is refused with `Conflict`: MCP cannot fork it. A verified
@@ -591,6 +593,7 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  A failed session stays `failed` after a Stop, and only the person can resume it.
   A session with a higher permission mode than yours is refused, also a parked one. With
   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
@@ -617,6 +620,11 @@ Destructive (confirm with the user first):
 - `fleet_worktree_remove` - delete a worktree and its checkout. If a session has a peer message
   waiting, open it and start a turn to receive the message before removing. `force` discards
   waiting peer messages and uncommitted work.
+  With `force`, a session of that worktree with a higher permission mode than yours refuses the
+  call, also a parked, stopped or closed one. Nothing changes, unless the answer says that the worktree
+  stays and gives a number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. The same holds for
+  `fleet_worktree_recycle` and `fleet_worktree_reuse`. The answer names the session: ask the person.
+  Your own delegates do not count. When a session is starting there, try again.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
   folders, and the project's kept paths, are deleted without a question.
   A program that Fleet started before its last restart and that still works in the folder refuses, too.
@@ -650,7 +658,8 @@ Destructive (confirm with the user first):
   reports each PID and executable image name, and returns conflict without terminating
   processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
   may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
-  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  `worktree` it takes the most recently recycled one. `force` without `worktree` is refused for everybody,
+  also for the person: the answer names the folder that it would have taken. Requires the `worktree.reuse` daemon
   feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).

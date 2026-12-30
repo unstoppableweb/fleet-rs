@@ -645,9 +645,11 @@ daemon restart without a persisted counter or deleted-child records.
     agent is unavailable, or the reopen only restores a parked row, recovery
     keeps the interruption and records the reason. Recovery opens the harness
     for idle Antigravity delegates when the guard permits it, unless an
-    ancestor is stopped or missing. Roots that wait for a saved model choice
-    stay parked and keep the interruption. Usage-limit retries check
-    availability before recovery schedules or dispatches them.
+    ancestor is stopped or missing. Automatic recovery also opens none below
+    a failed ancestor; a request of a person or an agent still can. Roots
+    that wait for a saved model choice stay parked and keep the interruption.
+    Usage-limit retries check availability before recovery schedules or
+    dispatches them.
     Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
@@ -1837,7 +1839,10 @@ daemon restart without a persisted counter or deleted-child records.
     before enqueueing. Overflow refuses the send without changing the queue.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    If the send cannot start, Fleet posts a notice in this session. The session that sent
+    If the send cannot start, Fleet posts a notice in this session. The chat has the whole
+    text of a person one time: in the notice, or in the message itself if the harness already
+    showed it, and then the notice has the first words. The agent of the session does not
+    get this text. The session that sent
     the message gets it too, one time, with its first words, in its transcript, and its agent
     reads it (see "Fleet's own lines"): best effort; it may not arrive at a shutdown or a crash.
     If pending delegate reports
@@ -1846,10 +1851,17 @@ daemon restart without a persisted counter or deleted-child records.
     A sender guard refusal skips only that message. An attempted start that is
     refused or unconfirmed cancels the tail. The actor asks the adapter for
     one verdict per held start: taken, refused or unknown. Claude commits on
-    enqueue, Codex uses native start evidence and ACP uses work on the turn
-    or the first prompt's receipt, not a steer's. An error after work fails
-    the turn but does not undo delivery. Missing proof at end or exit means
-    `delivery_unknown`.
+    enqueue, Codex uses native start evidence and ACP uses the answer to the
+    first prompt, not to a steer. Only a good answer means taken. An error with
+    no output since the prompt means refused. Output is text, a thought, a tool,
+    a plan or a request of the agent (a permission or a question). A request
+    counts when its frame arrives (`Claims::admit`), also when Fleet refuses it.
+    No ACP v1 output names its prompt, so it can be of an older one: an error or
+    an exit after output means `delivery_unknown`. So does an error, other than
+    a missing sign-in, in a turn that was interrupted, because it can have come
+    before the interrupt. With Claude and Codex an error
+    after work fails the turn but does not undo delivery. Missing proof at end
+    or exit means `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn
@@ -3756,7 +3768,8 @@ that harness is gone or at its usage limit and costs no model call.
     any reopen side effect. Editing a scheduled send folds the editor's floor
     into its recorded creator floor. "Own" sessions, for approvals, are every
     session the caller's harness process has served; a process that is not
-    confirmed current approves nothing it may have served. A socket send or
+    confirmed current, or whose floor is below `full_access` when its history
+    is read, approves nothing. A socket send or
     steer takes its provenance from the caller's class
     (`Caller::provenance`): `Human` for the person (and the daemon acting for
     the person), `Agent { from }` for an attributed agent, `System`
@@ -4277,8 +4290,11 @@ that harness is gone or at its usage limit and costs no model call.
     scans a copy, so writers keep the last complete set, and writes the file
     only when the set changed. The Codex quarantine waits for the survivors'
     running processes (it treats a zombie as gone) and refuses thread loads
-    while an app-server record is unknown or the registry is damaged. A child
-    of a crashed daemon gets the EOF of the stdin its daemon held, and every
+    while an app-server record is unknown or the registry is damaged. The
+    file names the boot of the computer in which it was written (macOS and
+    Linux). After another boot every record is proven gone without a look at
+    the process table, because a group id can name another program then. A
+    file without a boot is checked record by record. A child of a crashed daemon gets the EOF of the stdin its daemon held, and every
     agent fleet runs exits on it.
 - Callers while an earlier run's processes may be alive (the owner's design
   B, "limit outside callers until leftovers are gone").
@@ -5651,8 +5667,9 @@ updates instead:
   a removal, a recycle and a detach get `unavailable` without a time to try
   again: `not_found` would clear the record of a cut turn before a message
   fails. Draining also fences new broker
-  mail. Without force, held mail refuses removal. With force, the kernel
-  discards held mail and releases its queue charge before stopping sessions.
+  mail. Without force, held mail refuses removal. With force, it waits until the
+  row is gone, so a refused or failed removal leaves it. The stop of a live
+  session ends its own mail, as each stop does.
   When a removal, a reuse or a detach has taken the row of a worktree out of the
   index, Fleet ends the mail that still waits for its sessions and tells each
   sender (`end_mail`). Three cases are not covered: a removal whose row could not
@@ -5714,6 +5731,20 @@ updates instead:
   returns — waits for the leases to clear, and only then removes; if it fails
   the draining mark is cleared. `RemoveProject` is refused while sessions are
   live in the project.
+  A forced removal, recycle, reuse or detach that an agent asks for first compares
+  the agent with each session of the worktree, in any state, found by its worktree ID
+  or by its stored checkout (`check_worktree`). An early record has neither. Then its
+  folder counts, in a worktree of fleet that is not newer than the session. Compared is
+  the mode that a live harness runs,
+  else with the mode of the row. The agent's own delegates are free, as with
+  `fleet_delegate_stop`. The compare runs before the drain and again after it, when no
+  session can come in. Each compare reads the rights of the agent one time. A refusal
+  there changes nothing. A lease without a row
+  is a session that starts: the agent is told to try again. No lock holds the mode of a
+  live session, so all are compared once more before each round of closes, and each one
+  in its actor directly before it closes. If that refuses, the worktree stays. Queued
+  starts and jobs in it can have ended by then, and the answer counts the sessions that closed. The person and
+  fleetd are not compared. Without force no session is stopped, and no compare runs.
   `CreateWorktree` with the name of an existing branch that has no checkout
   reattaches it (`worktree add <path> <branch>`).
 - **Worktree reuse** (`worktree.reuse`; why: syspolicyd scans every newly
@@ -5735,7 +5766,8 @@ updates instead:
      Concurrent reusers never get the same row. Without `force` the checkout
      must be recycled and unchanged since (`git status`): a named worktree that
      was never recycled is refused, so its processes and ignored files are not
-     destroyed on nobody's say-so. One edited after recycling, or with an ignored
+     destroyed on nobody's say-so. `force` needs a named worktree, also from the
+     person: the refusal names the folder that it would have taken. One edited after recycling, or with an ignored
      file directly in it, is refused (the automatic pick skips it and takes the next).
   3. Ownership proof: the path is canonical, `.git` leads to this row's admin
      dir in the project mirror, and that admin dir leads back. Then a
@@ -6917,6 +6949,8 @@ one registry per logical owner (session ID, random epoch), allocated on
 demand and retired when empty. Each job leases the live admission's checkout.
 Fleet checks the resolved job directory against that admission. Only a plain
 directory outside the worktree root and attached checkouts needs no lease.
+Before this check, a start waits up to five seconds for the worktree index and
+refuses with `Unavailable` if the index still loads or if its load failed.
 The job does not hold a harness permit: idle parking and eviction release the harness
 without revoking jobs. Stop (including cold stop), handoff, permission
 withdrawal, forced checkout removal and shutdown cancel work. Completion
@@ -9415,7 +9449,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
     pair as a parked choice. It does not open the harness or send a prompt.
   - *Operations while unresolved.* Send, compaction, normal close, park,
     stop and idle parking check the stored attempt, not the retry timer.
-    The root passes this check before a tree stop cancels broker work.
+    The root passes this check before its close cancels its broker work.
+    When it does not pass, a tree stop ends only what is below it.
     They wait or refuse while it owns work; an orphan cannot send or
     compact until reaffirmed. Keep both the prior confirmation and a new
     edit intent in the store until the edit settles. A rejection with the
@@ -10683,7 +10718,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`), and any stop of a session whose reopen waits abandons
+  `stopped_by_parent`). The reason of a stop by this tool is noted before the session
+  closes (`StopIntent`), and the end of the session takes the note. When the session
+  goes on, the note goes with the last call that holds it, also when a caller left
+  during the stop: it refuses no message and holds back no end after that.
+  Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
@@ -10693,7 +10732,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   with the mode that a live harness runs, else with the mode that the row shows. A
   tree stop compares each session of the tree before the first one changes, a tree
   interrupt each live one, so a refusal changes nothing. When the named session does
-  not close for another reason, the sessions below it are stopped all the same. When a
+  not close for another reason, the sessions below it are stopped all the same. From
+  then on it is only their parent: its own start and what waits for it go on. When Fleet
+  cannot compare it any more, the stop ends there and says so. When a
   tree stop cannot stop each session, the answer gives their number, the title of the
   first one and at most 20 IDs. When it did
   not see the end of the tree, the answer is an error that says so. A stop takes
@@ -10754,8 +10795,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     and no owned end. When it ends, Fleet waits five seconds (`OWN_TURN_QUIET`),
     because a next one can start at once and nothing tells Fleet before. Then the
     answer of that turn closes the run, if no later turn ended and nothing is open.
-    Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
-    open is over, the end of the turn that follows looks again. One function has the
+    Else the hour goes on. A stop also goes first. The run keeps the answer that needs a
+    look (`Run::owed`), and one look runs for it. A look that decides takes it away: it
+    closes the run, or it starts the hour again for a job or a question of the agent. A next
+    turn that is cut takes it away, too: its answer is not the last word any more. If
+    something else is open, the next event that can end it asks again. One function has the
     list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
     for a listed job and for the work of others, but not for an open question. This is
     open:
@@ -10774,20 +10818,42 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     look goes first. If the run is still open after it and got no new hour, the wait fails.
     The wait keeps that its hour is over (`BackgroundWait::over`), also when the session
     parks or opens again before the look. The look waits until a reopen or a close is over.
+    An hour that runs out while a look is on its way does not wait for that look.
+    The hour can also run out while the session closes or opens, or while a turn starts.
+    Then the check of the hour cannot end the wait, and it leaves the wait as `Deferred`.
+    The end of the turn, of the close (`actor_unregistered`) or the undo of the start asks
+    again. So does the end of an open, when the actor is ready, and the end of a claim
+    (`claim_released`): an edit of a parked session, for example its title, takes its slot
+    for a moment. An open can also fail before the session has its new life. Then the store
+    still has the mark of the reopen when the claim ends, so the undo of that mark asks, too
+    (`retry_reopened`). There is one question (`ask_hour`), and it decides in the state lock of
+    the event that asks: an answer that needs a look gets it, else an hour that is over gets its
+    check. An event that meets a running check makes it begin again with this question. The
+    session asks for that before it ends the wait (`check_begins_again`). A look that acts
+    inside an open or a close, or while a start has the slot, starts no check: the end of that
+    asks, also the end of a close that fails (`may_start_again`). It is the same wait if it has
+    the same turn and wait ID, also when a reopen gave it a new owner. The end of a cut turn
+    goes first.
     A run takes an answer only when it had a turn, or when the turn that ends used its
     slot: a turn that ends while the next run is still queued belongs to no run.
-    If a next own turn started after the end began, the store refuses the end, also when
-    that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
-    order of the version 7 IDs, which holds inside one process. An old mark with an ID
+    If a next own turn started or ended after the end got its ID, the store refuses the end, also
+    when that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+    order of the version 7 IDs, which holds inside one process. The look makes the ID before it
+    asks the actor (`Outcome::since`), and an end that is repeated keeps it. The
+    answer of the first turn has its ID from the start of the wait. So no turn can
+    come between the answer and the end without a refusal. One gap stays: a turn that is over
+    before Fleet has used the end of the first turn. An old mark with an ID
     from the future does not count: the clock was set back while Fleet was off.
     The run waits again at once, and its hour starts at this refusal. The end is not
     repeated: only the look after that turn closes the run, with the answer of that turn.
     If that turn fails, is interrupted or gives no answer, the run stays open for the rest
-    of the hour. An end that the store refuses for another reason, a failed end and a stop
-    are repeated.
+    of the hour. If the session has ended, nothing looks at it: the run ends as the session did.
+    An end that the store refuses for another reason, a failed end and a stop are repeated. A
+    reopen meanwhile keeps the turn of the run, so a refusal after it still gets its look.
     When a run has ended and no follow-up continues it, its session no longer stays for a
     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
-    when a release of an earlier end arrives late.
+    when a release of an earlier end arrives late, and while the end is on its way and the
+    store can still refuse it. A wait for a delegate only, or for a retry, has no hold.
     The look at stuck runs and this close never end one run two times. A run that only
     waits is not stuck, and both act under the state lock, only if no end has begun.
     A turn that the agent starts after the close belongs to no run. Its text is only
@@ -11118,7 +11184,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic
     idle wakes until new mail arrives or a person starts a turn. Transport loss,
-    exit without a receipt, and a cancelled prompt (including an error in
+    exit without a receipt, an error after output (by the same record as for a
+    held start), and a cancelled prompt (including an error in
     reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
     queued when the session is parked, including after a reopenable unexpected
     exit. A stop or failure clears queued mail and invalidates its claims.
@@ -11163,6 +11230,25 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     changed it, the agent gets no notice of a failure. A message of the
     person makes only the notice in the chat. The batch window and the delivery
     are those of reports, with these differences:
+    - *Follow-ups.* The agent of the sender also gets a line about a lost
+      follow-up (`Inner::tell_lost`): "Follow-up to <delegate> (<first 80 bytes>)
+      was not sent." The line comes when Fleet drops a text that it still holds:
+      behind the run, or in the queue of the tree. A start that was refused can
+      have given its text back, so it can have a line, too. A text that Fleet does
+      not hold has no line: it has its slot, it is in its start, or it is a part of
+      the first task. The notice in the transcript
+      (`followup_requires_new_request`) is separate: the store writes it only
+      while it has the follow-up as `held`, and not after it admitted it.
+      A merged text has one line for each sender, with the first words of its own
+      first follow-up (`QueuedAuthority::senders`), never those of another agent. A
+      long text that starts with a session ID gives no words, because the cut must
+      not leave a part of a credential (`cut_end`): the line then has no brackets. An
+      agent whose `fleet_delegate_stop` runs has no line. A successful stop answer
+      names the follow-up (`unsent_followups`). After a stop that failed, only the
+      notice in the transcript names a follow-up that was dropped.
+      There is also no line after a restart, or for a retry that waits in the
+      queue: the agent had its text. A tree stop tells the senders as each other
+      stop does. Fleet sends nothing again by itself.
     - A line about a lost message starts a turn in an idle tab only if Fleet
       did not start the last turn of the tab with a line, and only if the tab is
       not in plan mode and has no open plan, question or interruption
@@ -11175,13 +11261,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       compaction is a turn that ran, and lets it. In one tab, lines start at
       most one turn more than all others together. With more than 32 waiting
       reports and lines, a line can wait for a later turn, or start one turn
-      more, also in the next run of a delegate.
+      more.
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
       refused, and the lines stay.
     - *Delegates.* A delegate with an open run does not hear of a lost message:
       only its transcript has the notice. A turn for it would replace the answer
-      that the parent waits for.
+      that the parent waits for. A line that waits already when a run begins does
+      not keep the run open and starts no turn in it (`Notices::holds_run`), also
+      after a reopen. It goes with the next turn that starts for another reason.
+      If no such turn comes, or a stop or a restart comes first, the agent never
+      reads it: only its transcript has the notice.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a
       report does, also in plan mode and in an open run. A parked delegate with
       an open run is opened for it.
@@ -11261,7 +11351,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
     gets that notice turn like any other. A tree stop's settlement
-    (`ancestor_stopped`) stays silent: that parent is going away too.
+    (`ancestor_stopped`) stays silent: that parent was asked to stop, too. When it
+    lives on, its run ends all the same.
   - *What is left.* Every notice (a turn of its own or a `[delegate update]`
     lead) ends with how many of the recipient's delegates are still running
     or queued (`(2 of your delegates are still running; …)`, or `(none of your
@@ -12677,8 +12768,8 @@ it was read. Run it again.” A successful snapshot needs no such warning.
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under
-the selection lock. Project take-back also removes unpublished copies in
-the same transaction. The count includes copies published before that
+the selection lock. Project take-back also removes pending copies in
+the same transaction. The count includes copies ready before that
 transaction. Removals do not create notices.
 
 New sessions, forks and delegated children copy only valid project approvals

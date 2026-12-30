@@ -131,6 +131,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Under Fleet's worktree root or in an attached checkout, use a session
   bound to that worktree. Other directories need no checkout.
+  A start waits up to five seconds for Fleet to load the worktrees, and it starts no job if they
+  still load (try again later) or if the load failed (restart Fleet, then try again).
   Only the local person or that session's verified full-access agent can do this. The agent
   must be a top-level session without input from outside this computer.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
@@ -183,7 +185,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   and native work have stopped. `session show` displays the repair receipt.
   Other checkpoints stay untouched. Repair parks a teardown-only failure
   only with no other blocking checkpoint; sends then resume under normal rules.
-  A failed session is `parked` after it, so an agent can open it again.
+  If the repair parks a failed session, an agent can open it again. After a Stop, the
+  repair leaves it `failed`.
   Until an adapter proves native history agreement, forks require
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
@@ -331,7 +334,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
-If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
 Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
@@ -677,6 +680,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
+- Most requests to Fleet have a 10-minute limit. Long Git and batch requests have a 3-hour limit.
+  These limits do not stop event streams or sign-in waits. A timeout does not cancel the work.
+  The result is unknown. Check it before you retry.
 - Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
@@ -1149,6 +1155,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  An agent cannot force `wt rm`, `wt recycle`, `wt new --reuse` or `wt detach` when a session of that
+  worktree has a higher permission mode than its own, also a parked, stopped or closed one. The answer
+  names the session. Nothing changes, unless the answer says that the worktree stays and gives a
+  number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. Ask the person. Your own delegates do not count. When the
+  answer says that a session is starting there, try again. The person is not compared.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
@@ -1306,7 +1317,8 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
   changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
   no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
-  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
+  a worktree that another person or agent used, without their word. `--force` needs a named worktree,
+  also from the person, and also through MCP, where the answer names the folder that it would have taken. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped
@@ -1424,6 +1436,8 @@ Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice in this session and in the session that sent the message.
+For a person's message the notice has the whole text, or its first words if the
+chat already shows the message. Fleet does not send it again.
 Do not use `--next-turn` with a Claude session: if it still has a late steer at the end
 of a turn, the held text can be lost or get the answer of the steer. Use the message tool.
 Empty text cannot be held. If a sender loses permission, Fleet skips only
@@ -1878,7 +1892,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but
+  `fleet session interrupted resume` can.
 
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every

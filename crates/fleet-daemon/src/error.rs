@@ -22,7 +22,7 @@ pub(crate) enum UnsentCause {
     /// A stop of the session ended its reopen.
     ReopenStopped,
     HeldSenderRefused,
-    /// The caller may not act on this session.
+    /// The caller may not act on this session, or Fleet could not compare them.
     CallerRefused,
     /// Reports that another turn has left the queue: the same message can go now.
     ReportsLeft,

@@ -102,6 +102,56 @@ async fn catalog_round_trips_and_is_ordered_by_name() {
 }
 
 #[tokio::test]
+async fn plugin_catalog_reads_report_a_fixed_message_and_code() {
+    let dir = tempfile::tempdir().unwrap();
+    open(&dir).close().await.unwrap();
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    conn.execute(
+        "INSERT INTO plugins VALUES ('alpha', ?1, 0)",
+        [r#"{"name":"alpha","root":false}"#],
+    )
+    .unwrap();
+    for error in [
+        plugins::get(&conn, "alpha").unwrap_err(),
+        plugins::list(&conn).unwrap_err(),
+    ] {
+        assert!(matches!(error, StoreError::Serde(_)));
+        assert_eq!(
+            error.to_string(),
+            "serialization error: cannot decode the plugin catalog entry (internal)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_selection_reads_report_a_fixed_message_and_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let owner = session();
+    let scope = SelectionScope::Session(owner.id);
+    store.write(WriteCmd::UpsertSession(owner)).await.unwrap();
+    store.close().await.unwrap();
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    let data = r#"{"generation":"sample","selection":{"extensions":[{}]}}"#;
+    conn.execute(
+        "INSERT INTO plugin_selections VALUES ('session', ?1, ?2, 0)",
+        rusqlite::params![scope.id_bytes(), data],
+    )
+    .unwrap();
+    for error in [
+        plugins::selection(&conn, scope).unwrap_err(),
+        plugins::selections(&conn).unwrap_err(),
+        plugins::session_approval_counts(&conn).unwrap_err(),
+    ] {
+        assert!(matches!(error, StoreError::Serde(_)));
+        assert_eq!(
+            error.to_string(),
+            "serialization error: cannot decode the plugin selection (internal)"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ordinary_selection_edits_round_trip_newer_rows() {
     use serde_json::{Value, json};
 
