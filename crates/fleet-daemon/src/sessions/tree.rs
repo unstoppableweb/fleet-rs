@@ -193,6 +193,13 @@ impl Env {
             let mut found = TreeStop::new(tree, root, &nodes);
             found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
             found.announce(self);
+            // It can take the last message that held the run of a session that refused. No close
+            // of that session comes after it.
+            if let Some(hooks) = self.hooks() {
+                for (id, _) in &failures {
+                    hooks.may_start_again(*id);
+                }
+            }
             #[cfg(feature = "test-support")]
             self.close_pauses.tree_stop.pause(root).await;
             // After a failed read the last list counts, and the next round reads again.

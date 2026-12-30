@@ -32700,6 +32700,67 @@ async fn a_refused_stop_that_takes_the_last_message_ends_the_run() {
     rig.kernel.shutdown().await;
 }
 
+/// A delegate below the named session refuses its close. Its last delegate ends in silence while a
+/// message is in line. The next round of the same stop takes the message, and the run ends.
+#[tokio::test]
+async fn a_tree_stop_that_takes_the_last_message_ends_the_run_of_a_delegate_that_refused() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    *refusal.lock() = Some(child);
+    let (closing, refuse) = rig.probe.close_without_exit.arm(child);
+    let sessions = Arc::clone(&rig.kernel.sessions);
+    let (first, go) = sessions.close_pauses().tree_stop.arm(root);
+    let stop = tokio::spawn(async move { sessions.stop_scoped(root, StopScope::Tree).await });
+    mail_step("the first round", first).await.unwrap();
+    let state = || rig.inner().state.lock();
+    // No slot gets free, so the message stays in line.
+    state().trees.get_mut(&root).unwrap().running = u32::MAX;
+    let sent = retry_person_send_input(&rig, child, "too late");
+    let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+    wait_for("the message in line", async || queued().then_some(())).await;
+    go.send(()).unwrap();
+    mail_step("the close", closing).await.unwrap();
+    let ended = || state().kids_of(child) == 0;
+    wait_for("the end below", async || ended().then_some(())).await;
+    assert!(queued());
+    refuse.send(()).unwrap();
+    stop.await.unwrap().unwrap_err();
+    let taken = sent.await.unwrap().unwrap_err().message;
+    assert!(taken.contains("a stop of the session tree"), "{taken}");
+    let end = settled_record(&rig, root, child).await;
+    assert_eq!(end.status, DelegationStatus::Completed);
+    rig.kernel.shutdown().await;
+}
+
+/// The last delegate has ended in silence, and only a message holds the run. A tree stop takes the
+/// message. The delegate closes, so its run ends as stopped and not with its older answer.
+#[tokio::test]
+async fn a_tree_stop_that_takes_the_last_message_does_not_end_a_run_before_its_session() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let page = rig.kernel.broker.list(child, PageRequest::default()).await;
+    let below = page.unwrap().items[0].child;
+    let state = || rig.inner().state.lock();
+    state().trees.get_mut(&root).unwrap().running = u32::MAX;
+    drop(retry_person_send_input(&rig, child, "too late"));
+    let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+    wait_for("the message in line", async || queued().then_some(())).await;
+    state().note_intent(below, "ancestor_stopped", true);
+    rig.kernel.sessions.stop(below).await.unwrap();
+    let ended = || state().kids_of(child) == 0;
+    wait_for("the end below", async || ended().then_some(())).await;
+    let stop = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+    stop.await.unwrap();
+    let end = settled_record(&rig, root, child).await;
+    assert_eq!(end.status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
 /// A person stops an idle delegate that waits for its own one. In each order of the two ends its
 /// run ends once, with its session, and its parent hears it once. After a refusal, or a park in
 /// which the last delegate ends in silence, the wait is over.
