@@ -52,6 +52,8 @@ enum Output {
 #[derive(Serialize)]
 pub(crate) struct Response {
     output: Output,
+    #[serde(skip)]
+    pub(crate) snapshot: Option<Scope>,
     pub(crate) invalidated: bool,
 }
 
@@ -166,6 +168,7 @@ impl Guest {
         };
         Ok(Response {
             output,
+            snapshot: None,
             invalidated: std::mem::take(&mut store.data_mut().invalidated),
         })
     }
@@ -287,11 +290,11 @@ impl Runtime {
             saved.phase = Phase::Done;
         }
         match guest.invoke(operation) {
-            Ok(response) => {
-                if let Some(saved) = &mut guest.saved
+            Ok(mut response) => {
+                if guest.saved.is_some()
                     && matches!(&response.output, Output::Tool(Ok(_)) | Output::Event)
                 {
-                    saved.phase = Phase::Snapshot(0);
+                    response.snapshot = Some(scope);
                 }
                 Ok(Reply::Result(response))
             }
@@ -305,6 +308,14 @@ impl Runtime {
                 }
                 Err(Failure::Trap)
             }
+        }
+    }
+
+    pub(crate) fn allow_snapshot(&mut self, scope: Scope) {
+        if let Some(guest) = self.guests.get_mut(&scope)
+            && let Some(saved) = &mut guest.saved
+        {
+            saved.phase = Phase::Snapshot(0);
         }
     }
 

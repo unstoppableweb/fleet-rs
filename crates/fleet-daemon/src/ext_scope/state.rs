@@ -1,4 +1,4 @@
-use super::{Arc, CallerCheck, Instant, Poll, Value, Worker, WorkerError, json, timeout_at};
+use super::{Arc, CallerCheck, Instant, Ordering, Value, Worker, WorkerError, json, timeout_at};
 use fleet_protocol::extension::{EXCHANGE_LIMIT, MAX_STATE};
 use fleet_store::{
     StoreError, WriteCmd,
@@ -30,6 +30,10 @@ pub(super) async fn edit(
     .map_err(|_| WorkerError::Busy)?
     .map_err(|_| WorkerError::StateUnreadable)?;
     let deadline = target.deadline.min(Instant::now() + EXCHANGE_LIMIT);
+    let caller = &CallerCheck {
+        target: super::Target { deadline, ..target },
+        ..*caller
+    };
     let transfer = async {
         let open = json!({"op":"open","scope":key,"saved":true});
         let opened = worker.guarded(&open, Some(caller)).await?;
@@ -50,44 +54,56 @@ pub(super) async fn edit(
         }
         result
     };
-    let (reply, data) = timeout_at(deadline, transfer).await.map_err(|_| {
-        worker.stop_after_refusal();
-        WorkerError::Ended {
-            cause: super::End::TimeLimit,
-            may_have_run: true,
-        }
-    })??;
+    let (reply, data) = transfer.await?;
+    #[cfg(test)]
+    super::tests::AFTER_REPLY.pause(target.id).await;
+    if Instant::now() >= deadline {
+        return Err(WorkerError::StateNotSaved);
+    }
     let Some(data) = data else {
         return Ok(reply);
     };
     if old.as_ref().is_some_and(|row| row.data == data) {
         return Ok(reply);
     }
-    let revision = old.map_or(0, |row| row.revision);
-    let command = WriteCmd::SaveExtensionState(
-        target.id,
-        CHECKLIST.to_owned(),
-        ExtensionState { revision, data },
-    );
+    let mut state = old.unwrap_or_default();
+    state.data = data;
+    let command = WriteCmd::SaveExtensionState(target.id, CHECKLIST.to_owned(), state);
+    let _catalog = timeout_at(deadline, deps.plugins.lock_catalog())
+        .await
+        .map_err(|_| WorkerError::StateNotSaved)?;
     let credentials = Arc::clone(&deps.credentials);
     let retired = caller.scope.retired.clone();
     let cancelled = caller.ctx.cancel.clone();
     let shutdown = deps.shutdown.clone();
     let epoch = credentials.authority_generation();
     caller
-        .run(|_| Poll::Ready(()))
+        .check_until(deadline)
         .await
         .map_err(|_| WorkerError::StateNotSaved)?;
+    #[cfg(test)]
+    super::tests::BEFORE_WRITE.pause(target.id).await;
+    let clash = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved = Arc::clone(&clash);
     deps.store
         .write_if(command, move || {
             let _held = &charge;
+            let settled = credentials.authority_settled(epoch);
+            moved.store(!settled, Ordering::Relaxed);
             !retired.is_cancelled()
                 && !cancelled.is_cancelled()
                 && !shutdown.is_cancelled()
-                && credentials.authority_settled(epoch)
-                && Instant::now() < target.deadline
+                && settled
+                && Instant::now() < deadline
         })
         .await
+        .inspect_err(|_| {
+            if clash.load(Ordering::Relaxed) {
+                static CLASHES: super::AtomicU64 = super::AtomicU64::new(0);
+                let count = CLASHES.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(count, "extension save refused after authority change");
+            }
+        })
         .map_err(|error| match error {
             StoreError::GuardRefused
             | StoreError::Constraint(_)

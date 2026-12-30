@@ -213,7 +213,7 @@ impl Worker {
     }
 }
 
-fn encode(id: u64, reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
+fn encode(id: u64, reply: &Reply, buffer: &mut [u8], worker: &mut Worker) -> io::Result<Bytes> {
     let mut target = &mut *buffer;
     if let Err(error) = serde_json::to_writer(&mut target, &Answer { id, reply }) {
         let Reply::Result(result) = reply else {
@@ -222,6 +222,11 @@ fn encode(id: u64, reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
         target = &mut *buffer;
         let reply = &Reply::oversized("output", result.invalidated);
         serde_json::to_writer(&mut target, &Answer { id, reply })?;
+    } else if let Reply::Result(result) = reply
+        && let Some(scope) = result.snapshot
+        && let Worker::Ready(runtime) = worker
+    {
+        runtime.allow_snapshot(scope);
     }
     let remaining = target.len();
     let len = buffer.len() - remaining;
@@ -261,7 +266,7 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             .map_err(|_| Failure::Protocol)
             .and_then(|request| worker.handle(request));
         let reply = result.unwrap_or_else(|error| Reply::Error { error });
-        let payload = encode(id, &reply, &mut scratch)?;
+        let payload = encode(id, &reply, &mut scratch, &mut worker)?;
         outgoing.clear();
         codec
             .encode(Frame::new(Codec::Json, payload), &mut outgoing)

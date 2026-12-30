@@ -3120,16 +3120,17 @@ impl Op {
             }
             Self::SaveExtensionState(session, plugin, state, digest) => {
                 let sql = if state.revision == 0 {
-                    "INSERT INTO extension_state(session, plugin, revision, data, digest)
-                     VALUES (?1,?2,?3+1,?4,?5) ON CONFLICT(session,plugin) DO NOTHING"
+                    "INSERT INTO extension_state(session, plugin, revision, data, digest, mark)
+                     SELECT ?1,?2,1,?4,?5,randomblob(16) WHERE ?6 IS NULL
+                     ON CONFLICT(session,plugin) DO NOTHING"
                 } else {
                     crate::plugins::extension_state(conn, *session, plugin)?
                         .ok_or(StoreError::GuardRefused)?;
                     "UPDATE extension_state SET revision=revision+1,data=?4,digest=?5
-                     WHERE session=?1 AND plugin=?2 AND revision=?3 AND version=1"
+                     WHERE session=?1 AND plugin=?2 AND revision=?3 AND version=1 AND mark=?6"
                 };
                 let rows = conn.prepare_cached(sql)?.execute(params![
-                    session.as_bytes(), plugin, state.revision, state.data, digest
+                    session.as_bytes(), plugin, state.revision, state.data, digest, state.id
                 ])?;
                 if rows != 1 {
                     return Err(StoreError::GuardRefused);

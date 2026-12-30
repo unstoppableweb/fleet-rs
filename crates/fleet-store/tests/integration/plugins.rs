@@ -75,6 +75,7 @@ async fn extension_state_delete_and_backup() {
             id,
             "notes".into(),
             plugins::ExtensionState {
+                id: None,
                 revision: 0,
                 data: vec![1; 1024],
             },
@@ -128,16 +129,121 @@ async fn extension_state_delete_and_backup() {
 }
 
 #[tokio::test]
+async fn extension_state_rejects_an_edit_from_the_previous_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let owner = session();
+    let id = owner.id;
+    store.write(WriteCmd::UpsertSession(owner)).await.unwrap();
+    let install = || async {
+        store
+            .write(WriteCmd::UpsertPlugin(entry("notes")))
+            .await
+            .unwrap();
+        store
+            .write(WriteCmd::SaveExtensionState(
+                id,
+                "notes".into(),
+                plugins::ExtensionState {
+                    id: None,
+                    revision: 0,
+                    data: vec![1],
+                },
+            ))
+            .await
+            .unwrap();
+    };
+    let read = || async {
+        store
+            .read(move |conn| plugins::extension_state(conn, id, "notes"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    install().await;
+    let mut edit = read().await;
+    store
+        .write(WriteCmd::DeletePluginAndLists("notes".into()))
+        .await
+        .unwrap();
+    install().await;
+    assert_eq!(read().await.revision, edit.revision);
+    edit.data = vec![2];
+    assert!(matches!(
+        store
+            .write(WriteCmd::SaveExtensionState(id, "notes".into(), edit))
+            .await,
+        Err(StoreError::GuardRefused)
+    ));
+    assert_eq!(read().await.data, [1]);
+}
+
+#[tokio::test]
+async fn extension_state_keeps_its_source_across_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let owner = session();
+    let id = owner.id;
+    let mut plugin = entry("notes");
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::UpsertSession(owner),
+            WriteCmd::UpsertPlugin(plugin.clone()),
+            WriteCmd::SaveExtensionState(
+                id,
+                "notes".into(),
+                plugins::ExtensionState {
+                    id: None,
+                    revision: 0,
+                    data: vec![3],
+                },
+            ),
+        ]))
+        .await
+        .unwrap();
+    plugin.root = "cd".repeat(32);
+    store
+        .write(WriteCmd::UpsertPlugin(plugin.clone()))
+        .await
+        .unwrap();
+    let mut replacement = plugin.clone();
+    replacement.source = entry("other").source;
+    assert!(
+        store
+            .write(WriteCmd::UpsertPlugin(replacement))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .read(|conn| plugins::get(conn, "notes"))
+            .await
+            .unwrap(),
+        Some(plugin)
+    );
+    assert_eq!(
+        store
+            .read(move |conn| plugins::extension_state(conn, id, "notes"))
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        [3]
+    );
+}
+
+#[tokio::test]
 async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
     let owner = session();
     let id = owner.id;
-    let save = |revision, size| {
+    let save = |mark, revision, size| {
         WriteCmd::SaveExtensionState(
             id,
             "notes".into(),
             plugins::ExtensionState {
+                id: mark,
                 revision,
                 data: vec![2; size],
             },
@@ -153,7 +259,7 @@ async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
         .read(|conn| plugins::check_plugin_removal(conn, "notes"))
         .await
         .unwrap();
-    store.write(save(0, 0)).await.unwrap();
+    store.write(save(None, 0, 0)).await.unwrap();
     assert!(matches!(
         store.write(WriteCmd::DeletePlugin("notes".into())).await,
         Err(StoreError::SavedLists { count: 1, .. })
@@ -162,11 +268,12 @@ async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
         store.read(read).await.unwrap().unwrap().data,
         Vec::<u8>::new()
     );
-    assert!(store.write(save(0, 10)).await.is_err());
-    store.write(save(1, 1_048_576)).await.unwrap();
-    assert!(store.write(save(1, 100)).await.is_err());
-    assert!(store.write(save(2, 1_048_577)).await.is_err());
-    assert!(store.write_if(save(2, 5), || false).await.is_err());
+    let mark = store.read(read).await.unwrap().unwrap().id;
+    assert!(store.write(save(None, 0, 10)).await.is_err());
+    store.write(save(mark, 1, 1_048_576)).await.unwrap();
+    assert!(store.write(save(mark, 1, 100)).await.is_err());
+    assert!(store.write(save(mark, 2, 1_048_577)).await.is_err());
+    assert!(store.write_if(save(mark, 2, 5), || false).await.is_err());
     let row = store.read(read).await.unwrap().unwrap();
     assert_eq!((row.revision, row.data.len()), (2, 1_048_576));
     store.close().await.unwrap();
@@ -179,7 +286,7 @@ async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
     assert!(matches!(error, StoreError::Corrupt(_)));
     assert_eq!(error.to_string(), "corrupt row: invalid extension state");
     assert!(matches!(
-        store.write(save(row.revision, 5)).await,
+        store.write(save(mark, row.revision, 5)).await,
         Err(StoreError::Corrupt(_))
     ));
     let kept = store
@@ -195,7 +302,7 @@ async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
     assert!(kept);
     store.write(WriteCmd::DeleteSession(id)).await.unwrap();
     assert!(store.read(read).await.unwrap().is_none());
-    assert!(store.write(save(0, 5)).await.is_err());
+    assert!(store.write(save(None, 0, 5)).await.is_err());
 }
 
 #[tokio::test]
