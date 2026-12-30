@@ -2053,6 +2053,7 @@ impl Kernel {
         // One read guard: a second one, taken behind a waiting recheck
         // writer, would deadlock on this fair lock.
         let leftovers = self.leftovers_snapshot();
+        let codex_threads = self.drivers.iter().find_map(|d| d.thread_problem());
         Ok(DaemonStatus {
             daemon: self.info.clone(),
             epoch: self.deps.bus.epoch(),
@@ -2102,6 +2103,7 @@ impl Kernel {
             earlier_children_total: leftovers.total,
             outside_callers_limited: leftovers.may_be_alive,
             earlier_registry_problem: leftovers.registry_problem,
+            codex_threads_problem: codex_threads.as_deref().map(bounded_text),
             agent_build_error: match &self.deps.config.agent_build {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,

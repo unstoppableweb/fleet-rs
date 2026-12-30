@@ -1483,6 +1483,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             earlier_children_total: 0,
             outside_callers_limited: false,
             earlier_registry_problem: None,
+            codex_threads_problem: None,
             agent_build_error: None,
             store_copy: Some(Box::new(fleet_core::store_copy::StoreCopy {
                 path: Some("/home/me/.fleet/copies/fleet.db".into()),

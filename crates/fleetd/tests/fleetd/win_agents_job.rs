@@ -3,7 +3,7 @@ use crate::test_tempdir as tempfile;
 use fleet_client::{Client, ConnectOptions, Paths};
 use fleet_proc as fp;
 use std::os::windows::process::CommandExt as _;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 struct Guard(Child);
@@ -48,7 +48,7 @@ async fn early_agents_job_cleans_up_on_failed_start() {
     db.execute_batch("BEGIN EXCLUSIVE;PRAGMA user_version=999999;")
         .unwrap();
     let run = |bin: &std::ffi::OsStr, h: &std::path::Path| {
-        let (mut c, n) = (Command::new(bin), Stdio::null);
+        let (mut c, n) = (super::preview_fleetd(bin), Stdio::null);
         c.args(["--detach", "--home"])
             .arg(h)
             .env("FLEET_VAULT_KEYS", "ephemeral");

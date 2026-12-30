@@ -494,9 +494,9 @@ daemon restart without a persisted counter or deleted-child records.
     write retires the process, and the thread stays refused (in memory) until
     that stop is confirmed, so no waiting open loads it in between; a log that cannot be read refuses every load
     of an existing Codex thread (retryable `unavailable`) and is not written
-    over: an agent asks the person at the computer and removes nothing, and
-    the log of fleetd can name the file; a process whose existence cannot
-    be read counts as alive; and a quarantined thread whose route is lost
+    over: an agent asks the person at the computer and changes nothing, and
+    `fleet daemon status` shows the damage (`codex_threads_problem`, see
+    "Callers" in section 4); a process whose existence cannot be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
     does not count), stops the process. For missing proof alone, shared sessions
@@ -3423,7 +3423,10 @@ that harness is gone or at its usage limit and costs no model call.
     readiness, byte `4097` instance ownership) are required from initial
     Windows `fleetd` enablement alongside server `TokenUser` SID, discovery
     PID, `Challenge.daemon_pid`, and `Welcome.daemon.pid` (stop any earlier
-    Windows build with its matching client before starting a new binary). On
+    Windows build with its matching client before starting a new binary).
+    Fleet's daemon on Windows is a preview for development. Not all checks
+    for Windows are complete. Starting `fleetd` on Windows requires
+    `FLEET_WINDOWS_DAEMON_PREVIEW=1`. On
     Unix, proofs are verified whenever present while pre-upgrade daemons omit
     the new fields),
     `server::peer::classify_with_peer` (Unix) and
@@ -4365,12 +4368,14 @@ that harness is gone or at its usage limit and costs no model call.
     start time confirmed in both passes of the last check) by the pid of the
     process that runs now and its own start second (as `ps -o lstart=` shows
     it, in the CLI's time zone), as `still running`; anything else as `cannot be confirmed`,
-    never as something to stop by its pid. A person-only action refused
+    never as something to stop by its pid. It also says, with and without the
+    limit, that the list of the Codex threads of an earlier run is damaged
+    (`codex_threads_problem`). A person-only action refused
     because of the limit carries the cause and whom to ask. An agent can read
     each of these texts, this document too, so they name no way to end the
-    limit: an agent asks the person at the computer and stops nothing, and the
-    person runs `fleet daemon status` directly in a terminal, with the same
-    `--home`, if they use one. After the limit ends, an app that is open
+    limit or the damage: an agent asks the person at the computer and changes
+    nothing, and the person runs `fleet daemon status` directly in a terminal,
+    with the same `--home`, if they use one. After the limit ends, an app that is open
     connects again by itself. fleet starts fleetd on demand as a detached
     process; it is not a system service, and `fleet daemon stop` and `restart`
     stay person-only, so they are refused during the limit. fleet never
