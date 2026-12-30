@@ -96,6 +96,7 @@ jobs:
             crates/fleet-daemon/src/sessions/plugins.rs crates/fleet-daemon/src/sessions/settings.rs \
             crates/fleet-harness/src/fake.rs crates/fleet-harness/src/spi.rs \
             crates/fleet-plugins/src/ crates/fleet-plugins/Cargo.toml crates/fleet-store/src/plugins.rs \
+            crates/fleet-store/src/migrate.rs crates/fleet-store/src/migrations/ \
             Cargo.toml Cargo.lock rust-toolchain.toml .cargo/ clippy.toml rustfmt.toml \
             scripts/build.sh scripts/test-build.sh .github/workflows/ci.yml; then
             echo 'changed=false' >> "$GITHUB_OUTPUT"

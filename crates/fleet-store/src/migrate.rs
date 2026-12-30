@@ -141,6 +141,9 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0038_extension_approvals.sql"),
     },
+    Step {
+        sql: include_str!("migrations/0039_extension_state.sql"),
+    },
 ];
 
 pub(crate) const PERSON_WAKE_VERSION: usize = 36;

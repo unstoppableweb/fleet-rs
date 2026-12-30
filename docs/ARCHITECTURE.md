@@ -12327,6 +12327,14 @@ harness projections. A valid member appears as `inventory.extension` with its ID
 and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
+**Saved extension state.** Fleet keeps one versioned BLOB of at most 1 MiB
+per session UUID and catalog name in its private database. A read checks the
+length before copying and verifies the digest. Only a missing row means first
+use. A save compares the revision in the writer transaction. It never creates
+a missing parent. Session and plugin deletion cascade. Disable, update and
+close keep the row. A fork gets a new key. Database backups include the lists.
+This keeps removal atomic and avoids a second set of files to recover.
+
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
 It does not start with Fleet. Discovery does not start it either.
 The default build and install do not include it. The worker has no
@@ -13039,7 +13047,8 @@ content**: nothing refers to the other tool's files afterwards.
   at `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Import ignores these
   folders; the user may delete them by hand. A failed catalog removal
   restores the original name without replacing another folder. If that
-  fails, the error identifies the preserved folder.
+  fails, the error identifies the preserved folder. If Fleet cannot read the
+  catalog entry, the removal leaves the wrapper folder in its place.
 * Import adds to the catalog only. Only the owner can change project defaults
   (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
   when the user, task or brief requests a per-session override.

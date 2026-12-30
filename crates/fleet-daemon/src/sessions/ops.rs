@@ -483,10 +483,19 @@ impl Env {
         let files = Some(input.attachments.clone());
         let mut hide = input.meta.is_stored_only();
         if !hide && !input.attachments.is_empty() {
+            let may_apply = !matches!(&plan.dispatch_fence, Some(f) if f.capacity.is_some())
+                && super::handoff::may_hand_off(
+                    &provenance,
+                    options.is_some_and(|o| o.if_state.is_some()),
+                    plan.held_first() || plan.usage_stop.is_some(),
+                    plan.scheduled,
+                );
             let st = self.store();
             let s = st.read(move |c| fleet_store::sessions::get(c, id)).await;
-            let h = s.ok().flatten().and_then(|s| s.handoff);
-            hide = h.is_some_and(|h| h.applying.is_some() || h.pending.is_some());
+            hide = s.map_or(true, |s| {
+                s.and_then(|s| s.handoff)
+                    .is_some_and(|h| h.applying.is_some() || (may_apply && h.pending.is_some()))
+            });
         }
         let staged = self.attachments.staged_uploads_for(id, files, hide).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;

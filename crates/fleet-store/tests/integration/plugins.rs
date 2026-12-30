@@ -48,6 +48,157 @@ fn record(enabled: &[&str], generation: u64) -> SelectionRecord {
 }
 
 #[tokio::test]
+async fn extension_state_starts_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    assert_eq!(
+        store
+            .read(|conn| Ok(conn
+                .query_row("SELECT count(*) FROM extension_state", [], |row| row
+                    .get::<_, u32>(0))?))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn extension_state_delete_and_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let mut rows = vec![WriteCmd::UpsertPlugin(entry("notes"))];
+    for _ in 0..1000 {
+        let owner = session();
+        let id = owner.id;
+        rows.push(WriteCmd::UpsertSession(owner));
+        rows.push(WriteCmd::SaveExtensionState(
+            id,
+            "notes".into(),
+            plugins::ExtensionState {
+                revision: 0,
+                data: vec![1; 1024],
+            },
+        ));
+    }
+    store.write(WriteCmd::Batch(rows)).await.unwrap();
+    store.close().await.unwrap();
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    let copy = dir.path().join("snapshot.db");
+    conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    drop(conn);
+    let store = open(&dir);
+    let refusal = store
+        .write(WriteCmd::DeletePlugin("notes".into()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("1000 saved lists"));
+    assert!(refusal.contains("`fleet plugin rm notes --delete-lists`"));
+    assert!(
+        store
+            .write(WriteCmd::BatchOneRowEach(vec![
+                WriteCmd::DeletePluginAndLists("notes".into()),
+                WriteCmd::DeletePlugin("absent".into()),
+            ]))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        store
+            .read(|conn| plugins::check_plugin_removal(conn, "notes"))
+            .await,
+        Err(StoreError::SavedLists { count: 1000, .. })
+    ));
+    store
+        .write(WriteCmd::DeletePluginAndLists("notes".into()))
+        .await
+        .unwrap();
+    let count = |conn: &rusqlite::Connection| {
+        conn.query_row("SELECT count(*) FROM extension_state", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .map_err(StoreError::from)
+    };
+    assert_eq!(store.read(count).await.unwrap(), 0);
+    assert_eq!(
+        count(&rusqlite::Connection::open(copy).unwrap()).unwrap(),
+        1000
+    );
+}
+
+#[tokio::test]
+async fn extension_state_rejects_stale_damaged_or_orphaned_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let owner = session();
+    let id = owner.id;
+    let save = |revision, size| {
+        WriteCmd::SaveExtensionState(
+            id,
+            "notes".into(),
+            plugins::ExtensionState {
+                revision,
+                data: vec![2; size],
+            },
+        )
+    };
+    let read = move |conn: &rusqlite::Connection| plugins::extension_state(conn, id, "notes");
+    store.write(WriteCmd::UpsertSession(owner)).await.unwrap();
+    store
+        .write(WriteCmd::UpsertPlugin(entry("notes")))
+        .await
+        .unwrap();
+    store
+        .read(|conn| plugins::check_plugin_removal(conn, "notes"))
+        .await
+        .unwrap();
+    store.write(save(0, 0)).await.unwrap();
+    assert!(matches!(
+        store.write(WriteCmd::DeletePlugin("notes".into())).await,
+        Err(StoreError::SavedLists { count: 1, .. })
+    ));
+    assert_eq!(
+        store.read(read).await.unwrap().unwrap().data,
+        Vec::<u8>::new()
+    );
+    assert!(store.write(save(0, 10)).await.is_err());
+    store.write(save(1, 1_048_576)).await.unwrap();
+    assert!(store.write(save(1, 100)).await.is_err());
+    assert!(store.write(save(2, 1_048_577)).await.is_err());
+    assert!(store.write_if(save(2, 5), || false).await.is_err());
+    let row = store.read(read).await.unwrap().unwrap();
+    assert_eq!((row.revision, row.data.len()), (2, 1_048_576));
+    store.close().await.unwrap();
+    rusqlite::Connection::open(db_path(&dir))
+        .unwrap()
+        .execute("UPDATE extension_state SET data=?1", [b"private list"])
+        .unwrap();
+    let store = open(&dir);
+    let error = store.read(read).await.unwrap_err();
+    assert!(matches!(error, StoreError::Corrupt(_)));
+    assert_eq!(error.to_string(), "corrupt row: invalid extension state");
+    assert!(matches!(
+        store.write(save(row.revision, 5)).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    let kept = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT revision = 2 AND data = ?1 FROM extension_state",
+                [b"private list"],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(kept);
+    store.write(WriteCmd::DeleteSession(id)).await.unwrap();
+    assert!(store.read(read).await.unwrap().is_none());
+    assert!(store.write(save(0, 5)).await.is_err());
+}
+
+#[tokio::test]
 async fn checked_batch_counts_nested_writes_separately() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
