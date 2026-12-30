@@ -438,7 +438,7 @@ Create and change things:
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
-  `all`), or get one.
+  `all`), or get one. A listed item with `error.code` `unreadable` stands in for a record that Fleet cannot read; get, update and cancel fail for it.
 - `fleet_scheduled_update`, `fleet_scheduled_cancel` - move or re-text a pending send, or
   cancel it.
 - `fleet_session_approve` - answer a pending approval or question. An agent cannot answer

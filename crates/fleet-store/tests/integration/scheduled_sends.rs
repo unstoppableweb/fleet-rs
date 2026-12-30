@@ -228,6 +228,7 @@ async fn records_round_trip_page_by_due_time_and_go_with_their_session() {
             ScheduledFilter {
                 session: Some(a.id),
                 states: vec![ScheduledState::Sent],
+                stand_ins: false,
             }
         )
         .await,
