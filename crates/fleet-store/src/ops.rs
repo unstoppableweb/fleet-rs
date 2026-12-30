@@ -527,6 +527,8 @@ pub enum WriteCmd {
     DeleteEndpointProfile(fleet_core::EndpointId),
     /// Insert or update a catalog plugin by name.
     UpsertPlugin(PluginEntry),
+    SaveExtensionState(SessionId, String, crate::plugins::ExtensionState),
+    DeletePluginAndLists(String),
     /// Delete a catalog plugin.
     DeletePlugin(String),
     /// Insert an MCP server, or replace it only when its current revision matches.
@@ -1030,7 +1032,8 @@ pub(crate) enum Op {
         data: String,
         added_at: i64,
     },
-    DeletePlugin(String),
+    DeletePlugin(String, bool),
+    SaveExtensionState(SessionId, String, crate::plugins::ExtensionState, [u8; 32]),
     PutMcpServer {
         name: String,
         data: String,
@@ -1066,6 +1069,7 @@ pub(crate) enum Op {
         data: String,
         updated_at: i64,
         required: bool,
+        affected: Option<std::sync::Arc<parking_lot::Mutex<Vec<SessionId>>>>,
     },
     DeletePluginSelection {
         scope: &'static str,
@@ -1763,7 +1767,18 @@ impl WriteCmd {
                 data: serde_json::to_string(&p)?,
                 added_at: p.added_at.as_millis(),
             },
-            Self::DeletePlugin(name) => Op::DeletePlugin(name),
+            Self::DeletePlugin(name) => Op::DeletePlugin(name, false),
+            Self::DeletePluginAndLists(name) => Op::DeletePlugin(name, true),
+            Self::SaveExtensionState(session, plugin, state) => {
+                use sha2::{Digest, Sha256};
+                if state.data.len() > crate::plugins::MAX_EXTENSION_STATE {
+                    return Err(StoreError::Exhausted(
+                        "extension state exceeds 1 MiB".into(),
+                    ));
+                }
+                let digest = Sha256::digest(&state.data).into();
+                Op::SaveExtensionState(session, plugin, state, digest)
+            }
             Self::PutMcpServer {
                 entry,
                 expected_revision,
@@ -1806,6 +1821,7 @@ impl WriteCmd {
                 data: serde_json::to_string(&record)?,
                 updated_at: now.as_millis(),
                 required,
+                affected: None,
             },
             Self::DeletePluginSelection(scope) => Op::DeletePluginSelection {
                 scope: scope.tag(),
@@ -3096,9 +3112,31 @@ impl Op {
                      added_at = excluded.added_at",
                 )?
                 .execute(params![name, data, added_at])?,
-            Self::DeletePlugin(name) => conn
-                .prepare_cached("DELETE FROM plugins WHERE name = ?1")?
-                .execute(params![name])?,
+            Self::DeletePlugin(name, delete_lists) => {
+                if !delete_lists {
+                    crate::plugins::check_plugin_removal(conn, name)?;
+                }
+                conn.prepare_cached("DELETE FROM plugins WHERE name = ?1")?.execute(params![name])?
+            }
+            Self::SaveExtensionState(session, plugin, state, digest) => {
+                let sql = if state.revision == 0 {
+                    "INSERT INTO extension_state(session, plugin, revision, data, digest, mark)
+                     SELECT ?1,?2,1,?4,?5,randomblob(16) WHERE ?6 IS NULL
+                     ON CONFLICT(session,plugin) DO NOTHING"
+                } else {
+                    crate::plugins::extension_state(conn, *session, plugin)?
+                        .ok_or(StoreError::GuardRefused)?;
+                    "UPDATE extension_state SET revision=revision+1,data=?4,digest=?5
+                     WHERE session=?1 AND plugin=?2 AND revision=?3 AND version=1 AND mark=?6"
+                };
+                let rows = conn.prepare_cached(sql)?.execute(params![
+                    session.as_bytes(), plugin, state.revision, state.data, digest, state.id
+                ])?;
+                if rows != 1 {
+                    return Err(StoreError::GuardRefused);
+                }
+                1
+            }
             Self::PutMcpServer {
                 name,
                 data,
@@ -3140,13 +3178,14 @@ impl Op {
                 .execute(params![before])?,
             Self::DiscardPendingCopies => conn.execute(
                 "UPDATE plugin_selections SET data=json_set(data,
-                    '$.generation', (data->>'generation')+1,
+                    '$.generation', coalesce(data->>'generation',0)+1,
                     '$.selection.extensions', json((
                         SELECT json_group_array(json(item.value) ORDER BY item.key)
                         FROM json_each(plugin_selections.data,'$.selection.extensions') item
                         WHERE item.value->>'pending_from' IS NULL)))
                  WHERE scope='session' AND instr(data,'pending_from') AND EXISTS (
-                    SELECT 1 FROM json_each(data,'$.selection.extensions') item
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(data) AND selection_decodes(data) THEN data END,
+                        '$.selection.extensions') item
                     WHERE item.value->>'pending_from' IS NOT NULL)", [])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
                 .prepare_cached(
@@ -3168,9 +3207,13 @@ impl Op {
                 }
                 rows
             }
-            Self::UpdatePluginSelection { scope, data, updated_at, required } => {
+            Self::UpdatePluginSelection { scope, data, updated_at, required, affected } => {
                 if let SelectionScope::Project(project) = scope {
-                    crate::plugins::revoke_pending(conn, *project, data)?;
+                    crate::plugins::selection(conn, *scope)?;
+                    let sessions = crate::plugins::revoke_pending(conn, *project, data)?;
+                    if let Some(affected) = affected {
+                        *affected.lock() = sessions;
+                    }
                 }
                 let rows = conn.prepare_cached(
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
@@ -3208,7 +3251,8 @@ impl Op {
                 conn.prepare_cached(
                     "DELETE FROM kv WHERE rowid IN (
                        SELECT rowid FROM kv WHERE key GLOB ?1 AND
-                       CASE WHEN length(value)<>8 THEN json_extract(CAST(value AS TEXT),'$.state')='finished'
+                       CASE WHEN length(value)<>8 AND json_valid(CAST(value AS TEXT))
+                       THEN json_extract(CAST(value AS TEXT),'$.state')='finished'
                          AND (json_extract(CAST(value AS TEXT),'$.cause') IS NOT 'shutdown'
                            OR json_extract(CAST(value AS TEXT),'$.told')) END
                        ORDER BY rowid LIMIT (SELECT max(count(*)-100,0) FROM kv WHERE key GLOB ?1))"

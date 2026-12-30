@@ -466,6 +466,11 @@ impl Env {
             },
             notices: Vec::new(),
         };
+        if !loaded {
+            let text = "unreadable plugin selection; this session runs WITHOUT its plugins";
+            out.state.lease.unreadable.lock().push(text.into());
+            out.notices = vec![notice(Severity::Warning, "plugins_failed", text)];
+        }
         if record.selection.enabled.is_empty() && record.selection.mcp_servers.is_empty() {
             return out;
         }

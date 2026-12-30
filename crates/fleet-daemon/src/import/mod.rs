@@ -138,6 +138,9 @@ impl ImportService {
         #[cfg(windows)]
         source.map(Self::refuse_canopy).transpose()?;
         for root in &extra_roots {
+            #[cfg(windows)]
+            fleet_core::check_local_path(root, true, true)
+                .map_err(|e| ServiceError::invalid(e.to_string()))?;
             require_absolute(root, "import root")?;
         }
         self.detect_with(source, DetectEnv::from_process(extra_roots))
@@ -385,6 +388,9 @@ impl ImportService {
         root: &Path,
         reuse: bool,
     ) -> ServiceResult<(Arc<SourceScan>, PathBuf, bool)> {
+        #[cfg(windows)]
+        fleet_core::check_local_path(root, true, true)
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
         require_absolute(root, "import root")?;
         if !fleet_import::is_valid_local_root(root) {
             return Err(ServiceError::invalid(
@@ -487,7 +493,7 @@ impl ImportService {
         let plugins: HashMap<_, _> = self
             .deps
             .plugins
-            .list()
+            .list_shown()
             .await?
             .into_iter()
             .map(|entry| (entry.name.to_string(), entry))
@@ -906,7 +912,8 @@ pub(crate) mod tests {
         for file in faults {
             fs::remove_file(file).unwrap();
         }
-        env.skill_conflict(&ids, &[path, "remove", "rescan"]).await;
+        env.skill_conflict(&ids, &[path, "move it aside", "only copy"])
+            .await;
         fs::remove_dir_all(env.home.join(path)).unwrap();
         let retry = env.apply(&ids, false).await;
         assert_eq!(retry.results[0].outcome, ImportOutcome::Imported);
@@ -1004,7 +1011,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
         assert!(
-            err.message.contains("local drive path"),
+            err.message.contains("UNC") && !err.message.contains("192.0.2.1"),
             "unexpected error: {err}"
         );
         kernel.deps.shutdown.cancel();
@@ -1106,6 +1113,81 @@ pub(crate) mod tests {
         let valid = env.scan().await;
         assert_eq!(valid.item(&migration_id).unwrap().state, ImportState::New);
         assert_eq!(valid.item(&server_id).unwrap().state, ImportState::Conflict);
+    }
+
+    #[tokio::test]
+    async fn saved_lists_stop_wrapper_migration_and_removal_before_retirement() {
+        let env = CanopyEnv::open(&[("search-tool", "Search")], None).await;
+        let wrapper = env
+            .stage_mcp(&env.home.join("imports"), "mcp:search-tool/default")
+            .await;
+        let plugin = "canopy-mcp-search";
+        let session = fleet_core::SessionId::new();
+        rusqlite::Connection::open(&env.kernel.deps.paths.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions(id,root_id,harness,state,data,created_at,last_active_at)
+             VALUES (?1,?1,'claude','idle','{}',1,1)",
+                [session.as_bytes()],
+            )
+            .unwrap();
+        let store = &env.kernel.deps.store;
+        store
+            .write(fleet_store::WriteCmd::SaveExtensionState(
+                session,
+                plugin.into(),
+                fleet_store::plugins::ExtensionState::default(),
+            ))
+            .await
+            .unwrap();
+        let report = env
+            .apply(
+                &[ImportItemId::from("mcp_migration:canopy-mcp-search")],
+                false,
+            )
+            .await;
+        let result = &report.results[0];
+        assert_eq!(result.outcome, ImportOutcome::Failed, "{result:?}");
+        assert!(result.message.as_ref().unwrap().contains("1 saved list"));
+        let ledger = wrapper.join("import.json");
+        std::fs::write(&ledger, "invalid ledger").unwrap();
+        let error = env.kernel.deps.plugins.remove(plugin).await.unwrap_err();
+        assert!(error.message.contains("1 saved list"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(ledger).unwrap(), "invalid ledger");
+        assert!(
+            store
+                .read(move |conn| fleet_store::plugins::extension_state(conn, session, plugin))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// An unreadable plugin is not absent: nothing is imported beside or over it.
+    #[tokio::test]
+    async fn an_unreadable_wrapper_refuses_its_skill_server_and_migration() {
+        let env = CanopyEnv::open(&[("search-tool", "Search")], None).await;
+        let server = "mcp:search-tool/default";
+        env.stage_mcp(&env.home.join("imports"), server).await;
+        std::fs::create_dir(env.home.join("imports/canopy/canopy-custom-skills")).unwrap();
+        let db = rusqlite::Connection::open(&env.kernel.deps.paths.db).unwrap();
+        db.execute_batch(
+            "UPDATE plugins SET data = '{}' WHERE name = 'canopy-mcp-search';
+             INSERT INTO plugins VALUES ('canopy-custom-skills', '{}', 0);",
+        )
+        .unwrap();
+        let ids = [
+            "skill:custom:app/demo",
+            server,
+            "mcp_migration:canopy-mcp-search",
+        ]
+        .map(ImportItemId::new);
+        env.assert_conflict(&ids, &["is unreadable"], &["remove", "move it"])
+            .await;
+        let removed = env.kernel.deps.plugins.remove("canopy-mcp-search").await;
+        removed.unwrap();
+        let ledger = "imports/canopy/canopy-mcp-search/import.json";
+        assert!(env.home.join(ledger).is_file());
     }
 
     pub(crate) fn write_sample_canopy(root: &Path, server_ids: &[(&str, &str)]) {

@@ -106,6 +106,29 @@ async fn catalog_reads_config_with_column_metadata_and_derives_status() {
 }
 
 #[tokio::test]
+async fn managed_server_reads_report_a_fixed_message_and_code() {
+    let dir = tempfile::tempdir().unwrap();
+    open(&dir).close().await.unwrap();
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    conn.execute(
+        "INSERT INTO mcp_servers VALUES ('alpha', ?1, 1, 0, 0)",
+        [r#"{"name":"alpha","description":false}"#],
+    )
+    .unwrap();
+    let name = McpServerName::new("alpha").unwrap();
+    for error in [
+        mcp_servers::get(&conn, &name).unwrap_err(),
+        mcp_servers::list(&conn).unwrap_err(),
+    ] {
+        assert!(matches!(error, fleet_store::StoreError::Serde(_)));
+        assert_eq!(
+            error.to_string(),
+            "serialization error: cannot read the MCP server (internal)"
+        );
+    }
+}
+
+#[tokio::test]
 async fn put_is_insert_only_or_revision_conditional_and_reports_rows() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);

@@ -760,6 +760,9 @@ mod process_read_tests {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use platform::process_ids;
+
+#[cfg(target_os = "macos")]
 mod platform {
     use std::collections::HashSet;
     use std::io;
@@ -907,7 +910,7 @@ mod platform {
         unsafe_code,
         reason = "proc_listallpids is a libc syscall wrapper with no safe equivalent in rustix"
     )]
-    fn process_ids() -> Result<Vec<u32>> {
+    pub(crate) fn process_ids() -> Result<Vec<u32>> {
         for _ in 0..8 {
             // SAFETY: a null buffer with size zero requests only the process
             // count; no memory is read or written and no pointer is retained.

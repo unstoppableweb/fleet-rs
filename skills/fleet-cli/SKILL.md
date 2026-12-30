@@ -62,7 +62,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - Session states: `starting`, `idle`, `running`, `awaiting-approval`, `parked`,
   `stopped`, `failed`. `parked` = agent process released, resumable by the next send.
   `stopped` = agent ended; `fleet session send` or `fleet session resume` brings it back
-  (see "Lifecycle").
+  (see "Lifecycle"). `failed` = ended with an error. Only a person's
+  `fleet session resume <ses>` brings it back, when its old program is gone. It sends
+  nothing: an approved plan that had not started is offered again. A message, a scheduled
+  send and an agent's resume do not open it. A person's `--tree` opens the failed session
+  that it names, but no failed session below it. A stop keeps it `failed`.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -104,8 +108,18 @@ project   a repository fleet knows (it keeps its own bare mirror)
     stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
     A wrong time value exits 2.
   - If the job still runs, `--stop` prints `Stop requested` or adds `"stop_requested": true` in JSON.
-  - **No message comes at the end, and nothing wakes you.** Look with `--get` in a later turn.
-    For work whose end must wake you, use the background tool of your harness.
+  - **One message comes at the end:** the program, the ID, and the exit code, the signal or the
+    time limit. It starts a turn when your session is idle. Jobs that end together share one turn.
+    A session that the person parked gets it with the next message of the person.
+  - The message never has the output. Read it with `--get <id>` in time. For more output, or if
+    your turn can take longer than 15 minutes, let the command write to a file.
+    Agents that the person paired on the web can read the messages of a chat. So they can
+    read what you write about the output in your answer, as for each command.
+  - No message comes when your own `--stop` or a stop of the session ended the command, or when
+    Fleet could not confirm the end at once. None comes when delegation is off in the settings
+    of Fleet.
+    **No message after a restart of Fleet: ask with `--get`.** It then answers
+    `background job not found`: the result is lost, and this does not say how the command ended.
   - A result stays for at most 15 minutes after the end, and only the last 16 of your session
     stay. A stop of the session or a lower mode loses them. A restart of Fleet stops the command and
     loses the result. You read this at your next turn. After a crash the program can still run.
@@ -127,6 +141,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Under Fleet's worktree root or in an attached checkout, use a session
   bound to that worktree. Other directories need no checkout.
+  A start waits up to five seconds for Fleet to load the worktrees, and it starts no job if they
+  still load (try again later) or if the load failed (restart Fleet, then try again).
   Only the local person or that session's verified full-access agent can do this. The agent
   must be a top-level session without input from outside this computer.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
@@ -142,7 +158,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   The list is empty after a restart of Fleet, so an empty list does not prove that a command never ran.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
   reports confirmed completion and Fleet tries to wake the session with a system turn.
-  If Fleet cannot confirm exit, it sends neither the event nor the turn.
+  If Fleet cannot confirm exit, it sends the event and the turn only when the proof comes while it keeps the result.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
@@ -179,6 +195,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   and native work have stopped. `session show` displays the repair receipt.
   Other checkpoints stay untouched. Repair parks a teardown-only failure
   only with no other blocking checkpoint; sends then resume under normal rules.
+  If the repair parks a failed session, an agent can open it again. After a Stop, the
+  repair leaves it `failed`.
   Until an adapter proves native history agreement, forks require
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
@@ -326,7 +344,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
-If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
 Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
@@ -349,7 +367,8 @@ Exit codes for `fleet run gh`:
 
 ## List extensions and call a tool
 
-The daemon does not yet offer this method. A valid command exits `3`.
+The local socket offers `run_extension` with `ext-host` on Linux and macOS.
+Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
 Extension data is temporary. A store can reopen empty.
@@ -465,6 +484,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   connection during the handshake, the CLI reports the reason on stderr
   (`fleet remote --json` writes `{"error":"<message>"}` to stdout instead).
   If a reader such as `head` closes stdout early, the CLI exits 0.
+  If a `fleet remote --json` request fails, the CLI exits 1 even when stdout is closed.
   `fleet run gh` never starts fleetd. If fleetd is down, it exits 70 even with `--no-start`.
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.
@@ -474,8 +494,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
-  codes map to `1`—while full `fleetd.exe` startup remains blocked until
-  Windows attachment-root and file-vault support land). On Windows, IPC checks
+  codes map to `1`). On Windows, IPC checks
   match client and `fleetd` `TokenUser` SIDs under the same user account;
   mixed-elevation setups are not guaranteed to work. On Windows, `fleetd`
   stores a random 128-bit named pipe path (`\\.\pipe\fleetd-<32-hex>`) in
@@ -502,7 +521,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   discovery identity, or fallback lock/marker probe timeout or sharing conflict
   also exits `1`.
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
-  initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
+  initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and whom to ask. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** ask the person at this computer. Stop no process and change nothing for this. The person runs `fleet daemon status` directly in a terminal, with the same `--home`, if they use one: it says what ends the limit. After the limit lifts, the app and `fleet watch` connect again by themselves: repeat what was refused. A `fleet session attach`, a `--wait` or a wait for a new worktree that the person started during the limit ends with an error: look first what it already did (the session, the message, the worktree), then run only what is missing. fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
   noted, pending approvals are cancelled) and starts the
   `fleetd` next to `fleet`. fleet finds `fleetd` next to the `fleet` binary, then on `PATH`,
@@ -653,7 +672,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   is out of reach. The floor never rises while the agent's harness process lives. A send
   or steer from an agent is checked when it arrives and again right before the harness
   takes it, so one whose agent was narrowed meanwhile is refused even after it was
-  accepted. The same floor applies to the fleet tools (`fleet_delegate`,
+  accepted. A change with `fleet session set` is checked again right before it takes
+  effect, and a refusal leaves the settings as they are. If the agent's own permission
+  fell, ask the person; any other refusal says itself what to do.
+  The same floor applies to the fleet tools (`fleet_delegate`,
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).
@@ -671,6 +693,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
+- Most requests to Fleet have a 10-minute limit. Long Git and batch requests have a 3-hour limit.
+  These limits do not stop event streams or sign-in waits. A timeout does not cancel the work.
+  The result is unknown. Check it before you retry.
 - Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
@@ -950,7 +975,7 @@ can change any. Fleet checks the agent's autonomy again at delivery. If the targ
 is then out of reach, the send fails.
 
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
-  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones.
+  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones. An item with `error.code` `unreadable` stands in for a record that Fleet cannot read; `show`, `update` and `cancel` fail for it.
 - `fleet scheduled show <sch> [--json]` shows one send, with its text, options, turn and error.
 - `fleet scheduled update <sch> [--at T | --in D] [--text <text|->]` moves a pending send
   and/or replaces its text. Attachments and options are kept.
@@ -1149,6 +1174,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  An agent cannot force `wt rm`, `wt recycle`, `wt new --reuse` or `wt detach` when a session of that
+  worktree has a higher permission mode than its own, also a parked, stopped or closed one. The answer
+  names the session. Nothing changes, unless the answer says that the worktree stays and gives a
+  number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. Ask the person. Your own delegates do not count. When the
+  answer says that a session is starting there, try again. The person is not compared.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
@@ -1306,7 +1336,8 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
   changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
   no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
-  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
+  a worktree that another person or agent used, without their word. `--force` needs a named worktree,
+  also from the person, and also through MCP, where the answer names the folder that it would have taken. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped
@@ -1424,6 +1455,8 @@ Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice in this session and in the session that sent the message.
+For a person's message the notice has the whole text, or its first words if the
+chat already shows the message. Fleet does not send it again.
 Do not use `--next-turn` with a Claude session: if it still has a late steer at the end
 of a turn, the held text can be lost or get the answer of the steer. Use the message tool.
 Empty text cannot be held. If a sender loses permission, Fleet skips only
@@ -1488,7 +1521,7 @@ and nothing is sent. The transcript shows `[attachment NAME (KIND, SIZE) PATH]`.
 stay while the session's worktree does.
 
 The first prompt and later sends use the same file checks. Protected stores cannot be
-attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
+attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, upload staging, attachment delivery, local file references on local drives, and cleanup sweeps are supported (UNC, device, and non-local drive paths are refused with `InvalidRequest`), while scheduled sends with attachments return `Unsupported`.
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 Without full access, a caller cannot attach a file by path. Write the path into the text, or
@@ -1499,7 +1532,7 @@ again only a copy that Fleet stored for the receiving session. The refusal is th
 Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 On a repeated key, `--wait` follows a running turn or returns its stored
-outcome and exit code. If the end is unknown it exits 1 without waiting.
+outcome. If the end is unknown it exits 1 without waiting.
 Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
@@ -1643,8 +1676,9 @@ proposed plan [req_...] (the agent's turn is over; implementing leaves plan mode
   or say what to change: fleet session deny ses_... req_... -m "..."
 ```
 
-`--wait --json` ends with a `"type":"result"` line whose `pending_approvals` lists the plan
-the turn proposed (absent when there is none).
+`--wait --json` ends with a `"type":"result"` line. `pending_approvals` lists the plan
+the turn proposed and is absent when there is none. If Fleet cannot read approvals,
+it reports the error on stderr and exits `1`. In JSON, `pending_approvals` is `null`.
 
 ```bash
 fleet session approve <ses> <req>                    # implement: leaves plan mode (back to the mode the
@@ -1700,11 +1734,19 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   across a daemon restart while the old process still exists. If the session
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
-- `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
+- `stop` ends the agent (`--tree` also stops every descendant). An agent cannot stop or
+  interrupt a session with a higher permission mode than its own. A stop also looks at parked
+  and stopped sessions, an interrupt at live ones only. With `--tree`, one such session refuses
+  the whole command and nothing changes. When `stop --tree` cannot stop all, the error gives
+  the number, the title of the first one and at most 20 session IDs. If it says that more can
+  still run, stop the tree again. The descendants are stopped also when the named session is not: then stop the tree again.
+  Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
   `Stopping` means the command is waiting for the result. A second Stop
   joins the active stop. Wait for the result before you resume the session.
+  With `--tree`, the stop goes on when you end the command, or when the command stops to wait
+  after 10 minutes. Run it again: it joins each close that still runs and gives its own result.
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -1718,7 +1760,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   also clears any interruption record without sending a continuation. What its delegates reported
   meanwhile waits for your next `send`. `--tree` also reopens its stopped descendants, as
   `parked` (each starts on its first message; any that cannot resume are listed on
-  stderr). It is refused, with the reason, when the harness cannot resume or no
+  stderr, also each failed one, which only the person can resume, one by one). It is refused, with
+  the reason, when the harness cannot resume or no
   conversation id was recorded; a live session is left alone. Use it after a
   daemon restart or crash left sessions stopped, and to undo a `stop`. A delegate you
   resume can then be messaged again by its parent.
@@ -1763,7 +1806,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   anything else queued), so an agent can compact its own session. It prints the
   compaction's turn id and whether it was queued (`--json`: `{session, turn, queued}`, plus
   `own_session: true` when you compact your own session).
-  `--wait` follows the compaction's turn and exits when it ends (0 when it completed). Never
+  `--wait` follows the compaction's turn and exits when it ends (0 when it completed, but 1
+  when Fleet fails to read the pending approvals). Never
   wait on your own session's compaction from your turn: it starts only when your turn ends.
   When you compact your own session while your turn runs, the command prints a warning, and
   `--wait` does not follow the turn (it reports the queued compaction and exits 0). A queued
@@ -1869,7 +1913,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but
+  `fleet session interrupted resume` can.
 
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
@@ -2163,6 +2209,9 @@ This view does not accept reports or change their wakes. A separate
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. The diagnostic does not change the run or queue place.
+A line `No sign of work for 4 hours` (optional `no_sign_of_work` in `--json`) names a delegate
+for which Fleet sees no reason. A sign is a turn that starts or ends, an approval, or output in
+a turn. It can still work. The line goes away with the next sign. Fleet tells nobody about it.
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
@@ -2611,7 +2660,7 @@ An open pairing window shows `link open until <time>` in Unix milliseconds.
 `fleet remote status --json` returns the full `RemoteControl` object.
 The `devices`, `sessions` and `pairing.pending` fields are arrays.
 The `state.kind` field names the state.
-If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off.
+If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off. If saved settings, messaging or devices cannot be read, `state.detail` ends with `_unreadable`, Remote Control stays off, and commands that need them fail.
 
 | Command | Result |
 |---|---|
@@ -2653,6 +2702,8 @@ A browser code request shows `Approve <name> (browser) showing <code>? [y/N]`.
 The person must compare the code with the controller before approval.
 Only `y` or `yes`, without case sensitivity, approves the request.
 Every other answer declines it.
+Pairing the same device again replaces its pin even if the key is unchanged.
+The controller must reconnect after approval.
 EOF or Ctrl-C ends the loop.
 Pair closes the link window on EOF, Ctrl-C or an error.
 A code request that is not answered stays pending until it expires after 3 minutes.
@@ -2673,6 +2724,7 @@ It then prints one JSON line per decision: `{"request":"…","approved":true,"re
 Its `result` is `ok`, `expired`, or `cancelled` (the approval paired nothing).
 Pair still reads answers from stdin and prints prompts on stderr with `--json`.
 Failures return exit code 1 and print `{"error":"<message>"}` on stdout with `--json`.
+If Fleet cannot write that object, it prints the error message on stderr.
 When fleetd refused the request, the object also has the daemon's error `code`.
 An unknown device returns `{"error":"Remote device not found","code":"not_found"}`.
 

@@ -9,8 +9,8 @@
 //! before resume terminates the suspended process fail-closed.
 //!
 //! Exit notification uses `RegisterWaitForSingleObject` (`WT_EXECUTEONLYONCE`),
-//! which reports exit without polling, and unregisters waits on a dedicated OS
-//! cleanup thread so reaping never stalls behind Tokio's shared blocking pool.
+//! which reports exit without polling; unregistration uses non-blocking
+//! `UnregisterWaitEx(h, ev)` with a lazy OS cleanup thread and bounded fallback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString, c_void};
@@ -24,7 +24,7 @@ use std::os::windows::process::{CommandExt as _, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 use parking_lot::Mutex;
@@ -800,19 +800,16 @@ impl ExitSignal {
 struct WaitHandle(HANDLE);
 
 // SAFETY: A Win32 wait registration handle is a kernel/thread-pool handle valid
-// across threads and exclusively owned by `ProcessWait`, which unregisters it
-// synchronously in `Drop`.
+// across threads and exclusively owned by `ProcessWait`, which takes it once in
+// `unregister_with` and moves pending state into `PendingWait` or `PARKED_WAITS`.
 unsafe impl Send for WaitHandle {}
 // SAFETY: `ProcessWait` never mutates or shares the wait handle concurrently.
 unsafe impl Sync for WaitHandle {}
 
 /// RAII registration for `RegisterWaitForSingleObject`.
 ///
-/// Field drop order matters: `Drop::drop` runs `UnregisterWaitEx(...,
-/// INVALID_HANDLE_VALUE)` (waiting for any in-flight callback to finish) before
-/// `_signal` and `_process` are dropped. Retaining an `Arc<OwnedHandle>` to the
-/// process guarantees the kernel handle remains open until unregistration
-/// completes even when `Drop` runs on the dedicated cleanup thread.
+/// `unregister` (explicit or in `Drop`) runs non-blocking `UnregisterWaitEx(h, ev)`;
+/// `PendingWait` frees state only after `ev` is observed signaled and parks on drop.
 struct ProcessWait {
     wait_handle: WaitHandle,
     signal: Arc<ExitSignal>,
@@ -823,9 +820,9 @@ impl ProcessWait {
     fn register(process: Arc<OwnedHandle>, signal: Arc<ExitSignal>) -> io::Result<Self> {
         let mut wait_handle: HANDLE = ptr::null_mut();
         let context: *const ExitSignal = Arc::as_ptr(&signal);
-        // SAFETY: `_process` keeps `process` open and `_signal` keeps `context`
-        // valid until `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` completes
-        // in `Drop`.
+        // SAFETY: `ProcessWait` owns `wait_handle`, `process`, and `signal`;
+        // `PendingWait` frees `context` and `process` only after `ev` is observed
+        // signaled in `free_after_signal`, and otherwise parks them in `PARKED_WAITS`.
         let ok = unsafe {
             RegisterWaitForSingleObject(
                 &raw mut wait_handle,
@@ -847,37 +844,213 @@ impl ProcessWait {
     }
 }
 
-fn retain_on_unregister_error<S, P>(err: Option<io::Error>, signal: &Arc<S>, process: &Arc<P>) {
-    if let Some(error) = err {
-        tracing::warn!(%error, "UnregisterWaitEx failed; retaining wait state");
-        std::mem::forget((Arc::clone(signal), Arc::clone(process)));
+const MAX_ACTIVE_WAITS: usize = 63;
+const MAX_PARKED_WAITS: usize = 64;
+const FALLBACK_WAIT_MS: u32 = 5_000;
+type ParkedWait = (Option<OwnedHandle>, Arc<ExitSignal>, Arc<OwnedHandle>);
+// Retains unconfirmed wait state for the process lifetime (capped at
+// `MAX_PARKED_WAITS`; excess is leaked via `mem::forget`) to prevent callback UAF.
+static PARKED_WAITS: Mutex<Vec<ParkedWait>> = Mutex::new(Vec::new());
+static LEAKED_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+fn park_wait_with<T>(st: &Mutex<Vec<T>>, lk: &AtomicUsize, v: T, n: usize, e: Option<&io::Error>) {
+    let mut guard = st.lock();
+    let leaked = if guard.len() >= n {
+        std::mem::forget(v);
+        lk.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        guard.push(v);
+        0
+    };
+    let parked = guard.len();
+    drop(guard);
+    if leaked > 0 {
+        tracing::error!(error = ?e, parked, leaked, cap = n, "parked wait cap reached; leaking");
+    } else {
+        tracing::warn!(error = ?e, parked, cap = n, "parking wait state");
+    }
+}
+
+fn park_global(item: ParkedWait, err: Option<&io::Error>) {
+    park_wait_with(&PARKED_WAITS, &LEAKED_WAITS, item, MAX_PARKED_WAITS, err);
+}
+
+fn is_signaled(ev: HANDLE) -> bool {
+    // SAFETY: `ev` is owned by `PendingWait`; 0 ms poll proves Windows signaled
+    // completion before releasing event, signal, and process.
+    unsafe { wt::WaitForSingleObject(ev, 0) == wf::WAIT_OBJECT_0 }
+}
+
+struct PendingWait(Option<(OwnedHandle, Arc<ExitSignal>, Arc<OwnedHandle>)>);
+
+impl PendingWait {
+    fn new(ev: OwnedHandle, sig: Arc<ExitSignal>, proc: Arc<OwnedHandle>) -> Self {
+        Self(Some((ev, sig, proc)))
+    }
+    fn event(&self) -> HANDLE {
+        self.0
+            .as_ref()
+            .map_or(ptr::null_mut(), |(e, _, _)| e.as_raw_handle().cast())
+    }
+    fn free_after_signal(mut self) {
+        let Some((ev, sig, proc)) = self.0.take() else {
+            return;
+        };
+        if !is_signaled(ev.as_raw_handle().cast()) {
+            let e = io::Error::other("wait completion event not signaled");
+            park_global((Some(ev), sig, proc), Some(&e));
+        }
+    }
+}
+
+impl Drop for PendingWait {
+    fn drop(&mut self) {
+        if let Some((ev, sig, proc)) = self.0.take() {
+            park_global((Some(ev), sig, proc), None);
+        }
+    }
+}
+
+fn manual_event() -> io::Result<OwnedHandle> {
+    // SAFETY: Creates a new manual-reset event; `OwnedHandle` owns it (no callback).
+    unsafe {
+        let raw = wt::CreateEventW(ptr::null(), 1, 0, ptr::null());
+        (!raw.is_null())
+            .then(|| OwnedHandle::from_raw_handle(raw.cast()))
+            .ok_or_else(io::Error::last_os_error)
+    }
+}
+
+fn finish_pending(mut p: PendingWait, done: Option<tokio::sync::oneshot::Sender<()>>) -> bool {
+    if let Some(cur) = wait_cleanup_sender(None) {
+        match send_with_respawn(&cur, WaitCleanupReq { wait: p, done }, wait_cleanup_sender) {
+            Ok(wake) => {
+                // SAFETY: `Arc<OwnedHandle>` owns `wake` across `SetEvent` (no wait callback).
+                if unsafe { wt::SetEvent(wake.as_raw_handle().cast()) } != 0 {
+                    return true;
+                }
+                let err = io::Error::last_os_error();
+                tracing::warn!(error = %err, "cleanup wake failed");
+                return false;
+            }
+            Err(w) => p = w,
+        }
+    }
+    // SAFETY: `p` owns its event; bounded 5 s wait frees only on `WAIT_OBJECT_0`.
+    if unsafe { wt::WaitForSingleObject(p.event(), FALLBACK_WAIT_MS) } == wf::WAIT_OBJECT_0 {
+        p.free_after_signal();
+    }
+    false
+}
+
+impl ProcessWait {
+    fn unregister_with(
+        &mut self,
+        mk_ev: impl FnOnce() -> io::Result<OwnedHandle>,
+        unreg: impl FnOnce(HANDLE, HANDLE) -> io::Result<()>,
+    ) -> Option<PendingWait> {
+        let h = std::mem::replace(&mut self.wait_handle.0, ptr::null_mut());
+        (!h.is_null()).then_some(())?;
+        let (sig, proc) = (Arc::clone(&self.signal), Arc::clone(&self.process));
+        let ev = match mk_ev() {
+            Ok(ev) => ev,
+            Err(e) => {
+                park_global((None, sig, proc), Some(&e));
+                return None;
+            }
+        };
+        let p = PendingWait::new(ev, sig, proc);
+        match unreg(h, p.event()) {
+            Ok(()) if is_signaled(p.event()) => (p.free_after_signal(), None).1,
+            Ok(()) => Some(p),
+            Err(e) if e.raw_os_error() == Some(wf::ERROR_IO_PENDING.cast_signed()) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %e, "UnregisterWaitEx failed; parking wait");
+                None
+            }
+        }
+    }
+    fn unregister(&mut self) -> Option<PendingWait> {
+        self.unregister_with(manual_event, |h, ev| {
+            // SAFETY: `ProcessWait` owns single-use `h`; `PendingWait` owns `ev` until signaled/parked.
+            (unsafe { UnregisterWaitEx(h, ev) } != 0)
+                .then_some(())
+                .ok_or_else(io::Error::last_os_error)
+        })
     }
 }
 
 impl Drop for ProcessWait {
     fn drop(&mut self) {
-        if !self.wait_handle.0.is_null() {
-            // SAFETY: `wait_handle` came from `RegisterWaitForSingleObject` and
-            // is unregistered once here. Passing `INVALID_HANDLE_VALUE` blocks
-            // until any in-flight `on_process_exit` callback returns; the
-            // callback only sets an atomic and notifies waiters, so it cannot
-            // deadlock.
-            let ok = unsafe { UnregisterWaitEx(self.wait_handle.0, INVALID_HANDLE_VALUE) };
-            let err = (ok == 0).then(io::Error::last_os_error);
-            if err.is_none() {
-                self.wait_handle.0 = ptr::null_mut();
-            }
-            retain_on_unregister_error(err, &self.signal, &self.process);
+        if let Some(p) = self.unregister() {
+            finish_pending(p, None);
         }
     }
 }
 
-struct WaitCleanupReq {
-    wait: ProcessWait,
+struct WaitCleanupReq<W = PendingWait> {
+    wait: W,
     done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-/// Dedicated OS thread for `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` so
+type CleanupSender<W = PendingWait> = Arc<(mpsc::Sender<WaitCleanupReq<W>>, Arc<OwnedHandle>)>;
+
+// Up to 63 active WaitForMultipleObjects events (64 minus wake); excess items
+// finish if signaled (else park); items left on failure/unwind park on drop.
+fn run_wait_cleanup<W>(
+    rx: mpsc::Receiver<WaitCleanupReq<W>>,
+    wake: HANDLE,
+    ev_of: impl Fn(&W) -> HANDLE,
+    finish: impl Fn(W),
+) {
+    let mut act = Vec::<WaitCleanupReq<W>>::new();
+    let mut hs = Vec::with_capacity(MAX_ACTIVE_WAITS + 1);
+    'outer: loop {
+        for pass in 0..2 {
+            loop {
+                match rx.try_recv() {
+                    Ok(r) if act.len() < MAX_ACTIVE_WAITS => act.push(r),
+                    Ok(r) => finish(r.wait),
+                    Err(_) => break,
+                }
+            }
+            if pass == 0 {
+                if act.is_empty() {
+                    let Ok(r) = rx.recv() else { break 'outer };
+                    act.push(r);
+                }
+                // SAFETY: Caller owns `wake` (`Arc<OwnedHandle>`) for loop (no callback); reset.
+                if unsafe { wt::ResetEvent(wake) } == 0 {
+                    let err = io::Error::last_os_error();
+                    tracing::error!(error = %err, "cleanup reset failed");
+                    break 'outer;
+                }
+            }
+        }
+        hs.clear();
+        hs.push(wake);
+        hs.extend(act.iter().map(|r| ev_of(&r.wait)));
+        let n = u32::try_from(hs.len()).unwrap_or(u32::MAX);
+        // SAFETY: Caller owns `wake`; `act` owns items until signaled (else parked on drop).
+        let rc = unsafe { wt::WaitForMultipleObjects(n, hs.as_ptr(), 0, INFINITE) };
+        let d = rc.wrapping_sub(wf::WAIT_OBJECT_0) as usize;
+        if d == 0 {
+            continue;
+        }
+        if (1..=act.len()).contains(&d) {
+            let r = act.swap_remove(d - 1);
+            finish(r.wait);
+            let _ = r.done.map(|c| c.send(()));
+        } else {
+            let err = io::Error::last_os_error();
+            tracing::error!(error = %err, rc, "cleanup wait failed");
+            break 'outer;
+        }
+    }
+    drop(rx);
+}
+
+/// Lazily spawned OS thread for `UnregisterWaitEx` completion events so
 /// leader reaping never contends with Tokio's shared blocking pool (which
 /// Windows `ChildStderr` reads also occupy).
 ///
@@ -885,28 +1058,30 @@ struct WaitCleanupReq {
 /// `Drop` must never block a Tokio async worker thread, and queue depth is
 /// naturally bounded 1:1 by the number of exited children whose wait
 /// unregistration is in flight.
-fn wait_cleanup_sender() -> Option<mpsc::Sender<WaitCleanupReq>> {
-    static SENDER: Mutex<Option<mpsc::Sender<WaitCleanupReq>>> = Mutex::new(None);
-    get_or_spawn_cleanup(&SENDER, || {
+fn wait_cleanup_sender(dead: Option<&CleanupSender>) -> Option<CleanupSender> {
+    static SENDER: Mutex<Option<CleanupSender>> = Mutex::new(None);
+    let stale = |c: &CleanupSender| dead.is_some_and(|d| Arc::ptr_eq(c, d));
+    get_or_spawn_cleanup(&SENDER, stale, || {
+        let wake = Arc::new(manual_event()?);
+        let wt_ev = Arc::clone(&wake);
         let (tx, rx) = mpsc::channel::<WaitCleanupReq>();
         std::thread::Builder::new()
             .name("fleet-proc-wait-cleanup".into())
             .spawn(move || {
-                for req in rx {
-                    drop(req.wait);
-                    let _ = req.done.map(|d| d.send(()));
-                }
+                let w = wt_ev.as_raw_handle().cast();
+                run_wait_cleanup(rx, w, PendingWait::event, PendingWait::free_after_signal);
             })
-            .map(|_| tx)
+            .map(|_| Arc::new((tx, wake)))
     })
 }
 
 fn get_or_spawn_cleanup<T: Clone>(
     slot: &Mutex<Option<T>>,
+    stale: impl FnOnce(&T) -> bool,
     spawn: impl FnOnce() -> io::Result<T>,
 ) -> Option<T> {
     let mut g = slot.lock();
-    if g.is_none() {
+    if g.as_ref().is_none_or(stale) {
         *g = spawn()
             .inspect_err(|e| tracing::warn!(error = %e, "cleanup thread failed"))
             .ok();
@@ -914,19 +1089,33 @@ fn get_or_spawn_cleanup<T: Clone>(
     g.clone()
 }
 
+fn send_with_respawn<W>(
+    cur: &CleanupSender<W>,
+    req: WaitCleanupReq<W>,
+    respawn: impl FnOnce(Option<&CleanupSender<W>>) -> Option<CleanupSender<W>>,
+) -> Result<Arc<OwnedHandle>, W> {
+    match cur.0.send(req) {
+        Ok(()) => Ok(Arc::clone(&cur.1)),
+        Err(mpsc::SendError(r)) => match respawn(Some(cur)) {
+            Some(n) => n.0.send(r).map(|()| Arc::clone(&n.1)).map_err(|e| e.0.wait),
+            None => Err(r.wait),
+        },
+    }
+}
+
 /// Win32 thread-pool wait callback for child process exit.
 ///
 /// # Safety
 ///
-/// `context` must point to a live [`ExitSignal`] owned by the [`ProcessWait`]
-/// whose registration triggered this callback.
+/// `context` must point to a live [`ExitSignal`] kept alive by [`ProcessWait`],
+/// [`PendingWait`], or `PARKED_WAITS` until the completion event is signaled.
 unsafe extern "system" fn on_process_exit(context: *mut c_void, _timed_out: bool) {
     if context.is_null() {
         return;
     }
-    // SAFETY: `ProcessWait` keeps `Arc<ExitSignal>` alive until
-    // `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` completes, guaranteeing
-    // `context` is valid and non-dangling for the entire callback.
+    // SAFETY: `ProcessWait`, `PendingWait`, or `PARKED_WAITS` (or `mem::forget`
+    // at cap) keeps `signal` and `process` alive until the completion event is
+    // observed signaled in `PendingWait::free_after_signal`.
     let signal = unsafe { &*context.cast::<ExitSignal>() };
     signal.done.store(true, Ordering::Release);
     signal.notify.notify_waiters();
@@ -935,8 +1124,8 @@ unsafe extern "system" fn on_process_exit(context: *mut c_void, _timed_out: bool
 /// Windows child leader waiter backed by `RegisterWaitForSingleObject` and a
 /// per-child Job Object.
 ///
-/// Field drop order is critical: `wait` MUST drop before `process` so
-/// `UnregisterWaitEx` completes before `CloseHandle(process)`.
+/// `ProcessWait`, `PendingWait`, and `PARKED_WAITS` hold their own `Arc` to the
+/// process handle so `CloseHandle` never runs before the wait completion event fires.
 pub(crate) struct WindowsLeader {
     wait: Option<ProcessWait>,
     process: Option<Arc<OwnedHandle>>,
@@ -944,7 +1133,7 @@ pub(crate) struct WindowsLeader {
     drain_job: Option<Arc<JobHandle>>,
     signal: Arc<ExitSignal>,
     status: Option<io::Result<ExitStatus>>,
-    cleanup_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    cleanup_rx: Option<(tokio::sync::oneshot::Receiver<()>, tokio::time::Instant)>,
 }
 
 impl WindowsLeader {
@@ -992,27 +1181,23 @@ impl WindowsLeader {
             };
             self.status = Some(status_result);
             // Drop our `Arc<OwnedHandle>` clone before unregistering so the
-            // cleanup thread closes the final OS process handle as soon as
-            // `UnregisterWaitEx` finishes.
+            // final OS process handle closes as soon as completion is observed
+            // (inline or on the cleanup thread, unless parked on failure).
             drop(process);
-            if let Some(wait) = self.wait.take() {
-                if let Some(sender) = wait_cleanup_sender() {
-                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                    if let Err(mpsc::SendError(req)) = sender.send(WaitCleanupReq {
-                        wait,
-                        done: Some(done_tx),
-                    }) {
-                        drop(req.wait);
-                    } else {
-                        self.cleanup_rx = Some(done_rx);
-                    }
-                } else {
-                    drop(wait);
+            if let Some(mut wait) = self.wait.take()
+                && let Some(p) = wait.unregister()
+            {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                if finish_pending(p, Some(done_tx)) {
+                    let wait = std::time::Duration::from_millis(u64::from(FALLBACK_WAIT_MS));
+                    self.cleanup_rx = Some((done_rx, tokio::time::Instant::now() + wait));
                 }
             }
         }
-        if let Some(rx) = self.cleanup_rx.as_mut() {
-            let _ = rx.await;
+        if let Some((rx, dl)) = self.cleanup_rx.as_mut() {
+            if tokio::time::timeout_at(*dl, rx).await.is_err() {
+                tracing::warn!(timeout_ms = FALLBACK_WAIT_MS, "wait cleanup timed out");
+            }
             self.cleanup_rx = None;
         }
         self.status
@@ -1032,19 +1217,10 @@ impl Drop for WindowsLeader {
             let _ = self.gate.sweep_and_close();
         }
         self.drain_job = None;
-        // Drop our `Arc` clone; `ProcessWait` keeps the handle alive until
-        // `UnregisterWaitEx` completes on the dedicated cleanup thread.
+        // Drop our `Arc` clone; `ProcessWait` and `PendingWait` keep the handle
+        // alive until the completion event is observed signaled (or parked).
         drop(process);
-        if let Some(wait) = wait {
-            if let Some(sender) = wait_cleanup_sender() {
-                if let Err(mpsc::SendError(req)) = sender.send(WaitCleanupReq { wait, done: None })
-                {
-                    drop(req.wait);
-                }
-            } else {
-                drop(wait);
-            }
-        }
+        drop(wait);
     }
 }
 
@@ -1322,19 +1498,45 @@ fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
         .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
 }
 
+fn reject_bad_windows_path(p: &Path, reject_vol: bool) -> io::Result<()> {
+    let b = p.as_os_str().as_encoded_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let has_share = |r: &[u8]| {
+        let mut it = r.split(|&c| sep(c));
+        it.next().is_some_and(|s| !s.is_empty()) && it.next().is_some_and(|s| !s.is_empty())
+    };
+    let tail = (b.len() >= 4
+        && sep(b[0])
+        && ((sep(b[1]) && matches!(b[2], b'?' | b'.')) || &b[1..3] == b"??")
+        && sep(b[3]))
+    .then(|| &b[4..]);
+    let bad = if let Some(t) = tail {
+        (reject_vol
+            && t.get(..7)
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"volume{")))
+            || (t.get(..3).is_some_and(|h| h.eq_ignore_ascii_case(b"unc"))
+                && t.get(3).is_none_or(|&c| sep(c))
+                && !has_share(t.get(4..).unwrap_or(b"")))
+    } else {
+        b.len() >= 2 && sep(b[0]) && sep(b[1]) && !has_share(&b[2..])
+    };
+    (!bad)
+        .then_some(())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows path"))
+}
+
 fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
+    anchor_path(path, cwd, true)
+}
+
+fn anchor_path(path: &Path, cwd: Option<&Path>, reject_vol: bool) -> io::Result<PathBuf> {
     use std::path::{Component::Prefix, Prefix as P};
+    reject_bad_windows_path(path, reject_vol)?;
     let Some(dir) = cwd else {
         return Ok(path.to_path_buf());
     };
     let inv = |m| io::Error::new(io::ErrorKind::InvalidInput, m);
-    if let Some(Prefix(x)) = dir.components().next()
-        && let P::Verbatim(s) | P::DeviceNS(s) = x.kind()
-        && let Some(b) = s.as_encoded_bytes().get(..7)
-        && b.eq_ignore_ascii_case(b"volume{")
-    {
-        return Err(inv("volume GUID working directory is not supported"));
-    }
+    reject_bad_windows_path(dir, true)?;
     let mut wide = path.as_os_str().encode_wide();
     let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
     let [u0, u1, u2, u3] = [wide.next(), wide.next(), wide.next(), wide.next()];
@@ -1350,7 +1552,7 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
                 P::Disk(d) | P::VerbatimDisk(d) => {
                     Some(OsString::from(format!("{}:", char::from(d))))
                 }
-                P::UNC(s, sh) | P::VerbatimUNC(s, sh) => {
+                P::UNC(s, sh) | P::VerbatimUNC(s, sh) if !s.is_empty() && !sh.is_empty() => {
                     let mut r = OsString::from(r"\\");
                     for x in [s, OsStr::new(r"\"), sh] {
                         r.push(x);
@@ -1407,6 +1609,10 @@ fn resolve_program(
         return Err(batch_script_error());
     }
 
+    if let Some(dir) = cwd {
+        reject_bad_windows_path(dir, true)?;
+    }
+
     let has_path_component = units
         .iter()
         .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
@@ -1424,7 +1630,9 @@ fn resolve_program(
         ));
     }
 
-    let Some(path_val) = child_path else {
+    let Some(path_val) =
+        child_path.filter(|p| std::env::split_paths(p).any(|d| !d.as_os_str().is_empty()))
+    else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "bare program cannot be resolved without PATH",
@@ -1435,7 +1643,14 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = anchor_to_cwd(&dir, cwd)?.join(program);
+        let base = match anchor_path(&dir, cwd, false) {
+            Ok(base) => base,
+            Err(error) => {
+                tracing::debug!(entry = %dir.display(), %error, "skipping refused PATH entry");
+                continue;
+            }
+        };
+        let candidate = base.join(program);
         if let Some(found) = find_native_executable_at(&candidate, false) {
             return finalize_resolved_program(&found);
         }
@@ -1804,15 +2019,198 @@ mod tests {
     }
 
     #[test]
-    fn wait_cleanup_retains_state_on_error_and_recovers_sender() {
-        let (sig, tag) = (Arc::new(ExitSignal::new()), Arc::new(1u8));
-        retain_on_unregister_error(Some(io::Error::other("x")), &sig, &tag);
-        assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (2, 2));
-        let slot: Mutex<Option<u32>> = Mutex::new(None);
-        let fail = || Err(io::Error::other("x"));
-        assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
-        assert_eq!(get_or_spawn_cleanup(&slot, || Ok(42)), Some(42));
-        assert_eq!(get_or_spawn_cleanup(&slot, fail), Some(42));
+    fn wait_cleanup_nonblocking_bounded_and_recovers_sender() {
+        use tokio::sync::oneshot::{channel as one, error::TryRecvError::Empty};
+        type Slow = (
+            OwnedHandle,
+            mpsc::Sender<()>,
+            mpsc::Receiver<()>,
+            Arc<AtomicBool>,
+        );
+        fn req<W>(wait: W, done: Option<tokio::sync::oneshot::Sender<()>>) -> WaitCleanupReq<W> {
+            WaitCleanupReq { wait, done }
+        }
+        struct TestWait(ProcessWait);
+        impl Drop for TestWait {
+            fn drop(&mut self) {
+                self.0.wait_handle.0 = ptr::null_mut();
+            }
+        }
+        let mk = || manual_event().unwrap();
+        let set = |h: HANDLE| {
+            // SAFETY: Test owns `h` via `OwnedHandle` across `SetEvent` (no callback).
+            assert_ne!(unsafe { wt::SetEvent(h) }, 0);
+        };
+        let mk_pw = |sig: &Arc<ExitSignal>| {
+            TestWait(ProcessWait {
+                wait_handle: WaitHandle(ptr::dangling_mut()),
+                signal: Arc::clone(sig),
+                process: Arc::new(mk()),
+            })
+        };
+        let ns = || Arc::new(ExitSignal::new());
+        let mk_p = |e, s: &Arc<ExitSignal>| PendingWait::new(e, Arc::clone(s), Arc::new(mk()));
+        let (sig, calls) = (Arc::new(ExitSignal::new()), std::cell::Cell::new(0usize));
+        let mut pw = mk_pw(&sig);
+        let io_p = wf::ERROR_IO_PENDING.cast_signed();
+        let pend = pw.0.unregister_with(manual_event, |_, _| {
+            calls.set(calls.get() + 1);
+            Err(io::Error::from_raw_os_error(io_p))
+        });
+        assert!(pend.is_some() && pw.0.wait_handle.0.is_null());
+        drop((pw, pend));
+        assert!(calls.get() == 1 && Arc::strong_count(&sig) >= 2);
+        let (s_un, s_ok) = (Arc::new(ExitSignal::new()), Arc::new(ExitSignal::new()));
+        let (mut pw_un, mut pw_ok) = (mk_pw(&s_un), mk_pw(&s_ok));
+        let me = manual_event;
+        let p_un = pw_un.0.unregister_with(me, |_, _| Ok(()));
+        assert!(p_un.is_some() && (drop((pw_un, p_un)), Arc::strong_count(&s_un) >= 2).1);
+        let p_ok = pw_ok.0.unregister_with(me, |_, ev| (set(ev), Ok(())).1);
+        assert!(p_ok.is_none() && (drop(pw_ok), Arc::strong_count(&s_ok) == 1).1);
+        let (s_ev, s_er) = (ns(), ns());
+        let (mut pw_ev, mut pw_er) = (mk_pw(&s_ev), mk_pw(&s_er));
+        let (w1, w2) = (&mut pw_ev.0, &mut pw_er.0);
+        let p_ev = w1.unregister_with(|| Err(io::Error::other("e")), |_, _| panic!());
+        let p_er = w2.unregister_with(me, |_, _| Err(io::Error::other("e")));
+        assert!(p_ev.is_none() && w1.wait_handle.0.is_null() && Arc::strong_count(&s_ev) >= 3);
+        assert!(p_er.is_none() && w2.wait_handle.0.is_null() && Arc::strong_count(&s_er) >= 3);
+        let s_ns = Arc::new(ExitSignal::new());
+        mk_p(mk(), &s_ns).free_after_signal();
+        assert!(Arc::strong_count(&s_ns) >= 2);
+        let (store, leaks) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+        let (err, s_pk) = (io::Error::other("e"), Arc::new(ExitSignal::new()));
+        (0..4).for_each(|_| park_wait_with(&store, &leaks, Arc::clone(&s_pk), 2, Some(&err)));
+        let got_pk = (
+            store.lock().len(),
+            leaks.load(Ordering::Relaxed),
+            Arc::strong_count(&s_pk),
+        );
+        assert_eq!(got_pk, (2, 2, 5));
+        let ((tx_d, rx_d), (d_tx, d_rx), s_dr) =
+            (mpsc::channel(), one(), Arc::new(ExitSignal::new()));
+        tx_d.send(req(mk_p(mk(), &s_dr), Some(d_tx))).unwrap();
+        drop(rx_d);
+        assert!(d_rx.blocking_recv().is_err() && Arc::strong_count(&s_dr) >= 2);
+        let ((tx_f, rx_f), (f_tx, f_rx), s_fl) =
+            (mpsc::channel(), one(), Arc::new(ExitSignal::new()));
+        tx_f.send(req(mk_p(mk(), &s_fl), Some(f_tx))).unwrap();
+        run_wait_cleanup(
+            rx_f,
+            ptr::null_mut(),
+            PendingWait::event,
+            PendingWait::free_after_signal,
+        );
+        assert!(f_rx.blocking_recv().is_err() && Arc::strong_count(&s_fl) >= 2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let t5 = std::time::Duration::from_secs(5);
+        let tm = |r| {
+            rt.block_on(async { tokio::time::timeout(t5, r).await })
+                .unwrap()
+        };
+        let (wake, (tx, rx)) = (Arc::new(mk()), mpsc::channel());
+        let (w_raw, w_t) = (wake.as_raw_handle().cast(), Arc::clone(&wake));
+        let h = std::thread::spawn(move || {
+            let w = w_t.as_raw_handle().cast();
+            run_wait_cleanup(rx, w, PendingWait::event, PendingWait::free_after_signal);
+        });
+        let (ea, eb) = (mk(), mk());
+        let [ha, hb] = [&ea, &eb].map(|e| e.as_raw_handle().cast());
+        let (sa, sb, (db_tx, db_rx)) = (
+            Arc::new(ExitSignal::new()),
+            Arc::new(ExitSignal::new()),
+            one(),
+        );
+        tx.send(req(mk_p(ea, &sa), None)).unwrap();
+        tx.send(req(mk_p(eb, &sb), Some(db_tx))).unwrap();
+        set(w_raw);
+        set(hb);
+        let got = (
+            tm(db_rx).is_ok(),
+            Arc::strong_count(&sb),
+            Arc::strong_count(&sa),
+        );
+        let mut live = Vec::new();
+        for _ in 1..MAX_ACTIVE_WAITS {
+            let e = mk();
+            live.push(e.as_raw_handle().cast());
+            tx.send(req(mk_p(e, &ns()), None)).unwrap();
+        }
+        let ((es, eu), (ss, su), (ds, du)) = ((mk(), mk()), (ns(), ns()), (one(), one()));
+        set(es.as_raw_handle().cast());
+        tx.send(req(mk_p(es, &ss), Some(ds.0))).unwrap();
+        tx.send(req(mk_p(eu, &su), Some(du.0))).unwrap();
+        set(w_raw);
+        assert!(tm(ds.1).is_err() && tm(du.1).is_err());
+        assert!(Arc::strong_count(&ss) == 1 && Arc::strong_count(&su) >= 2);
+        live.into_iter().for_each(set);
+        drop((set(ha), tx));
+        h.join().unwrap();
+        assert!(got == (true, 1, 2) && Arc::strong_count(&sa) == 1);
+        let (ws, (tx_s, rx_s)) = (Arc::new(mk()), mpsc::channel());
+        let (ws_raw, ws_t) = (ws.as_raw_handle().cast(), Arc::clone(&ws));
+        let hs = std::thread::spawn(move || {
+            let ev = |s: &Slow| s.0.as_raw_handle().cast();
+            let fin = |s: Slow| (s.1.send(()), s.2.recv(), s.3.store(true, Ordering::Release)).2;
+            run_wait_cleanup(rx_s, ws_t.as_raw_handle().cast(), ev, fin);
+        });
+        let (ec, (dc_tx, mut dc_rx)) = (mk(), one());
+        let hc = ec.as_raw_handle().cast();
+        let ((e_tx, e_rx), (r_tx, r_rx), dr) = (
+            mpsc::channel(),
+            mpsc::channel(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        tx_s.send(req((ec, e_tx, r_rx, Arc::clone(&dr)), Some(dc_tx)))
+            .unwrap();
+        set(ws_raw);
+        set(hc);
+        let _ = e_rx.recv_timeout(t5);
+        let before = dc_rx.try_recv();
+        let _ = r_tx.send(());
+        let after = tm(dc_rx);
+        drop(tx_s);
+        hs.join().unwrap();
+        assert!(before == Err(Empty) && after.is_ok() && dr.load(Ordering::Acquire));
+        let (slot, n) = (Mutex::new(None), std::cell::Cell::new(0));
+        let kept = std::cell::RefCell::new(None);
+        let get = |d: Option<&CleanupSender<u32>>, live: Option<bool>| {
+            let st = |c: &CleanupSender<u32>| d.is_some_and(|x| Arc::ptr_eq(c, x));
+            get_or_spawn_cleanup(&slot, st, || {
+                let (live, ch) = (live.ok_or_else(|| io::Error::other("x"))?, mpsc::channel());
+                n.set(n.get() + 1);
+                *kept.borrow_mut() = live.then_some(ch.1);
+                Ok(Arc::new((ch.0, Arc::new(mk()))))
+            })
+        };
+        assert!(get(None, None).is_none());
+        let s1 = get(None, Some(false)).unwrap();
+        let ok = send_with_respawn(&s1, req(7, None), |d| get(d, Some(true))).is_ok();
+        let s2 = get(Some(&s1), None).unwrap();
+        assert!(ok && !Arc::ptr_eq(&s1, &s2) && Arc::ptr_eq(&get(None, None).unwrap(), &s2));
+        assert!(n.get() == 2 && kept.borrow_mut().take().unwrap().try_recv().unwrap().wait == 7);
+        let fb = send_with_respawn(&s2, req(9, None), |d| get(d, Some(false)));
+        assert!(fb.unwrap_err() == 9 && n.get() == 3);
+        rt.block_on(async {
+            tokio::time::pause();
+            let ((_tx, rx), sig, t0) = (one(), ns(), tokio::time::Instant::now());
+            sig.done.store(true, Ordering::Release);
+            let lim = std::time::Duration::from_millis(FALLBACK_WAIT_MS.into());
+            let mut l = WindowsLeader {
+                wait: None,
+                process: None,
+                gate: Arc::new(Gate::with_job(0, Arc::new(JobHandle::create().unwrap()))),
+                drain_job: None,
+                signal: sig,
+                status: Some(Ok(ExitStatus::from_raw(0))),
+                cleanup_rx: Some((rx, t0 + lim)),
+            };
+            assert!(tokio::time::timeout(t5 / 50, l.wait()).await.is_err());
+            assert!(l.wait().await.unwrap().code() == Some(0) && l.cleanup_rx.is_none());
+            assert!(t0.elapsed() >= lim && t0.elapsed() < lim + t5 / 50);
+        });
     }
 
     #[test]
@@ -1897,9 +2295,48 @@ mod tests {
                 PathBuf::from(want)
             );
         }
-        let v = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w");
-        let err = resolve_program(re, Some(v), None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for raw in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w",
+            r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\w",
+            r"/??/volume{01234567-89ab-cdef-0123-456789abcdef}/w",
+            r"\\server",
+            r"\\server\",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\",
+            r"\\.\UNC\server",
+        ] {
+            let bc = Path::new(raw);
+            for r in [
+                resolve_program(re, Some(bc), None),
+                resolve_program(OsStr::new("app"), Some(bc), None),
+                anchor_to_cwd(bc, None),
+            ] {
+                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput, "{raw}");
+            }
+        }
+        let app = OsStr::new("app");
+        for ep in [None, Some(OsStr::new("")), Some(OsStr::new(";;"))] {
+            assert!(nf(resolve_program(app, Some(&ad), ep)));
+        }
+        let mixed = std::env::join_paths([Path::new(r"\\server\"), ad.as_path()]).unwrap();
+        assert_eq!(resolve_program(app, Some(&ad), Some(&mixed)).unwrap(), ae);
+        let bad_only = std::env::join_paths([r"\\server\", r"\\?\UNC\server"]).unwrap();
+        assert!(nf(resolve_program(app, Some(&ad), Some(&bad_only))));
+        let out = Command::new("mountvol")
+            .args([root.as_os_str(), OsStr::new("/L")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        let vs = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success() && vs.trim().starts_with(r"\\?\Volume{"));
+        let bd = tempfile::tempdir().unwrap();
+        let vdir = Path::new(vs.trim()).join(ad.strip_prefix(root).unwrap());
+        std::fs::write(bd.path().join("app.exe"), b"y").unwrap();
+        let vp = std::env::join_paths([vdir.as_path(), bd.path()]).unwrap();
+        assert_eq!(
+            resolve_program(app, Some(&ad), Some(&vp)).unwrap(),
+            vdir.join("app.exe")
+        );
     }
 
     #[test]

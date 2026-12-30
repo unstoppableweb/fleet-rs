@@ -16,6 +16,8 @@ use parking_lot::Mutex;
 pub(super) struct Coalescer<K> {
     /// Key -> whether another pass was asked for while its run was going.
     running: Mutex<HashMap<K, bool>>,
+    #[cfg(feature = "test-support")]
+    released: tokio::sync::Notify,
 }
 
 impl<K> fmt::Debug for Coalescer<K> {
@@ -28,6 +30,19 @@ impl<K: Hash + Eq + Clone> Coalescer<K> {
     pub(super) fn new() -> Self {
         Self {
             running: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            released: tokio::sync::Notify::new(),
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) async fn wait_idle(&self, key: &K) {
+        loop {
+            let released = self.released.notified();
+            if !self.running.lock().contains_key(key) {
+                return;
+            }
+            released.await;
         }
     }
 
@@ -65,6 +80,8 @@ impl<K: Hash + Eq + Clone> Run<'_, K> {
         }
         running.remove(&self.key);
         self.finished = true;
+        #[cfg(feature = "test-support")]
+        self.owner.released.notify_waiters();
         false
     }
 }
@@ -75,6 +92,8 @@ impl<K: Hash + Eq + Clone> Drop for Run<'_, K> {
         // belong to a newer run, which this must not touch.)
         if !self.finished {
             self.owner.running.lock().remove(&self.key);
+            #[cfg(feature = "test-support")]
+            self.owner.released.notify_waiters();
         }
     }
 }

@@ -60,7 +60,7 @@ window) and click, type and check what is sent, where the keyboard is and when
 the menu closes. `--example headless_header` writes
 `header-{subagents-open,subagents-closed,menu,menu-keyboard}-{dark,light}.png`,
 `header-tip-{park,stop,stop-tree}-{dark,light}.png`, `header-menu-stopped-dark`,
-`header-tip-stop-disabled-dark`, `header-plain-dark` and
+`header-tip-stop-disabled-dark`, `session-failed-{dark,light}`, `header-plain-dark` and
 `header-narrow-tip-{park,stop-tree}-{dark,light}.png` (the header block and
 its hairline with the Subagents box open and closed, the `…` menu opened by a
 click, each lifecycle row's explanation, the menu walked with the arrows, a

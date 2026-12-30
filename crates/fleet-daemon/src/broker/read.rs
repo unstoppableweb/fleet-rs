@@ -29,6 +29,10 @@ use crate::error::ServiceResult;
 pub(super) const NOTICE_OVERDUE: &str =
     "OVERDUE: A completion report is overdue. Read the child's result with fleet_delegate_output.";
 
+pub(super) const NO_SIGN_OF_WORK: &str = "No sign of work for 4 hours. Fleet does not see what it \
+     waits for: a long command, a timer or a person can be the reason. Look at its transcript, \
+     then wait, write to it or stop it.";
+
 const NOTICE_OVERDUE_GRACE: Duration = Duration::from_mins(5);
 
 fn receiving_run<'a>(state: &'a State, row: &Delegation) -> Option<&'a Run> {
@@ -351,6 +355,7 @@ impl Inner {
             self.gates.overdue.pause(row.child).await;
         }
         let overdue = self.overdue_receivers(&page.items).await;
+        let silent = self.silent_delegates(&page.items);
         // Where each waiting delegate is in line: its tree's queue, or the
         // daemon's queue for a live session (a ticket, placed below without
         // the broker's lock).
@@ -390,6 +395,9 @@ impl Inner {
                 let mut row = delegate_json(d, s.as_ref(), pos);
                 if overdue.contains(&d.child) {
                     row["notice_overdue"] = json!(NOTICE_OVERDUE);
+                }
+                if silent.contains(&d.child) {
+                    row["no_sign_of_work"] = json!(NO_SIGN_OF_WORK);
                 }
                 row
             })
@@ -532,7 +540,7 @@ impl Inner {
             None => String::new(),
         };
         // The first line of such an excerpt is about the answer. The second says how to read it.
-        if result.reason.as_deref() == Some("background_wait_timeout") && !text.is_empty() {
+        if result.status == DelegationStatus::Failed && !text.is_empty() {
             out["note"] = json!(result.excerpt.lines().next());
         }
         let offset = args.offset.unwrap_or(0);

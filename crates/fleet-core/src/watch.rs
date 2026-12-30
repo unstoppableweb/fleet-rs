@@ -276,7 +276,7 @@ pub enum WatchEndReason {
     Removed,
     /// The watcher session was deleted.
     WatcherDeleted,
-    /// The watcher session failed (a failed session cannot resume).
+    /// The watcher session failed (only a person can resume it).
     WatcherFailed,
     /// Every root of a `trees` scope was deleted.
     TreesDeleted,

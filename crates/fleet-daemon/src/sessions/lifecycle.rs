@@ -12,6 +12,7 @@ use tokio::time::MissedTickBehavior;
 use super::actor::{CallError, CloseCmd, ClosePolicy, Command};
 use super::env::Env;
 use super::index::Phase;
+use super::ops::check_target;
 use crate::error::{ServiceError, ServiceResult};
 
 /// Longest the idle scan waits between passes.
@@ -23,11 +24,11 @@ const MIN_SCAN_PERIOD: Duration = Duration::from_millis(25);
 const IDLE_PARK_CONCURRENCY: usize = 2;
 /// Sessions closed concurrently when a worktree is removed by force.
 const SHUTDOWN_CONCURRENCY: usize = 32;
-/// Sessions closed concurrently at daemon shutdown. Closing is mostly waiting
+/// Sessions closed concurrently at daemon shutdown, and in a tree stop. Closing is mostly waiting
 /// (an interrupt, a process going away), so this is wide: a thousand idle
 /// sessions are parked in a handful of waves, and the sessions with a turn
 /// running, which spend the interrupt grace, go first.
-const SHUTDOWN_PARALLELISM: usize = 256;
+pub(super) const SHUTDOWN_PARALLELISM: usize = 256;
 /// Overall budget for closing sessions at shutdown.
 const SHUTDOWN_SESSIONS_BUDGET: Duration = Duration::from_secs(20);
 /// Longest a forced worktree removal waits for its sessions to let go (a
@@ -90,6 +91,7 @@ impl Env {
     pub(super) async fn stop_in_worktree(
         self: &Arc<Self>,
         worktree: fleet_core::WorktreeId,
+        compared: super::tree::Compared,
     ) -> ServiceResult<usize> {
         let give_up = tokio::time::Instant::now() + STOP_IN_WORKTREE_BUDGET;
         let mut stopped = std::collections::HashSet::new();
@@ -102,16 +104,31 @@ impl Env {
             // Queued sessions give up; opening sessions notice when their
             // open returns; live ones are closed now. Each pass catches the
             // sessions that became live since the last one.
-            self.index.cancel_holds_in(worktree);
-            self.jobs.stop_in_worktree(worktree).await;
             let targets: Vec<_> = self
                 .index
                 .live_snapshot()
                 .into_iter()
                 .filter(|live| live.worktree == Some(worktree))
                 .collect();
-            futures::stream::iter(&targets)
-                .for_each_concurrent(SHUTDOWN_CONCURRENCY, |live| async move {
+            // A mode can rise after the worktree was compared.
+            for live in &targets {
+                if let Some((auth, own)) = &compared
+                    && !own.contains(&live.id)
+                    && let Err(mut error) = check_target(self, auth, live.id, Some(live)).await
+                {
+                    let stays = format!("The worktree stays, {} sessions stopped.", stopped.len());
+                    error.message = format!("{stays} {}", error.message);
+                    return Err(error);
+                }
+            }
+            self.index.cancel_holds_in(worktree);
+            self.jobs.stop_in_worktree(worktree).await;
+            let compared = &compared;
+            let closed: Vec<_> = futures::stream::iter(targets)
+                .map(|live| async move {
+                    let compared = compared.as_ref().filter(|(_, own)| !own.contains(&live.id));
+                    #[cfg(feature = "test-support")]
+                    self.close_pauses.forced_close.pause(live.id).await;
                     let closed = live
                         .call(|reply| {
                             Command::Close(Box::new(CloseCmd {
@@ -121,16 +138,19 @@ impl Env {
                                 ancestor: false,
                                 tree_stop: None,
                                 accepted: None,
-                                guard: None,
+                                guard: compared.map(|(auth, _)| self.recheck(auth, &live)),
                             }))
                         })
                         .await;
-                    if let Err(e) = closed {
+                    if let Err(e) = &closed {
                         tracing::warn!(session = %live.id, error = ?e, "stopping session failed");
                     }
+                    closed.ok().map(|()| live.id)
                 })
+                .buffer_unordered(SHUTDOWN_CONCURRENCY)
+                .collect()
                 .await;
-            stopped.extend(targets.iter().map(|l| l.id));
+            stopped.extend(closed.into_iter().flatten());
 
             // The lease count is the authority (it also covers a lease whose
             // hold is not registered yet).
@@ -227,12 +247,6 @@ impl Env {
                 }
             });
         let timed_out = tokio::time::timeout_at(cutoff, close_all).await.is_err();
-        if tokio::time::timeout_at(cutoff, self.jobs.drain())
-            .await
-            .is_err()
-        {
-            tracing::warn!("background jobs did not drain before shutdown budget ended");
-        }
         let (parked, stopped, failed, ended_before_close) = tally.counts();
         tracing::info!(
             sessions = total,
@@ -250,6 +264,7 @@ impl Env {
                 "timed out closing sessions at shutdown; the next start recovers them as parked"
             );
         }
+        let driver_start = tokio::time::Instant::now();
         futures::future::join_all(self.drivers.iter().map(|driver| async move {
             if tokio::time::timeout(DRIVER_SHUTDOWN_BUDGET, driver.shutdown())
                 .await
@@ -259,11 +274,19 @@ impl Env {
             }
         }))
         .await;
+        let job_cutoff = cutoff + driver_start.elapsed().min(DRIVER_SHUTDOWN_BUDGET);
         if tokio::time::timeout_at(cutoff, self.wait_for_shutdown_rows())
             .await
             .is_err()
         {
             tracing::warn!("session actors did not drain before closing the store");
+        }
+        // Last: a job without exit proof must not take the time of the drivers and the rows.
+        if tokio::time::timeout_at(job_cutoff, self.jobs.drain())
+            .await
+            .is_err()
+        {
+            tracing::warn!("background jobs did not drain before shutdown budget ended");
         }
         self.compaction_releases.drain().await;
     }

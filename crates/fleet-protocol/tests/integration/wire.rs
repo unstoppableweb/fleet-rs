@@ -3105,6 +3105,35 @@ fn client_side_salvage_finds_subscription_and_response_ids() {
     assert_eq!(failure.salvage, Salvage::Response { id: 12 });
 }
 
+/// A client from before `Reconnect` reads its frame as a goodbye.
+#[test]
+fn an_older_client_reads_reconnect_as_an_unknown_goodbye() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OldReason {
+        Shutdown,
+        LeaseExpired,
+        VersionMismatch,
+        Unauthorized,
+        ProtocolViolation,
+        SlowConsumer,
+        #[serde(other)]
+        Unknown,
+    }
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum OldMessage {
+        Goodbye { reason: OldReason },
+    }
+    let reason = GoodbyeReason::Reconnect;
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &ServerMessage::Goodbye { reason }).unwrap();
+        let read: OldMessage = frame.decode_message().unwrap();
+        let reason = OldReason::Unknown;
+        assert_eq!(read, OldMessage::Goodbye { reason });
+    }
+}
+
 #[test]
 fn leaf_enums_fall_back_to_unknown() {
     fn de<T: DeserializeOwned>(codec: Codec, tag: &str) -> T {

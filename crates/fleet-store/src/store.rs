@@ -477,6 +477,7 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.set_prepared_statement_cache_capacity(128);
         migrate::run(&mut conn, path, steps)?;
+        crate::plugins::register_selection_check(&conn)?;
         if steps.len() >= migrate::PERSON_WAKE_VERSION {
             crate::broker_delivery::prune_person_wakes(&conn, None)?;
         }
@@ -577,6 +578,23 @@ impl Store {
     /// affecting other commands in its batch; [`StoreError::Closed`] after shutdown.
     pub async fn write(&self, cmd: WriteCmd) -> Result<WriteOutcome> {
         self.submit(cmd.prepare(Timestamp::now())?).await
+    }
+
+    pub async fn update_project_selection(
+        &self,
+        project: fleet_core::ProjectId,
+        record: &fleet_core::plugins::SelectionRecord,
+    ) -> Result<Vec<SessionId>> {
+        let affected = Arc::new(Mutex::new(Vec::new()));
+        self.submit(Op::UpdatePluginSelection {
+            scope: crate::SelectionScope::Project(project),
+            data: serde_json::to_string(record)?,
+            updated_at: Timestamp::now().as_millis(),
+            required: true,
+            affected: Some(Arc::clone(&affected)),
+        })
+        .await?;
+        Ok(std::mem::take(&mut *affected.lock()))
     }
 
     /// Like [`Self::write`], but checks a precondition on the writer thread

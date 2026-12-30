@@ -134,7 +134,7 @@ pub use response::{
     ProjectAdded, RateLimit, Response, ResponseBody, ResumeOutcome, ResumeRefusal, SessionDetail,
     SessionMcpServer, SessionMcpServers, SessionMcpToolResult, SessionOpened, SessionUsage,
     SettingSourcesOrigin, SharedSessionsView, StagedAttachment, TurnUsage, UsageResumeInfo,
-    WorktreeBase, WorktreeEntry, WorktreeGroupEntry, leftover_recovery,
+    WorktreeBase, WorktreeEntry, WorktreeGroupEntry,
 };
 pub use routing::{
     AccountProxy, AccountProxyResult, EndpointInfo, EndpointSource, EndpointTest, McpSecretSlotId,

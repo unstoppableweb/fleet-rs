@@ -1,6 +1,6 @@
 //! Read helpers for the `plugins` catalog and `plugin_selections` tables.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use fleet_core::plugins::{
     ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry, SelectionRecord,
@@ -9,11 +9,76 @@ use fleet_core::source::clean_label_with_limit;
 use fleet_core::{ProjectId, SessionId};
 use rusqlite::Connection;
 use rusqlite::types::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::repo::{blob, json_col, query_opt, query_rows};
+use crate::repo::{blob, fixed_json_col, query_opt, query_rows};
 use crate::types::SelectionScope;
+
+pub const MAX_EXTENSION_STATE: usize = 1024 * 1024;
+
+#[derive(Clone, Default)]
+pub struct ExtensionState {
+    pub id: Option<[u8; 16]>,
+    pub revision: i64,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ExtensionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionState(<redacted>)")
+    }
+}
+
+pub fn extension_state(
+    conn: &Connection,
+    session: SessionId,
+    plugin: &str,
+) -> Result<Option<ExtensionState>> {
+    query_opt(
+        conn,
+        "SELECT revision, CASE WHEN version=1 AND typeof(data)='blob' AND length(data)<=?3
+         AND length(digest)=32 THEN data END, CASE WHEN length(digest)=32 THEN digest END,
+         CASE WHEN length(mark)=16 THEN mark END
+         FROM extension_state WHERE session=?1 AND plugin=?2",
+        vec![
+            blob(session.as_bytes()),
+            Value::Text(plugin.to_owned()),
+            Value::Integer(i64::try_from(MAX_EXTENSION_STATE).unwrap_or_default()),
+        ],
+        |row| {
+            let revision = row.get(0)?;
+            let id: Option<[u8; 16]> = row.get(3)?;
+            let data: Option<Vec<u8>> = row.get(1)?;
+            if let Some(data) = data
+                && id.is_some()
+                && revision > 0
+                && Sha256::digest(&data)[..] == row.get::<_, [u8; 32]>(2)?
+            {
+                return Ok(ExtensionState { id, revision, data });
+            }
+            Err(StoreError::Corrupt("invalid extension state".into()))
+        },
+    )
+}
+
+pub fn check_plugin_removal(conn: &Connection, plugin: &str) -> Result<()> {
+    let count = conn.query_row(
+        "SELECT count(*) FROM extension_state WHERE plugin=?1",
+        [plugin],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if count > 0 {
+        return Err(StoreError::SavedLists {
+            plugin: plugin.to_owned(),
+            count,
+        });
+    }
+    Ok(())
+}
+
+const CATALOG_DECODE_MESSAGE: &str = "cannot decode the plugin catalog entry (internal)";
 
 /// Fetches a catalog plugin by name.
 pub fn get(conn: &Connection, name: &str) -> Result<Option<PluginEntry>> {
@@ -21,22 +86,57 @@ pub fn get(conn: &Connection, name: &str) -> Result<Option<PluginEntry>> {
         conn,
         "SELECT data FROM plugins WHERE name = ?1",
         vec![Value::Text(name.to_owned())],
-        |row| json_col(row, 0),
+        |row| fixed_json_col(row, 0, CATALOG_DECODE_MESSAGE),
     )
 }
 
-/// Every catalog plugin, ordered by name. The catalog is small (a handful of
-/// plugins), so it is not paged.
+/// `None` for a row that does not decode; every other error stays an error.
+pub fn readable<T>(row: Result<T>) -> Result<Option<T>> {
+    match row {
+        Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => Ok(None),
+        row => row.map(Some),
+    }
+}
+
+/// Every readable catalog plugin, ordered by name. The catalog is small (a
+/// handful of plugins), so it is not paged.
 pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
-    query_rows(
-        conn,
-        "SELECT data FROM plugins ORDER BY name",
-        Vec::new(),
-        |row| json_col::<PluginEntry>(row, 0),
-    )
+    Ok(catalog(conn)?.0)
 }
 
-pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) -> Result<()> {
+/// [`list`] and the names of the unreadable plugins.
+pub fn catalog(conn: &Connection) -> Result<(Vec<PluginEntry>, BTreeSet<String>)> {
+    let mut unreadable = BTreeSet::new();
+    let sql = "SELECT data, name FROM plugins ORDER BY name";
+    let entries = query_rows(conn, sql, Vec::new(), |row| {
+        let entry = readable(fixed_json_col(row, 0, CATALOG_DECODE_MESSAGE))?;
+        if entry.is_none() {
+            unreadable.insert(row.get(1)?);
+        }
+        Ok(entry)
+    })?;
+    Ok((entries.into_iter().flatten().collect(), unreadable))
+}
+
+pub(crate) fn register_selection_check(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
+    conn.create_scalar_function("selection_decodes", 1, flags, |ctx| {
+        Ok(ctx
+            .get_raw(0)
+            .as_str()
+            .is_ok_and(|text| serde_json::from_str::<SelectionRecord>(text).is_ok()))
+    })?;
+    Ok(())
+}
+
+pub(crate) fn revoke_pending(
+    conn: &Connection,
+    project: ProjectId,
+    next: &str,
+) -> Result<Vec<SessionId>> {
+    let mut affected = Vec::new();
     let mut removed = conn.prepare_cached(
         "SELECT item.value->>'id', item.value->>'mode', item.value->>'digest', item.value->>'grants'
          FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
@@ -45,16 +145,24 @@ pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) 
          FROM json_each(?2,'$.selection.extensions')")?;
     let mut ids = removed.query(rusqlite::params![project.as_bytes(), next])?;
     while let Some(row) = ids.next()? {
-        conn.prepare_cached(
+        let mut update = conn.prepare_cached(
             "UPDATE plugin_selections AS pending SET data=json_set(json_remove(pending.data, copy.fullkey),
-                '$.generation', (pending.data->>'generation')+1)
-             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+                '$.generation', coalesce(pending.data->>'generation',0)+1)
+             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p,
+                   json_each(CASE WHEN json_valid(p.data) AND selection_decodes(p.data) THEN p.data END,
+                             '$.selection.extensions') item
                    WHERE p.scope='session' AND instr(p.data,'pending_from')
                    AND item.value->>'pending_from'=?1 AND item.value->>'id'=?2) copy
-             WHERE pending.scope='session' AND pending.scope_id=copy.scope_id")?
-            .execute(rusqlite::params![project.to_string(), row.get::<_, String>(0)?])?;
+             WHERE pending.scope='session' AND pending.scope_id=copy.scope_id RETURNING scope_id")?;
+        let id: String = row.get(0)?;
+        let mut changed = update.query(rusqlite::params![project.to_string(), id])?;
+        while let Some(session) = changed.next()? {
+            affected.push(SessionId::from_uuid(Uuid::from_bytes(session.get(0)?)));
+        }
     }
-    Ok(())
+    affected.sort_unstable();
+    affected.dedup();
+    Ok(affected)
 }
 
 type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
@@ -94,7 +202,7 @@ fn visit_approvals(
         let SelectionRecord {
             mut selection,
             generation,
-        } = json_col(row, 2)?;
+        } = selection_col(row, 2)?;
         for approval in std::mem::take(&mut selection.extensions) {
             if approval.stale {
                 stale_count += 1;
@@ -145,8 +253,8 @@ fn check_limit(found: usize, limit: usize, unit: &str) -> Result<()> {
     if found > limit {
         return Err(StoreError::Exhausted(format!(
             "Approval list limit: {limit} {unit}. Found at least {found} {unit}. \
-             `fleet project plugins <project> --disable-extension <id>` removes the project approval, \
-             not existing session copies. `fleet plugin rm <name>` removes the plugin and its approvals everywhere."
+             `fleet project plugins <project> --disable-extension <id>` removes the project approval and \
+             pending copies, not ready copies. `fleet plugin rm <name>` removes the plugin and its approvals everywhere."
         )));
     }
     Ok(())
@@ -251,19 +359,30 @@ pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {
     Ok(counts)
 }
 
+fn selection_col(row: &rusqlite::Row<'_>, index: usize) -> Result<SelectionRecord> {
+    fixed_json_col(row, index, "cannot decode the plugin selection (internal)")
+}
+
 /// The stored selection of `scope`, if one was ever set.
 pub fn selection(conn: &Connection, scope: SelectionScope) -> Result<Option<SelectionRecord>> {
     query_opt(
         conn,
         "SELECT data FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2",
         vec![Value::Text(scope.tag().to_owned()), blob(&scope.id_bytes())],
-        |row| json_col(row, 0),
+        |row| selection_col(row, 0),
     )
 }
+
+type SelectionRow = (String, [u8; 16], SelectionRecord);
 
 /// Every stored selection of the given kind with the plugins it enables
 /// (used to scrub a removed plugin out of all selections).
 pub fn selections(conn: &Connection) -> Result<Vec<(String, [u8; 16], SelectionRecord)>> {
+    selections_for(conn, false)
+}
+
+/// [`selections`]; the daemon `start` skips and logs each unreadable one.
+pub fn selections_for(conn: &Connection, start: bool) -> Result<Vec<SelectionRow>> {
     query_rows(
         conn,
         "SELECT scope, scope_id, data FROM plugin_selections",
@@ -276,7 +395,13 @@ pub fn selections(conn: &Connection) -> Result<Vec<(String, [u8; 16], SelectionR
                     "plugin_selections.scope_id is not 16 bytes".into(),
                 )
             })?;
-            Ok((scope, id, json_col::<SelectionRecord>(row, 2)?))
+            let record = selection_col(row, 2);
+            if start && record.is_err() {
+                tracing::warn!(%scope, id = %Uuid::from_bytes(id), "unreadable plugin selection");
+                return Ok(None);
+            }
+            Ok(Some((scope, id, record?)))
         },
     )
+    .map(|rows| rows.into_iter().flatten().collect())
 }

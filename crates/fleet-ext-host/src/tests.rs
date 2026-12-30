@@ -43,6 +43,197 @@ fn upload(component: &[u8]) -> Vec<Value> {
 }
 
 #[test]
+fn saved_world_transfers_a_full_list_and_checks_offsets() {
+    let bytes = wat::parse_str(include_str!("../fixtures/state.wat")).unwrap();
+    let mut requests = upload(&bytes);
+    let scope = json!({"session":1,"activation":1});
+    requests.push(json!({"op":"open","scope":scope,"saved":true}));
+    let mut pieces = Vec::new();
+    for index in 0..8 {
+        let data = BASE64.encode(&vec![index; 131_072]);
+        requests.push(json!({"op":"restore","scope":scope,"offset":usize::from(index)*131_072,"data":data,"last":index==7}));
+        pieces.push(data);
+    }
+    requests.push(call(1, 1));
+    for index in 0..8 {
+        requests.push(json!({"op":"snapshot","scope":scope,"offset":index*131_072}));
+    }
+    requests.push(json!({"op":"snapshot","scope":scope,"offset":131_072}));
+    let replies = exchange(&requests);
+    assert!(
+        replies[3..12].iter().all(|reply| reply["ok"] == true),
+        "{:?}",
+        &replies[3..12]
+    );
+    pieces[0] = BASE64.encode(&[&[1_u8][..], &vec![0; 131_071]].concat());
+    for (index, data) in pieces.iter().enumerate() {
+        assert_eq!(
+            replies[4 + index],
+            json!({"scope":scope,"offset":index*131_072,"ok":true})
+        );
+        assert_eq!(
+            replies[13 + index],
+            json!({"scope":scope,"offset":index*131_072,"data":data,"last":index==7})
+        );
+    }
+    assert_eq!(replies[21]["error"], "protocol");
+}
+
+#[test]
+fn saved_world_requires_both_exports_and_complete_pieces() {
+    let scope = json!({"session":1,"activation":1});
+    let start = json!({"op":"open","scope":scope,"saved":true});
+    let mut plain = upload(GUEST);
+    plain.push(start.clone());
+    assert_eq!(exchange(&plain)[3]["error"], "instantiate");
+    let bytes = wat::parse_str(include_str!("../fixtures/state.wat")).unwrap();
+    let mut requests = upload(&bytes);
+    requests.push(start);
+    requests.push(json!({"op":"restore","scope":scope,"offset":0,"data":"MQ==","last":false}));
+    requests.push(call(1, 1));
+    let replies = exchange(&requests);
+    assert_eq!(replies[4]["error"], "protocol");
+    assert_eq!(replies[5]["error"], "protocol");
+    for export in ["restore", "snapshot"] {
+        let source = STATE.replace(
+            &format!("(func (export \"{export}\") (param \"offset\""),
+            "(func (export \"other\") (param \"offset\"",
+        );
+        assert_eq!(saved(&source, [])[0]["error"], "instantiate", "{export}");
+    }
+}
+
+const STATE: &str = include_str!("../fixtures/state.wat");
+
+fn saved(source: &str, steps: impl IntoIterator<Item = Value>) -> Vec<Value> {
+    let mut requests = upload(&wat::parse_str(source).unwrap());
+    let mut start = open(1, 1);
+    start["saved"] = json!(true);
+    requests.push(start);
+    for mut step in steps {
+        if step["scope"].is_null() {
+            step["scope"] = open(1, 1)["scope"].take();
+        }
+        requests.push(step);
+    }
+    exchange(&requests).split_off(3)
+}
+
+#[test]
+fn saved_transfers_refuse_bad_offsets_sizes_and_failed_tools() {
+    let piece = |size, last| json!({"op":"restore","offset":0,"data":BASE64.encode(&vec![0;size]),"last":last});
+    let fetch = json!({"op":"snapshot","offset":0});
+    let first = piece(131_072, false);
+    let replies = saved(STATE, [first.clone(), first.clone()]);
+    assert_eq!(replies[1]["ok"], true);
+    assert_eq!(replies[2]["error"], "protocol");
+    let replies = saved(
+        STATE,
+        [
+            first,
+            json!({"op":"restore","offset":131_072,"data":"MQ==","last":true}),
+            call(1, 1),
+            fetch.clone(),
+            fetch.clone(),
+        ],
+    );
+    assert_eq!(replies[4]["last"], false);
+    assert_eq!(replies[5]["error"], "protocol");
+    assert_eq!(
+        saved(STATE, [piece(131_073, true)])[1]["error"],
+        "state_size"
+    );
+    let mut large = call(1, 1);
+    large["operation"]["arguments_json"] = json!(r#"{"x":1}"#);
+    let replies = saved(
+        STATE,
+        std::iter::once(large)
+            .chain((0..8).map(|index| json!({"op":"snapshot","offset":index*131_072}))),
+    );
+    assert_eq!(replies[8]["last"], false);
+    assert_eq!(replies[9]["error"], "state_size");
+    let failed = STATE.replace(
+        "      i32.const 0)",
+        "      (i32.store8 (i32.const 0) (i32.const 1)) i32.const 0)",
+    );
+    let replies = saved(&failed, [call(1, 1), fetch]);
+    assert_eq!(replies[1]["output"]["tool"]["Err"], "1");
+    assert_eq!(replies[2]["error"], "protocol");
+}
+
+#[test]
+fn saved_output_overflow_forbids_a_snapshot_but_allows_close() {
+    let source = STATE.replace(
+        "      i32.const 0)",
+        "      (i32.store (i32.const 8) (i32.const 200000)) i32.const 0)",
+    );
+    let replies = saved(
+        &source,
+        [
+            call(1, 1),
+            json!({"op":"snapshot","offset":0}),
+            json!({"op":"close"}),
+        ],
+    );
+    assert_eq!(replies[1]["error"], "output");
+    assert_eq!(replies[2]["error"], "protocol");
+    assert_eq!(replies[3]["ok"], true);
+}
+
+#[test]
+fn saved_traps_discard_only_the_failed_store() {
+    let restore = json!({"op":"restore","offset":0,"data":"IQ==","last":true});
+    let fetch = json!({"op":"snapshot","offset":0});
+    let close = json!({"op":"close"});
+    let replies = saved(STATE, [restore.clone(), close.clone()]);
+    assert_eq!(replies[1]["error"], "state_invalid");
+    assert_eq!(replies[2]["ok"], true);
+    for (at, steps) in [
+        ("(memory.copy", vec![restore]),
+        ("(local.set $left", vec![call(1, 1), fetch]),
+    ] {
+        let source = STATE.replace(at, &format!("unreachable {at}"));
+        let replies = saved(
+            &source,
+            std::iter::once(open(2, 1))
+                .chain(steps)
+                .chain([close.clone(), call(2, 1)]),
+        );
+        let end = replies.len();
+        assert_eq!(replies[end - 3]["error"], "trap");
+        assert_eq!(replies[end - 2]["error"], "scope");
+        assert_eq!(replies[end - 1]["output"]["tool"]["Ok"], "1");
+    }
+}
+
+#[test]
+fn saved_bad_snapshot_is_not_a_peer_protocol_error() {
+    let source = STATE
+        .replace(
+            "(i32.le_u (local.get $left) (i32.const 131072))",
+            "(i32.const 0)",
+        )
+        .replace(
+            "(select (local.get $left) (i32.const 131072) (i32.load8_u (i32.const 24)))",
+            "(local.get $left)",
+        );
+    for (length, offset) in [(1, 0), (131_072, 131_072)] {
+        let guest = source.replace(
+            "(global $len (mut i32) (i32.const 1))",
+            &format!("(global $len (mut i32) (i32.const {length}))"),
+        );
+        let mut steps = vec![open(2, 1), call(1, 1)];
+        if offset != 0 {
+            steps.push(json!({"op":"snapshot","offset":0}));
+        }
+        steps.extend([json!({"op":"snapshot","offset":offset}), call(2, 1)]);
+        let replies = saved(&guest, steps);
+        assert_eq!(replies[replies.len() - 2]["error"], "state_invalid");
+        assert_eq!(replies.last().unwrap()["output"]["tool"]["Ok"], "1");
+    }
+}
+
+#[test]
 fn refuses_a_non_world_import() {
     assert_eq!(exchange(&upload(REFUSED))[2], json!({"error":"import"}));
 }

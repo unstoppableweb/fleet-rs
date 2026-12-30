@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fleet_test_tempdir as tempfile;
 use serde_json::Value;
 
-use crate::daemon_guard::{ChildGuard, HomeGuard};
+use crate::daemon_guard::{ChildGuard, HomeGuard, TEST_CONFIG};
 
 pub(super) fn fleetd_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("FLEETD_BIN").filter(|v| !v.is_empty()) {
@@ -29,7 +30,7 @@ pub(super) fn fleetd_bin() -> PathBuf {
 /// A throwaway data root; the daemon it starts is stopped when it drops.
 pub(super) struct Fleet {
     daemon: Daemon,
-    pub(super) home: tempfile::TempDir,
+    pub(super) home: Arc<tempfile::TempDir>,
 }
 
 enum Daemon {
@@ -47,25 +48,49 @@ fn without_session_env(cmd: &mut Command) -> &mut Command {
         .env_remove("FLEET_SESSION_HOME")
 }
 
+/// Starts a daemon as a child of the test. Its guard also ends a daemon that
+/// refuses a stop request.
+pub(super) fn own_daemon(mut cmd: Command, home: &Path) -> ChildGuard {
+    let mut child = ChildGuard(
+        cmd.arg("--detach")
+            .arg("--home")
+            .arg(home)
+            .env("FLEET_HOME", home)
+            .env("FLEET_VAULT_KEYS", "ephemeral")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env_remove("FLEET_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the fixture daemon"),
+    );
+    let discovery = fleet_client::Paths::new(home).discovery;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !discovery.is_file() {
+        assert!(child.try_wait().unwrap().is_none(), "fixture daemon exited");
+        assert!(Instant::now() < deadline, "fixture daemon did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child
+}
+
 impl Fleet {
-    fn temp_home() -> tempfile::TempDir {
+    fn temp_home() -> Arc<tempfile::TempDir> {
         let home = tempfile::Builder::new()
             .prefix("fl")
             .tempdir_in("/tmp")
             .unwrap();
-        std::fs::write(
-            home.path().join("config.toml"),
-            "[agents.build]\nenabled = false\n",
-        )
-        .expect("disable ferric in the CLI test home");
-        home
+        std::fs::write(home.path().join("config.toml"), TEST_CONFIG)
+            .expect("write the config of the CLI test home");
+        Arc::new(home)
     }
 
     pub(super) fn new() -> Self {
         let home = Self::temp_home();
         Self {
             daemon: Daemon::Automatic {
-                _guard: HomeGuard::new(home.path()),
+                _guard: HomeGuard::new(home.path(), home.clone()),
             },
             home,
         }
@@ -75,28 +100,8 @@ impl Fleet {
     pub(super) fn new_as_person() -> Self {
         let home = Self::temp_home();
         let mut cmd = Command::new(fleetd_bin());
-        let mut child = ChildGuard(
-            without_session_env(&mut cmd)
-                .arg("--detach")
-                .arg("--home")
-                .arg(home.path())
-                .env("FLEET_HOME", home.path())
-                .env("FLEET_VAULT_KEYS", "ephemeral")
-                .env("TOKIO_WORKER_THREADS", "2")
-                .env_remove("FLEET_LOG")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("start the fixture daemon"),
-        );
-        let discovery = fleet_client::Paths::new(home.path()).discovery;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !discovery.is_file() {
-            assert!(child.try_wait().unwrap().is_none(), "fixture daemon exited");
-            assert!(Instant::now() < deadline, "fixture daemon did not start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        without_session_env(&mut cmd);
+        let child = own_daemon(cmd, home.path());
         Self {
             daemon: Daemon::Person { _child: child },
             home,

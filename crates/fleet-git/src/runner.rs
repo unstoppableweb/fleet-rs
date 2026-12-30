@@ -883,12 +883,6 @@ impl GitRunner {
         timeout: Duration,
         mut cancelled: std::pin::Pin<&mut impl Future<Output = ()>>,
     ) -> Result<WinSpawned, GitError> {
-        if let Some(dir) = &call.git_dir {
-            crate::win_path::verified_plain_dir_path(dir)?;
-        }
-        if let Some(cwd) = &call.cwd {
-            crate::win_path::verified_plain_dir_path(cwd)?;
-        }
         let c = &self.inner.counters;
         let cancellation_error =
             || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
@@ -897,6 +891,7 @@ impl GitRunner {
         let mut cancel_guard = SetupCancelGuard::new(Arc::clone(&setup_state));
         let mut spawn_handle = GroupGuard::spawn_and_attach_suspended(
             self.command(call, mutating),
+            [call.git_dir.clone(), call.cwd.clone()],
             Arc::clone(&setup_state),
             Some(Arc::clone(&self.inner)),
         );
@@ -929,7 +924,11 @@ impl GitRunner {
                                 .await;
                         }
                         Ok(
-                            Ok(Err(WinSpawnError::Spawn(_) | WinSpawnError::CancelledBeforeSpawn))
+                            Ok(Err(
+                                WinSpawnError::Git(_)
+                                | WinSpawnError::Spawn(_)
+                                | WinSpawnError::CancelledBeforeSpawn,
+                            ))
                             | Err(_),
                         ) => {}
                         Err(_elapsed) => {
@@ -965,6 +964,7 @@ impl GitRunner {
                 };
                 match result {
                     Ok(spawned) => Ok(spawned),
+                    Err(WinSpawnError::Git(err)) => Err(err),
                     Err(WinSpawnError::Spawn(source)) => Err(GitError::Spawn {
                         argv: Self::argv(call),
                         source,
@@ -1453,6 +1453,7 @@ impl Drop for WinSpawned {
 
 #[cfg(windows)]
 enum WinSpawnError {
+    Git(GitError),
     Spawn(std::io::Error),
     CancelledBeforeSpawn,
     CancelledPostSpawn {
@@ -1486,9 +1487,12 @@ impl GroupGuard {
     #[cfg(windows)]
     fn spawn_and_attach_suspended(
         cmd: Command,
+        verify_dirs: [Option<PathBuf>; 2],
         setup_state: Arc<SetupState>,
         inner: Option<Arc<Inner>>,
     ) -> tokio::task::JoinHandle<Result<WinSpawned, WinSpawnError>> {
+        #[cfg(test)]
+        let dir_verify = windows_tests::DIR_VERIFY_HOOK.try_with(Arc::clone).ok();
         #[cfg(test)]
         let before_spawn = windows_tests::BEFORE_SPAWN_HOOK.try_with(Arc::clone).ok();
         #[cfg(test)]
@@ -1496,9 +1500,11 @@ impl GroupGuard {
         #[cfg(test)]
         let bg_reap_pause = windows_tests::BG_REAP_PAUSE.try_with(Arc::clone).ok();
         Self::spawn_and_attach_with(
-            cmd,
+            (cmd, verify_dirs),
             setup_state,
             inner,
+            #[cfg(test)]
+            dir_verify,
             #[cfg(test)]
             before_spawn,
             #[cfg(test)]
@@ -1518,9 +1524,10 @@ impl GroupGuard {
 
     #[cfg(windows)]
     fn spawn_and_attach_with(
-        mut cmd: Command,
+        (mut cmd, verify_dirs): (Command, [Option<PathBuf>; 2]),
         setup_state: Arc<SetupState>,
         inner: Option<Arc<Inner>>,
+        #[cfg(test)] dir_verify: Option<windows_tests::DirVerifyHook>,
         #[cfg(test)] before_spawn: Option<windows_tests::BeforeSpawnHook>,
         #[cfg(test)] bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
         attach: impl FnOnce(
@@ -1531,6 +1538,18 @@ impl GroupGuard {
         + 'static,
     ) -> tokio::task::JoinHandle<Result<WinSpawned, WinSpawnError>> {
         tokio::task::spawn_blocking(move || {
+            for path in verify_dirs.into_iter().flatten() {
+                #[cfg(test)]
+                let res = dir_verify.as_ref().map_or_else(
+                    || crate::win_path::verified_plain_dir_path(&path).map(|_| ()),
+                    |h| h(&path),
+                );
+                #[cfg(not(test))]
+                let res = crate::win_path::verified_plain_dir_path(&path).map(|_| ());
+                if let Err(err) = res {
+                    return Err(WinSpawnError::Git(err));
+                }
+            }
             #[cfg(test)]
             if let Some(hook) = before_spawn {
                 hook(cmd.as_std());
@@ -2114,6 +2133,7 @@ pub(crate) mod windows_tests {
     use std::sync::atomic::AtomicBool;
     use tokio::time::timeout;
 
+    pub(super) type DirVerifyHook = Arc<dyn Fn(&Path) -> Result<(), GitError> + Send + Sync>;
     pub(crate) type BeforeSpawnHook = Arc<dyn Fn(&std::process::Command) + Send + Sync>;
     pub(crate) type AfterAttachHook = Arc<dyn Fn(Option<u32>) + Send + Sync>;
     pub(super) type BeforeResumeCheckHook = Arc<dyn Fn() + Send + Sync>;
@@ -2144,6 +2164,7 @@ pub(crate) mod windows_tests {
     }
 
     tokio::task_local! {
+        pub(super) static DIR_VERIFY_HOOK: DirVerifyHook;
         pub(crate) static BEFORE_SPAWN_HOOK: BeforeSpawnHook;
         pub(crate) static AFTER_ATTACH_HOOK: AfterAttachHook;
         pub(super) static BEFORE_RESUME_CHECK_HOOK: BeforeResumeCheckHook;
@@ -2269,8 +2290,9 @@ pub(crate) mod windows_tests {
         let err = timeout(
             Duration::from_secs(5),
             GroupGuard::spawn_and_attach_with(
-                suspended_self_command().unwrap(),
+                (suspended_self_command().unwrap(), [None, None]),
                 setup_state,
+                None,
                 None,
                 None,
                 None,
@@ -2433,6 +2455,7 @@ pub(crate) mod windows_tests {
             Duration::from_secs(5),
             GroupGuard::spawn_and_attach_suspended(
                 suspended_self_command().unwrap(),
+                [None, None],
                 Arc::new(SetupState::new(REAP_SLOTS.try_acquire().unwrap())),
                 None,
             ),
@@ -3313,5 +3336,27 @@ pub(crate) mod windows_tests {
             .unwrap();
         assert_eq!(out.code, 0);
         assert_eq!(WAIT_ERR_SLOT.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn windows_stalled_dir_verify_honors_timeout_and_releases_reap_slot() {
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (tmp, runner) = (tempfile::tempdir().unwrap(), win_runner(1));
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        let (hit, rrx) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(rrx)));
+        let h2 = Arc::clone(&hit);
+        let hook: DirVerifyHook = Arc::new(move |_| {
+            h2.store(true, Ordering::Release);
+            let _ = rrx.lock().recv_timeout(Duration::from_secs(5));
+            Ok(())
+        });
+        let call = GitCall::new(["--version"]).cwd(tmp.path());
+        let call = call.timeout(Duration::from_millis(120));
+        let t0 = Instant::now();
+        let fut = REAP_BUDGET.scope(&SLOT, DIR_VERIFY_HOOK.scope(hook, runner.run(call)));
+        assert!(matches!(fut.await, Err(GitError::Timeout { .. })));
+        assert!(t0.elapsed() < Duration::from_secs(2) && hit.load(Ordering::Acquire));
+        assert!(SLOT.available_permits() == 1 && runner.stats().spawned_total == 0);
+        let _ = rtx.send(());
     }
 }

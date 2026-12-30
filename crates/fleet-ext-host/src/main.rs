@@ -35,12 +35,36 @@ struct Answer<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Begin { size: usize, sha256: String },
-    Chunk { data: String },
+    Begin {
+        size: usize,
+        sha256: String,
+    },
+    Chunk {
+        data: String,
+    },
     Compile {},
-    Open { scope: Scope },
-    Invoke { scope: Scope, operation: Operation },
-    Close { scope: Scope },
+    Open {
+        scope: Scope,
+        #[serde(default)]
+        saved: bool,
+    },
+    Restore {
+        scope: Scope,
+        offset: u32,
+        data: String,
+        last: bool,
+    },
+    Snapshot {
+        scope: Scope,
+        offset: u32,
+    },
+    Invoke {
+        scope: Scope,
+        operation: Operation,
+    },
+    Close {
+        scope: Scope,
+    },
 }
 
 #[derive(Serialize)]
@@ -57,6 +81,8 @@ enum Failure {
     Capacity,
     Scope,
     Trap,
+    StateSize,
+    StateInvalid,
 }
 
 #[derive(Serialize)]
@@ -66,6 +92,17 @@ enum Reply {
         ok: bool,
     },
     Result(Response),
+    Restored {
+        scope: Scope,
+        offset: u32,
+        ok: bool,
+    },
+    State {
+        scope: Scope,
+        offset: u32,
+        data: String,
+        last: bool,
+    },
     Error {
         error: Failure,
     },
@@ -143,7 +180,29 @@ impl Worker {
                 }
                 *self = Self::Ready(Runtime::compile(&bytes)?);
             }
-            (Self::Ready(runtime), Request::Open { scope }) => runtime.open(scope)?,
+            (Self::Ready(runtime), Request::Open { scope, saved }) => runtime.open(scope, saved)?,
+            (
+                Self::Ready(runtime),
+                Request::Restore {
+                    scope,
+                    offset,
+                    data,
+                    last,
+                },
+            ) => {
+                let data = BASE64
+                    .decode(data.as_bytes())
+                    .map_err(|_| Failure::Protocol)?;
+                runtime.restore(scope, offset, data, last)?;
+                return Ok(Reply::Restored {
+                    scope,
+                    offset,
+                    ok: true,
+                });
+            }
+            (Self::Ready(runtime), Request::Snapshot { scope, offset }) => {
+                return runtime.snapshot(scope, offset);
+            }
             (Self::Ready(runtime), Request::Invoke { scope, operation }) => {
                 return runtime.invoke(scope, operation);
             }
@@ -154,7 +213,7 @@ impl Worker {
     }
 }
 
-fn encode(id: u64, reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
+fn encode(id: u64, reply: &Reply, buffer: &mut [u8], worker: &mut Worker) -> io::Result<Bytes> {
     let mut target = &mut *buffer;
     if let Err(error) = serde_json::to_writer(&mut target, &Answer { id, reply }) {
         let Reply::Result(result) = reply else {
@@ -163,6 +222,11 @@ fn encode(id: u64, reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
         target = &mut *buffer;
         let reply = &Reply::oversized("output", result.invalidated);
         serde_json::to_writer(&mut target, &Answer { id, reply })?;
+    } else if let Reply::Result(result) = reply
+        && let Some(scope) = result.snapshot
+        && let Worker::Ready(runtime) = worker
+    {
+        runtime.allow_snapshot(scope);
     }
     let remaining = target.len();
     let len = buffer.len() - remaining;
@@ -202,7 +266,7 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             .map_err(|_| Failure::Protocol)
             .and_then(|request| worker.handle(request));
         let reply = result.unwrap_or_else(|error| Reply::Error { error });
-        let payload = encode(id, &reply, &mut scratch)?;
+        let payload = encode(id, &reply, &mut scratch, &mut worker)?;
         outgoing.clear();
         codec
             .encode(Frame::new(Codec::Json, payload), &mut outgoing)

@@ -301,7 +301,7 @@ struct State {
     inherited: HashMap<String, ProcIdentity>,
     /// The log exists but could not be read: which threads it held is not
     /// known, so every load of an existing thread is refused (and nothing
-    /// is written over it) until the file is repaired or removed.
+    /// is written over it).
     log_unreadable: Option<String>,
     /// App-servers of an earlier daemon run that may still exist (see
     /// [`Pool::expect_gone`]). Pruned as they are confirmed gone.
@@ -758,7 +758,7 @@ impl Pool {
             );
         }
         if let Some(err) = &unreadable {
-            warn!(path = %path.display(), %err, "codex quarantine log unreadable; every resume and fork of a codex thread stays refused until it is repaired or removed");
+            warn!(path = %path.display(), %err, "codex quarantine log unreadable; every resume and fork of a codex thread stays refused");
         }
         if !inherited.is_empty() {
             warn!(
@@ -1051,7 +1051,7 @@ impl Pool {
                         }
                         Some(Err(err)) => {
                             return Err(CodexError::Shutdown(format!(
-                                "thread `{thread_id}` may still be loaded by an earlier codex app-server: {err}"
+                                "The old Codex program may still run. Try again later. codex thread `{thread_id}`: {err}"
                             )));
                         }
                         // The sender lives as long as the process: look again.
@@ -1531,7 +1531,9 @@ fn remove_slot(
 fn write_tmp(path: &std::path::Path, file: &QuarantineFile) -> std::io::Result<PathBuf> {
     let bytes = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let mut out = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut out, &bytes)?;
+    out.sync_all()?;
     Ok(tmp)
 }
 

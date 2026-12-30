@@ -1390,7 +1390,7 @@ async fn review3_forced_removal_during_reopen_does_not_erase_acceptance() {
         .await
         .unwrap()
         .unwrap();
-    let removal = kernel.sessions.stop_in_worktree(entry.worktree.id);
+    let removal = kernel.sessions.stop_in_worktree(entry.worktree.id, None);
     tokio::pin!(removal);
     assert!(futures::poll!(&mut removal).is_pending());
     dispatch.send(()).unwrap();
@@ -4925,6 +4925,111 @@ async fn startup_cancels_every_pending_retry_for_an_interrupted_legacy_send() {
     kernel.shutdown().await;
 }
 
+/// The first session has a pending retry beside an unreadable `sending` record,
+/// the second only an unreadable final record, the third an unreadable `sending`
+/// record; the stops of both are newer than the record. The fourth has a waiting retry that is
+/// unreadable at the first start only, beside a send with an unknown outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_skips_unreadable_sends_and_holds_back_their_usage_resumes() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let (mut rows, mut sends) = (Vec::new(), Vec::new());
+    for (state, stop_at) in [
+        (ScheduledState::Sending, T0),
+        (ScheduledState::OutcomeUnknown, Timestamp(T0.0 + 1)),
+        (ScheduledState::Sending, Timestamp(T0.0 + 1)),
+        (ScheduledState::Pending, T0),
+    ] {
+        let id = session(&kernel, cwd.path()).await;
+        let row = kernel.sessions.get(id).await.unwrap();
+        let row = with_usage_stop(row, stop_at, None, UsageLimitKind::Unknown);
+        let mut unreadable = seeded_usage_send(&row, T0, stop_at, 1, "unreadable");
+        unreadable.state = state;
+        sends.push(unreadable);
+        let mut readable = seeded_usage_send(&row, T0, stop_at, 1, "retry");
+        if state == ScheduledState::Pending {
+            readable.state = ScheduledState::Sending;
+        }
+        if state != ScheduledState::OutcomeUnknown {
+            sends.push(readable);
+        }
+        rows.push(row);
+    }
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), rows, sends.clone()).await;
+    let db = rusqlite::Connection::open(Paths::new(home.path()).db).unwrap();
+    let broken = "UPDATE scheduled_sends SET data = '{}' WHERE data LIKE '%\"unreadable\"%'";
+    assert_eq!(db.execute(broken, []).unwrap(), 4);
+
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let retry = kernel.scheduled.get(sends[1].id).await.unwrap();
+    assert_eq!(retry.state, ScheduledState::Cancelled);
+    let newer = kernel.scheduled.get(sends[4].id).await.unwrap();
+    assert_eq!(newer.state, ScheduledState::Pending);
+    let unreadable = kernel.scheduled.get(sends[0].id).await.unwrap_err();
+    let text = "cannot decode the scheduled send (internal)";
+    assert!(unreadable.message.ends_with(text), "{unreadable:?}");
+
+    // A stand-in keeps the place of each unreadable record in the pages.
+    let (mut listed, mut page) = (Vec::new(), fleet_protocol::PageRequest::first(1));
+    loop {
+        let got = kernel.scheduled.list(None, Vec::new(), page.clone()).await;
+        let got = got.unwrap();
+        assert_eq!(got.items.len(), 1);
+        listed.extend(got.items);
+        page.after = got.next;
+        if page.after.is_none() {
+            break;
+        }
+    }
+    let mut expected: Vec<_> = sends.iter().map(|send| (send.due_at, send.id)).collect();
+    expected.sort_unstable();
+    let places: Vec<_> = listed.iter().map(|send| (send.due_at, send.id)).collect();
+    assert_eq!(places, expected);
+    let stand_ins = listed.iter().filter(|send| {
+        let code = send.error.as_ref().map(|error| error.code.as_str());
+        code == Some("unreadable")
+    });
+    let mut stand_ins: Vec<_> = stand_ins.map(|s| (s.id, s.session, s.state)).collect();
+    stand_ins.sort_unstable_by_key(|stand_in| stand_in.0);
+    let mut broken: Vec<_> = [0, 2, 3, 5]
+        .map(|ix: usize| (sends[ix].id, sends[ix].session, sends[ix].state))
+        .to_vec();
+    broken.sort_unstable_by_key(|record| record.0);
+    assert_eq!(stand_ins, broken);
+    let shown = listed.iter().find(|send| send.id == sends[0].id).unwrap();
+    assert_eq!(shown.text(), "This scheduled send cannot be read.");
+    assert_eq!(shown.created_by, ScheduledBy::Unknown);
+    let maker = (&shown.creator, shown.by_person, &shown.client);
+    assert_eq!(maker, (&None, false, &None));
+
+    let rows = "SELECT count(*), sum(data = '{}') FROM scheduled_sends";
+    let rows: (i64, i64) = db
+        .query_row(rows, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(rows, (7, 4), "a resume was made or a record changed");
+    let unknown = kernel.scheduled.get(sends[6].id).await.unwrap();
+    assert_eq!(unknown.state, ScheduledState::OutcomeUnknown);
+    kernel.shutdown().await;
+
+    let hidden = sends[5].clone();
+    let mut queued = hidden.clone();
+    queued.id = ScheduledSendId::new();
+    queued.creator = Some(ScheduledCreator::Person);
+    let (hidden_id, queued_id) = (hidden.id, queued.id);
+    seed_scheduled_rows(home.path(), Vec::new(), vec![hidden, queued]).await;
+    let kernel = open_unstarted(home.path(), clock).await;
+    let hidden = kernel.scheduled.get(hidden_id).await.unwrap();
+    assert_eq!(hidden.state, ScheduledState::Cancelled);
+    kernel.start_scheduled_sends();
+    let queued = final_record(&kernel, queued_id).await;
+    assert_eq!(queued.state, ScheduledState::Sent, "a person queued it");
+    let turns = turns_started(&kernel, hidden.session).await;
+    assert_eq!(turns, [queued.turn.unwrap()]);
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_recovers_newer_stops_despite_older_legacy_sends() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -7908,6 +8013,30 @@ async fn only_a_persons_scheduled_send_reopens_a_stopped_session() {
         creator_session,
         PermissionMode::Ask,
     );
+    let person = caller_ctx(Caller::Person);
+    let broken = session(&kernel, cwd.path()).await;
+    let due = Timestamp(T0.0 + 60_000);
+    let to_failed = request_schedule(&kernel, &person, broken, "to a failed one", due).await;
+    kernel.sessions.stop(broken).await.unwrap();
+    let mut row = kernel.sessions.get(broken).await.unwrap();
+    let reason = "boom".into();
+    row.state = fleet_core::model::SessionState::Failed { reason };
+    row.interrupted = Some(Box::new(Interruption {
+        at: T0,
+        cause: InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    }));
+    let state = row.state.clone();
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
     kernel.sessions.stop(target).await.unwrap();
     kernel.sessions.stop(control).await.unwrap();
     let agents = request_schedule(
@@ -7935,6 +8064,24 @@ async fn only_a_persons_scheduled_send_reopens_a_stopped_session() {
         fleet_core::model::SessionState::Stopped,
         "an agent's scheduled send wakes no stopped session"
     );
+    let agent = session_ctx(creator_session, creator);
+    let session_only = fleet_protocol::StopScope::Session;
+    for scope in [session_only, fleet_protocol::StopScope::Tree] {
+        let resume = RequestBody::ResumeSession { id: broken, scope };
+        let refused = kernel.handle(&agent, resume).await.unwrap_err();
+        assert!(refused.message.contains("only a person"), "{refused:?}");
+    }
+    // Nor does the recovery of interrupted sessions, automatic or asked for.
+    for automatic in [true, false] {
+        let (sessions, broker) = (&kernel.sessions, &kernel.broker);
+        let ids = vec![broken];
+        let out = sessions.resume_interrupted(&person, broker, ids, false, true, automatic);
+        let out = out.await.unwrap();
+        assert_eq!((out.resumed.len(), out.failed.len()), (0, 1));
+    }
+    let not_sent = final_record(&kernel, to_failed.id).await;
+    assert_eq!(not_sent.state, ScheduledState::Failed, "{not_sent:?}");
+    assert_eq!(kernel.sessions.get(broken).await.unwrap().state, state);
     let sent = final_record(&kernel, persons.id).await;
     assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
     kernel.shutdown().await;
