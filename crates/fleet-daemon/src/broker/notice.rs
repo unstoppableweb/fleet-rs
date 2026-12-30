@@ -705,6 +705,7 @@ impl Inner {
             let mut redo = false;
             if let Some(n) = st.notices_in(parent, life) {
                 n.delivering = false;
+                n.park_lines.clear();
                 redo = std::mem::take(&mut n.redo);
                 n.waiting_for_busy_steer = outcome == Delivery::BusyCodex;
                 redo |= matches!(outcome, Delivery::BusyCodex | Delivery::BeforeWindow);
@@ -1029,6 +1030,8 @@ impl Inner {
                         n.hold_all();
                     }
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                    let lines = entries.iter().filter(|e| e.told.is_some());
+                    n.park_lines = lines.cloned().collect();
                     // A second steer could end without an echo, too: a repeat waits for a turn.
                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
                     n.restore(entries.extract_if(.., repeat).collect());
@@ -2326,6 +2329,7 @@ impl Claim {
                 let mut redo = false;
                 match (st.notices.get_mut(&self.session), current, delivered) {
                     (Some(n), true, true) => {
+                        n.park_lines.clear();
                         if !self.sender_releases {
                             n.delivering = false;
                             redo = std::mem::take(&mut n.redo);
@@ -2476,6 +2480,8 @@ impl TurnClaim for Claim {
             let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let lost = self.lost;
             let own = self.sender_releases;
+            let line = self.entries.iter().any(|e| e.told.is_some());
+            let line_life = self.life.filter(|_| own && line);
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
@@ -2493,9 +2499,14 @@ impl TurnClaim for Claim {
                         && (!own || !inner.sessions.limited(parent))
                         && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
-                        && match &mail {
-                            Some(mail) => mail.writer_admitted(operation, fence),
-                            None => fence.claim(),
+                        && match (&mail, line_life) {
+                            (Some(mail), _) => mail.writer_admitted(operation, fence),
+                            (None, Some(life)) => inner
+                                .state
+                                .lock()
+                                .notices_in(parent, life)
+                                .is_some_and(|_| fence.claim()),
+                            (None, None) => fence.claim(),
                         }
                 },
                 self.inner.deps.shutdown.cancelled(),
@@ -2508,7 +2519,6 @@ impl TurnClaim for Claim {
                 ));
             }
             let refused = matches!(verdict, InputCommit::Rejected | InputCommit::Refused(_));
-            let line = self.entries.iter().any(|e| e.told.is_some());
             if self.sender_releases && line && !refused {
                 self.inner.state.lock().told_turns.insert(parent, turn);
             }

@@ -1000,6 +1000,7 @@ pub(crate) struct Notices {
     pub(super) waiting_for_busy_steer: bool,
     /// Entries were taken for a delivery that is in flight.
     pub(crate) delivering: bool,
+    pub(super) park_lines: Vec<NoticeEntry>,
     /// A delivery was asked for while `delivering` was set: the one in
     /// flight tries again once it is over (it may have been refused because
     /// of the very turn end that asked).
@@ -1032,6 +1033,7 @@ impl Notices {
             timer: None,
             waiting_for_busy_steer: false,
             delivering: false,
+            park_lines: Vec::new(),
             redo: false,
             steered: VecDeque::new(),
             steers: 0,
