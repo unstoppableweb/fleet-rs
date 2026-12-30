@@ -4290,8 +4290,11 @@ that harness is gone or at its usage limit and costs no model call.
     or lacks its record list, is unknown as a whole and is never written
     over. Survivors and unknown records stay in `children.json`; a check
     scans a copy, so writers keep the last complete set, and writes the file
-    only when the set changed. Each write is synced before it replaces the
-    file, so a power loss leaves the old list or the new one.
+    only when the set changed. The content of each write is synced
+    before it replaces the file, so a power loss leaves no empty or cut list.
+    The replacement itself can be lost: then the list before it is there, or
+    none. The start of `fleetd` waits for these writes, and so do its end and
+    the start of a Codex server.
     The Codex quarantine waits for the survivors'
     running processes (it treats a zombie as gone) and refuses thread loads
     while an app-server record is unknown or the registry is damaged. The

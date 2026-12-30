@@ -12,16 +12,19 @@
 //! wakes after a coalescing window (default 50 ms), writes one snapshot, and
 //! exits when idle. At most one write per window regardless of spawn rate.
 //!
-//! The price: if the daemon crashes (or is killed) within one window of a
-//! spawn, or during the write after it, that child is **not** in the file and
-//! will not be swept. That is 50 ms plus the write with its sync (measured on
-//! a busy Mac: median 20 ms, 95 of 100 below 79 ms). Likewise a stale entry
+//! The price: a child is in the file only after the first write that includes
+//! it has succeeded. If the daemon crashes (or is killed) before that, the
+//! child is **not** in the file and will not be swept. With no write under way
+//! that is the window plus one write with its sync (measured on a busy Mac:
+//! median 20 ms, 95 of 100 below 79 ms). It is longer when a write is under way
+//! at the spawn, or when a write fails and is repeated. Likewise a stale entry
 //! may survive as long after a reap; the start-time check makes stale entries
 //! harmless.
 //!
-//! Each snapshot is synced before it replaces the file, so a power loss leaves
-//! a complete one, the old or the new. The folder is not synced: either names
-//! a boot that has ended.
+//! The content of each snapshot is synced before it replaces the file, so a
+//! power loss leaves no empty or cut one. The folder is not synced, so the
+//! replacement itself can be lost: then the file before it is there, or none if
+//! there was none.
 //! A missing file is "nothing to sweep"; an empty or damaged one is not.
 //!
 //! # Sweep
