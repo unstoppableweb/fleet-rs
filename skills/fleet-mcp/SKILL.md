@@ -604,10 +604,11 @@ Destructive (confirm with the user first):
   most 20 session IDs. If it says that more can still run, stop the tree again. The delegates are stopped also when the
   named session is not: then stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
-  not return the result yet. A second Stop joins the active stop. Check the
+  not return the result yet. A second Stop joins the active stop of a live session. While
+  a parked session is being stopped, it answers a conflict: try again. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
   With `scope: tree` a timeout is an error, but Fleet still stops the tree. Stop it again: it
-  joins each close that still runs and gives its own result.
+  joins each live close that still runs and gives its own result.
   Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.

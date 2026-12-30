@@ -527,7 +527,8 @@ daemon restart without a persisted counter or deleted-child records.
     when its caller leaves, or when a harness drops the call of its tool. A client
     that sends no time limit waits for the result: the app without an end, the CLI
     for 10 minutes. A second tree Stop walks the tree again, joins each close that
-    still runs, and gives its own result. A shutdown of the daemon ends the walk.
+    still runs in a live actor, and gives its own result. While the named session closes
+    without one, it answers a conflict: try again. A shutdown of the daemon ends the walk.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,
@@ -10795,8 +10796,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   interrupt each live one, so a refusal changes nothing. The named session is asked
   first. When its close begins, the sessions below it close beside it, at most 256 at a
   time as in a shutdown, so none of them waits for a slow one. The tree is read again
-  after the end of the named session, which can start nothing more then. Until then the
-  named session can still refuse, so what waits for it stays in line. A delegate
+  after the end of the named session, which can start nothing more then. A message that is
+  in line for it when its close begins is taken. Until its end the named session can still
+  refuse, so a message that comes after that stays in line. A delegate
   whose close runs ends its run with its session, not with the last of its own
   delegates. When the named session does
   not close for another reason, the sessions below it are stopped all the same. From
