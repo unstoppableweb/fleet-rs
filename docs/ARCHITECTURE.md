@@ -3210,7 +3210,12 @@ the marked row back until the failure is recorded. A rollback to an old
 harness that can resume writes nothing before the reopen: the row keeps
 `applying` and the stopped list until the reopen succeeded and its
 `handoff_interrupted` notice told the work. A harness that cannot resume always opens
-fresh, and its owed context then carries the full history. Until the commit,
+fresh, and its owed context then carries the full history. The exception is an
+ACP agent with a saved ID that has not answered since the daemon start: it counts
+as able to resume. So a failed handoff away from it clears `applying`, and an
+interrupted apply rolls back to it. If it then says no, the turn is refused and not
+sent. While `applying` is set, the next turn takes the way back and opens it fresh.
+Without `applying`, later turns are refused too. Until the commit,
 reads show neither the target row nor its capabilities; a worktree removal
 or a lost reach before a commit attempt commits nothing; a refused open
 revokes its grants before it waits for the close. While an interrupted attempt still has stopped work to tell, a new queue

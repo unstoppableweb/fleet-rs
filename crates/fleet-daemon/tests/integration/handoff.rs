@@ -2710,9 +2710,11 @@ async fn a_restart_resumes_a_saved_acp_chat_before_any_new_session() {
 
 /// `owed`: the crash came before the context of a handoff to this agent went
 /// out. The chat then waits with its debt; Fleet does not open it fresh.
+/// `away`: after a clean restart, a handoff to a target that fails to open.
 #[tokio::test]
 async fn an_acp_agent_that_cannot_resume_says_so_and_the_chat_stays() {
-    for owed in [None, Some(fleet_core::ItemId::new())] {
+    let owed = Some(fleet_core::ItemId::new());
+    for (owed, away) in [(None, false), (owed, false), (None, true)] {
         let mut rig = acp_lifecycle_rig(AcpFixtureResume::SaysNo).await;
         let mut request = create_req(rig.cwd.path());
         request.harness = acp_fixture_harness();
@@ -2722,9 +2724,19 @@ async fn an_acp_agent_that_cannot_resume_says_so_and_the_chat_stays() {
         rig.kernel.sessions.stop(id).await.unwrap();
         let mut row = rig.get(id).await;
         let native = row.native.id.clone();
-        row.state = SessionState::Idle;
+        row.state = if away {
+            SessionState::Parked
+        } else {
+            SessionState::Idle
+        };
         row.handoff.get_or_insert_with(Default::default).due = owed;
         restart_acp(&mut rig, row, AcpFixtureResume::SaysNo).await;
+        if away {
+            rig.queue(id, CLAUDE, None, false).await.unwrap();
+            rig.claude_fails.store(true, Ordering::Relaxed);
+            assert!(rig.turn(id, "move").await.unwrap_err().not_sent);
+            assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 1);
+        }
         for why in [
             "the agent supports neither session/load nor session/resume",
             "the ACP adapter cannot resume its saved native conversation",
@@ -2739,7 +2751,45 @@ async fn an_acp_agent_that_cannot_resume_says_so_and_the_chat_stays() {
             let requests = std::fs::read_to_string(rig.cwd.path().join("requests")).unwrap();
             assert_eq!(requests.lines().count(), 1, "one start, no session request");
         }
-        assert!(format!("{:?}", rig.items(id).await).contains("the first question"));
+        let items = rig.items(id).await;
+        assert!(format!("{items:?}").contains("the first question"));
+        let moves = transitions(&items);
+        assert_eq!(moves.len(), usize::from(away));
+        assert!(moves.iter().all(|(_, to)| !to.rebuilt));
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The eviction asks before the actor reads the agent's answer from its events.
+/// The chat has no saved ID, so the agent opens a new one, as for a new chat.
+#[tokio::test]
+async fn an_early_eviction_parks_only_an_acp_chat_that_can_resume() {
+    for (resume, parks) in [(Resume, true), (AcpFixtureResume::SaysNo, false)] {
+        let rig = acp_lifecycle_rig(resume).await;
+        let sessions = &rig.kernel.sessions;
+        let id = rig.create().await.id;
+        sessions.park(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        row.harness = acp_fixture_harness();
+        row.native = NativeRef::default();
+        let write = fleet_store::WriteCmd::UpsertSession(row);
+        rig.kernel.deps.store.write(write).await.unwrap();
+        let (held, release) = sessions.handoff_commit_pause().arm(id);
+        let evict = async {
+            tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+            let mut park = Box::pin(sessions.park(id));
+            assert!(futures::poll!(&mut park).is_pending(), "queued");
+            release.send(()).unwrap();
+            park.await
+        };
+        let ctx = RequestCtx::internal();
+        let scope = fleet_protocol::StopScope::Session;
+        let open = Box::pin(sessions.resume(&ctx, id, scope));
+        let (_, parked) = tokio::join!(open, evict);
+        assert_eq!(parked.is_ok(), parks, "{parked:?}");
+        if !parks {
+            rig.turn(id, "still there?").await.unwrap();
+        }
         rig.kernel.shutdown().await;
     }
 }
