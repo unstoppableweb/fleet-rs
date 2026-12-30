@@ -13059,12 +13059,7 @@ async fn cutover_keyed_person_send_marks_staged_upload_error_not_sent() {
     let input = TurnInput::text("staged upload check").with_attachments([req]);
     let fut = tokio::time::timeout(WAIT, retry_person_turn(&rig, receiver, input));
     let err = fut.await.unwrap().unwrap().unwrap_err();
-    let want = if cfg!(unix) {
-        ErrorCode::Internal
-    } else {
-        ErrorCode::Unsupported
-    };
-    assert!(err.not_sent && err.code == want, "{err:?}");
+    assert!(err.not_sent && err.code == ErrorCode::Internal, "{err:?}");
     rig.kernel.shutdown().await;
 }
 

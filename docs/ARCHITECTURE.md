@@ -2068,9 +2068,8 @@ daemon restart without a persisted counter or deleted-child records.
   verify the opened handle against the admitted file identity), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
   other than this session's own copies, and attachment metadata a client put
-  in `content` itself (only the daemon sets it). On Windows, requests with
-  non-empty `attachments` return `Unsupported` before client-supplied metadata
-  validation because attachment delivery is disabled on Windows. `kind` is `image` only for
+  in `content` itself (only the daemon sets it). On Windows, scheduled sends
+  with attachments still return `Unsupported`. `kind` is `image` only for
   PNG, JPEG, GIF and WebP recognised by content; everything else is `file`
   with a media type from the extension. Bytes with no path (a pasted
   screenshot) are uploaded first with `stage_attachment` (at most 6 MiB, one
@@ -14817,9 +14816,9 @@ SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
 implements the Windows NTFS attachment directory workspace,
-`discard_staged_uploads`, local file references, and cleanup sweeps, while
-public upload staging, attachment delivery, and scheduled attachments remain
-unsupported on Windows until `fleet-core` Windows delivery preparation lands.
+upload staging, attachment delivery, `discard_staged_uploads`, local file
+references on local drives, and cleanup sweeps, while scheduled sends with
+attachments return `Unsupported` on Windows.
 In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
 normalization attempt and each path open checks the deadline and stop flag
 before running, path opens pass validated verbatim (`\\?\`) paths, and

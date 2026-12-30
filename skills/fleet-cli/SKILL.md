@@ -1503,7 +1503,7 @@ and nothing is sent. The transcript shows `[attachment NAME (KIND, SIZE) PATH]`.
 stay while the session's worktree does.
 
 The first prompt and later sends use the same file checks. Protected stores cannot be
-attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
+attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, upload staging, attachment delivery, local file references on local drives, and cleanup sweeps are supported (UNC, device, and non-local drive paths are refused with `InvalidRequest`), while scheduled sends with attachments return `Unsupported`.
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 Without full access, a caller cannot attach a file by path. Write the path into the text, or
