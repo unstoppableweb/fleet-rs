@@ -211,11 +211,6 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
-    if let Some(fleet_client::ClientError::Timeout { method, .. }) = client_error
-        && fleet_protocol::RequestBody::is_known_method(method)
-    {
-        return (1, Some(format!("{}. {UNKNOWN_RESULT}", plain(error))));
-    }
     if let Some(error @ fleet_client::ClientError::StartDisabled(_)) = client_error {
         let text = if as_json {
             serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})
@@ -242,7 +237,25 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
         };
         return (code, Some(text));
     }
-    (1, Some(plain(error)))
+    let mut message = format!("{error:#}");
+    let code = match client_error {
+        Some(fleet_client::ClientError::Daemon(e)) => e.code,
+        Some(fleet_client::ClientError::Timeout { method, .. })
+            if fleet_protocol::RequestBody::is_known_method(method) =>
+        {
+            message = format!("{message}. {UNKNOWN_RESULT}");
+            ErrorCode::Timeout
+        }
+        // No daemon answer gives a code.
+        _ => ErrorCode::Unknown,
+    };
+    let text = if as_json {
+        let body = serde_json::json!({"code": code, "message": message}).to_string();
+        out::escape_controls(&body).into_owned()
+    } else {
+        safe_lines(&format!("fleet: {message}"))
+    };
+    (1, Some(text))
 }
 
 /// The text line of an error. Its words can come from the daemon or a
@@ -270,7 +283,7 @@ mod tests {
         assert!(text.unwrap().contains("connection"));
     }
 
-    /// The `(exit, JSON)` a refusal maps to, or `None` for exit 1.
+    /// The `(exit, JSON)` of a refusal with its own shape, or `None` for the general one.
     fn mapped(error: &ProtoError, delivery: bool) -> Option<(u8, Value)> {
         refusal(error, delivery)
             .map(|(code, body)| (code, serde_json::to_value(body).expect("serializes")))
@@ -355,6 +368,49 @@ mod tests {
         // Without a delivery option (a plain send or steer) nothing is exit 5.
         let steer = ProtoError::unsupported("x").with_unsupported_feature("steer_mid_turn");
         assert_eq!(mapped(&steer, false), None);
-        assert_eq!(mapped(&ProtoError::conflict("busy"), true), None);
+    }
+
+    /// A busy session too: the daemon's code, and the words of the text form.
+    #[test]
+    fn every_other_error_is_one_json_line_with_exit_1() {
+        use fleet_client::ClientError;
+        let daemon = |error| anyhow::Error::new(ClientError::Daemon(error)).context("send turn");
+        let timeout = |method| {
+            let after = std::time::Duration::from_secs(600);
+            anyhow::Error::new(ClientError::Timeout { method, after })
+        };
+        let unknown_result = "`send_turn` timed out after 600s. The result is unknown. The request may still run in Fleet.";
+        for (error, code, message) in [
+            (
+                daemon(ProtoError::conflict("busy")),
+                "conflict",
+                "send turn: Conflict: busy",
+            ),
+            (
+                daemon(ProtoError::invalid_request(
+                    "m\u{1b}[31m\u{9b}\nsecond line",
+                )),
+                "invalid_request",
+                "send turn: InvalidRequest: m\u{1b}[31m\u{9b}\nsecond line",
+            ),
+            (timeout("send_turn"), "timeout", unknown_result),
+            (
+                timeout("handshake"),
+                "unknown",
+                "`handshake` timed out after 600s",
+            ),
+            (anyhow::anyhow!("no such file"), "unknown", "no such file"),
+        ] {
+            let (exit, line) = super::report(&error, true, true);
+            let line = line.expect("a line");
+            assert_eq!(exit, 1);
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).expect("JSON"),
+                json!({"code": code, "message": message})
+            );
+            let text = super::safe_lines(&format!("fleet: {message}"));
+            assert_eq!(super::report(&error, false, true), (1, Some(text)));
+        }
     }
 }
