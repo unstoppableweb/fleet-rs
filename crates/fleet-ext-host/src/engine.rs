@@ -89,13 +89,13 @@ enum Phase {
     Done,
 }
 
-fn next(offset: u32, len: usize, last: bool) -> Result<u32, Failure> {
+fn next(offset: u32, len: usize, last: bool, malformed: Failure) -> Result<u32, Failure> {
     let end = offset as usize + len;
     if len > STATE_CHUNK || end > MAX_STATE || (!last && end == MAX_STATE) {
         return Err(Failure::StateSize);
     }
     if (!last && len != STATE_CHUNK) || (offset > 0 && len == 0) {
-        return Err(Failure::Protocol);
+        return Err(malformed);
     }
     u32::try_from(end).map_err(|_| Failure::StateSize)
 }
@@ -239,13 +239,12 @@ impl Runtime {
             return Err(Failure::Protocol);
         }
         saved.phase = Phase::Done;
-        let end = next(offset, data.len(), last)?;
-        if !saved
-            .restore
-            .call(&mut guest.store, (offset, data, last))
-            .map_err(|_| Failure::StateInvalid)?
-            .0
-        {
+        let end = next(offset, data.len(), last, Failure::Protocol)?;
+        let Ok((accepted,)) = saved.restore.call(&mut guest.store, (offset, data, last)) else {
+            self.guests.remove(&scope);
+            return Err(Failure::Trap);
+        };
+        if !accepted {
             return Err(Failure::StateInvalid);
         }
         saved.phase = if last {
@@ -263,11 +262,11 @@ impl Runtime {
             return Err(Failure::Protocol);
         }
         saved.phase = Phase::Done;
-        let ((bytes, last),) = saved
-            .snapshot
-            .call(&mut guest.store, (offset,))
-            .map_err(|_| Failure::StateInvalid)?;
-        let end = next(offset, bytes.len(), last)?;
+        let Ok(((bytes, last),)) = saved.snapshot.call(&mut guest.store, (offset,)) else {
+            self.guests.remove(&scope);
+            return Err(Failure::Trap);
+        };
+        let end = next(offset, bytes.len(), last, Failure::StateInvalid)?;
         if !last {
             saved.phase = Phase::Snapshot(end);
         }
@@ -353,6 +352,23 @@ mod tests {
         let bytes = include_bytes!("../fixtures/guest.wasm");
         let runtime = Runtime::compile(bytes).ok().unwrap();
         Guest::new(&runtime.pre, false).unwrap()
+    }
+
+    #[test]
+    fn saved_invocation_does_not_refill_spent_fuel() {
+        let bytes = wat::parse_str(include_str!("../fixtures/state.wat")).unwrap();
+        let runtime = Runtime::compile(&bytes).ok().unwrap();
+        let mut guest = Guest::new(&runtime.pre, true).unwrap();
+        guest.store.set_fuel(0).unwrap();
+        let call = super::Operation::CallTool {
+            name: "read".into(),
+            arguments_json: "{}".into(),
+        };
+        let error = guest.invoke(call).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::OutOfFuel)
+        );
     }
 
     #[test]
