@@ -2298,7 +2298,7 @@ async fn the_sender_of_lost_mail_is_told_once() {
             let authority = floor.map(|floor| QueuedAuthority {
                 floor,
                 processes: HarnessProcesses::default(),
-                senders: vec![sender],
+                senders: vec![(sender, String::new())],
                 followups: Vec::new(),
             });
             let mail = Mail {
@@ -2389,7 +2389,7 @@ fn guarded_mail(rig: &Rig, root: SessionId, sender: SessionId, text: &str) {
         authority: Some(QueuedAuthority {
             floor: PermissionMode::FullAccess,
             processes: HarnessProcesses::default(),
-            senders: vec![sender],
+            senders: vec![(sender, String::new())],
             followups: Vec::new(),
         }),
     };
@@ -6719,7 +6719,7 @@ async fn guarded_delegate_handoff_rechecks_authority_before_driver_open() {
             crate::reach::QueuedAuthority {
                 floor: PermissionMode::FullAccess,
                 processes: crate::reach::HarnessProcesses::default(),
-                senders: vec![parent],
+                senders: vec![(parent, String::new())],
                 followups: Vec::new(),
             },
         );
@@ -13447,10 +13447,17 @@ async fn cutover_reserved_restart_ignores_an_unrelated_cold_permission_lowering(
         let text = "restart during permission change";
         let send = retry_person_send_input(&rig, receiver, text);
         parking.await.unwrap();
-        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The edit waits for earlier writes, so the writer stops after the read.
+        let (loaded, apply) = crate::sessions::BEFORE_RESTORE_APPLY.arm(other);
         let lowering = sessions.update_settings(other, Keep, Keep, Some(PermissionMode::Ask), None);
         tokio::pin!(lowering);
+        tokio::select! {
+            result = &mut lowering => panic!("the cold edit missed the gate: {result:?}"),
+            result = loaded => result.unwrap(),
+        }
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        apply.send(()).unwrap();
         let credentials = &rig.kernel.deps.credentials;
         tokio::select! {
             result = &mut lowering => panic!("cold edit did not wait for the writer: {result:?}"),
@@ -14348,6 +14355,15 @@ async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> 
     }))
     .await;
     line
+}
+
+/// Fleet's own lines that wait for the agent of `session`.
+fn own_lines(rig: &Rig, session: SessionId) -> Vec<String> {
+    let state = rig.inner().state.lock();
+    let batch = state.notices.get(&session).into_iter();
+    let entries = batch.flat_map(|batch| batch.entries().iter());
+    let told = entries.filter_map(|entry| entry.told.as_ref());
+    told.map(|(text, _)| text.clone()).collect()
 }
 
 /// Whether `session` has lines that wait and start no turn.
@@ -15582,6 +15598,12 @@ async fn stop_with_a_queued_message(stop: QueuedStop) {
             let texts = rig.user_texts(child).await.concat();
             assert!(!texts.contains("too late"), "{stop:?}");
         }
+        if stop != QueuedStop::Tree {
+            // The parent that stops it itself has the answer of its call, and no line.
+            let line = format!("Follow-up to {child} (too late) was not sent.");
+            let want = vec![line; usize::from(stop == QueuedStop::Person)];
+            assert_eq!(own_lines(&rig, root), want, "{stop:?}");
+        }
         rig.kernel.shutdown().await;
     })
     .await
@@ -16385,9 +16407,13 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         let end = record(&rig, root, parent).await;
         assert_eq!((end.generation, end.results.len()), (1, 1), "{event:?}");
         assert_eq!(end.status, DelegationStatus::Stopped);
-        assert_eq!(rig.queued(root), [parent], "one report: {event:?}");
         // "one" was on its way at the first stop; "two" waited or came late.
         wait_for_unsent(&rig, root, 1 + usize::from(!goes_on)).await;
+        // One report, and one line about "two". Only the store knows of "one".
+        let line = format!("Follow-up to {parent} (two) was not sent.");
+        let want = vec![line; usize::from(!goes_on)];
+        assert_eq!(own_lines(&rig, root), want, "{event:?}");
+        assert_eq!(rig.queued(root).len(), want.len() + 1, "{event:?}");
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
         drop(proceed);
@@ -18956,7 +18982,7 @@ async fn a_refusal_says_that_the_process_could_not_be_checked() {
         let authority = crate::reach::QueuedAuthority {
             floor: PermissionMode::FullAccess,
             processes: own_process(unresolved),
-            senders: vec![sender],
+            senders: vec![(sender, String::new())],
             followups: Vec::new(),
         };
         let start = inner.spawn_reach(sender, PermissionMode::FullAccess, &authority);
@@ -24481,6 +24507,13 @@ async fn undelivered_parent_followup_reports_its_own_failure() {
     .ok();
     assert_eq!(notice.as_deref(), Some("followup_requires_new_request"));
     assert!(attempts.try_recv().is_err());
+    // The run goes on, so no report comes: the agent of the parent reads the line in its own turn.
+    let line = format!("Follow-up to {child} (finish the turn) was not sent.");
+    assert_eq!(own_lines(&rig, parent), [line.as_str()]);
+    let delivery = rig.inner().deliver_now(parent).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    assert!(texts_of_turns(&rig, parent, 1).await[0].starts_with(&line));
+    assert!(attempts.try_recv().is_err(), "that turn sends nothing");
     assert_retry_wait(&rig, parent, child).await;
     advance_retry_step(1, child).await;
     let retry = retry_dispatch(&mut attempts).await;
@@ -24488,6 +24521,8 @@ async fn undelivered_parent_followup_reports_its_own_failure() {
     assert_retry_input(&retry);
     retry.reply.send(Ok(())).unwrap();
     rig.turn_ended(child, retry.turn).await;
+    let report = || async { (rig.queued(parent) == [child]).then_some(()) };
+    wait_for("the report, with no second line", report).await;
     rig.kernel.shutdown().await;
 }
 
@@ -31731,10 +31766,13 @@ async fn expiry_follow_up(
 }
 
 /// The run of a follow-up ends before it is sent: in line, with a slot, in its start, with its
-/// claim, or after an undone start gave it back. Its sender hears of it one time.
+/// claim, after an undone start gave it back, or because the hour is over. Its sender hears of it
+/// one time. Its agent has a line only if Fleet still had the text.
 #[tokio::test]
 async fn a_follow_up_that_loses_its_run_is_told() {
-    for case in ["in line", "a slot", "a start", "a claim", "undone"] {
+    for case in [
+        "in line", "a slot", "a start", "a claim", "undone", "an hour",
+    ] {
         eprintln!("case: {case}");
         let limits = Limits {
             max_tree_concurrency: 1,
@@ -31771,16 +31809,143 @@ async fn a_follow_up_that_loses_its_run_is_told() {
             inner.launch(std::mem::take(&mut granted));
             tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
         }
-        native_start(&rig, child).await;
-        let exit = HarnessEvent::Exited { error: None };
-        rig.probe.sink(child).send(exit).await.unwrap();
+        let hour = case == "an hour";
+        if hour {
+            expire_background(&rig, child);
+        } else {
+            native_start(&rig, child).await;
+            let exit = HarnessEvent::Exited { error: None };
+            rig.probe.sink(child).send(exit).await.unwrap();
+        }
         let record = settled_record(&rig, root, child).await;
-        assert_eq!(record.reason.as_deref(), Some("interrupted"), "{case}");
+        let reason = ["interrupted", "background_wait_timeout"][usize::from(hour)];
+        assert_eq!(record.reason.as_deref(), Some(reason), "{case}");
         inner.launch(granted);
         let _ = go.send(()); // Nobody waits for it when the start did not begin.
         wait_for_unsent(&rig, root, 1).await;
+        let line = format!("Follow-up to {child} (continue) was not sent.");
+        let known = ["in line", "undone", "an hour"].contains(&case);
+        let want = vec![line; usize::from(known)];
+        assert_eq!(own_lines(&rig, root), want, "{case}");
         rig.kernel.shutdown().await;
     }
+}
+
+/// Two follow-ups wait behind a turn that is interrupted, or whose session a person stops. The
+/// agent of the sender reads the report and one line in one turn.
+#[tokio::test]
+async fn a_sender_reads_with_the_report_that_its_follow_up_was_not_sent() {
+    for stopped in [false, true] {
+        let rig = Rig::with(quiet()).await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = rig.long_delegate(root).await;
+        follow_up(&rig, root, child, "first").await;
+        follow_up(&rig, root, child, "second").await;
+        if stopped {
+            rig.kernel.sessions.stop(child).await.unwrap();
+        } else {
+            rig.kernel.sessions.interrupt(child).await.unwrap();
+        }
+        let both = || async { (rig.queued(root).len() == 2).then_some(()) };
+        wait_for("the report and the line", both).await;
+        let delivery = rig.inner().deliver_now(root).await;
+        assert_eq!(delivery, Some(Delivery::Delivered));
+        let text = texts_of_turns(&rig, root, 1).await.remove(0);
+        let line = format!("\n- Follow-up to {child} (first) was not sent.\n");
+        assert!(text.starts_with("2 updates from Fleet:\n- de"), "{text}");
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
+        assert_eq!(rig.queued(root).len(), 0, "nothing comes again");
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The root and a delegate in plan mode write to one helper, and the texts wait as one. Each agent
+/// reads its own words only, and no line if the answer of its own stop names the follow-up.
+#[tokio::test]
+async fn a_line_has_only_the_words_of_its_reader() {
+    let (agent, text) = (format!("{LONG},plan=1"), "x".repeat(400));
+    for in_line in [false, true] {
+        for stopper in ["a person", "root", "parent"] {
+            let rig = Rig::with(quiet()).await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let args = json!({"prompt": text, "agent": agent, "permission_mode": "plan"});
+            let out = rig.tool(root, "fleet_delegate", args).await;
+            let parent: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
+            let busy = || async { rig.state(parent).await.is_busy().then_some(()) };
+            wait_for("the delegate", busy).await;
+            let helper = rig.delegate(parent, &agent, &text).await;
+            let state = || rig.inner().state.lock();
+            let end = async |above, id| {
+                rig.finish(above, id).await;
+                let over = || async { (!state().runs.contains_key(&id)).then_some(()) };
+                wait_for("the end of the run", over).await;
+            };
+            end(root, parent).await; // With an open run it has no line.
+            if in_line {
+                end(parent, helper).await;
+                state().trees.get_mut(&root).unwrap().running = u32::MAX;
+            }
+            let senders = [("root", root, "a"), ("parent", parent, "b")];
+            follow_up(&rig, root, helper, "a").await;
+            follow_up(&rig, parent, helper, "b").await;
+            if let Some((_, caller, _)) = senders.iter().find(|sender| sender.0 == stopper) {
+                let args = json!({"delegate": helper});
+                let answer = rig.tool(*caller, "fleet_delegate_stop", args).await;
+                assert_eq!(answer["unsent_followups"].as_array().unwrap().len(), 2);
+            } else {
+                rig.kernel.sessions.stop(helper).await.unwrap();
+            }
+            for (name, sender, words) in senders {
+                wait_for_unsent(&rig, sender, 1).await;
+                let line = format!("Follow-up to {helper} ({words}) was not sent.");
+                let want = vec![line; usize::from(name != stopper)];
+                assert_eq!(own_lines(&rig, sender), want, "{in_line} {stopper} {name}");
+            }
+            rig.kernel.shutdown().await;
+        }
+    }
+}
+
+/// The root writes to the helper of its delegate. The line is for the root, and the delegate has
+/// only the report. There is no loop: the turn for the line sends nothing. If the agent sends
+/// again and that is lost, too, the next line starts no turn.
+#[tokio::test]
+async fn the_line_about_a_lost_follow_up_goes_to_its_sender_and_makes_no_loop() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (root, inner) = (rig.root().await, rig.inner());
+    let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    let helper = rig.long_delegate(parent).await;
+    rig.end_person_send_wait(parent).await;
+    follow_up(&rig, root, helper, "one").await;
+    rig.kernel.sessions.interrupt(helper).await.unwrap();
+    wait_for_unsent(&rig, root, 1).await;
+    let line = |text| format!("Follow-up to {helper} ({text}) was not sent.");
+    assert_eq!(own_lines(&rig, root), [line("one")]);
+    let report = || async { (rig.queued(parent) == [helper]).then_some(()) };
+    wait_for("the report", report).await;
+
+    assert_eq!(inner.deliver_now(root).await, Some(Delivery::Delivered));
+    assert!(texts_of_turns(&rig, root, 1).await[0].starts_with(&line("one")));
+    assert!(!inner.state.lock().runs.contains_key(&helper), "no new run");
+    assert_eq!(rig.user_texts(helper).await.len(), 1);
+    assert_eq!(inner.deliver_now(root).await, None, "no second line");
+
+    follow_up(&rig, root, helper, &"y".repeat(400)).await;
+    let busy = || async { rig.state(helper).await.is_busy().then_some(()) };
+    wait_for("the next run", busy).await;
+    // The cut before a possible credential leaves no words of this one.
+    let text = format!("{root} is ready. {}", "z".repeat(80));
+    follow_up(&rig, root, helper, &text).await;
+    rig.kernel.sessions.interrupt(helper).await.unwrap();
+    wait_for_unsent(&rig, root, 2).await;
+    let bare = format!("Follow-up to {helper} was not sent.");
+    assert_eq!(own_lines(&rig, root), [bare]);
+    assert_eq!(inner.deliver_now(root).await, Some(Delivery::Held));
+    assert_eq!(rig.user_texts(root).await.len(), 1, "no second turn");
+    rig.kernel.shutdown().await;
 }
 
 /// A second follow-up joins the first one while its start is refused. The run ends before the next
@@ -32058,6 +32223,162 @@ async fn a_refused_stop_starts_a_follow_up_that_the_person_held_back() {
     rig.kernel.shutdown().await;
 }
 
+/// The caller of `fleet_delegate_stop` leaves, or its call is over before the broker reads the end.
+/// The note of the stop stays only for a call that runs and for an end that comes.
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_ends_the_run_after_its_last_delegate() {
+    Box::pin(stop_without_its_caller("last")).await;
+}
+
+#[tokio::test]
+async fn a_refused_stop_ends_the_run_after_its_last_delegate() {
+    Box::pin(stop_without_its_caller("stays")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_keeps_no_note_after_a_refusal() {
+    Box::pin(stop_without_its_caller("refused")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_still_says_who_stopped_it() {
+    Box::pin(stop_without_its_caller("closes")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_keeps_the_note_of_another_call() {
+    Box::pin(stop_without_its_caller("two")).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_before_the_end_is_read_keeps_the_note() {
+    Box::pin(stop_without_its_caller("ended")).await;
+}
+
+async fn stop_without_its_caller(case: &str) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let (inner, broker) = (rig.inner(), &rig.kernel.broker);
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let noted = || inner.state.lock().intents.contains_key(&child);
+    let stop = || {
+        let (host, ctx) = (broker.tool_host(root), ToolCallCtx::default());
+        let args = json!({"delegate": child});
+        tokio::spawn(async move { host.call(ctx, "fleet_delegate_stop", args).await })
+    };
+    let leave = async |call: tokio::task::JoinHandle<fleet_harness::ToolOutput>| {
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+    };
+    let observed = &rig.kernel.sessions.close_pauses().observed;
+    let (closing, close) = rig.probe.close_without_exit.arm(child);
+    let mut want = (DelegationStatus::Stopped, Some("stopped_by_parent"));
+    match case {
+        "last" => {
+            // The call waits. A tree stop from above ends the last delegate, and the child refuses.
+            let (asked, _go) = observed.arm(child);
+            let call = stop();
+            mail_step("the stop", asked).await.unwrap();
+            *refusal.lock() = Some(child);
+            close.send(()).unwrap();
+            let above = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+            above.await.unwrap_err();
+            let ended = || inner.state.lock().kids_of(child) == 0;
+            wait_for("the last end", async || ended().then_some(())).await;
+            assert!(noted());
+            leave(call).await;
+            want = (DelegationStatus::Completed, None);
+        }
+        "stays" => {
+            // The caller stays, and the last delegate ends before the tool gives its error.
+            let (refused, go) = inner.gates.stop_refused.arm(child);
+            *refusal.lock() = Some(child);
+            close.send(()).unwrap();
+            let call = stop();
+            mail_step("the refused stop", refused).await.unwrap();
+            *refusal.lock() = Some(child);
+            let above = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+            above.await.unwrap_err();
+            let ended = || inner.state.lock().kids_of(child) == 0;
+            wait_for("the last end", async || ended().then_some(())).await;
+            assert!(noted());
+            go.send(()).unwrap();
+            assert!(call.await.unwrap().is_error);
+            want = (DelegationStatus::Completed, None);
+        }
+        "refused" => {
+            *refusal.lock() = Some(child);
+            let call = stop();
+            mail_step("the close", closing).await.unwrap();
+            leave(call).await;
+            assert!(noted());
+            close.send(()).unwrap();
+            wait_for("the note to go", async || (!noted()).then_some(())).await;
+            return rig.kernel.shutdown().await;
+        }
+        "closes" => {
+            let call = stop();
+            mail_step("the close", closing).await.unwrap();
+            leave(call).await;
+            close.send(()).unwrap();
+        }
+        "two" => {
+            // The later call leaves. The first one still stops the session.
+            let (first, go) = observed.arm(child);
+            let call = stop();
+            mail_step("the first stop", first).await.unwrap();
+            let (second, _go) = observed.arm(child);
+            let later = stop();
+            mail_step("the second stop", second).await.unwrap();
+            leave(later).await;
+            assert!(noted());
+            go.send(()).unwrap();
+            close.send(()).unwrap();
+            assert!(!call.await.unwrap().is_error);
+        }
+        _ => {
+            let (end, read) = inner.gates.end.arm(child);
+            close.send(()).unwrap();
+            assert!(!stop().await.unwrap().is_error);
+            mail_step("the end", end).await.unwrap();
+            read.send(()).unwrap();
+        }
+    }
+    let end = settled_record(&rig, root, child).await;
+    assert_eq!((end.status, end.reason.as_deref()), want);
+    rig.kernel.shutdown().await;
+}
+
+/// As before, but the caller of the stop leaves before the session is asked. The note refused the
+/// person, and the follow-up starts.
+#[tokio::test]
+async fn a_stop_whose_caller_leaves_starts_a_follow_up_that_the_person_held_back() {
+    let (rig, root, child) = job_over(1).await;
+    let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    drop(retry_person_send_input(&rig, child, "from the person"));
+    let queued = |count| rig.kernel.broker.tree_stats(root).queued == count;
+    wait_for("the person waits", async || queued(1).then_some(())).await;
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    native_end(&rig, child, turn).await;
+    let (asked, _go) = (rig.kernel.sessions.close_pauses().observed).arm(child);
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let args = json!({"delegate": child});
+    let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate_stop", args).await });
+    mail_step("the stop", asked).await.unwrap();
+    release_retry_holder(&rig, holder).await;
+    wait_for("the line is empty", async || queued(0).then_some(())).await;
+    call.abort();
+    wait_for("the message of the parent", async || {
+        let texts = rig.user_texts(child).await;
+        (texts.last()? == "first").then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
 /// A tree stop ends the last delegate of an idle one in silence, and the harness of the idle one
 /// refuses its close. Its agent has a newer answer, so the store refuses the end with the older
 /// one. The look, a next turn without an answer or a park comes before Fleet uses that refusal, or
@@ -32193,7 +32514,7 @@ async fn the_agent_takes_a_steer_in_its_own_turn() {
     rig.kernel.shutdown().await;
 }
 
-/// The harness refuses the first stop: the follow-up stays held. The second stop takes it.
+/// The harness refuses the stop of the parent: the follow-up stays held. The person takes it.
 #[tokio::test]
 async fn a_second_stop_takes_a_follow_up_that_a_refused_stop_left() {
     let rig = Rig::with(quiet()).await;
@@ -32205,7 +32526,8 @@ async fn a_second_stop_takes_a_follow_up_that_a_refused_stop_left() {
     native_start(&rig, child).await;
     follow_up(&rig, root, child, "first").await;
     *refusal.lock() = Some(child);
-    rig.kernel.sessions.stop(child).await.unwrap_err();
+    let args = serde_json::from_value(json!({"delegate": child})).unwrap();
+    rig.inner().tool_stop(root, args).await.unwrap_err();
     assert!(
         rig.inner().state.lock().runs[&child]
             .queued_followup
@@ -32213,6 +32535,8 @@ async fn a_second_stop_takes_a_follow_up_that_a_refused_stop_left() {
     );
     rig.kernel.sessions.stop(child).await.unwrap();
     wait_for_unsent(&rig, root, 1).await;
+    let line = format!("Follow-up to {child} (first) was not sent.");
+    assert_eq!(own_lines(&rig, root), [line], "its own stop is over");
     assert_eq!(rig.user_texts(child).await, before);
     rig.kernel.shutdown().await;
 }

@@ -320,8 +320,11 @@ fn read_allowed_ace(
     let mut ace: *mut c_void = null_mut();
     // SAFETY: `index < AceCount`, `dacl` is valid, and every ACE begins with `ACE_HEADER`.
     let h = unsafe {
-        if ws::GetAce(dacl, index, &raw mut ace) == 0 || ace.is_null() {
-            return Err(denied("unreadable ACE"));
+        if ws::GetAce(dacl, index, &raw mut ace) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ace.is_null() {
+            return Err(io::Error::other("null ACE pointer"));
         }
         *ace.cast::<ws::ACE_HEADER>()
     };
@@ -6617,6 +6620,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(sd_snapshot(&moved_h), nc_before);
+    }
+
+    #[test]
+    fn unreadable_ace_is_not_policy_mismatch() {
+        let root = tempfile::tempdir().unwrap();
+        let ph = create_private_dir(&root.path().join("p")).unwrap();
+        let (_sd, _owner, dacl, _g) = query_security(&ph).unwrap();
+        let err = read_allowed_ace(dacl, acl_ace_count(dacl).unwrap(), false).unwrap_err();
+        assert!(!is_policy_mismatch(&err));
     }
 
     pub(crate) fn create_raw_ntfs_junction(

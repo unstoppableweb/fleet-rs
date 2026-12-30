@@ -645,9 +645,11 @@ daemon restart without a persisted counter or deleted-child records.
     agent is unavailable, or the reopen only restores a parked row, recovery
     keeps the interruption and records the reason. Recovery opens the harness
     for idle Antigravity delegates when the guard permits it, unless an
-    ancestor is stopped or missing. Roots that wait for a saved model choice
-    stay parked and keep the interruption. Usage-limit retries check
-    availability before recovery schedules or dispatches them.
+    ancestor is stopped or missing. Automatic recovery also opens none below
+    a failed ancestor; a request of a person or an agent still can. Roots
+    that wait for a saved model choice stay parked and keep the interruption.
+    Usage-limit retries check availability before recovery schedules or
+    dispatches them.
     Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
@@ -10715,7 +10717,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`), and any stop of a session whose reopen waits abandons
+  `stopped_by_parent`). The reason of a stop by this tool is noted before the session
+  closes (`StopIntent`), and the end of the session takes the note. When the session
+  goes on, the note goes with the last call that holds it, also when a caller left
+  during the stop: it refuses no message and holds back no end after that.
+  Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
@@ -11234,6 +11240,25 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     changed it, the agent gets no notice of a failure. A message of the
     person makes only the notice in the chat. The batch window and the delivery
     are those of reports, with these differences:
+    - *Follow-ups.* The agent of the sender also gets a line about a lost
+      follow-up (`Inner::tell_lost`): "Follow-up to <delegate> (<first 80 bytes>)
+      was not sent." The line comes when Fleet drops a text that it still holds:
+      behind the run, or in the queue of the tree. A start that was refused can
+      have given its text back, so it can have a line, too. A text that Fleet does
+      not hold has no line: it has its slot, it is in its start, or it is a part of
+      the first task. The notice in the transcript
+      (`followup_requires_new_request`) is separate: the store writes it only
+      while it has the follow-up as `held`, and not after it admitted it.
+      A merged text has one line for each sender, with the first words of its own
+      first follow-up (`QueuedAuthority::senders`), never those of another agent. A
+      long text that starts with a session ID gives no words, because the cut must
+      not leave a part of a credential (`cut_end`): the line then has no brackets. An
+      agent whose `fleet_delegate_stop` runs has no line. A successful stop answer
+      names the follow-up (`unsent_followups`). After a stop that failed, only the
+      notice in the transcript names a follow-up that was dropped.
+      There is also no line at a tree stop of the
+      delegate for a text in the queue, or after a restart. Fleet sends nothing
+      again by itself.
     - A line about a lost message starts a turn in an idle tab only if Fleet
       did not start the last turn of the tab with a line, and only if the tab is
       not in plan mode and has no open plan, question or interruption
@@ -13854,6 +13879,7 @@ stopped it, the turn starts in a new chat. If Fleet cannot prove that no attempt
 the record stays and Fleet refuses the retry. A new Slack message is not affected. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` confirms that Fleet accepted the command. It omits `delivery` and does not return the turn.
+After input closes, Fleet can still confirm an accepted Slack command only if the connection has not ended and the controller still has access at relay admission.
 `rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.

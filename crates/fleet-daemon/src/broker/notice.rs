@@ -414,7 +414,7 @@ impl Inner {
             authority: Some(crate::reach::QueuedAuthority {
                 floor,
                 processes,
-                senders: vec![child],
+                senders: vec![(child, String::new())],
                 followups: Vec::new(),
             }),
         };

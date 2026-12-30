@@ -814,6 +814,7 @@ impl SessionHooks for Hooks {
             // A look can have met the close that failed.
             inner.ask_hour(&mut inner.state.lock(), session);
             inner.after_idle(session);
+            inner.stop_over(session);
         }
     }
 

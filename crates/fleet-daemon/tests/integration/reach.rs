@@ -1009,6 +1009,7 @@ async fn only_full_access_attaches_a_file_by_path() {
         climb(&own, &gone),
         climb(&absent, &gone),
         out,
+        gone.clone(),
     ];
     for path in [&paths[8], &paths[10], &paths[14]] {
         assert!(path.is_file(), "{path:?}");
@@ -1016,17 +1017,21 @@ async fn only_full_access_attaches_a_file_by_path() {
     let mut answers = Vec::new();
     for who in [&planner, &below, &unplaced] {
         for path in &paths {
-            answers.push(send_file(kernel, who, target, path).await);
+            let sent = send_file(kernel, who, target, path).await;
+            assert!(sent.as_ref().is_err_and(|e| e.not_sent));
+            answers.push(sent);
         }
         let mut ctx = RequestCtx::internal();
         ctx.caller = who.clone();
-        for path in &paths[..2] {
+        for path in [&paths[0], &paths[1], &gone] {
             let steer = RequestBody::Steer {
                 session: target,
                 input: with_file(path),
                 source_label: None,
             };
-            answers.push(kernel.handle(&ctx, steer).await);
+            let steered = kernel.handle(&ctx, steer).await;
+            assert!(steered.as_ref().is_err_and(|e| e.not_sent));
+            answers.push(steered);
             let mut create = request(PermissionMode::Plan);
             create.initial_prompt = Some(with_file(path));
             let create = RequestBody::CreateSession(create);
