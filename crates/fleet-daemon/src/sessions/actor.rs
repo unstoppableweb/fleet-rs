@@ -12673,11 +12673,7 @@ impl Actor {
         if idle && self.pending_copies {
             self.pending_copies = read_error.is_some() || !acknowledged;
             if self.pending_copies {
-                tracing::warn!(
-                    session = %self.id,
-                    error = read_error.as_ref().map(|error| error.message.as_str()),
-                    "session approval copies stay pending until the next Idle"
-                );
+                warn_copy_retry(self.id, read_error.as_ref());
             }
         }
         if let Err(e) = result {
@@ -13482,9 +13478,33 @@ fn handoff_unreadable() -> ServiceError {
         .not_sent()
 }
 
+fn warn_copy_retry(session: SessionId, error: Option<&ServiceError>) {
+    let code = error.map(|error| tracing::field::debug(error.code));
+    tracing::warn!(%session, code, "session approval copies stay pending until the next Idle");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_retry_warning_logs_only_the_error_code() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&path).unwrap())
+            .with_ansi(false)
+            .finish();
+        crate::test_tempdir::keep_log_lines();
+        let error = ServiceError::internal("test approval detail");
+        tracing::subscriber::with_default(subscriber, || {
+            warn_copy_retry(SessionId::new(), Some(&error));
+        });
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.contains("session approval copies stay pending until the next Idle"));
+        assert!(log.contains("code=Internal"));
+        assert!(!log.contains(&error.message));
+    }
 
     #[test]
     fn not_dispatched_busy_remains_retryable_and_unsent() {

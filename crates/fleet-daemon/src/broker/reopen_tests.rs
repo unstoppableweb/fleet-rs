@@ -4002,6 +4002,29 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
     rig.kernel.shutdown().await;
 }
 
+/// After a restart of the computer the group of an old process can name another program.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_does_not_stand_for_a_process_of_another_boot() {
+    let rig = Rig::new().await;
+    let mut program = OldProgram::start(0);
+    let process = program.identity();
+    let _member = OldProgram::start(process.pid);
+    program.end();
+    let (child, mut sends) = lost_person_turn(&rig, process).await;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    let sql = "UPDATE broker_delivery_owner_operations SET outcome =
+        json_set(outcome, '$.boot', ?1) WHERE kind = 'dispatch' AND substr(outcome, 1, 1) = '{'";
+    let other = Some(uuid::Uuid::now_v7().to_string());
+    for (boot, free) in [(crate::boot_id(), false), (None, false), (other, true)] {
+        assert_ne!(db.execute(sql, [&boot]).unwrap(), 0);
+        let stop = ask_as_person(&rig, stop_of(child)).await;
+        assert_eq!(stop.is_ok(), free, "{boot:?}: {stop:?}");
+    }
+    opens_with_one_dispatch(&rig, child, &mut sends).await;
+    rig.kernel.shutdown().await;
+}
+
 /// The program runs, but it is not the one that ran the turn.
 #[cfg(unix)]
 #[tokio::test]
