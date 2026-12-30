@@ -1431,11 +1431,18 @@ async fn the_daemon_starts_with_unreadable_plugin_rows() {
         (unselected, "this session runs WITHOUT its plugins", 0),
     ] {
         let mut sub = rig.subscribe();
-        rig.turn(session).await;
-        let open = rig.log.opens().pop().unwrap();
-        assert_eq!(open.view.len(), loaded);
-        let report = opens_report(&[open], &mut sub);
-        assert!(report.contains(text), "{report}");
+        // Each turn start clears the notices in the app, so each one says it again.
+        for _ in 0..2 {
+            rig.turn(session).await;
+            until(&mut sub, |body| {
+                matches!(body, EventBody::Session { event, .. }
+                    if matches!(event.kind, EventKind::TurnStarted { .. }))
+            })
+            .await;
+            let report = opens_report(&[], &mut sub);
+            assert!(report.contains(text), "{report}");
+        }
+        assert_eq!(rig.log.opens().pop().unwrap().view.len(), loaded);
     }
     let sql = rusqlite::Connection::open(&db).unwrap();
     let kept = "SELECT (SELECT data FROM plugins WHERE name = 'notes'), data FROM plugin_selections

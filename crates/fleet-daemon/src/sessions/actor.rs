@@ -8489,6 +8489,12 @@ impl Actor {
             }
             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {
                 Box::pin(self.on_turn_started(turn)).await;
+                // The start of a turn clears the notices in the app.
+                let text = self.live.plugins.lease.unreadable.lock().join("; ");
+                if !text.is_empty() {
+                    let notice = super::plugins::notice(Severity::Warning, "plugin_warning", text);
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
             }
             HarnessEvent::Event(EventKind::TurnEnded {
                 turn,
