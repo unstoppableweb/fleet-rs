@@ -5068,8 +5068,8 @@ async fn capabilities_reflect_config_and_what_the_agent_advertised() {
     let before = driver.capabilities(Some("mock"));
     assert!(before.interrupt && before.mcp_stdio && before.plan_updates);
     assert!(
-        !before.resume && !before.mcp_http,
-        "conservative until launched"
+        before.resume && !before.mcp_http,
+        "only resume is tried before the agent has answered"
     );
     assert_eq!(before.sessions_per_process, 7);
     assert_eq!(driver.kind(), HarnessKind::Acp);
@@ -5472,7 +5472,7 @@ async fn ri_uses_typed_endpoint_env_without_setting_mode() {
         driver.capabilities(Some("ri")).permission_modes,
         [PermissionMode::FullAccess]
     );
-    assert!(!driver.capabilities(Some("ri")).resume);
+    assert!(driver.capabilities(Some("ri")).resume);
     let mut request = spec("ri");
     request.cwd = cwd.clone();
     request.permission_mode = PermissionMode::FullAccess;
