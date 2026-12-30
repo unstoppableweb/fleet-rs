@@ -21872,6 +21872,8 @@ async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
         let stop = tokio::spawn(async move { kernel.handle(&ctx, body).await });
         let all = tokio::time::timeout(WAIT, below.entered.acquire_many(17)).await;
         all.expect("each close begins").unwrap().forget();
+        // At the same time: with fewer places, the last one begins only after another has ended.
+        assert_eq!(sessions.counters().live, 18);
         below.release.add_permits(18);
         rig.wait_state(first, "stopped", stopped).await;
         let late = start().await;
