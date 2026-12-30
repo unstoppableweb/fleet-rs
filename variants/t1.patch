@@ -1,0 +1,46 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 3ffadba97..4e8057e49 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1021,17 +1021,13 @@ impl Inner {
+         // The count includes the settlements in this batch, not later ones.
+         let (entries, kids, lost) = {
+             let mut st = self.state.lock();
+-            let waiting = st.runs.contains_key(&parent) && !st.only_advice(parent);
++            let waiting = st.runs.contains_key(&parent);
+             let limits = self.limits();
+             let may_wake = steer.is_none() && st.line_may_wake(&row);
+             // A steer names stored reports.
+             let max = [0, MAX_NOTICE_LINES][usize::from(steer.is_none())];
+             let mut entries = match st.notices_in(parent, life) {
+                 Some(n) if waiting || n.wakes(may_wake) => {
+-                    // Advice asks one time. If the turn is refused, it waits for the next one.
+-                    if !waiting && !n.wakes(false) {
+-                        n.hold_all();
+-                    }
+                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                     // A second steer could end without an echo, too: a repeat waits for a turn.
+                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
+@@ -1209,11 +1205,7 @@ impl Inner {
+                             return Delivery::Held;
+                         }
+                         Ok(Some(row)) if idle_recheck && row.state == SessionState::Idle => {
+-                            return if lost {
+-                                Delivery::Held
+-                            } else {
+-                                Delivery::Retry
+-                            };
++                            return Delivery::Retry;
+                         }
+                         Ok(None) => return Delivery::Undeliverable,
+                         Err(_) => return Delivery::ReadRetry,
+@@ -1541,7 +1533,8 @@ impl Inner {
+                 Err(Delivery::Later)
+             };
+         };
+-        if advice || run.settlement_pending || !run.admits(Some(Continuation::Report)) {
++        let _ = advice;
++        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
+             return Err(Delivery::Later);
+         }
+         let root = run.rec.root;

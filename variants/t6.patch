@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 3ffadba97..3986dd015 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1209,11 +1209,7 @@ impl Inner {
+                             return Delivery::Held;
+                         }
+                         Ok(Some(row)) if idle_recheck && row.state == SessionState::Idle => {
+-                            return if lost {
+-                                Delivery::Held
+-                            } else {
+-                                Delivery::Retry
+-                            };
++                            return Delivery::Retry;
+                         }
+                         Ok(None) => return Delivery::Undeliverable,
+                         Err(_) => return Delivery::ReadRetry,

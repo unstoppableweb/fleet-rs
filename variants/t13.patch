@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 0c209fc..a21e3eb 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1833,7 +1833,7 @@ impl Inner {
+             _ if own || run.rec.status == DelegationStatus::Queued => true,
+             Some(SessionState::AwaitingApproval { .. }) => true,
+             Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
+-            _ => waits || Self::open_work(&st, child, None).1,
++            _ => waits,
+         };
+         let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+         let run = st.runs.get_mut(&child)?;

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 2fb33a035..c5ad47579 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1021,7 +1021,7 @@ impl Inner {
+         // The count includes the settlements in this batch, not later ones.
+         let (entries, kids, lost) = {
+             let mut st = self.state.lock();
+-            let waiting = st.runs.contains_key(&parent) && !st.only_advice(parent);
++            let waiting = st.runs.contains_key(&parent);
+             let limits = self.limits();
+             let may_wake = steer.is_none() && st.line_may_wake(&row);
+             // A steer names stored reports.
