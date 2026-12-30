@@ -77,8 +77,10 @@ async fn execute(
             PluginDone::MarketplaceAdded(client.add_marketplace_only(source, only).await?)
         }
         PluginRequest::Update { name } => PluginDone::Updated(client.update_plugin(name).await?),
-        PluginRequest::Remove { name } => {
-            client.remove_plugin(name.as_str()).await?;
+        PluginRequest::Remove { name, delete_lists } => {
+            client
+                .remove_plugin_with_lists(name.clone(), delete_lists)
+                .await?;
             PluginDone::Removed(name)
         }
     })

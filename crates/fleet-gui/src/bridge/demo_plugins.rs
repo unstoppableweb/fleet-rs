@@ -299,7 +299,7 @@ impl DemoPlugins {
                     changed: false,
                 }))
             }
-            PluginRequest::Remove { name } => {
+            PluginRequest::Remove { name, .. } => {
                 let before = self.catalog.len();
                 self.catalog.retain(|p| p.name != name);
                 if self.catalog.len() == before {
@@ -614,6 +614,7 @@ mod tests {
 
         let Ok(PluginDone::Removed(name)) = demo.run(PluginRequest::Remove {
             name: "ud-perf".into(),
+            delete_lists: false,
         }) else {
             panic!("it was in the catalog");
         };
@@ -622,7 +623,8 @@ mod tests {
         assert!(!demo.project(project).is_enabled("ud-perf"));
         assert!(
             demo.run(PluginRequest::Remove {
-                name: "ud-perf".into()
+                name: "ud-perf".into(),
+                delete_lists: false,
             })
             .is_err(),
             "a second removal finds nothing"

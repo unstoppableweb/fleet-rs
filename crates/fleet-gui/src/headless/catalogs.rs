@@ -325,9 +325,13 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
                 .map(|e| e.name.clone())
         })
         .ok_or_else(|| anyhow!("the demo catalog is empty"))?;
+    let remove = PluginRequest::Remove {
+        name: name.clone(),
+        delete_lists: false,
+    };
     let id = check
         .app
-        .with_state(|s, cx| s.run_plugin(PluginRequest::Remove { name: name.clone() }, cx))
+        .with_state(|s, cx| s.run_plugin(remove, cx))
         .ok_or_else(|| anyhow!("the removal did not start"))?;
     check.app.push(&mut vec![Update::PluginDone {
         id,

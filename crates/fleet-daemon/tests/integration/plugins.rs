@@ -1511,7 +1511,9 @@ async fn the_person_removes_an_unreadable_plugin_and_its_files_stay() {
             .await
             .unwrap_err();
         assert_eq!(refusal.code, ErrorCode::Conflict);
-        assert!(refusal.message.contains("1 saved list"));
+        // The desktop app reads the number from this text.
+        let text = "Removing notes deletes 1 saved list.";
+        assert!(refusal.message.starts_with(text));
         assert!(
             refusal
                 .message
