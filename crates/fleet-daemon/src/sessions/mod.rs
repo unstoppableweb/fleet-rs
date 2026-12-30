@@ -87,6 +87,7 @@ mod order;
 mod pending;
 mod plugins;
 mod pool;
+mod programs;
 mod prompt_marks;
 pub use compact::CompactRequest;
 pub use pool::QueuePlace;
@@ -100,6 +101,7 @@ mod settings;
 mod source_use;
 mod tabs;
 mod tree;
+use tree::Compared;
 mod turn_signal;
 mod usage;
 
@@ -928,6 +930,14 @@ impl SessionManager {
                 // No longer pinned: possibly an eviction victim again.
                 self.env.admission.maybe_victim();
             }
+        }
+    }
+
+    /// New activity of the live session `id`: the last resort for room waits again.
+    pub(crate) fn touch(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            let now = fleet_core::Timestamp::now().as_millis();
+            live.last_active.store(now, Ordering::Relaxed);
         }
     }
 
@@ -1856,7 +1866,7 @@ impl SessionManager {
                     })
                     .await
             }
-            StopScope::Tree => self.env.interrupt_tree(id).await,
+            StopScope::Tree => self.env.interrupt_tree(id, admission).await,
         }
     }
 
@@ -1961,7 +1971,13 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id).await,
+            // In a task of its own: a harness can drop the call of its tool.
+            StopScope::Tree => {
+                let env = Arc::clone(&self.env);
+                let stop = tokio::spawn(async move { env.stop_tree(id, None).await });
+                let stopped = stop.await;
+                stopped.map_err(|_| ServiceError::internal("tree stop task failed"))?
+            }
         }
     }
 
@@ -1973,6 +1989,10 @@ impl SessionManager {
         mode: fleet_harness::CloseMode,
         admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
+        if scope == StopScope::Tree {
+            // No time limit here: `run_request` answers at the limit, and its work goes on.
+            return self.env.stop_tree(id, admission).await;
+        }
         let start = tokio::time::Instant::now();
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
@@ -1996,10 +2016,7 @@ impl SessionManager {
                     )
                     .await
                     .map(drop),
-                fleet_harness::CloseMode::Stop => match scope {
-                    StopScope::Session => self.env.stop_with_admission(id, admission).await,
-                    StopScope::Tree => self.env.stop_tree(id).await,
-                },
+                fleet_harness::CloseMode::Stop => self.env.stop_with_admission(id, admission).await,
             }
         };
         let acp = match self.env.index.live(id) {
@@ -2035,7 +2052,7 @@ impl SessionManager {
     ///
     /// `Unsupported` (with the reason) if the session cannot resume (its
     /// harness cannot, or no native id was recorded); `Conflict` if it
-    /// failed, is closed (hidden) or its working directory is gone; whatever
+    /// failed (a person can), is closed (hidden) or its working directory is gone; whatever
     /// starting the harness fails with (the row stays `parked`).
     pub async fn resume(
         &self,
@@ -2304,7 +2321,7 @@ impl SessionManager {
 
     pub(crate) async fn update_settings_from(
         &self,
-        caller: &Caller,
+        (caller, guard): (&Caller, Option<crate::reach::SendGuard>),
         id: SessionId,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
@@ -2318,7 +2335,7 @@ impl SessionManager {
                 reasoning_effort,
                 permission_mode,
                 speed,
-                None,
+                guard,
                 (caller.is_person(), caller.open_origin()),
                 None,
                 None,
@@ -2728,14 +2745,14 @@ impl SessionManager {
     /// Covers every stage: sessions still queued for admission are cancelled,
     /// sessions whose harness is opening are stopped as soon as the open
     /// returns, live ones are closed. Returns how many live sessions were
-    /// closed.
+    /// closed. A caller in `by` is compared again in each round and in each close.
     ///
     /// # Errors
     ///
     /// `Unavailable` if sessions still hold the checkout after the budget
     /// (150 s, a little more than the open timeout).
-    pub async fn stop_in_worktree(&self, worktree: WorktreeId) -> ServiceResult<usize> {
-        self.env.stop_in_worktree(worktree).await
+    pub async fn stop_in_worktree(&self, id: WorktreeId, by: Compared) -> ServiceResult<usize> {
+        self.env.stop_in_worktree(id, by).await
     }
 
     pub(crate) async fn clear_removed_worktree_usage(
@@ -2843,4 +2860,5 @@ pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session aft
 pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
     Continue where you left off. If all of that work was already complete, do not do it again: \
     give its result once more. If you are not sure, check the state first \
-    (files, branch, tasks) and then go on.";
+    (files, branch, tasks) and then go on. A message that you sent and that still waited at the \
+    restart can be gone: look into the chat of its receiver before you send it again.";

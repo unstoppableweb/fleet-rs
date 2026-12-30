@@ -50,8 +50,13 @@ struct ResultLine<'a> {
     turn: TurnId,
     outcome: &'a TurnOutcome,
     /// Requests still waiting once the turn ended (a plan it proposed).
-    #[serde(skip_serializing_if = "<[ApprovalRequest]>::is_empty")]
-    pending_approvals: &'a [ApprovalRequest],
+    #[serde(skip_serializing_if = "approvals_empty")]
+    pending_approvals: Option<Vec<ApprovalRequest>>,
+}
+
+#[expect(clippy::ref_option, reason = "signature required by Serde")]
+fn approvals_empty(approvals: &Option<Vec<ApprovalRequest>>) -> bool {
+    approvals.as_ref().is_some_and(Vec::is_empty)
 }
 
 #[derive(Serialize)]
@@ -135,6 +140,7 @@ async fn follow_submission(
     let mut view = View::new();
     let mut turn: Option<TurnId> = None;
     let mut gap = None;
+    let mut approvals_read = Ok(());
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
@@ -167,6 +173,7 @@ async fn follow_submission(
             Ok(None)
         };
         tokio::select! {
+            biased;
             sent = &mut send, if turn.is_none() => {
                 let submission = sent?;
                 if !matches!(submission, TurnSubmission::Started(_) | TurnSubmission::Replayed(_, TurnReplay::Running)) {
@@ -188,16 +195,16 @@ async fn follow_submission(
                     }
                 };
                 turn = Some(accepted);
-                if steering && gap.is_none() {
+                if steering && gap.is_none() && !ended.contains_key(&accepted) {
                     // An existing turn's approval may predate this subscription.
                     // Events after the snapshot remain queued in `events`.
-                    let pending: Vec<_> = client.get_session_detail(session).await
-                        .context("read pending approvals after steering")?
-                        .pending_approvals.into_iter()
+                    let detail = client.get_session_detail(session).await;
+                    let pending: Vec<_> = detail.iter().flat_map(|detail| &detail.pending_approvals)
                         .filter(|request| request.turn == accepted
                             && request.subject.blocks_turn()
                             && !view.offered.contains(&request.id))
-                        .collect();
+                        .cloned().collect();
+                    approvals_read = detail.map(drop).context("read pending approvals after steering");
                     if as_json && !pending.is_empty() {
                         json(&PendingApprovalsLine {
                             r#type: "pending_approvals",
@@ -219,6 +226,10 @@ async fn follow_submission(
                         .map_or_else(|| "the subscription ended".into(), |r| r.to_string())),
                 };
             }
+            // Last: an event that already arrived can be the turn's end.
+            () = std::future::ready(()), if approvals_read.is_err() => {
+                return approvals_read.map(|()| ExitCode::FAILURE);
+            }
         }
     };
     view.finish(as_json)?;
@@ -226,13 +237,12 @@ async fn follow_submission(
     // A plan the turn proposed is published right after its end, which this
     // loop does not wait for; the daemon knows of it by then, so it is read
     // from the session (as the MCP server does). Only this turn's.
-    let waiting: Vec<ApprovalRequest> = client
-        .get_session_detail(session)
-        .await
-        .map(|d| d.pending_approvals)
-        .unwrap_or_default()
-        .into_iter()
+    let detail = client.get_session_detail(session).await;
+    let waiting: Vec<_> = detail
+        .iter()
+        .flat_map(|detail| &detail.pending_approvals)
         .filter(|r| r.subject.plan().is_some() && turn.is_some_and(|t| t == r.turn))
+        .cloned()
         .collect();
     if !as_json {
         for request in waiting.iter().filter(|r| !view.offered.contains(&r.id)) {
@@ -248,16 +258,24 @@ async fn follow_submission(
             session,
             turn,
             outcome: &outcome,
-            pending_approvals: &waiting,
+            pending_approvals: detail.is_ok().then_some(waiting),
         })?;
     }
-    if matches!(outcome, TurnOutcome::Completed) {
-        Ok(ExitCode::SUCCESS)
+    let code = if matches!(outcome, TurnOutcome::Completed) {
+        ExitCode::SUCCESS
     } else {
         let text = format!("turn {turn} {}", render::outcome(&outcome));
         note(&render::terminal_safe(&text));
-        Ok(ExitCode::FAILURE)
+        ExitCode::FAILURE
+    };
+    // An older daemon has no such read, so nothing failed.
+    if matches!(detail, Err(fleet_client::ClientError::Unsupported { .. })) {
+        return Ok(code);
     }
+    detail.with_context(|| {
+        format!("Cannot read pending approvals. Check `fleet session show {session}`")
+    })?;
+    Ok(code)
 }
 
 pub(crate) fn held(session: SessionId, turn: TurnId, as_json: bool) -> Result<()> {
@@ -444,6 +462,8 @@ struct View {
     fresh_line: bool,
     /// Requests already shown.
     offered: HashSet<RequestId>,
+    /// The words of a notice, when it was the last event: its item can follow.
+    noticed: Option<String>,
 }
 
 impl View {
@@ -454,6 +474,7 @@ impl View {
             tools: HashMap::new(),
             fresh_line: true,
             offered: HashSet::new(),
+            noticed: None,
         }
     }
 
@@ -489,6 +510,7 @@ impl View {
         as_json: bool,
         ended: &mut HashMap<TurnId, TurnOutcome>,
     ) -> Result<()> {
+        let noticed = self.noticed.take();
         match kind {
             EventKind::TurnEnded { turn, outcome, .. } => {
                 ended.insert(turn, outcome);
@@ -531,11 +553,15 @@ impl View {
                     self.break_line()?;
                     note(&format!("  [handoff] {}", change.describe()));
                 }
-                // What became of a message has no event of its own.
+                // What became of a message has an event of its own only when it was posted.
                 ItemBody::Notice(notice)
-                    if matches!(notice.code.as_str(), "steer_dropped" | "delivery_unknown") =>
+                    if matches!(
+                        notice.code.as_str(),
+                        "steer_dropped" | "delivery_unknown" | "held_turn_not_sent"
+                    ) && noticed.as_ref() != Some(&notice.message) =>
                 {
                     self.event(EventKind::Notice { notice }, false, ended)?;
+                    self.noticed = None;
                 }
                 // The turn end and other notices are shown from their own events.
                 // A focused response reaches the CLI as an assistant message
@@ -559,6 +585,7 @@ impl View {
             EventKind::Notice { notice } if !as_json => {
                 self.break_line()?;
                 note(&format!("  [{:?}] {}", notice.severity, notice.message));
+                self.noticed = Some(notice.message);
             }
             _ => {}
         }
@@ -605,7 +632,8 @@ impl View {
 #[cfg(test)]
 #[test]
 fn only_a_stored_word_on_a_message_is_printed() {
-    for code in ["steer_dropped", "delivery_unknown", "other"] {
+    let codes = ["steer_dropped", "delivery_unknown", "held_turn_not_sent"];
+    for code in codes.into_iter().chain(["other"]) {
         let item = serde_json::json!({"id": ItemId::new(), "body": {"type": "notice",
             "severity": "warning", "code": code, "message": "words"}});
         let item = serde_json::from_value(item).unwrap();
@@ -616,5 +644,26 @@ fn only_a_stored_word_on_a_message_is_printed() {
         let event = EventKind::ItemUpserted { item };
         view.event(event, false, &mut ended).unwrap();
         assert_eq!(view.fresh_line, code != "other", "{code}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_notice_with_an_event_and_an_item_is_printed_once() {
+    let notice = serde_json::json!({"type": "notice", "severity": "warning",
+        "code": "delivery_unknown", "message": "words"});
+    let mut view = View::new();
+    // The later items are of other messages with the same words.
+    for (posted, printed) in [(true, true), (false, false), (false, true), (false, true)] {
+        let kind = if posted {
+            serde_json::from_value(notice.clone()).map(|notice| EventKind::Notice { notice })
+        } else {
+            let item = serde_json::json!({"id": ItemId::new(), "body": notice.clone()});
+            serde_json::from_value(item).map(|item| EventKind::ItemUpserted { item })
+        };
+        view.fresh_line = false;
+        let mut ended = HashMap::new();
+        view.event(kind.unwrap(), false, &mut ended).unwrap();
+        assert_eq!(view.fresh_line, printed);
     }
 }

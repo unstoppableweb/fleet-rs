@@ -77,7 +77,7 @@ pub(crate) fn earlier_turn_message(turn: EarlierTurn) -> String {
         }
         EarlierTurn::Settling => return RETRY.into(),
     };
-    format!("{unknown} To continue, stop this session, then resume it or send your message again.")
+    format!("{unknown} To continue, stop this session, then resume it.")
 }
 
 #[cfg(feature = "test-support")]
@@ -146,9 +146,12 @@ impl Env {
         self.check_open()?;
         // Snapshot the exact stopped descendants before any row edits or
         // reopen. Tree-scope authorization and execution share this list.
+        let mut failed = Vec::new();
         let stopped: Vec<SessionId> = if scope == StopScope::Tree {
-            self.subtree(id)
-                .await?
+            let nodes = self.subtree(id).await?;
+            let state = SessionStateTag::Failed;
+            failed.extend(nodes.iter().filter(|n| n.state == state).map(|n| n.id));
+            nodes
                 .into_iter()
                 .filter(|node| node.state == SessionStateTag::Stopped)
                 .map(|node| node.id)
@@ -348,6 +351,17 @@ impl Env {
                         });
                     }
                 }
+            }
+            // Named only: the person opens each of them by itself.
+            for session in failed {
+                let reason = match self.get_session(session).await.map(|row| row.state) {
+                    Ok(SessionState::Failed { reason }) => {
+                        format!("session {session} failed ({reason}); only a person can resume it")
+                    }
+                    Ok(_) => continue,
+                    Err(error) => error.message,
+                };
+                outcome.refused.push(ResumeRefusal { session, reason });
             }
         }
         if !outcome.resumed.is_empty() {
@@ -644,9 +658,18 @@ impl Env {
             SessionState::Parked => false,
             SessionState::Stopped => true,
             SessionState::Failed { reason } => {
-                return Err(refuse(ServiceError::conflict(format!(
-                    "session {id} failed ({reason}); a failed session cannot be resumed"
-                ))));
+                let by_person = matches!(reach, Reach::Open(r) if r.origin == OpenOrigin::Person);
+                if !by_person || only_parked || interrupted_at.is_some() {
+                    return Err(refuse(ServiceError::conflict(format!(
+                        "session {id} failed ({reason}); only a person can resume it"
+                    ))));
+                }
+                self.check_old_program(id)?;
+                // No open runs a claim: an approved plan waits for the person again.
+                if let Some(plan) = &mut session.pending_plan {
+                    plan.claim = plan.claim.or(plan.implementing.take());
+                }
+                true
             }
             // A live state with no actor is a leftover the next start
             // recovers; there is nothing sensible to reopen.
@@ -766,9 +789,11 @@ impl Env {
                 if session.interrupted.is_some() {
                     self.check_recovery_harness(&session, None)?;
                 }
+                let failed = matches!(session.state, SessionState::Failed { .. });
                 tokio::time::timeout_at(gate_deadline, self.check_reopenable(&session, applying))
                     .await
-                    .map_err(|_| refuse(gate_error()))??;
+                    .map_err(|_| refuse(gate_error()))?
+                    .map_err(|error| if failed { with_next_step(error) } else { error })?;
                 // A guarded start announces only after startup is authorized
                 // and the driver opens, but before the actor can take a turn.
                 let _reopening = if guard.is_none() {
@@ -801,6 +826,11 @@ impl Env {
                         {
                             e.message = format!("session {id} could not be started: {}", e.message);
                         }
+                        // A person reads only the first sentence.
+                        let first = "The old Codex program may still run. Try again later. ";
+                        if let Some((before, after)) = e.message.split_once(first) {
+                            e.message = format!("{first}{before}{after}");
+                        }
                         e
                     })?;
                 // A reopen with its harness is a person's (or a client's)
@@ -809,6 +839,23 @@ impl Env {
                 Ok(Reopened::live(&live, true))
             }
         }
+    }
+
+    /// Refuses while the agent program of `id` may still run and write. Its label
+    /// ends with the session; drivers guard the programs that sessions share.
+    fn check_old_program(&self, id: SessionId) -> ServiceResult<()> {
+        let supervisor = &self.deps.supervisor;
+        let ours = |label: &str| label.ends_with(&id.to_string());
+        let earlier = supervisor.orphan_registry();
+        if supervisor.children().iter().any(|child| ours(&child.label))
+            || earlier.is_some_and(|l| l.has_unproven_inherited_matching(|r| ours(&r.label)))
+        {
+            return Err(ServiceError::conflict(format!(
+                "The agent program of session {id} may still run. Wait until it ends, then resume \
+                 the session. If an earlier Fleet run left it, `fleet daemon status` shows it."
+            )));
+        }
+        Ok(())
     }
 
     /// Whether `session` (stopped or parked, without a harness) can have one
@@ -853,10 +900,10 @@ impl Env {
             journaled_acp = driver.uses_acp_journal();
         }
         let fresh_acp = journaled_acp && (foreign_acp || session.native.id.is_none());
-        if !applying
-            && !fresh_acp
-            && !foreign_acp
-            && let Some(why) = self.resume_blocker(session)
+        let failed = matches!(session.state, SessionState::Failed { .. });
+        let other = || foreign_acp.then(|| "its conversation is of another agent".to_owned());
+        if (failed || !applying && !fresh_acp && !foreign_acp)
+            && let Some(why) = self.resume_blocker(session).or_else(other)
         {
             return Err(ServiceError::unsupported(format!(
                 "session {id} is {} and cannot be resumed: {why}",
@@ -964,6 +1011,20 @@ impl Env {
         }
         None
     }
+}
+
+/// `error`, which refused the Resume of a failed session, with what to do next.
+fn with_next_step(mut error: ServiceError) -> ServiceError {
+    let next = match error.code {
+        fleet_protocol::ErrorCode::Unavailable => {
+            "Stop this session, then resume it. If that does not help, restart Fleet"
+        }
+        _ => "The transcript stays readable. To go on, start a new session",
+    };
+    // The refusal of an open native close already ends with this step.
+    let said = (error.message).trim_end_matches("Stop this session, then resume it.");
+    error.message = format!("{}. {next}.", said.trim_end_matches(['.', ' ']));
+    error
 }
 
 /// Ids of reopens (see [`ReopenId`]).

@@ -202,7 +202,10 @@ or change the settings or endpoint of another session (`fleet_session_send`,
 only if that session runs with no more autonomy than the agent: modes rank `plan` < `ask` <
 `accept_edits` < `full_access`. It cannot create, resume or fork a session into a mode above
 its own floor (`fleet_session_create`, `fleet_session_resume`, `fleet_session_fork`).
-Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can update its
+Otherwise fleetd refuses with `Unauthorized`: ask the person. A change with
+`fleet_session_set` is checked again right before it takes effect, and a refusal leaves the
+settings as they are. If your own permission fell, ask the person; any other refusal says
+itself what to do. An agent can update its
 own pending sends (`fleet_scheduled_update`) from the original process or, once that
 process stops serving it, from the same session after resume. The target must still
 be within reach. It can cancel (`fleet_scheduled_cancel`) sends its session tree scheduled.
@@ -428,7 +431,7 @@ Create and change things:
   When adding ri creates multiple choices, name the agent
   in the request or set `[acp].default_agent` to keep your previous default.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
-  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
+  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, upload staging, attachment delivery, local file references on local drives, and cleanup sweeps are supported (UNC, device, and non-local drive paths are refused with `InvalidRequest`), while scheduled sends with attachments return `Unsupported`.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Without full access, a caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI. An HTTP MCP client is such a caller. Such a caller can attach again only a copy that Fleet stored for the receiving session. The refusal is the same if the file does not exist.
   Claude and ACP sessions read the image bytes that Fleet checked.
@@ -438,7 +441,7 @@ Create and change things:
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
-  `all`), or get one.
+  `all`), or get one. A listed item with `error.code` `unreadable` stands in for a record that Fleet cannot read; get, update and cancel fail for it.
 - `fleet_scheduled_update`, `fleet_scheduled_cancel` - move or re-text a pending send, or
   cancel it.
 - `fleet_session_approve` - answer a pending approval or question. An agent cannot answer
@@ -468,7 +471,8 @@ Create and change things:
 - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
   interruption record without sending a continuation. Refused, with the reason, if it cannot resume. `scope:
-  tree` also reopens stopped delegates, as parked (lazy).
+  tree` also reopens stopped delegates, as parked (lazy). `refused` names those that it cannot
+  reopen, and each failed one: only the person can resume that, one by one.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -514,7 +518,9 @@ Create and change things:
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but this
+  tool can.
 
   For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
@@ -529,7 +535,7 @@ Create and change things:
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
-  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark.
+  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
   The new row inherits the source's current `labels` map. The copied transcript
   omits all source `session_labels` items.
   A repaired source is refused with `Conflict`: MCP cannot fork it. A verified
@@ -580,7 +586,7 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
-The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
+The daemon checks the caller authority for each interrupt and stop request, and for a park request of a live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 No interrupt or close is sent to the actor that failed admission.
 A refused stop may already have cancelled a queued reopen.
@@ -590,10 +596,18 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  A failed session stays `failed` after a Stop, and only the person can resume it.
+  A session with a higher permission mode than yours is refused, also a parked one. With
+  `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
+  the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
+  When a tree stop cannot stop all, the error gives the number, the title of the first one and at
+  most 20 session IDs. If it says that more can still run, stop the tree again. The delegates are stopped also when the
+  named session is not: then stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
-  With `scope: tree` a timeout is an error: descendants can still run, so stop the tree again.
+  With `scope: tree` a timeout is an error, but Fleet still stops the tree. Stop it again: it
+  joins each close that still runs and gives its own result.
   Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
@@ -610,6 +624,11 @@ Destructive (confirm with the user first):
 - `fleet_worktree_remove` - delete a worktree and its checkout. If a session has a peer message
   waiting, open it and start a turn to receive the message before removing. `force` discards
   waiting peer messages and uncommitted work.
+  With `force`, a session of that worktree with a higher permission mode than yours refuses the
+  call, also a parked, stopped or closed one. Nothing changes, unless the answer says that the worktree
+  stays and gives a number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. The same holds for
+  `fleet_worktree_recycle` and `fleet_worktree_reuse`. The answer names the session: ask the person.
+  Your own delegates do not count. When a session is starting there, try again.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
   folders, and the project's kept paths, are deleted without a question.
   A program that Fleet started before its last restart and that still works in the folder refuses, too.
@@ -643,7 +662,8 @@ Destructive (confirm with the user first):
   reports each PID and executable image name, and returns conflict without terminating
   processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
   may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
-  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  `worktree` it takes the most recently recycled one. `force` without `worktree` is refused for everybody,
+  also for the person: the answer names the folder that it would have taken. Requires the `worktree.reuse` daemon
   feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).
@@ -824,8 +844,8 @@ dismissal drops the approval: plan mode comes back, and nothing is implemented. 
 `keep_planning` or dismissal that read the plan before an approval was recorded gets
 `Conflict` ("already implementing: the plan was approved meanwhile"). An Implement into a
 stopped or failed session is not waited for: it reports `Timeout` ("pending", cause
-`resume_refused`), and the approval stays for a later resume (a failed session cannot be
-resumed). A message sent meanwhile waits for the
+`resume_refused`), and the approval stays for a later resume (only a person can resume a
+failed session). A message sent meanwhile waits for the
 implementation turn (the approved plan goes first). While it cannot
 restart (live delegates, background work), implementing is refused with `Conflict` and the
 plan stays offered. Sending the session any other message

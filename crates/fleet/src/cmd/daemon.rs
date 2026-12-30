@@ -1,5 +1,6 @@
 //! `fleet status` and `fleet daemon ...`.
 
+use std::io::IsTerminal as _;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 #[cfg(unix)]
@@ -280,6 +281,7 @@ async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     };
     let pid = client.daemon().pid;
     client
+        .with_timeout(Some(timeout.max(Ctx::REQUEST_TIMEOUT)))
         .shutdown_and_wait(timeout)
         .await
         .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -440,6 +442,7 @@ where
     }
     let old = client.daemon().pid;
     client
+        .with_timeout(None)
         .shutdown_and_wait(timeout)
         .await
         .with_context(|| format!("stopping fleetd (pid {old})"))?;
@@ -474,6 +477,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RestartRunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
+                .with_timeout(None)
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -500,6 +504,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
+                .with_timeout(Some(timeout.max(Ctx::REQUEST_TIMEOUT)))
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -603,6 +608,9 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
         };
         out::line(&warning)?;
     }
+    // An agent can run this too: the way out is for the terminal of the person.
+    let agent = std::env::var_os(fleet_core::session_credential::SESSION_CREDENTIAL_ENV).is_some();
+    let home = for_person(std::io::stdout().is_terminal(), agent, std::env::var_os).then_some(home);
     for line in leftover_lines(status, home, &jiff::tz::TimeZone::system()) {
         out::line(&line)?;
     }
@@ -635,12 +643,25 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the reader can be the person: a `terminal`, and no agent. A shared
+/// agent process has no session credential, only the home of its Fleet.
+fn for_person<T>(terminal: bool, agent: bool, var: fn(&'static str) -> Option<T>) -> bool {
+    terminal && !agent && var(fleet_core::SESSION_HOME_ENV).is_none()
+}
+
 /// The `fleet daemon status` lines about an earlier fleetd run's leftovers:
 /// the limit, each listed process with its reason, the rows not shown, and a
 /// damaged registry. Names come from the earlier run's registry file: no
 /// control character reaches the terminal. Start times are shown in `tz` as
-/// `ps -o lstart=` shows them. Empty when nothing is left.
-fn leftover_lines(status: &DaemonStatus, home: &str, tz: &jiff::tz::TimeZone) -> Vec<String> {
+/// `ps -o lstart=` shows them. Empty when nothing is left. What ends the limit
+/// needs `home` and an unverified caller; every other reader can be an agent.
+fn leftover_lines(
+    status: &DaemonStatus,
+    home: Option<&str>,
+    tz: &jiff::tz::TimeZone,
+) -> Vec<String> {
+    let kind = status.caller.as_ref().map(|caller| caller.kind);
+    let home = home.filter(|_| kind == Some(CallerKind::Unverified));
     let safe = |text: &str| crate::render::terminal_safe(text).into_owned();
     let mut lines = Vec::new();
     if status.outside_callers_limited {
@@ -668,10 +689,9 @@ fn leftover_lines(status: &DaemonStatus, home: &str, tz: &jiff::tz::TimeZone) ->
         lines.push(match (child.reason, started, &child.why) {
             // Confirmed at the last check: this pid with this start time.
             (LeftoverReason::Survivor, Some(started), _) => format!(
-                "warning: still running: pid {pid}, program {}, started {started} (stop it only if \
-                 `ps -o lstart=,command= -p {pid}` shows exactly this start time and this program)",
+                "warning: still running: pid {}, program {}, started {started}",
+                safe(&child.pid),
                 safe(program),
-                pid = safe(&child.pid),
             ),
             (LeftoverReason::Survivor, None, _) => format!(
                 "warning: cannot be confirmed: pid {}, program {}: its start time cannot be shown \
@@ -705,11 +725,23 @@ fn leftover_lines(status: &DaemonStatus, home: &str, tz: &jiff::tz::TimeZone) ->
         ));
     }
     if status.outside_callers_limited {
-        lines.push(format!(
-            "warning: {} Connections opened during the limit must reconnect after it lifts (each \
-             fleet command does).",
-            fleet_protocol::leftover_recovery(status.daemon.pid, &safe(home))
-        ));
+        let way = match (home, &status.earlier_registry_problem) {
+            (None, _) => fleet_protocol::response::LEFTOVER_ASK.to_owned(),
+            (_, None) => "Fleet looks about every 10 seconds; this ends when it confirms that all \
+                          ended. You can stop a `still running` program yourself, but only if `ps \
+                          -o lstart=,command= -p <pid>` shows exactly its start time and its \
+                          program. Never stop one that cannot be confirmed. A restart of the \
+                          computer ends all of them, and it ends running work."
+                .into(),
+            (Some(home), _) => format!(
+                "Three steps end this: (1) Restart the computer. This ends running work. (2) Move \
+                 {}/run/children.json to the Trash or to another folder. (3) Restart the computer \
+                 again at once. Keep the file (do not empty the Trash) and tell the developers of \
+                 Fleet: they want to see it.",
+                safe(home.trim_end_matches('/'))
+            ),
+        };
+        lines.push(format!("warning: {way} Then repeat what was refused."));
     }
     lines
 }
@@ -787,6 +819,19 @@ fn duration(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_shutdown_timeout_keeps_the_restart_instructions() {
+        let timeout = fleet_client::ClientError::Timeout {
+            method: "shutdown",
+            after: Duration::from_mins(15),
+        };
+        let error = restart_error(timeout.into(), std::path::Path::new("home"));
+        let (code, text) = crate::report(&error, false, false);
+        assert_eq!(code, 1);
+        let text = text.unwrap();
+        assert!(text.contains("still stopping") && text.contains("daemon start"));
+    }
+
     /// A status as the daemon sends it (the JSON wire names), with two
     /// leftovers and a damaged registry. No daemon, no process.
     fn limited_status() -> DaemonStatus {
@@ -795,6 +840,7 @@ mod tests {
             "epoch": 1,
             "uptime_ms": 0,
             "counters": {},
+            "caller": { "kind": "unverified" },
             "outside_callers_limited": true,
             "earlier_children": [
                 { "pid": "500", "program": "agy", "label": "agent", "start_time": 7,
@@ -813,20 +859,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_terminal_outside_of_each_agent_gets_the_way_out() {
+        let none = |_: &'static str| None::<()>;
+        let home = |name: &'static str| (name == "FLEET_SESSION_HOME").then_some(());
+        assert!(for_person(true, false, none));
+        assert!(!for_person(false, false, none), "no terminal");
+        assert!(!for_person(true, true, none), "an agent session");
+        assert!(!for_person(true, false, home), "a shared agent process");
+    }
+
+    #[test]
     fn the_status_lists_each_leftover_with_its_reason_and_the_recovery() {
         let utc = jiff::tz::TimeZone::UTC;
-        let lines = leftover_lines(&limited_status(), "/srv/fleet-b", &utc);
+        let lines = leftover_lines(&limited_status(), Some("/srv/fleet-b/"), &utc);
         assert_eq!(lines.len(), 7, "{lines:#?}");
         assert!(
             lines[0].contains("no caller outside fleetd's own processes is treated as the person")
         );
-        // The member's own start second, as `ps -o lstart=` prints it, and
-        // an exact match asked for.
+        // The member's own start second, as `ps -o lstart=` prints it.
         assert_eq!(
             lines[1],
-            "warning: still running: pid 500, program agy, started Fri Nov 21 07:30:05 2025 \
-             (stop it only if `ps -o lstart=,command= -p 500` shows exactly this start time and \
-             this program)"
+            "warning: still running: pid 500, program agy, started Fri Nov 21 07:30:05 2025"
         );
         // A survivor whose start time cannot be shown is not actionable.
         assert!(
@@ -856,18 +909,48 @@ mod tests {
             "{}",
             lines[4]
         );
-        // The same recovery as a refusal, with this daemon's pid and path.
-        let recovery = &lines[5];
-        assert!(recovery.contains(&fleet_protocol::leftover_recovery(1, "/srv/fleet-b")));
-        assert!(recovery.contains("(5) run `fleet --home /srv/fleet-b daemon start`"));
-        assert!(recovery.contains("must reconnect"), "{recovery}");
+        // The person in a terminal gets the three steps, in the one right order.
+        let mut at = 0;
+        for step in [
+            "(1) Restart the computer. This ends running work.",
+            "(2) Move /srv/fleet-b/run/children.json to the Trash or to another folder.",
+            "(3) Restart the computer again at once.",
+            "do not empty the Trash",
+        ] {
+            let found = lines[5][at..].find(step);
+            at += found.unwrap_or_else(|| panic!("{step} (in order): {}", lines[5])) + step.len();
+        }
+        // Without damage the limit ends with the programs, and no file moves.
+        let mut good = limited_status();
+        good.earlier_registry_problem = None;
+        let last = |status: &DaemonStatus, home| leftover_lines(status, home, &utc).pop().unwrap();
+        let home = Some("/srv/fleet-b");
+        assert!(last(&good, home).contains("this ends when it confirms that all ended."));
+        assert!(last(&good, home).contains("only if `ps -o lstart=,command= -p <pid>` shows"));
+        assert!(!last(&good, home).contains("children.json"));
+        // No terminal, or an agent session in one: whom to ask, and no way.
+        let mut agent = limited_status();
+        agent.caller.as_mut().unwrap().kind = CallerKind::Session;
+        for text in [
+            last(&limited_status(), None),
+            last(&agent, home),
+            last(&good, None),
+        ] {
+            assert!(
+                text.contains(fleet_protocol::response::LEFTOVER_ASK),
+                "{text}"
+            );
+            for way in ["children.json", "(1)", "lstart"] {
+                assert!(!text.contains(way), "{way}: {text}");
+            }
+        }
         // Nothing left: nothing printed.
         let mut clear = limited_status();
         clear.outside_callers_limited = false;
         clear.earlier_children.clear();
         clear.earlier_children_total = 0;
         clear.earlier_registry_problem = None;
-        assert_eq!(leftover_lines(&clear, "x", &utc), Vec::<String>::new());
+        assert_eq!(leftover_lines(&clear, home, &utc), Vec::<String>::new());
     }
 
     /// `fleet daemon status --json` prints the status as the daemon sent it:

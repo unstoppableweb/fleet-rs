@@ -358,6 +358,9 @@ async fn attach(
     // beside the others, it does not stop them.
     let mut wanted = Vec::with_capacity(paths.len());
     for path in &paths {
+        #[cfg(windows)]
+        wanted.push(path.clone());
+        #[cfg(not(windows))]
         wanted.push(
             std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?,
         );
@@ -494,6 +497,7 @@ async fn new(
             None => None,
         };
         let entry = client
+            .with_timeout(Some(Ctx::LONG_REQUEST))
             .reuse_worktree(ReuseWorktree {
                 project,
                 worktree,
@@ -553,6 +557,7 @@ async fn new(
         )
     };
     let mut entry = client
+        .with_timeout(Some(Ctx::LONG_REQUEST))
         .create_worktree(params)
         .await
         .map_err(super::group::unsupported_group_error)
@@ -969,5 +974,41 @@ mod tests {
             "{attach_syntax_err}"
         );
         assert_eq!(parse_attach_worktree_slug("aux").unwrap().as_str(), "aux");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_attach_tracks_relative_path_beside_refused_unc() {
+        use fleet_client::{AddProject as Ap, Paths as Cp, SpawnOptions as Sp};
+        use fleet_daemon::server::{Server, ServerOptions as So};
+        use fleet_daemon::{DaemonConfig as Dc, DriverRegistry as Dr, config::Paths as Dp};
+        use std::{os::windows::process::CommandExt as _, path::PathBuf};
+        let tmp = fleet_test_tempdir::tempdir().unwrap();
+        let (hm, pg) = (tmp.path(), fleet_protocol::PageRequest::default());
+        let (dp, sup) = (Dp::new(hm.join("f")), fleet_proc::Supervisor::new());
+        let ci = "init -b main r|-C r -c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        for a in ci.split('|').chain(["-C r worktree add -q -b b ../w"]) {
+            let mut cm = std::process::Command::new("git");
+            cm.args(a.split(' ')).current_dir(hm);
+            assert!(cm.creation_flags(0x0800_0000).status().unwrap().success());
+        }
+        let open = fleet_daemon::test_support::open(dp, Dc::default(), Dr::new(), sup);
+        let kn = open.await.unwrap();
+        let srv = Server::bind(kn.clone(), So::default()).await.unwrap();
+        let (stop, task) = (srv.stop_token(), tokio::spawn(srv.run()));
+        let (paths, json, spawn) = (Cp::new(hm.join("f")), true, Sp::default());
+        let cl = Client::connect(&paths).await.unwrap();
+        let src = fleet_core::model::ProjectSource::Local { path: hm.join("r") };
+        let pid = cl.add_project(Ap::new(src)).await.unwrap().id;
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel: PathBuf = cwd.components().skip(2).map(|_| "..").collect();
+        rel.extend(hm.join("w").components().skip(2));
+        let ctx = Ctx { paths, json, spawn };
+        let req = vec![rel, r"\\192.0.2.1\s\sec".into()];
+        let res = attach(&ctx, &cl, &pid.to_string(), req, None, false).await;
+        let s = res.unwrap_err().to_string();
+        let wts = cl.list_worktrees(Some(pid), pg).await.unwrap();
+        assert!(s.contains("1 worktree(s)") && !s.contains("sec") && wts.items.len() == 1);
+        let _ = (drop(cl), stop.cancel(), task.await, kn.shutdown().await);
     }
 }

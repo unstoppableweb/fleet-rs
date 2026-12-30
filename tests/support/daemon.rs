@@ -10,6 +10,12 @@ use std::time::{Duration, Instant};
 use fleet_client::{Client, ConnectOptions};
 use rustix::process::{WaitOptions, test_kill_process, waitpid};
 
+/// The common `config.toml` of a test home. When a kill of the test program
+/// skips the guards, the idle exit ends the daemon after 10 minutes without a
+/// client, a live session or a scheduled send.
+pub(crate) const TEST_CONFIG: &str =
+    "[daemon]\nidle_exit_after = 600\n[agents.build]\nenabled = false\n";
+
 /// A child that is killed and synchronously reaped even if the runtime unwinds.
 pub(crate) struct ChildGuard(pub(crate) Child);
 
@@ -61,7 +67,8 @@ impl std::ops::DerefMut for AsyncChildGuard {
 
 impl Drop for AsyncChildGuard {
     fn drop(&mut self) {
-        if let Ok(Some(_)) = self.0.try_wait() {
+        // On an error the child is not ours any more: send nothing.
+        if !matches!(self.0.try_wait(), Ok(None)) {
             return;
         }
         let _ = self.0.start_kill();
@@ -78,7 +85,8 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         // Retain the handle until wait returns; taking it before a timed wait
         // would lose ownership on panic. std::process::Child never reaps on drop.
-        if let Ok(Some(_)) = self.0.try_wait() {
+        // On an error something else reaped the child: its number can be free.
+        if !matches!(self.0.try_wait(), Ok(None)) {
             return;
         }
         // A failed drill can still have agents alive. Let fleetd reap them
@@ -92,8 +100,7 @@ impl Drop for ChildGuard {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.0.try_wait() {
-                Ok(Some(_)) => return,
-                Err(_) => break,
+                Ok(Some(_)) | Err(_) => return,
                 Ok(None) => {}
             }
             if Instant::now() >= deadline {

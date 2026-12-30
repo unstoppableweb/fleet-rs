@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use fleet_core::acp_lifecycle::{ForkCommitCheck, Namespace, NativeKey, NativeStore};
 use fleet_core::model::{HarnessRef, NativeRef, Session};
 use fleet_core::{OperationId, SessionId, Timestamp, TurnId};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use tokio::time::Instant;
 
-use crate::Result;
+use crate::{Result, StoreError};
 
 const PENDING: u8 = 0;
 const ABORTED: u8 = 1;
@@ -285,6 +285,7 @@ pub fn reservations(conn: &Connection) -> Result<Vec<Reservation>> {
 }
 
 /// Reads receipts that still use the original non-journaled boot cleanup.
+/// An unreadable one stays in the table and is left out.
 pub fn unproved_reservations(conn: &Connection) -> Result<Vec<Reservation>> {
     read_reservations(conn, true)
 }
@@ -298,20 +299,29 @@ fn read_reservations(conn: &Connection, only_unproved: bool) -> Result<Vec<Reser
     )?;
     let mut rows = query.query([only_unproved])?;
     let mut reservations = Vec::new();
-    while let Some(row) = rows.next()? {
-        let child = row.get::<_, [u8; 16]>(0)?;
+    let child_of = |row: &Row<'_>| Ok::<_, StoreError>(SessionId::from_uuid(row.get(0)?));
+    let decode = |row: &Row<'_>| {
         let source = row.get::<_, String>(1)?;
         let native = row.get::<_, Option<String>>(2)?;
         let acp_cleanup_owned: bool = row.get(4)?;
-        reservations.push(Reservation {
-            child: SessionId::from_uuid(uuid::Uuid::from_bytes(child)),
+        Ok::<_, StoreError>(Reservation {
+            child: child_of(row)?,
             source: serde_json::from_str(&source)?,
             native: native.as_deref().map(serde_json::from_str).transpose()?,
             reap_confirmed: row.get(3)?,
             acp_cleanup_owned,
             acp_late_cleanup: acp_cleanup_owned && row.get::<_, bool>(5)?,
             acp_fork_attempt: row.get::<_, Option<[u8; 16]>>(6)?.map(operation_id),
-        });
+        })
+    };
+    while let Some(row) = rows.next()? {
+        match decode(row) {
+            Ok(reservation) => reservations.push(reservation),
+            Err(_) if only_unproved => {
+                tracing::warn!(child = ?child_of(row).ok(), "ignoring an unreadable stored fork reservation");
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(reservations)
 }

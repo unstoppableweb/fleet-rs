@@ -13,6 +13,7 @@
 
 const BUILD_ID: &str = env!("FLEET_BUILD_ID_RESOLVED");
 const DAEMON_NOT_RUNNING: u8 = 3;
+const UNKNOWN_RESULT: &str = "The result is unknown. The request may still run in Fleet.";
 
 mod cli;
 mod cmd;
@@ -215,6 +216,11 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
+    if let Some(fleet_client::ClientError::Timeout { method, .. }) = client_error
+        && fleet_protocol::RequestBody::is_known_method(method)
+    {
+        return (1, Some(format!("{}. {UNKNOWN_RESULT}", plain(error))));
+    }
     if let Some(error @ fleet_client::ClientError::StartDisabled(_)) = client_error {
         let text = if as_json {
             serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})

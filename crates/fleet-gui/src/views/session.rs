@@ -197,7 +197,8 @@ pub struct SessionView {
     feedback: Entity<TextInput>,
     /// The plan card's parsed plan, for the request it shows.
     plan_doc: Option<(RequestId, Document)>,
-    rename: Option<Entity<TextInput>>,
+    /// The title field, and the session it edits.
+    rename: Option<(SessionId, Entity<TextInput>)>,
     show_details: bool,
     /// The `…` button's window bounds as last painted: its menu opens under
     /// it. Written in prepaint, read only on a click.
@@ -335,7 +336,7 @@ impl SessionView {
     pub fn rename_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         self.rename
             .as_ref()
-            .is_some_and(|i| gpui::Focusable::focus_handle(i.read(cx), cx).is_focused(window))
+            .is_some_and(|(_, i)| gpui::Focusable::focus_handle(i.read(cx), cx).is_focused(window))
     }
 
     /// The `…` button's window bounds as last painted (the headless harness
@@ -539,7 +540,6 @@ impl SessionView {
         self.clamped_sizes.clear();
         self.show_details = false;
         self.show_subagents = None;
-        self.rename = None;
         self.sticky.pin = None;
         self.sticky.text = None;
         self.selection = None;
@@ -1492,7 +1492,7 @@ impl SessionView {
         let title = self
             .rename
             .as_ref()
-            .map(|i| i.read(cx).text().trim().to_owned())
+            .map(|(_, i)| i.read(cx).text().trim().to_owned())
             .unwrap_or_default();
         self.state.update(cx, |s, cx| {
             s.renaming = None;
@@ -1531,7 +1531,7 @@ impl SessionView {
             self.rename = None;
             return;
         }
-        if self.rename.is_some() {
+        if self.rename.as_ref().is_some_and(|(of, _)| *of == id) {
             return;
         }
         let input = cx.new(|cx| {
@@ -1551,7 +1551,7 @@ impl SessionView {
         self.subs.push(sub);
         let focus = gpui::Focusable::focus_handle(input.read(cx), cx);
         window.focus(&focus, cx);
-        self.rename = Some(input);
+        self.rename = Some((id, input));
     }
 
     // -- pieces -----------------------------------------------------------------
@@ -1572,7 +1572,7 @@ impl SessionView {
         let mut header = PageHeader::new(snap.title.clone())
             .leading(StatusGlyph::new(snap.glyph).size(GlyphSize::Regular))
             .state(super::detail::sentence(&snap.state_text));
-        if let Some(input) = &self.rename {
+        if let Some((_, input)) = &self.rename {
             let focused = gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window);
             header = header.title_slot(
                 div()
@@ -2035,9 +2035,19 @@ impl SessionView {
             ));
         }
         if let SessionState::Failed { reason } = &snap.state {
-            out.push(Self::column(
-                Notice::new(NoticeIntent::Destructive, "Session failed").body(reason.clone()),
-            ));
+            let mut notice =
+                Notice::new(NoticeIntent::Destructive, "Session failed").body(reason.clone());
+            let (id, model) = (snap.id, &self.state.read(cx).model);
+            if model.session(id).is_some_and(|row| row.has_native) {
+                notice = notice.trailing(
+                    Button::new("resume-failed", "Resume")
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.act(Action::Resume(id), cx);
+                        })),
+                );
+            }
+            out.push(Self::column(notice));
         }
         match &snap.phase {
             Phase::Failed(error) => out.push(Self::column(

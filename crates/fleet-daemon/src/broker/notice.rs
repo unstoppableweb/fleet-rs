@@ -133,7 +133,7 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    if let Some(told) = &e.told {
+    if let Some((told, _)) = &e.told {
         return told.clone();
     }
     let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
@@ -414,12 +414,13 @@ impl Inner {
             authority: Some(crate::reach::QueuedAuthority {
                 floor,
                 processes,
-                senders: vec![child],
+                senders: vec![(child, String::new())],
                 followups: Vec::new(),
             }),
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
+        let limit = limit.unwrap_or(fleet_core::model::PermissionMode::Plan);
         #[cfg(test)]
         self.gates.peer_sending.pause(parent).await;
         let mut st = self.state.lock();
@@ -889,11 +890,10 @@ impl Inner {
             )
         {
             // A reopen holds what it loads (and what settles meanwhile)
-            // while its row still reads `stopped`, however long it waits for
+            // while its row still reads as ended, however long it waits for
             // room or its harness: that batch is not a stopped parent's to
             // drop.
-            let reopening = row.state == SessionState::Stopped
-                && !row.hidden
+            let reopening = !row.hidden
                 && matches!(
                     self.state.lock().away.get(&parent),
                     Some(Away::Reopening(_))
@@ -924,9 +924,14 @@ impl Inner {
             {
                 return Delivery::Later;
             }
+            let run = st.runs.contains_key(&parent);
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
+            // Here, before it takes a slot.
+            if run && !batch.holds_run() {
+                return Delivery::Held;
+            }
             if fallback_only
                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
                 && now < batch.deadline(limits.notice_quiet, limits.notice_cap)
@@ -974,10 +979,12 @@ impl Inner {
             return self.hold_launch_refusal(parent, life, error).await;
         }
 
+        #[cfg(test)]
+        self.gates.slot.pause(parent).await;
         // A delegate's notice turn is part of its run: it needs a slot (a
         // steered notice rides the turn that holds one).
         if steer.is_none() {
-            match self.take_slot_for_wake(&row, reservation.clone()) {
+            match self.take_slot_for_wake(&row, life, reservation.clone()) {
                 Ok(slot) => *reservation = slot,
                 Err(later) => return later,
             }
@@ -1005,6 +1012,8 @@ impl Inner {
             }
         }
 
+        #[cfg(test)]
+        self.gates.slot.pause(parent).await;
         // Reports the parent missed while it was stopped wait for its next
         // turn from a person, however late this timer fires: they become a
         // turn of their own only with a delegate that settled since (or for a
@@ -1012,13 +1021,18 @@ impl Inner {
         // The count includes the settlements in this batch, not later ones.
         let (entries, kids, lost) = {
             let mut st = self.state.lock();
-            let waiting = st.runs.contains_key(&parent);
+            // A run can have begun since the first look.
+            let waiting = st.run_hears(parent, life);
             let limits = self.limits();
             let may_wake = steer.is_none() && st.line_may_wake(&row);
             // A steer names stored reports.
             let max = [0, MAX_NOTICE_LINES][usize::from(steer.is_none())];
             let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.wakes(may_wake) => {
+                    // Advice asks one time. If the turn is refused, it waits for the next one.
+                    if !waiting && !n.wakes(false) {
+                        n.hold_all();
+                    }
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
                     // A second steer could end without an echo, too: a repeat waits for a turn.
                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
@@ -1196,7 +1210,11 @@ impl Inner {
                             return Delivery::Held;
                         }
                         Ok(Some(row)) if idle_recheck && row.state == SessionState::Idle => {
-                            return Delivery::Retry;
+                            return if lost {
+                                Delivery::Held
+                            } else {
+                                Delivery::Retry
+                            };
                         }
                         Ok(None) => return Delivery::Undeliverable,
                         Err(_) => return Delivery::ReadRetry,
@@ -1504,6 +1522,7 @@ impl Inner {
     fn take_slot_for_wake(
         &self,
         row: &Session,
+        life: Life,
         reserved: Option<(ReservationId, Guard)>,
     ) -> Result<Option<(ReservationId, Guard)>, Delivery> {
         let parent = row.id;
@@ -1516,6 +1535,7 @@ impl Inner {
             return Err(Delivery::Later);
         };
         let cap = self.limits().tree_concurrency_cap();
+        let hears = st.run_hears(parent, life);
         let Some(run) = st.runs.get_mut(&parent) else {
             return if reserved.is_none() {
                 Ok(None)
@@ -1523,7 +1543,7 @@ impl Inner {
                 Err(Delivery::Later)
             };
         };
-        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
+        if !hears || run.settlement_pending || !run.admits(Some(Continuation::Report)) {
             return Err(Delivery::Later);
         }
         let root = run.rec.root;
@@ -2657,7 +2677,7 @@ mod tests {
             "{text}"
         );
         let mut own = entry("", DelegationStatus::Failed, 1);
-        own.told = Some("a line of Fleet.".into());
+        own.told = Some(("a line of Fleet.".into(), false));
         let text = notice_text(&[cut, own]);
         assert!(text.starts_with("2 updates from Fleet:\n- "), "{text}");
         assert!(

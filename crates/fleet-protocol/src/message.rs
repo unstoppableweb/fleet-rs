@@ -26,6 +26,8 @@ pub enum GoodbyeReason {
     ProtocolViolation,
     /// Evicted for not draining its outbound queue.
     SlowConsumer,
+    /// The daemon can place this client anew: connect again.
+    Reconnect,
     /// A reason newer than this build.
     #[serde(other)]
     Unknown,

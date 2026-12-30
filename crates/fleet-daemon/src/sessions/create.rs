@@ -685,7 +685,9 @@ impl Env {
                 "fork_origin_unknown",
                 "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
                  Its sessions cannot read live GitHub pull requests through Fleet. \
-                 To avoid the mark, start a new local session instead of a fork.",
+                 To avoid the mark, start a new local session instead of a fork. \
+                 Until Fleet can read the record, new local sessions cannot read live GitHub pull requests \
+                 through Fleet either.",
             ));
         }
         Ok(marked)
@@ -971,6 +973,8 @@ impl Env {
                         l.parent
                     )));
                 }
+                #[cfg(feature = "test-support")]
+                self.close_pauses.tree_stop.pause(id).await;
             }
             // Held until this session is open (the native fork is done), so no
             // compaction of the source runs between the row read below and the

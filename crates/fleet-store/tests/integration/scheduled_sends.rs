@@ -165,7 +165,7 @@ async fn migration_keeps_recurring_receipts_open_and_unpruned() {
     let before_prune = ids(&store, ScheduledFilter::default()).await;
     assert!(before_prune.contains(&accepted.id));
     let startup = store.read(scheduled::open).await.unwrap();
-    let startup_ids = startup.iter().map(|record| record.id).collect::<Vec<_>>();
+    let startup_ids = startup.0.iter().map(|record| record.id).collect::<Vec<_>>();
     store
         .write(WriteCmd::PruneScheduledSends {
             before: Timestamp(2),
@@ -215,7 +215,7 @@ async fn records_round_trip_page_by_due_time_and_go_with_their_session() {
 
     let open = store.read(scheduled::open).await.unwrap();
     assert_eq!(
-        open.iter().map(|s| s.id).collect::<Vec<_>>(),
+        open.0.iter().map(|s| s.id).collect::<Vec<_>>(),
         [late.id, early.id]
     );
     assert_eq!(
@@ -228,6 +228,7 @@ async fn records_round_trip_page_by_due_time_and_go_with_their_session() {
             ScheduledFilter {
                 session: Some(a.id),
                 states: vec![ScheduledState::Sent],
+                stand_ins: false,
             }
         )
         .await,
@@ -381,7 +382,7 @@ async fn review4_accepted_receipts_are_history_and_do_not_load_at_startup() {
     }
     let open = store.read(scheduled::open).await.unwrap();
     assert_eq!(
-        open.iter().map(|send| send.id).collect::<Vec<_>>(),
+        open.0.iter().map(|send| send.id).collect::<Vec<_>>(),
         [sending.id]
     );
     assert!(
@@ -389,7 +390,8 @@ async fn review4_accepted_receipts_are_history_and_do_not_load_at_startup() {
             .read(move |conn| scheduled::accepted_usage_sibling(
                 conn,
                 session_id,
-                Some(Timestamp(7))
+                Some(Timestamp(7)),
+                None
             ))
             .await
             .unwrap()
@@ -399,7 +401,8 @@ async fn review4_accepted_receipts_are_history_and_do_not_load_at_startup() {
             .read(move |conn| scheduled::accepted_usage_sibling(
                 conn,
                 session_id,
-                Some(Timestamp(8))
+                Some(Timestamp(8)),
+                None
             ))
             .await
             .unwrap()

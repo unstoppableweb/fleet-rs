@@ -455,6 +455,9 @@ enum AcpFixtureResume {
     Steer,
     LoadOnly,
     Unsupported,
+    /// Like `Unsupported`, but Fleet learns it only from the agent.
+    SaysNo,
+    WithoutClose,
 }
 
 async fn acp_lifecycle_rig(resume: AcpFixtureResume) -> Rig {
@@ -523,7 +526,7 @@ fn acp_lifecycle_drivers(
     claude_fails: &Arc<AtomicBool>,
     resume: AcpFixtureResume,
 ) -> (DriverRegistry, Supervisor) {
-    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
+    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
 
     let script = r#"
         model=fast; effort=low; other=large
@@ -544,6 +547,7 @@ fn acp_lifecycle_drivers(
         }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            printf '%s\n' "$line" >> "$2/requests"
             case "$line" in
                 *'"initialize"'*)
                     if [ -f "$2/block-initialize" ]; then
@@ -587,7 +591,9 @@ fn acp_lifecycle_drivers(
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$child" ;;
                 *'"session/close"'*)
                     printf '%s\n' "$line" >> "$2/close-requests"
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                    end='"result":{}'
+                    [ ! -f "$2/refuse-close" ] || end='"error":{"code":-32603,"message":"synthetic"}'
+                    printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$end" ;;
                 *'"session/load"'*)
                     : > "$2/load-was-sent"
                     printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
@@ -606,7 +612,21 @@ fn acp_lifecycle_drivers(
                     if [ -f "$2/select" ]; then printf P >> "$2/order"; fi
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
-                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
+                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do
+                        [ ! -f "$2/crash" ] || exit 1; /bin/sleep 0.01
+                    done
+                    output=
+                    case "$line" in *'older turn'*|*'ask then fail'*) printf '{"jsonrpc":"2.0","id":70,"method":"elicitation/create","params":{"sessionId":"synthetic-acp-%s","mode":"form","message":"%04097d","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}\n' "$$" 0; IFS= read -r reply ;; esac
+                    case "$line" in
+                        *'older turn'*) output='{"sessionUpdate":"tool_call","toolCallId":"older","title":"run"}' ;;
+                        *'text then fail'*) output='{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}' ;;
+                        *'late then fail'*) output='{"sessionUpdate":"tool_call_update","toolCallId":"older","status":"completed"}' ;;
+                    esac
+                    [ -z "$output" ] || printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"synthetic-acp-%s","update":%s}}\n' "$$" "$output"
+                    case "$line" in *'then fail'*|*'only fail'*)
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"failed"}}\n' "$id"
+                        continue ;;
+                    esac
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
             esac
         done
@@ -620,11 +640,12 @@ fn acp_lifecycle_drivers(
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}},"_meta":{"fleet":{"steer":true}}}"#
         }
         AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
-        AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
+        AcpFixtureResume::Unsupported | AcpFixtureResume::SaysNo => {
+            r#"{"sessionCapabilities":{"close":{}}}"#
+        }
+        AcpFixtureResume::WithoutClose => r#"{"sessionCapabilities":{"resume":{}}}"#,
     };
     let supervisor = Supervisor::new();
-    let mut known = KnownAgentCaps::default();
-    known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
     let command = if cwd.join("missing-program-fixture").is_file() {
         cwd.join("synthetic-missing-agent")
     } else {
@@ -639,10 +660,11 @@ fn acp_lifecycle_drivers(
             caps,
             cwd.to_str().unwrap(),
         ])
-        .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude)
-        .known(known);
+        .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude);
+    agent.known.resume &= !matches!(resume, AcpFixtureResume::Unsupported);
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
     agent.require_model = matches!(resume, Guarded);
+    agent.elicitation_form = true;
     agent.select_deadline = matches!(resume, Expire).then(tokio::time::Instant::now);
     if matches!(resume, AfterReply) {
         let update = log.select_update.clone();
@@ -2650,6 +2672,128 @@ async fn acp_saved_id_without_resume_keeps_the_zero_turn_row() {
     rig.kernel.shutdown().await;
 }
 
+/// Restarts the daemon on `row`, whose agent no longer runs. The new driver has
+/// started no agent, and `requests` holds only what comes from now on.
+async fn restart_acp(rig: &mut Rig, row: Session, resume: AcpFixtureResume) {
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
+    rig.kernel.shutdown().await;
+    std::fs::write(rig.cwd.path().join("requests"), []).unwrap();
+    let (home, cwd) = (rig.home.path(), rig.cwd.path());
+    rig.kernel = open_acp_lifecycle_kernel(home, cwd, &rig.log, &rig.claude_fails, resume).await;
+}
+
+#[tokio::test]
+async fn a_restart_resumes_a_saved_acp_chat_before_any_new_session() {
+    for crash in [false, true] {
+        let mut rig = acp_lifecycle_rig(Resume).await;
+        let id = parked_acp_fixture(&rig).await;
+        let mut row = rig.get(id).await;
+        let native = row.native.id.clone().unwrap();
+        if crash {
+            row.state = SessionState::Idle;
+        }
+        restart_acp(&mut rig, row, Resume).await;
+        let row = rig.get(id).await;
+        assert_eq!(row.state, SessionState::Parked, "crash: {crash}");
+        let cause = crash.then_some(fleet_core::model::InterruptionCause::Crash);
+        assert_eq!(row.interrupted.map(|record| record.cause), cause);
+        rig.turn(id, "still there?").await.unwrap();
+        let requests = std::fs::read_to_string(rig.cwd.path().join("requests")).unwrap();
+        let mut sent = requests.lines();
+        let resumed = sent.find(|line| line.contains(r#""session/resume""#));
+        assert!(resumed.is_some_and(|line| line.contains(&native)));
+        assert!(!requests.contains(r#""session/new""#));
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// `owed`: the crash came before the context of a handoff to this agent went
+/// out. The chat then waits with its debt; Fleet does not open it fresh.
+/// `away`: after a clean restart, a handoff to a target that fails to open.
+#[tokio::test]
+async fn an_acp_agent_that_cannot_resume_says_so_and_the_chat_stays() {
+    let owed = Some(fleet_core::ItemId::new());
+    for (owed, away) in [(None, false), (owed, false), (None, true)] {
+        let mut rig = acp_lifecycle_rig(AcpFixtureResume::SaysNo).await;
+        let mut request = create_req(rig.cwd.path());
+        request.harness = acp_fixture_harness();
+        let ctx = RequestCtx::internal();
+        let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+        rig.turn(id, "the first question").await.unwrap();
+        rig.kernel.sessions.stop(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        let native = row.native.id.clone();
+        row.state = if away {
+            SessionState::Parked
+        } else {
+            SessionState::Idle
+        };
+        row.handoff.get_or_insert_with(Default::default).due = owed;
+        restart_acp(&mut rig, row, AcpFixtureResume::SaysNo).await;
+        if away {
+            rig.queue(id, CLAUDE, None, false).await.unwrap();
+            rig.claude_fails.store(true, Ordering::Relaxed);
+            assert!(rig.turn(id, "move").await.unwrap_err().not_sent);
+            assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 1);
+        }
+        for why in [
+            "the agent supports neither session/load nor session/resume",
+            "the ACP adapter cannot resume its saved native conversation",
+        ] {
+            let error = rig.turn(id, "still there?").await.unwrap_err();
+            assert!(error.not_sent);
+            assert_eq!(error.message, why);
+            let row = rig.get(id).await;
+            assert_eq!(row.state, SessionState::Parked);
+            assert_eq!(row.native.id, native);
+            assert_eq!(row.handoff.and_then(|handoff| handoff.due), owed);
+            let requests = std::fs::read_to_string(rig.cwd.path().join("requests")).unwrap();
+            assert_eq!(requests.lines().count(), 1, "one start, no session request");
+        }
+        let items = rig.items(id).await;
+        assert!(format!("{items:?}").contains("the first question"));
+        let moves = transitions(&items);
+        assert_eq!(moves.len(), usize::from(away));
+        assert!(moves.iter().all(|(_, to)| !to.rebuilt));
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The eviction asks before the actor reads the agent's answer from its events.
+/// The chat has no saved ID, so the agent opens a new one, as for a new chat.
+#[tokio::test]
+async fn an_early_eviction_parks_only_an_acp_chat_that_can_resume() {
+    for (resume, parks) in [(Resume, true), (AcpFixtureResume::SaysNo, false)] {
+        let rig = acp_lifecycle_rig(resume).await;
+        let sessions = &rig.kernel.sessions;
+        let id = rig.create().await.id;
+        sessions.park(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        row.harness = acp_fixture_harness();
+        row.native = NativeRef::default();
+        let write = fleet_store::WriteCmd::UpsertSession(row);
+        rig.kernel.deps.store.write(write).await.unwrap();
+        let (held, release) = sessions.handoff_commit_pause().arm(id);
+        let evict = async {
+            tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+            let mut park = Box::pin(sessions.park(id));
+            assert!(futures::poll!(&mut park).is_pending(), "queued");
+            release.send(()).unwrap();
+            park.await
+        };
+        let ctx = RequestCtx::internal();
+        let scope = fleet_protocol::StopScope::Session;
+        let open = Box::pin(sessions.resume(&ctx, id, scope));
+        let (_, parked) = tokio::join!(open, evict);
+        assert_eq!(parked.is_ok(), parks, "{parked:?}");
+        if !parks {
+            rig.turn(id, "still there?").await.unwrap();
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn acp_load_only_requires_existence_proof_and_keeps_the_row() {
     use fleet_store::broker_delivery::{acceptance_receipt, generation, owner_snapshot};
@@ -2793,6 +2937,39 @@ async fn acp_fresh_reopen_with_no_saved_id_commits_or_keeps_the_row() {
     rig.kernel.sessions.park(id).await.unwrap();
     rig.kernel.sessions.resume(&ctx, id, scope).await.unwrap();
     assert_eq!(rig.get(id).await.native.id, row.native.id);
+    rig.kernel.shutdown().await;
+}
+
+/// Without its own conversation nothing starts: no empty one under the old name.
+#[tokio::test]
+async fn a_failed_acp_session_opens_only_its_own_conversation() {
+    use fleet_core::acp_lifecycle::NAMESPACE_FIELD;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut row = rig.get(id).await;
+    row.harness = acp_fixture_harness();
+    let reason = "boom".into();
+    row.state = SessionState::Failed { reason };
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Person;
+    let foreign = NativeRef {
+        id: Some("other-1".into()),
+        extra: serde_json::json!({NAMESPACE_FIELD: {"agent": "other", "store": "primary"}}),
+    };
+    let opened = rig.kernel.sessions.stats().resumes;
+    for native in [NativeRef::default(), foreign] {
+        row.native = native;
+        let write = fleet_store::WriteCmd::UpsertSession(row.clone());
+        rig.kernel.deps.store.write(write).await.unwrap();
+        let scope = fleet_protocol::StopScope::Session;
+        let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+        let text = rig.kernel.handle(&ctx, resume).await.unwrap_err();
+        assert!(text.message.ends_with("start a new session."), "{text:?}");
+        assert_eq!(rig.get(id).await, row);
+        assert_eq!(rig.kernel.sessions.stats().resumes, opened);
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -4372,13 +4549,8 @@ async fn a_failed_send_record_dispatches_nothing() {
     assert_eq!(carried, b"1", "sent once");
 }
 
-/// A held mail whose sender lost the right to reach the session is refused
-/// at the dispatch; with a handoff context in front, the transcript still
-/// shows only what was sent, never the refused mail.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_held_mail_never_reaches_the_transcript() {
-    let rig = rig().await;
-    // Peers share a project: a repository with one worktree.
+/// Peers share a project: a repository with one worktree.
+async fn peer_worktree(rig: &Rig) -> fleet_core::WorktreeId {
     let source = rig.cwd.path().canonicalize().unwrap().join("src");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("README"), "hello\n").unwrap();
@@ -4416,14 +4588,94 @@ async fn a_refused_held_mail_never_reaches_the_transcript() {
         )
         .await
         .unwrap();
-    let worktree = rig
-        .kernel
+    rig.kernel
         .worktrees
         .create(&ctx, project.id, None, None, None)
         .await
         .unwrap()
         .worktree
-        .id;
+        .id
+}
+
+/// Queued mail whose prompt ends with an error goes again only when the agent
+/// sent no output since that prompt, also when the output is of the turn before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_mail_goes_again_only_after_an_error_without_output() {
+    for (message, sends) in [
+        ("text then fail", 1),
+        ("late then fail", 1),
+        ("ask then fail", 1),
+        ("only fail", 2),
+    ] {
+        Box::pin(acp_mail_with_an_error(message, sends)).await;
+    }
+}
+
+async fn acp_mail_with_an_error(message: &str, sends: usize) {
+    let rig = acp_lifecycle_rig(Resume).await;
+    let ctx = RequestCtx::internal();
+    let worktree = Box::pin(peer_worktree(&rig)).await;
+    let mut ids = Vec::new();
+    for harness in [FAKE, acp_fixture_harness()] {
+        let mut req = create_req(rig.cwd.path());
+        (req.harness, req.cwd, req.worktree) = (harness, None, Some(worktree));
+        req.permission_mode = Some(PermissionMode::Ask);
+        let row = Box::pin(rig.kernel.sessions.create(&ctx, req)).await;
+        ids.push(row.unwrap().id);
+    }
+    let (sender, peer) = (ids[0], ids[1]);
+    let file = |name: &str| rig.cwd.path().join(name);
+    let log = || std::fs::read_to_string(file("prompt-requests")).unwrap_or_default();
+    std::fs::write(file("block-prompt"), []).unwrap();
+    let sessions = &rig.kernel.sessions;
+    let older = sessions.send_turn(&ctx, peer, TurnInput::text("older turn"));
+    older.await.unwrap();
+    rig.wait(peer, "the older prompt", |_| log().lines().count() == 1)
+        .await;
+    let args = serde_json::json!({"to": peer, "message": message, "next_turn": true});
+    let host = rig.kernel.broker.tool_host(sender);
+    let call = fleet_harness::ToolCallCtx::default();
+    let out = host.call(call, "fleet_send_message", args).await;
+    assert!(out.text.contains("queued"), "{}", out.text);
+    std::fs::write(file("release-prompt"), []).unwrap();
+    rig.wait(peer, "the error", |row| {
+        use fleet_core::event::TurnOutcome::Failed;
+        let end = row.last_turn.as_ref().map(|end| &end.outcome);
+        !row.state.is_busy() && matches!(end, Some(Failed { .. }))
+    })
+    .await;
+    rig.turn(peer, "the person asks").await.unwrap();
+    assert_eq!(log().matches(message).count(), sends, "{}", log());
+    let start = Instant::now();
+    let told = loop {
+        let mut told = rig.items(sender).await;
+        told.retain(|item| {
+            matches!(&item.body, ItemBody::Notice(notice) if notice.code == "delivery_unknown"
+            && notice.message.ends_with("Look into its chat before you send it again."))
+        });
+        if told.len() + sends >= 2 {
+            break told.len();
+        }
+        assert!(start.elapsed() < WAIT, "{message}: no notice");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(told, 2 - sends, "{message}");
+    rig.kernel.shutdown().await;
+    let log = log();
+    assert_eq!(log.lines().count(), 3, "{log}");
+    // A refused message keeps its place: before the text of the person.
+    let last = log.lines().last().unwrap();
+    assert!(last.find(message) < last.find("the person asks"), "{last}");
+}
+
+/// A held mail whose sender lost the right to reach the session is refused
+/// at the dispatch; with a handoff context in front, the transcript still
+/// shows only what was sent, never the refused mail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_held_mail_never_reaches_the_transcript() {
+    let rig = rig().await;
+    let ctx = RequestCtx::internal();
+    let worktree = Box::pin(peer_worktree(&rig)).await;
     let in_worktree = || {
         let mut req = create_req(rig.cwd.path());
         req.cwd = None;
@@ -6810,7 +7062,8 @@ async fn acp_replacement_exit_does_not_prove_the_parked_process_exited() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sessions.get(id).await.unwrap().state, SessionState::Stopped);
+    let state = sessions.get(id).await.unwrap().state;
+    assert!(matches!(state, SessionState::Failed { .. }), "{state:?}");
     driver.shutdown().await;
 }
 
@@ -7310,6 +7563,52 @@ async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
     assert_eq!(refusal.code, fleet_protocol::ErrorCode::Internal);
     assert_eq!(refusal.message, "the session could not be read; retry");
     assert!(refusal.not_sent);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn run3_cold_handoff_staged_upload_hiding_matches_apply_and_read_errors() {
+    use fleet_core::attachment::AttachmentRequest;
+    use fleet_core::model::{SendOptions, SessionStateKind};
+    use fleet_protocol::ErrorCode;
+
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let paths = Paths::new(rig.home.path());
+    let store = fleet_daemon::attachments::Attachments::new(&paths);
+    let live = store.stage(id, "live.txt".into(), b"hi".to_vec());
+    let live = live.await.unwrap();
+    let (miss, ctx) = (live.path.with_file_name("gone.txt"), RequestCtx::internal());
+    let send = |opts| {
+        let inp = TurnInput::text("send").with_attachments([AttachmentRequest::new(&miss)]);
+        let s = &rig.kernel.sessions;
+        s.send_turn_with_options(&ctx, id, inp, opts, None)
+    };
+    let e1 = send(SendOptions::default()).await.unwrap_err();
+    let msg1 = "an attachment could not be read; check its file and retry";
+    assert!(e1.not_sent && e1.code == ErrorCode::InvalidRequest && e1.message == msg1);
+    let cond = SendOptions {
+        if_state: Some(vec![SessionStateKind::Parked]),
+        steer: false,
+    };
+    let e2 = send(cond).await.unwrap_err();
+    let msg2 = "staged upload gone: gone.txt";
+    assert!(e2.not_sent && e2.code == ErrorCode::InvalidRequest && e2.message == msg2);
+    let prior = rig.get(id).await;
+    {
+        let db = rusqlite::Connection::open(paths.db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        let sql = "UPDATE sessions SET data = json_set(data, '$.state.state', ?2) WHERE id = ?1";
+        let args = rusqlite::params![id.as_bytes(), "bad"];
+        assert_eq!(db.execute(sql, args).unwrap(), 1);
+    }
+    let e3 = send(SendOptions::default()).await.unwrap_err();
+    let cmd = fleet_store::WriteCmd::UpsertSession(prior);
+    rig.kernel.deps.store.write(cmd).await.unwrap();
+    let msg3 = "the session could not be read; retry";
+    assert!(e3.not_sent && e3.code == ErrorCode::Internal && e3.message == msg3);
     rig.kernel.shutdown().await;
 }
 
@@ -8682,4 +8981,190 @@ async fn a_task_without_a_run_never_carries_the_force() {
     let row = rig.get(s.id).await;
     assert_eq!(row.harness, FAKE, "not handed off");
     assert_eq!(row.background.len(), 1, "the new task still runs");
+}
+
+/// The real ACP adapter: its program crashes in a turn while a Stop is taken.
+#[tokio::test]
+async fn a_person_resumes_a_failed_session_in_its_conversation_without_a_second_turn() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::WithoutClose).await;
+    let file = |name| rig.cwd.path().join(name);
+    std::fs::write(file("block-prompt"), []).unwrap();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+    let row = sessions.create(&ctx, request).await.unwrap();
+    let id = row.id;
+    let sent = sessions.send_turn(&ctx, id, TurnInput::text("crash")).await;
+    sent.unwrap();
+    let start = Instant::now();
+    let until = async |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(start.elapsed() < WAIT, "the agent program");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    until(&|| file("prompt-was-sent").exists()).await;
+    let (accepted, read) = sessions.close_pauses().job_closing.arm(id);
+    let _ = tokio::join!(sessions.stop(id), async {
+        accepted.await.unwrap();
+        std::fs::write(file("crash"), []).unwrap();
+        until(&|| rig.kernel.deps.supervisor.live_count() == 0).await;
+        read.send(()).unwrap();
+    });
+    assert!(matches!(
+        rig.get(id).await.state,
+        SessionState::Failed { .. }
+    ));
+
+    std::fs::remove_file(file("crash")).unwrap();
+    let scope = fleet_protocol::request::StopScope::Session;
+    let resume = fleet_protocol::RequestBody::ResumeSession { id, scope };
+    let mut ctx = ctx;
+    ctx.caller = Caller::Person;
+    rig.kernel.handle(&ctx, resume).await.unwrap();
+    let open = rig.get(id).await;
+    assert_eq!(
+        (open.state, open.native.id),
+        (SessionState::Idle, row.native.id)
+    );
+    let prompts = || std::fs::read_to_string(file("prompt-requests")).unwrap();
+    assert_eq!(prompts().lines().count(), 1, "no turn runs again");
+    std::fs::remove_file(file("block-prompt")).unwrap();
+    rig.turn(id, "go on").await.unwrap();
+    assert_eq!(prompts().lines().count(), 2);
+    rig.kernel.shutdown().await;
+}
+
+/// Keeps the writer of the store busy until the sender answers.
+async fn hold_writer(store: &fleet_store::Store) -> std::sync::mpsc::Sender<()> {
+    let (entered, held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (entered, released) = (Mutex::new(Some(entered)), Mutex::new(released));
+    let store = store.clone();
+    tokio::spawn(async move {
+        let hold = move || {
+            entered.lock().take().unwrap().send(()).unwrap();
+            released.lock().recv_timeout(WAIT).is_ok()
+        };
+        let nothing = fleet_store::WriteCmd::Batch(Vec::new());
+        store.write_if(nothing, hold).await
+    });
+    tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+    release
+}
+
+/// The last write of an ended session can still wait in the queue of the store.
+#[tokio::test]
+async fn a_change_of_a_closed_session_waits_for_the_writes_before_it() {
+    for stop in [false, true] {
+        let rig = rig().await;
+        let (sessions, store) = (&rig.kernel.sessions, &rig.kernel.deps.store);
+        let mut row = rig.create().await;
+        sessions.park(row.id).await.unwrap();
+        let reason = "boom".into();
+        row.state = SessionState::Failed { reason };
+        let release = hold_writer(store).await;
+        let failed = fleet_store::WriteCmd::UpsertSession(row.clone());
+        store.write_nowait(failed).await.unwrap();
+        let change = async {
+            if stop {
+                return sessions.stop(row.id).await;
+            }
+            row.title = "new".into();
+            let title = Some(row.title.clone());
+            sessions.update(row.id, title, None, None).await.map(drop)
+        };
+        let (changed, ()) = tokio::join!(Box::pin(change), async {
+            while store.stats().queue_depth < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            release.send(()).unwrap();
+        });
+        changed.unwrap();
+        let now = rig.get(row.id).await;
+        assert_eq!((now.state, now.title), (row.state, row.title));
+    }
+}
+
+/// The real ACP adapter: a Stop asks again for the close of a failed session.
+#[tokio::test]
+async fn a_second_stop_keeps_the_first_failure() {
+    use fleet_core::{OperationId, Timestamp};
+    use fleet_protocol::StopScope;
+    use fleet_store::{WriteCmd, acp_lifecycle as state};
+
+    for refused in [false, true] {
+        let rig = acp_lifecycle_rig(Resume).await;
+        let (sessions, store) = (&rig.kernel.sessions, &rig.kernel.deps.store);
+        let mut ctx = RequestCtx::internal();
+        let mut request = create_req(rig.cwd.path());
+        request.harness = acp_fixture_harness();
+        let id = sessions.create(&ctx, request).await.unwrap().id;
+        sessions.park(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        let reason = "boom".into();
+        row.state = SessionState::Failed { reason };
+        let binding = store.read(move |conn| state::binding(conn, id)).await;
+        let key = binding.unwrap().unwrap().key;
+        let attempt = OperationId::new();
+        let change = state::OperationChange::Begin {
+            session: id,
+            generation: None,
+            attempt,
+            kind: state::OperationKind::Close,
+            reply_deadline: Some(Timestamp(i64::MAX)),
+        };
+        let failure = state::OperationFailure {
+            reason: "not confirmed".into(),
+            settled: true,
+        };
+        let failed = WriteCmd::Batch(vec![
+            WriteCmd::ChangeAcpOperation {
+                key: key.clone(),
+                change,
+            },
+            WriteCmd::FinishAcpClose {
+                key: key.clone(),
+                attempt,
+                row: row.clone(),
+                outcome: Err(failure),
+            },
+            WriteCmd::SetDispatchFailure(id, Some(TurnId::new())),
+        ]);
+        store.write(failed).await.unwrap();
+        if refused {
+            std::fs::write(rig.cwd.path().join("refuse-close"), []).unwrap();
+        }
+        ctx.caller = Caller::Person;
+        let early = sessions.resume(&ctx, id, StopScope::Session).await;
+        let once = "not confirmed. Stop this session, then resume it. \
+                    If that does not help, restart Fleet.";
+        assert_eq!(early.unwrap_err().message, once);
+        let stopped = sessions.stop(id).await;
+        let retried = "ACP native close retry was not confirmed";
+        assert_eq!(stopped.is_err_and(|e| e.message.contains(retried)), refused);
+        let closes = std::fs::read_to_string(rig.cwd.path().join("close-requests"));
+        assert_eq!(closes.unwrap().lines().count(), 1, "refused: {refused}");
+        assert_eq!(rig.get(id).await.state, row.state, "refused: {refused}");
+        let count = "SELECT count(*) FROM session_dispatch_failure WHERE session_id = ?1";
+        let marks = store.read(move |conn| {
+            let repair: i64 = conn.query_row(count, [id.as_bytes()], |row| row.get(0))?;
+            let failed = |state| matches!(state, state::OperationState::Failed { .. });
+            let left = state::operation(conn, &key)?;
+            let left = left.map(|op| (op.attempt != attempt, failed(op.state)));
+            Ok((left, repair))
+        });
+        // No repair parks it later. The refusal belongs to the new attempt.
+        let left = refused.then_some((true, true));
+        assert_eq!(marks.await.unwrap(), (left, 0));
+
+        let opened = sessions.resume(&ctx, id, StopScope::Session).await;
+        assert_eq!(opened.is_err(), refused, "{opened:?}");
+        if !refused {
+            let open = rig.get(id).await;
+            let own = (SessionState::Idle, row.native.id);
+            assert_eq!((open.state, open.native.id), own);
+        }
+        rig.kernel.shutdown().await;
+    }
 }

@@ -709,8 +709,9 @@ async fn scale_smoke_200_children() {
         let sup = sup.clone();
         set.spawn(async move {
             sup.spawn(
+                // Longer than all starts take on a busy computer.
                 SpawnSpec::new("sleep")
-                    .arg("5")
+                    .arg("60")
                     .stdin(StdioMode::Null)
                     .stdout(StdioMode::Null),
             )

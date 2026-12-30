@@ -331,7 +331,7 @@ struct ResumedView {
     state: &'static str,
     /// Sessions reopened by this call (empty: nothing was stopped).
     resumed: Vec<String>,
-    /// Stopped descendants that could not be reopened, with the reason.
+    /// Stopped descendants that could not be reopened, and failed ones, with the reason.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     refused: Vec<RefusedView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -657,7 +657,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_reuse",
-        description = "DESTRUCTIVE: take a fleet-owned checkout for a new task, keeping its path and slug. Without force=true a named checkout must be recycled, idle and unchanged since, with no file that Git ignores directly in the main folder; force=true stops its sessions and permits discarding uncommitted changes. Recycled checkouts are reset as finished tasks. Every reuse discards tracked changes and deletes untracked and ignored files, preserving target/ and paths in Project.reuse.keep. If worktree is absent, the most recently recycled checkout is selected; create_if_none defaults true only in that case and creates a fresh worktree when none is recyclable. Returns the worktree Ready directly, with a note identifying the retired worktree id or fresh-worktree fallback. Requires the daemon's worktree.reuse feature.",
+        description = "DESTRUCTIVE: take a fleet-owned checkout for a new task, keeping its path and slug. Without force=true a named checkout must be recycled, idle and unchanged since, with no file that Git ignores directly in the main folder; force=true needs a named worktree, stops its sessions and permits discarding uncommitted changes. Recycled checkouts are reset as finished tasks. Every reuse discards tracked changes and deletes untracked and ignored files, preserving target/ and paths in Project.reuse.keep. If worktree is absent, the most recently recycled checkout is selected; create_if_none defaults true only in that case and creates a fresh worktree when none is recyclable. Returns the worktree Ready directly, with a note identifying the retired worktree id or fresh-worktree fallback. Requires the daemon's worktree.reuse feature.",
         annotations(
             title = "Reuse worktree",
             read_only_hint = false,
@@ -1406,6 +1406,13 @@ impl FleetMcp {
         }
         let mut wanted = Vec::with_capacity(args.paths.len());
         for path in &args.paths {
+            #[cfg(windows)]
+            if !std::path::Path::new(path).is_absolute() {
+                return Err(ToolError::invalid("`paths` must be an absolute path"));
+            }
+            #[cfg(windows)]
+            wanted.push(std::path::PathBuf::from(path));
+            #[cfg(not(windows))]
             wanted.push(absolute_path("paths", path)?);
         }
         let client = self.client().await?;
@@ -3270,6 +3277,21 @@ mod tests {
                     .map(Slug::as_str),
                 Some("aux")
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worktree_attach_refuses_relative_and_passes_raw_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opt = crate::McpOptions::stdio(fleet_client::Paths::new(tmp.path())).without_spawn();
+        let (mcp, id) = (FleetMcp::new(opt), ProjectId::new().to_string());
+        let (a, b) = ([r"rel\sec"], [r"C:\good", r"\\192.0.2.1\s\sec"]);
+        for (ps, rel) in [(a.as_slice(), true), (b.as_slice(), false)] {
+            let a = serde_json::from_value(serde_json::json!({"project": &id, "paths": ps}));
+            let e = mcp.worktree_attach(a.unwrap()).await.unwrap_err();
+            let m = e.message();
+            assert!(m.contains("absolute") == rel && !m.contains("sec") && !m.contains("UNC"));
         }
     }
 }

@@ -11,7 +11,7 @@ use fleet_store::WriteCmd;
 use super::super::actor::{CallError, CloseCmd, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
-use super::{MAX_ATTEMPTS, NOTICE_WAIT, RETRY_PAUSE, check_live_admission, kind_of};
+use super::{MAX_ATTEMPTS, NOTICE_WAIT, RETRY_PAUSE, check_target, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::Reach;
@@ -49,7 +49,8 @@ impl Env {
                     if let Some((reach, caller)) = admission
                         && admitted.as_ref() != Some(&live.generation)
                     {
-                        check_live_admission(reach, caller, &live).await?;
+                        let auth = reach.authority(caller).await;
+                        check_target(self, &auth, id, Some(&live)).await?;
                         admitted = Some(live.generation.clone());
                     }
                     if mode == CloseMode::Stop {
@@ -80,6 +81,7 @@ impl Env {
                                 .is_some_and(|current| Arc::ptr_eq(&current, &live))
                         {
                             stopping.announce(self);
+                            stopping.accepted.cancel();
                         }
                         Some((close.mode, close.result.subscribe()))
                     };
@@ -156,7 +158,7 @@ impl Env {
                             && let Some((reach, caller)) = admission
                         {
                             let auth = reach.authority(caller).await;
-                            reach.check_reach(&auth, id).await?;
+                            check_target(self, &auth, id, None).await?;
                         }
                         stop = stop.or_else(|| self.cancel_queued_open(id));
                     }
@@ -166,6 +168,14 @@ impl Env {
                 }
                 None => {
                     if let Ok(claim) = self.claim(id) {
+                        // The claim keeps the row. A stop that ended a reopen was compared before.
+                        if mode == CloseMode::Stop
+                            && stop.is_none()
+                            && let Some((reach, caller)) = admission
+                        {
+                            let auth = reach.authority(caller).await;
+                            check_target(self, &auth, id, None).await?;
+                        }
                         let usage = if mode == CloseMode::Stop {
                             stop.get_or_insert_with(|| self.line_up(id, true));
                             self.usage_mark(id)
@@ -205,6 +215,8 @@ impl Env {
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
     ) -> ServiceResult<()> {
+        // As for an edit: this must see the failure that an ended actor stored.
+        self.store().flush().await?;
         let mut session = self.load(id).await?;
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
@@ -215,6 +227,14 @@ impl Env {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(self);
+            // From here on it can wait for a job, or ask the agent again.
+            stopping.accepted.cancel();
+        }
+        // A dispatch repair does not park a failed session that was stopped.
+        if mode == CloseMode::Stop && matches!(session.state, SessionState::Failed { .. }) {
+            self.store()
+                .write(WriteCmd::SetDispatchFailure(id, None))
+                .await?;
         }
         if mode == CloseMode::Stop
             && session.harness.kind == HarnessKind::Acp
@@ -249,13 +269,8 @@ impl Env {
         let target = match (mode, &session.state) {
             // Already terminal: nothing to do. (A `Failed` session keeps its
             // reason; stopping it must not turn it into a plain `Stopped`.)
-            (CloseMode::Stop, SessionState::Failed { .. }) => {
-                self.store()
-                    .write(WriteCmd::SetDispatchFailure(id, None))
-                    .await?;
-                return Ok(());
-            }
-            (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
+            (CloseMode::Park, SessionState::Parked)
+            | (CloseMode::Stop, SessionState::Stopped | SessionState::Failed { .. }) => {
                 return Ok(());
             }
             (CloseMode::Park, state) => {
@@ -276,7 +291,7 @@ impl Env {
                 notice: Notice {
                     severity: Severity::Info,
                     code: "ancestor_stopped".into(),
-                    message: "an ancestor session was stopped".into(),
+                    message: "a stop of an ancestor session was requested".into(),
                     limit: None,
                     compaction: None,
                 },

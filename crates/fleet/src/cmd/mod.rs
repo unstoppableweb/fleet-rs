@@ -51,6 +51,17 @@ use anyhow::Result;
 use crate::cli::{Cli, Command, ServeCommand};
 use crate::ctx::Ctx;
 
+#[cfg(windows)]
+pub(crate) fn check_cli_path(path: &std::path::Path) -> std::io::Result<()> {
+    fleet_core::check_local_path(path, false, false)
+}
+
+pub(crate) fn cli_abs(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    check_cli_path(path)?;
+    std::path::absolute(path)
+}
+
 pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     let ctx = Ctx::new(&cli);
     match cli.command {

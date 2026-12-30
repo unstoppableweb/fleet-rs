@@ -637,13 +637,12 @@ pub struct DaemonStatus {
     /// Processes of an earlier fleetd run may still be alive (a child in
     /// [`earlier_children`](Self::earlier_children), or a damaged registry):
     /// no caller outside fleetd's own process tree and session is treated as
-    /// the person until every one is proven gone. fleetd never signals them;
-    /// the person stops them by hand. Absent when false.
+    /// the person until every one is proven gone. fleetd never signals them.
+    /// Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside_callers_limited: bool,
     /// The earlier run's child registry (`run/children.json`) could not be
-    /// read or parsed, so what it left is unknown; the person removes the
-    /// file by hand once no earlier fleetd process runs. Absent otherwise.
+    /// read or parsed, so what it left is unknown. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_registry_problem: Option<String>,
     /// Why the agent build environment could not be prepared at startup.
@@ -657,69 +656,10 @@ pub struct DaemonStatus {
     pub in_job: bool,
 }
 
-/// The recovery from an earlier fleetd run's leftovers: the same steps
-/// wherever fleet shows them (`fleet daemon status`, a refusal). `fleetd_pid`
-/// is the running fleetd's own pid; `home` is its resolved data root. The
-/// registry path and the final `fleet --home ... daemon start` name that
-/// home, so the restart uses the same home whatever the person's default is.
-#[must_use]
-pub fn leftover_recovery(fleetd_pid: u32, home: &str) -> String {
-    let registry = format!("{}/run/children.json", home.trim_end_matches('/'));
-    format!(
-        "To recover, the person does these steps: (1) for each `still running` row, \
-         check that `ps -o lstart=,command= -p \
-         <pid>` shows exactly the start time and the program that the row shows, then stop it \
-         yourself; never stop a row that cannot be confirmed. The limit lifts by itself within \
-         about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a \
-         damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM \
-         {fleetd_pid}` (`fleet daemon stop` is refused during the limit); (3) wait until that \
-         fleetd process has exited (`ps -p {fleetd_pid}` lists nothing): fleetd closes its socket \
-         before it writes the registry, so `fleet daemon status` saying it is not running is too \
-         early; (4) only then remove {registry}. Removing it does not prove that the leftovers \
-         are gone, so do it only after step 1; (5) run `fleet --home {home} daemon start`. An \
-         agent reports the leftovers to its person or lead and stops nothing; fleet never \
-         signals a saved process id.",
-        home = shell_word(home),
-    )
-}
-
-/// `text` as one POSIX shell word: as is when it holds only characters the
-/// shell takes literally, else in single quotes.
-fn shell_word(text: &str) -> std::borrow::Cow<'_, str> {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
-    if !text.is_empty() && text.chars().all(plain) {
-        text.into()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''")).into()
-    }
-}
-
-#[cfg(test)]
-mod leftover_recovery_tests {
-    /// The restart names the daemon's own home, quoted for the shell when
-    /// it must be.
-    #[test]
-    fn the_restart_step_names_the_daemons_home() {
-        let text = super::leftover_recovery(42, "/tmp/other home/it's");
-        assert!(
-            text.contains(r"(5) run `fleet --home '/tmp/other home/it'\''s' daemon start`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("remove /tmp/other home/it's/run/children.json"),
-            "{text}"
-        );
-        let text = super::leftover_recovery(42, "/srv/fleet-b/");
-        assert!(
-            text.contains("`fleet --home /srv/fleet-b/ daemon start`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("remove /srv/fleet-b/run/children.json"),
-            "{text}"
-        );
-    }
-}
+/// How each reader learns what ends the limit. It can be an agent, so the way
+/// itself stands only in `fleet daemon status`, in a terminal of the person.
+pub const LEFTOVER_ASK: &str = "An agent asks the person at this computer and stops nothing. The \
+     person runs `fleet daemon status` in a terminal (same `--home`, if used): it says what to do.";
 
 /// Why an [`EarlierChild`] is listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -870,6 +810,9 @@ pub struct DelegationRow {
     /// This delegate is overdue to receive a report from one of its children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_overdue: Option<String>,
+    /// This delegate has shown no sign of work for hours, and Fleet sees no reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_sign_of_work: Option<String>,
 }
 
 impl From<Delegation> for DelegationRow {
@@ -877,6 +820,7 @@ impl From<Delegation> for DelegationRow {
         Self {
             delegation,
             notice_overdue: None,
+            no_sign_of_work: None,
         }
     }
 }
@@ -1365,7 +1309,8 @@ pub struct ResumeOutcome {
     /// Newly reopened descendants with saved choices to reaffirm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_reaffirm: Vec<ResumeReaffirmation>,
-    /// Stopped descendants (tree scope only) that could not be reopened.
+    /// Stopped descendants that could not be reopened, and failed ones, which
+    /// only the person resumes, one by one (tree scope only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<ResumeRefusal>,
 }

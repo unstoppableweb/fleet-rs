@@ -418,7 +418,8 @@ pub(super) async fn write_message(
     flush(sock, &mut buf, limit, None).await
 }
 
-/// Runs until the queue is closed, `close` fires, or a write fails.
+/// Runs until `close` fires, its sender is gone, or a write fails. A closed
+/// queue alone ends nothing: the close mode can come after it.
 ///
 /// Returns `Err` only for transport failures (including the write timeout);
 /// the connection task treats any return as "writer finished".
@@ -459,10 +460,7 @@ pub(super) async fn run_writer(
                 flush(&mut sock, &mut buf, write_timeout, None).await?;
                 return sock.shutdown().await;
             }
-            msg = rx.recv() => {
-                let Some(first) = msg else {
-                    return Ok(());
-                };
+            Some(first) = rx.recv() => {
                 append(&mut sock, &mut buf, write_timeout, codec, &accounts, first).await?;
                 for _ in 1..BATCH_MESSAGES {
                     if buf.len() >= BATCH_BYTES {
@@ -608,6 +606,51 @@ mod tests {
                 assert!(text.contains(&expected), "{text} lacks {expected}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queue_that_closes_first_does_not_lose_the_goodbye() {
+        use futures::StreamExt as _;
+        use tokio_util::codec::FramedRead;
+
+        let limit = Duration::from_secs(30);
+        let start = || {
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let (out, queue) = mpsc::channel(1);
+            let (close, mode) = watch::channel(None);
+            let accounts = AccountOutput {
+                understands: false,
+                labels: None,
+                handoff: false,
+                focused: false,
+                session_labels: false,
+            };
+            let write_half = server.into_split().1;
+            let writer = run_writer(write_half, queue, mode, Codec::Json, limit, accounts);
+            let wire = FramedRead::new(client, fleet_protocol::ClientCodec::new(Codec::Json));
+            (wire, out, close, Box::pin(writer))
+        };
+        let reason = GoodbyeReason::LeaseExpired;
+        for queue_first in [true, false] {
+            let (mut wire, out, close, mut writer) = start();
+            if queue_first {
+                drop(out);
+                assert!(futures::poll!(&mut writer).is_pending());
+                close.send(Some(CloseMode::Goodbye(reason))).unwrap();
+            } else {
+                close.send(Some(CloseMode::Goodbye(reason))).unwrap();
+                drop(out);
+            }
+            tokio::time::timeout(limit, writer).await.unwrap().unwrap();
+            let end = wire.next().await.unwrap().unwrap().unwrap();
+            assert_eq!(end, ServerMessage::Goodbye { reason });
+        }
+        // The connection task is gone: no mode comes, and the writer ends.
+        let (mut wire, _out, close, writer) = start();
+        drop(close);
+        tokio::time::timeout(limit, writer).await.unwrap().unwrap();
+        assert!(wire.next().await.is_none());
     }
 
     #[cfg(unix)]

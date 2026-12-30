@@ -146,7 +146,10 @@ pub const fn mode_for(state: &SessionState, facts: Facts) -> Mode {
             None => Mode::Resume,
             Some(why) => Mode::Blocked(why),
         },
-        SessionState::Failed { .. } => Mode::Blocked("This session failed"),
+        SessionState::Failed { .. } => Mode::Blocked(match facts.resume_blocker {
+            None => "This session failed. Resume it to send a message",
+            Some(_) => "This session failed. Start a new session to go on",
+        }),
     }
 }
 
@@ -589,7 +592,10 @@ mod tests {
             mode_for(&SessionState::Stopped, facts),
             Mode::Blocked("no conversation")
         );
-        // The blocker is about a stopped session only.
+        let failed = SessionState::Failed { reason: "x".into() };
+        let mode = mode_for(&failed, facts);
+        assert!(matches!(mode, Mode::Blocked(why) if why.contains("Start a new session")));
+        // The blocker is about an ended session only.
         assert_eq!(mode_for(&SessionState::Parked, facts), Mode::Resume);
     }
 

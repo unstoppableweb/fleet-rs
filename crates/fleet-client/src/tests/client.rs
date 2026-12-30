@@ -3507,3 +3507,85 @@ async fn windows_shutdown_and_wait_rejects_generic_stream_without_sending_shutdo
         srv.await.unwrap();
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_methods_reject_invalid_path_components_before_absolute() {
+    use fleet_core::{ProjectId, model::ProjectSource as Src};
+    use fleet_protocol::{AttachOutcome, AttachResult};
+    use std::{io::ErrorKind as K, path::PathBuf};
+    fn chk<T>(r: crate::Result<T>) {
+        let ok = matches!(r, Err(ClientError::Io { source, .. })
+            if source.kind() == K::InvalidInput
+                && ["token", "secret", "host"].iter().all(|s| !source.to_string().contains(s)));
+        assert!(ok);
+    }
+    let clean = |m: &str| ["token", "secret", "host"].iter().all(|s| !m.contains(s));
+    let ((cl, mut fake), pid, ap) = (pair().await, ProjectId::new(), crate::AddProject::new);
+    let url = "https://e.invalid/r.git".into();
+    let rem = Src::Remote { url };
+    for bad in [
+        r"C:\w\repo.",
+        r"C:\w\repo ",
+        r"C:\w\CON",
+        r"\\server\share",
+        "C://foo",
+        "file://token@host/share/repo?secret=1",
+    ] {
+        let p = PathBuf::from(bad);
+        let j = serde_json::json!({"harness":{"kind":"claude"},"cwd":bad});
+        let cs: fleet_protocol::CreateSession = serde_json::from_value(j).unwrap();
+        let imp = fleet_core::import::ImportSourceKind::Canopy;
+        chk(cl.create_session(cs.clone()).await);
+        chk(cl.create_session_with_turn(cs.clone()).await);
+        let sub = cl.create_session_with_turn_and_subscribe(cs).await;
+        chk(sub.map(|_| ()));
+        chk(cl.detect_imports(None, vec![p.clone()]).await);
+        chk(cl.scan_import(imp, p.clone()).await);
+        let opt = fleet_core::import::ImportOptions::default();
+        chk(cl.apply_import(imp, p.clone(), vec![], opt).await);
+        chk(cl.add_project(ap(Src::Local { path: p.clone() })).await);
+        chk(cl.add_project(ap(rem.clone()).seeded_from(p.clone())).await);
+        chk(cl.update_project(pid, Some(p.clone()), None).await);
+        chk(cl.attach_worktree(pid, p.clone(), None).await);
+        let r = cl.attach_worktrees(pid, [p.clone()]).await.unwrap();
+        let AttachOutcome::Failed(pe) = &r[0].outcome else {
+            panic!("{r:?}")
+        };
+        assert!(
+            r.len() == 1
+                && r[0].path.as_os_str().is_empty()
+                && pe.code == ErrorCode::InvalidRequest
+        );
+        assert!(clean(&pe.message) && !pe.message.contains("invalid Windows path"));
+        if bad == "C://foo" {
+            assert!(pe.message.contains("doubled separator") && !pe.message.contains("not a URL"));
+        }
+    }
+    let (g1, c2) = (std::path::absolute("wt1").unwrap(), cl.clone());
+    let g2 = abs_work("wt2");
+    let ps = vec!["wt1".into(), r"C:\w\CON".into(), g2.clone()];
+    let call = tokio::spawn(async move { c2.attach_worktrees(pid, ps).await });
+    let req = fake.request().await;
+    let RequestBody::AttachWorktrees { paths: got, .. } = req.body else {
+        panic!()
+    };
+    assert_eq!(got, [g1.clone(), g2.clone()]);
+    let rs: Vec<_> = got
+        .into_iter()
+        .map(|path| AttachResult {
+            outcome: AttachOutcome::Attached(attached_entry(&path)),
+            path,
+        })
+        .collect();
+    fake.respond(req.id, ResponseBody::WorktreesAttached(rs))
+        .await;
+    let out = call.await.unwrap().unwrap();
+    let empty = PathBuf::new();
+    let ps: Vec<_> = out.iter().map(|r| &r.path).collect();
+    assert_eq!(ps, [&g1, &empty, &g2]);
+    assert!(out[0].outcome.entry().is_some() && out[2].outcome.entry().is_some());
+    assert!(
+        matches!(&out[1].outcome, AttachOutcome::Failed(e) if e.code == ErrorCode::InvalidRequest)
+    );
+}

@@ -221,7 +221,10 @@ reported background work, or a retry. An optional `notice_overdue` diagnostic is
 delegate's row: that delegate is still owed a completion notice from one of its
 own children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. This does not mark the report read or change the
-delegate's status or queue place. A queued one (status or
+delegate's status or queue place. An optional `no_sign_of_work` says that the delegate has shown none
+for 4 hours (no turn started or ended, no approval, no output in a turn) and that Fleet sees no
+reason. It stands only here: Fleet sends no notice about it and ends nothing. Look at the
+transcript, then wait, write to the delegate or stop it. A queued one (status or
 phase `queued`) carries `waiting_on`: `max_tree_concurrency` (a slot of your tree) or
 `max_live_sessions` (a free session of the daemon), and its `queue_position`
 (far back in the daemon's queue, `queue_position_over: 1000` instead). The tools
@@ -346,12 +349,23 @@ mode, with an open plan or question, at a usage limit, or when your session is p
 Then the line comes with the next turn from the person or with the next report. A stop or a restart
 of Fleet can lose it.
 
+**Lost follow-ups.** The same line comes when Fleet drops your `fleet_delegate_message` that it still holds,
+behind the run or for a slot: "Follow-up to <delegate> (<first words>) was not sent." It can come with the report of
+the run, or before it. Fleet sends nothing again by itself. If more of your messages waited together, you get one line
+with the first words of the first one. You never read the words of another agent. The words are missing if your message is long and starts with a session ID. A delegate that was stopped or that
+failed takes no message: look at its state in `fleet_delegates` before you send it again.
+No line does not mean that the follow-up arrived. There is none when Fleet did not hold the text any more (it had its
+slot or was in its start), after a restart of Fleet, and while your own `fleet_delegate_stop` of the delegate runs.
+A successful stop answer names the follow-up (`unsent_followups`). After a stop that failed, look in your transcript
+for a follow-up that was dropped.
+
 **If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
 
 With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
+In an open run of a delegate, a line about a lost message starts no turn.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
@@ -360,7 +374,8 @@ recorded as failed, and the parent gets the reason. The first-turn check
 still applies.
 
 `fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
-`tree`: it and everything below). Stopping is idempotent and, for
+`tree`: it and everything below). When the delegate itself does not stop, a `tree` call
+fails, but the delegates below it can have ended all the same. Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable. A stop also ends every reopen that waits for the end of the last run or for
@@ -389,11 +404,12 @@ The last answer of its run goes to its parent, and the turn tells it so. If that
 Other idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
-or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
+or `held_until_next_turn`. For the last two, `note` ends with "A restart of Fleet can lose this message."
+A peer message wakes an eligible parked top-level session by default.
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
-starting, the tool can return `queued` without a `note`: a new session without a first turn starts
+starting, the tool can return `queued` without a reason in `note`: a new session without a first turn starts
 one for the message when its start is complete. While Fleet must still
 continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
 held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.

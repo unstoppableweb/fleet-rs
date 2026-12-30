@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::attachments::{InitialCopies, Resolved};
 use crate::broker::MailClaimHandle;
 use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
-use crate::reach::{Reach, SendGuard};
+use crate::reach::{CallerAuthority, Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
 use fleet_core::event::{Decision, EventKind, Notice, Provenance, TurnInput};
@@ -426,14 +426,29 @@ impl TurnPlan {
     }
 }
 
-async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
-    let auth = reach.authority(caller).await;
+/// Compares a caller with the session that it stops or interrupts: with the mode that the
+/// live harness runs, else with the mode that the row shows. A reopen never runs a higher one.
+pub(super) async fn check_target(
+    env: &Env,
+    auth: &CallerAuthority,
+    id: SessionId,
+    live: Option<&Live>,
+) -> ServiceResult<()> {
+    let refused = |error: ServiceError| error.unsent(UnsentCause::CallerRefused);
+    let Some(live) = live else {
+        let row = env.load(id).await.map_err(|mut error| {
+            let text = format!("Fleet could not compare the permissions of session {id}");
+            error.message = format!("{text}, so it went no further: {}", error.message);
+            refused(error)
+        })?;
+        return Reach::check_target_mode(auth, id, row.permission_mode).map_err(refused);
+    };
     let ceiling = {
         let settings = live.settings.lock();
         let turn = *live.turn_mode.lock();
         super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
     };
-    Reach::check_target_mode(&auth, live.id, ceiling)
+    Reach::check_target_mode(auth, live.id, ceiling).map_err(refused)
 }
 
 impl Env {
@@ -471,7 +486,23 @@ impl Env {
             return Err(refusal);
         }
         let files = Some(input.attachments.clone());
-        let staged = self.attachments.staged_uploads(id, files).await;
+        let mut hide = input.meta.is_stored_only();
+        if !hide && !input.attachments.is_empty() {
+            let may_apply = !matches!(&plan.dispatch_fence, Some(f) if f.capacity.is_some())
+                && super::handoff::may_hand_off(
+                    &provenance,
+                    options.is_some_and(|o| o.if_state.is_some()),
+                    plan.held_first() || plan.usage_stop.is_some(),
+                    plan.scheduled,
+                );
+            let st = self.store();
+            let s = st.read(move |c| fleet_store::sessions::get(c, id)).await;
+            hide = s.map_or(true, |s| {
+                s.and_then(|s| s.handoff)
+                    .is_some_and(|h| h.applying.is_some() || (may_apply && h.pending.is_some()))
+            });
+        }
+        let staged = self.attachments.staged_uploads_for(id, files, hide).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses
@@ -1076,6 +1107,9 @@ impl Env {
         if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
+            if self.deps.shutdown.is_cancelled() {
+                return Err(refuse(ServiceError::shutting_down()));
+            }
             return Err(refuse(error));
         }
         // Held until the turn has started (or the start failed).
@@ -1122,7 +1156,7 @@ impl Env {
             }
             SessionState::Failed { reason } => {
                 return Err(refuse(ServiceError::conflict(format!(
-                    "session {id} failed: {reason}"
+                    "session {id} failed: {reason}. Not sent. A person can resume it, then send"
                 ))));
             }
             // A parent's follow-up takes the held reports, too. A retry only repeats
@@ -1387,7 +1421,7 @@ impl Env {
         if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
             && let Some(hooks) = self.hooks()
         {
-            hooks.told(id, notice.message.clone());
+            hooks.told(id, notice.message.clone(), true);
         }
         loop {
             let changed = self.index.slot_changed();
@@ -1464,7 +1498,7 @@ impl Env {
         let saved_row = session.clone();
         let current = super::replay::family(&session.harness);
         let id = session.id;
-        let stopped = matches!(session.state, SessionState::Stopped);
+        let stopped = !session.state.is_live() && session.state != SessionState::Parked;
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
@@ -1527,7 +1561,7 @@ impl Env {
                 .hold_for_cwd_preflight(&session.cwd, applying_handoff)
                 .await
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.unsent_cause == Some(UnsentCause::Shutdown) {
                         e
                     } else {
                         ServiceError::conflict(format!(
@@ -1913,7 +1947,8 @@ impl Env {
         match self.index.get(id) {
             Some(Slot::Live(live)) => {
                 if let Some((reach, caller)) = admission {
-                    check_live_admission(reach, caller, &live).await?;
+                    let auth = reach.authority(caller).await;
+                    check_target(self, &auth, id, Some(&live)).await?;
                 }
                 live.call(make).await.map_err(|e| e.into_service(id))
             }
@@ -2102,12 +2137,12 @@ impl Env {
                             "session {id} was stopped"
                         ))));
                     }
-                    // A failed session cannot be resumed: no open can end
+                    // Only a person's Resume opens a failed session: no open can end
                     // the attempt, so the answer does not wait for one
                     //.
                     SessionState::Failed { reason } => {
                         return Err(failed(ServiceError::conflict(format!(
-                            "session {id} failed ({reason}); a failed session cannot be resumed"
+                            "session {id} failed ({reason}); only a person can resume it"
                         ))));
                     }
                     _ => {}
@@ -2622,6 +2657,19 @@ impl Env {
         .map(drop)
     }
 
+    /// Compares in the close itself. After a refusal the next round compares again and says why.
+    pub(super) fn recheck(self: &Arc<Self>, auth: &CallerAuthority, live: &Arc<Live>) -> ParkGuard {
+        let all = Arc::new((Arc::clone(self), auth.clone(), Arc::clone(live)));
+        let reach: Option<SendGuard> = Some(Arc::new(move || {
+            let all = Arc::clone(&all);
+            Box::pin(async move { check_target(&all.0, &all.1, all.2.id, Some(&all.2)).await })
+        }));
+        ParkGuard {
+            reach,
+            dispatch_fence: None,
+        }
+    }
+
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
@@ -2629,7 +2677,12 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         stopping: Arc<tree::TreeStop>,
+        auth: Option<&CallerAuthority>,
     ) -> ServiceResult<()> {
+        if let Some(auth) = auth {
+            let live = self.index.live(id);
+            check_target(self, auth, id, live.as_deref()).await?;
+        }
         self.close_session(
             id,
             CloseMode::Stop,

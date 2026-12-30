@@ -97,6 +97,7 @@ fn client_message(error: &ClientError) -> String {
                     "The target is in a state that does not allow this; inspect it with fleet_session, fleet_worktrees or fleet_worktree_groups."
                 }
                 ErrorCode::Unavailable if e.message.contains("restarts Fleet") => "Ask the person.",
+                ErrorCode::Unavailable if e.message.contains("An agent asks") => "Ask the person.",
                 ErrorCode::Unavailable | ErrorCode::ResourceExhausted => {
                     "Transient: retry shortly (reuse the same idempotency_key for mutations)."
                 }
@@ -173,6 +174,14 @@ mod tests {
             "slow",
         )));
         assert!(e.message().contains("may still have been applied"));
+    }
+
+    /// As the Codex harness says it for a damaged thread list.
+    #[test]
+    fn a_refusal_that_only_the_person_can_end_has_no_retry_hint() {
+        let text = "To try again does not help. An agent asks the person at this computer";
+        let e = ToolError::from(ClientError::Daemon(ProtoError::unavailable(text)));
+        assert_eq!(e.message(), format!("Unavailable: {text}. Ask the person."));
     }
 
     #[test]

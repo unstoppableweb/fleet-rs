@@ -613,7 +613,7 @@ impl Env {
                                     // the actor applied the mode.
                                     mode_edit: patch
                                         .permission_mode
-                                        .map(|mode| live.mode_edit_pending(mode)),
+                                        .map(|mode| live.mode_edit_pending(mode, guard.is_some())),
                                     reply,
                                 }))
                             },
@@ -654,6 +654,8 @@ impl Env {
         patch: &RowPatch,
         guard: Option<&crate::reach::SendGuard>,
     ) -> ServiceResult<Session> {
+        // The last write of an actor that ended can still wait in the queue.
+        self.store().flush().await?;
         patch.refuse_at_shutdown(self.is_closing())?;
         let mut row = self.load(id).await?;
         patch.check_settings(&row, false)?;

@@ -981,7 +981,16 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
     drop(hung);
     assert!(waits.await.is_err());
     assert_eq!(connector.shutdowns.load(Ordering::SeqCst), 0);
-    std::fs::remove_dir(tmp).unwrap();
+    std::fs::remove_dir(&tmp).unwrap();
+    // Nor does a file that takes each write and refuses the sync.
+    #[cfg(unix)]
+    {
+        let before = std::fs::read(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &tmp).unwrap();
+        assert!(first.inner.persist().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&tmp).unwrap();
+    }
     // A write after the shutdown began does not replace the file.
     first.shutdown().await;
     first.inner.state.lock().quarantined.clear();
@@ -1098,30 +1107,36 @@ async fn a_fallback_retire_keeps_the_thread_refused_until_the_stop_is_confirmed(
 async fn an_unreadable_log_refuses_every_thread_and_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("codex-quarantine.json");
-    std::fs::write(&path, b"{ not json").unwrap();
     let connector = Arc::new(FakeConnector {
         own_pid: true,
         ..FakeConnector::default()
     });
-    let pool = Pool::with_quarantine_log(
-        Arc::clone(&connector) as Arc<dyn Connector>,
-        PoolConfig::default(),
-        path.clone(),
-    );
-    assert!(matches!(
-        pool.await_release("any-thread", Duration::from_millis(100))
-            .await,
-        Err(CodexError::QuarantineLog(_))
-    ));
-    let lease = pool.acquire(&profile("a")).await.unwrap();
-    assert!(
-        lease
-            .quarantine("th-1", "archive timed out", Duration::from_secs(1))
-            .await
-            .is_err()
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
-    drop(lease);
+    let cut = br#"{"threads":[{"thread":"th-"#;
+    for bytes in [&[][..], &[0; 40][..], &cut[..]] {
+        std::fs::write(&path, bytes).unwrap();
+        let pool = Pool::with_quarantine_log(
+            Arc::clone(&connector) as Arc<dyn Connector>,
+            PoolConfig::default(),
+            path.clone(),
+        );
+        let wait = Duration::from_millis(100);
+        let refused = pool.await_release("any-thread", wait).await.unwrap_err();
+        assert!(matches!(refused, CodexError::QuarantineLog(_)));
+        // An agent can read it: whom to ask, and no file.
+        let text = refused.to_string();
+        // The MCP bridge looks for these words (fleet-mcp, `client_message`).
+        assert!(text.contains("An agent asks the person"), "{text}");
+        assert!(!text.contains("codex-quarantine"), "{text}");
+        let lease = pool.acquire(&profile("a")).await.unwrap();
+        assert!(
+            lease
+                .quarantine("th-1", "archive timed out", Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(lease);
+    }
 }
 
 #[tokio::test]

@@ -219,6 +219,7 @@ pub(crate) struct ResumeJob {
 }
 
 pub(super) type RetrySender = (SessionId, QueuedAuthority);
+type StopAnswer = Weak<Mutex<Vec<Uuid>>>;
 
 #[derive(Clone)]
 pub(crate) struct CapacitySettings {
@@ -293,6 +294,17 @@ impl Job {
         authority.map_or(&[], |authority| &authority.followups)
     }
 
+    /// The senders of a follow-up, each with its own words.
+    pub(super) fn senders(&self) -> &[(SessionId, String)] {
+        match self {
+            // Before a retry, the agent had the text.
+            Self::Resume(j) if j.retry.is_none() => {
+                j.authority.as_ref().map_or(&[], |auth| &auth.senders)
+            }
+            _ => &[],
+        }
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -345,6 +357,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
         self.cancel.cancel();
@@ -403,6 +416,8 @@ pub(crate) struct Run {
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
     /// The answer of the last turn that ended, also of one that the agent started itself.
     pub(super) answer: crate::sessions::Answer,
+    /// The answer of an own turn that needs a look, and whether that look is on its way.
+    pub(super) owed: Option<(fleet_core::ItemId, bool)>,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
@@ -424,6 +439,9 @@ pub(crate) struct Run {
     pub(super) works: Guard,
     /// What the last looks saw while nothing worked on the run, and how many saw the same.
     pub(super) stuck: (Option<Seen>, u8),
+    /// The generation and the last sign of work while Fleet knows no reason for a silence, and how
+    /// many looks saw the same.
+    pub(super) silence: (Option<(u32, Option<Timestamp>)>, u8),
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
 }
@@ -493,7 +511,7 @@ pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
-    /// Its hour ran out in a turn of the agent, and the look after that turn decides first.
+    /// The hour ran out, and the wait is still there.
     pub(super) over: bool,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
 }
@@ -511,18 +529,6 @@ pub(super) enum WaitView {
     Installing(InputOwner),
     Open(InputOwner),
     Applying,
-}
-
-impl BackgroundWait {
-    pub(super) fn notify_expiry(&mut self) -> Option<(crate::sessions::OwnedEnd, u64)> {
-        let previous = self.phase;
-        self.phase = match previous {
-            ExpiryPhase::Deferred => ExpiryPhase::Checking,
-            ExpiryPhase::Checking => ExpiryPhase::CheckingAgain,
-            _ => previous,
-        };
-        (previous == ExpiryPhase::Deferred).then_some((self.proof?, self.epoch))
-    }
 }
 
 impl Drop for BackgroundWait {
@@ -571,6 +577,7 @@ impl Run {
             submitting: None,
             wait_completion: None,
             answer: None,
+            owed: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
@@ -584,6 +591,7 @@ impl Run {
             background_epoch: 0,
             works: Guard::default(),
             stuck: (None, 0),
+            silence: (None, 0),
             dropped_reports: HashMap::new(),
         }
     }
@@ -659,7 +667,10 @@ impl Run {
             return Some(WaitView::Installing(end.key));
         }
         let end = self.owned_wait?;
-        let wait = self.background_wait.as_ref()?;
+        // An end that is on its way can still be refused.
+        let Some(wait) = self.background_wait.as_ref() else {
+            return self.settling.then_some(WaitView::Open(end.key));
+        };
         let mut proof = wait.proof?;
         if wait.phase == ExpiryPhase::Armed
             && end.key.life == Some(end.key.revision)
@@ -798,7 +809,8 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.turn = None;
+        // The store can still refuse the end of a wait. The run then waits again for this turn.
+        self.turn.take_if(|_| self.settlement_retry.is_none());
         self.submitting = None;
         self.pending_retry = None;
         if keep_wait {
@@ -871,8 +883,9 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
-    /// A line of Fleet's own, not a report: the store does not have it.
-    pub(super) told: Option<String>,
+    /// A line of Fleet's own, not a report: the store does not have it. True: it is about a lost
+    /// message.
+    pub(super) told: Option<(String, bool)>,
 }
 
 /// Read-only timing for a report, independent of delivery ownership.
@@ -1122,6 +1135,13 @@ impl Notices {
         self.entries.is_empty()
     }
 
+    /// Whether an open run must hear something of this. A turn for a line about a lost message would
+    /// take the place of the answer of the run.
+    pub(super) fn holds_run(&self) -> bool {
+        let lost = |e: &NoticeEntry| matches!(e.told, Some((_, true)));
+        !self.steered.is_empty() || !self.entries.iter().all(lost)
+    }
+
     pub(super) fn has_reports(&self) -> bool {
         self.entries.iter().any(|e| e.told.is_none())
     }
@@ -1132,8 +1152,9 @@ impl Notices {
         std::mem::take(&mut self.entries)
     }
 
-    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first
-    /// those that start this turn.
+    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first the
+    /// answers that a run must hear, also after a reopen held them all, then those that start this
+    /// turn. So what it takes has such an answer or a report if the batch has one.
     pub(crate) fn take_for_delivery(&mut self, quiet: Duration, max: usize) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
         let mut entries = self.take();
@@ -1145,7 +1166,7 @@ impl Notices {
                 entry.timing = *timing;
             }
         }
-        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+        entries.sort_by_key(|e| e.told.as_ref().map(|(_, lost)| (*lost, e.hold != Hold::No)));
         let reports = entries.partition_point(|entry| entry.told.is_none());
         self.restore(entries.split_off(reports.max(max).min(entries.len())));
         entries
@@ -1481,6 +1502,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// For a note of `fleet_delegate_stop`: shared with each call that still holds it.
+    pub(super) calls: Option<std::sync::Arc<()>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -1548,8 +1571,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
-    /// The messages that a running `fleet_delegate_stop` took, for its answer.
-    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer, and its callers.
+    pub(super) stop_answers: HashMap<SessionId, (StopAnswer, Vec<SessionId>)>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -1783,6 +1806,13 @@ impl State {
             + self.notices.get(&id).map_or(0, |n| {
                 u32::from(n.delivering || n.has_news() || !n.steered.is_empty())
             })
+    }
+
+    /// Whether the open run of `parent` must hear something of its batch in `life`. Without that
+    /// the batch gets no slot, no place in line and no turn in the run.
+    pub(super) fn run_hears(&mut self, parent: SessionId, life: Life) -> bool {
+        let run = self.runs.contains_key(&parent);
+        run && (self.notices_in(parent, life)).is_some_and(|batch| batch.holds_run())
     }
 
     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
@@ -2287,31 +2317,39 @@ impl State {
     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
     /// in the tree rooted at `root`): cancels the spawns of the tree that are
     /// starting a session under them, and removes the queued work of those
-    /// sessions. Returns the cancelled work of delegations (to settle); a
+    /// sessions. `false`: this one did not close, so its own start and work stay.
+    /// Returns the cancelled work of delegations (to settle); a
     /// queued notice turn just never happens.
-    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
+    pub(crate) fn cancel_in(
+        &mut self,
+        root: SessionId,
+        in_tree: &HashMap<SessionId, bool>,
+    ) -> Vec<Job> {
         let Some(tree) = self.trees.get_mut(&root) else {
             return Vec::new();
         };
+        let ends = |id: &SessionId| in_tree.get(id) == Some(&true);
         for (child, spawn) in &tree.spawning {
-            if in_tree.contains(&spawn.parent) || in_tree.contains(child) {
+            if in_tree.contains_key(&spawn.parent) || ends(child) {
                 spawn.cancel_for_stop(*child, &mut self.intents);
             }
         }
         let mut doomed = Vec::new();
         let mut keep = VecDeque::with_capacity(tree.queue.len());
         for job in tree.queue.drain(..) {
-            let hit = match &job {
-                Job::Spawn(j) => in_tree.contains(&j.parent) || in_tree.contains(&j.child),
-                Job::Resume(j) => in_tree.contains(&j.child),
-                Job::Person(j) => in_tree.contains(&j.generation.child),
-                Job::Wake { parent } => in_tree.contains(parent),
-            };
-            if !hit {
+            let below = matches!(&job, Job::Spawn(j) if in_tree.contains_key(&j.parent));
+            if !below && !ends(&job.owner()) {
                 keep.push_back(job);
                 continue;
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+            // Its run does not wait for a job that is gone.
+            if let Some(run) = self.runs.get_mut(&job.owner()) {
+                run.wake_queued = false;
+                run.rec.waiting_on = None;
+                self.waits_changed.push(job.owner());
+                self.waiting.remove(&job.owner());
+            }
             match job {
                 Job::Person(send) => send.refused("a stop of the session tree was requested"),
                 Job::Wake { .. } => {}
@@ -2632,6 +2670,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
     }
@@ -3018,7 +3057,7 @@ mod tests {
         assert!(st.take_queued(root, other).is_some());
         assert!(st.take_followup(d).is_some());
         assert_eq!(st.take_mail(me).len(), 1);
-        let doomed = st.cancel_in(root, &HashSet::from([me]));
+        let doomed = st.cancel_in(root, &HashMap::from([(me, true)]));
         assert_eq!(doomed.len(), 1, "the spawn of a stopped parent");
         assert_eq!(st.queued_bytes, 0);
         // Restoring taken mail puts it (and its bytes) back, in order.
@@ -3058,18 +3097,55 @@ mod tests {
         assert_eq!(st.pump(root, 8, &reservation_issuer()).len(), 2);
         let (ta, tb) = (token(&st, a), token(&st, b));
         st.note_intent(a, "launch_failed", true);
-        assert_eq!(st.cancel_in(root, &HashSet::from([under])).len(), 0);
+        assert_eq!(st.cancel_in(root, &HashMap::from([(under, true)])).len(), 0);
         assert!(ta.is_cancelled() && !tb.is_cancelled());
         assert_eq!(st.intents[&a].reason, "ancestor_stopped");
         assert!(st.intents[&a].silent);
         // Another tree's state is not looked at.
         let ts = token(&st, b);
         assert_eq!(
-            st.cancel_in(SessionId::new(), &HashSet::from([elsewhere]))
+            st.cancel_in(SessionId::new(), &HashMap::from([(elsewhere, true)]))
                 .len(),
             0
         );
         assert!(!ts.is_cancelled());
+    }
+
+    /// `stays` did not close: its work goes on, the start below it ends. `ends` waits no more. Its
+    /// retry follows a text that the agent had, so nobody reads that the text was lost.
+    #[test]
+    fn a_tree_stop_keeps_the_work_of_a_session_that_did_not_close() {
+        let (root, mut st) = (SessionId::new(), State::default());
+        let (stays, ends) = (idle_delegate(&mut st, root), idle_delegate(&mut st, root));
+        for parent in [stays, ends] {
+            st.runs.get_mut(&parent).unwrap().wake_queued = true;
+            st.push_job(root, Job::Wake { parent }, false);
+        }
+        st.push_job(root, spawn_job(SessionId::new(), stays, root, "p"), false);
+        let mut retry = resume(ends, "again");
+        if let Job::Resume(job) = &mut retry {
+            job.retry = Some(RetryWait {
+                capacity: None,
+                id: Uuid::now_v7(),
+                cancel: CancellationToken::new(),
+                reopening: false,
+            });
+            job.authority = Some(QueuedAuthority {
+                floor: PermissionMode::Ask,
+                processes: crate::reach::HarnessProcesses::default(),
+                senders: vec![(root, "sent before".into())],
+                followups: Vec::new(),
+            });
+        }
+        st.push_job(root, retry, false);
+        st.waits_changed.clear();
+        let doomed = st.cancel_in(root, &HashMap::from([(stays, false), (ends, true)]));
+        assert_eq!((doomed.len(), st.trees[&root].queue.len()), (2, 1));
+        assert_eq!(doomed.iter().flat_map(Job::senders).count(), 0);
+        assert!(st.runs[&stays].wake_queued && !st.runs[&ends].wake_queued);
+        assert_eq!(st.runs[&ends].rec.waiting_on, None);
+        assert_eq!(st.waiting, BTreeSet::from([stays]));
+        assert!(st.waits_changed.contains(&ends));
     }
 
     #[test]

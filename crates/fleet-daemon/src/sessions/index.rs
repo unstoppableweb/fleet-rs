@@ -403,16 +403,23 @@ impl Live {
     }
     /// Counts a mode edit to `mode` as received and registers it with the
     /// harness; it stays pending until the returned value is dropped (once
-    /// the actor applied it, or it was refused).
+    /// the actor applied it, or it was refused). A `guarded` edit can be
+    /// refused, so it only holds automatic answers: its switch withdraws them.
     pub(super) fn mode_edit_pending(
         &self,
         mode: fleet_core::model::PermissionMode,
+        guarded: bool,
     ) -> ModeEditPending {
+        let registered = if guarded {
+            PermissionMode::FullAccess
+        } else {
+            mode
+        };
         self.mode_edits.fetch_add(1, Ordering::SeqCst);
         ModeEditPending {
             count: Arc::clone(&self.mode_edits),
             harness: Arc::clone(&self.handle),
-            edit: self.handle.begin_mode_edit(mode),
+            edit: self.handle.begin_mode_edit(registered),
             mode,
         }
     }
@@ -458,6 +465,14 @@ impl Live {
             return Ok(None);
         }
         Ok(state.identities.keys().next().copied())
+    }
+
+    /// Its harness processes, and this session if they serve no other one. `None`
+    /// while the binding is busy: that is no answer.
+    pub(super) fn agent(&self) -> Option<(Vec<crate::ctx::ProcessIdentity>, Option<SessionId>)> {
+        let state = self.process_bindings.state.try_lock()?;
+        let agent = (!state.pooled).then_some(self.id);
+        Some((state.identities.keys().copied().collect(), agent))
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
@@ -1428,6 +1443,20 @@ mod tests {
         live.set_phase(Phase::Idle);
         assert!(index.promote(id, Arc::clone(&live)));
         live
+    }
+
+    /// A pooled process has no agent, also with one session.
+    #[test]
+    fn only_a_dedicated_process_has_an_agent() {
+        let (dir, index) = (tempfile::tempdir().unwrap(), Index::default());
+        let live = idle_live(&index, dir.path());
+        live.process_bindings.bind(std::process::id());
+        let agent = || live.agent().map(|(found, agent)| (found.len(), agent));
+        assert_eq!(agent(), Some((1, Some(live.id))));
+        live.process_bindings.state.lock().pooled = true;
+        assert_eq!(agent(), Some((1, None)));
+        let _busy = live.process_bindings.state.lock();
+        assert_eq!(agent(), None);
     }
 
     #[test]

@@ -470,8 +470,8 @@ impl AcpDriver {
     }
 }
 
-/// Capabilities of `config`: conservative static knowledge until the agent
-/// has said what it supports, then what it advertised in `initialize`.
+/// Capabilities of `config`: [`AcpAgentConfig::known`] until the agent has
+/// said what it supports, then what it advertised in `initialize`.
 pub(crate) fn capabilities_for(
     config: &AcpAgentConfig,
     learned: Option<&AgentCaps>,

@@ -12,12 +12,20 @@
 //! wakes after a coalescing window (default 50 ms), writes one snapshot, and
 //! exits when idle. At most one write per window regardless of spawn rate.
 //!
-//! The price: if the daemon crashes (or is killed) within one window of a
-//! spawn, that child is **not** in the file and will not be swept. Likewise a
-//! stale entry may survive for one window after a reap; the start-time check
-//! makes stale entries harmless. The snapshot is not `fsync`ed: it survives a
-//! daemon crash, but a power loss may leave an empty or missing file, which
-//! is treated as "nothing to sweep".
+//! The price: a child is in the file only after the first write that includes
+//! it has succeeded. If the daemon crashes (or is killed) before that, the
+//! child is **not** in the file and will not be swept. With no write under way
+//! that is the window plus one write with its sync (measured on a busy Mac:
+//! median 20 ms, 95 of 100 below 79 ms). It is longer when a write is under way
+//! at the spawn, or when a write fails and is repeated. Likewise a stale entry
+//! may survive as long after a reap; the start-time check makes stale entries
+//! harmless.
+//!
+//! The content of each snapshot is synced before it replaces the file, so a
+//! power loss leaves no empty or cut one. The folder is not synced, so the
+//! replacement itself can be lost: then the file before it is there, or none if
+//! there was none.
+//! A missing file is "nothing to sweep"; an empty or damaged one is not.
 //!
 //! # Sweep
 //!
@@ -37,6 +45,10 @@
 //!   a survivor (Windows `job_owned` records judge by leader only, because the
 //!   kill-on-close job ends the tree with its owner);
 //! - otherwise: stale, if nothing of it ran at the start of the check.
+//!
+//! The file also names the boot of the computer in which it was written. No
+//! process outlives its boot, but a group id can name another program after
+//! it. So [`OrphanRegistry::in_boot`] takes each record of another boot as gone.
 //!
 //! `sweep` keeps the survivor records and replaces exact gone records with
 //! their cessation proofs. A crash before owner recovery commits does not
@@ -117,6 +129,8 @@ fn now_ms() -> u64 {
 #[derive(Serialize)]
 struct FileOut<'a> {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
     children: &'a [OrphanRecord],
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     gone: &'a HashSet<(u32, StartTime)>,
@@ -129,6 +143,9 @@ struct FileIn {
     children: Vec<OrphanRecord>,
     #[serde(default)]
     gone: HashSet<(u32, StartTime)>,
+    /// Missing in files written before this field existed.
+    #[serde(default)]
+    boot: Option<String>,
 }
 
 /// Outcome of [`OrphanRegistry::sweep`].
@@ -149,7 +166,7 @@ pub struct SweepReport {
     pub incomplete: Vec<Incomplete>,
     /// The registry file itself could not be read or parsed, so what the
     /// earlier run left is unknown. The file is left as it is (never
-    /// written over) until the person removes it by hand.
+    /// written over).
     pub registry_problem: Option<String>,
     /// Records proven gone: the leader pid is absent or names another
     /// process, and the record's own group is proven empty (Windows `job_owned`
@@ -202,6 +219,7 @@ impl SweepReport {
 struct Inherited {
     children: Vec<OrphanRecord>,
     gone: HashSet<(u32, StartTime)>,
+    boot: Option<String>,
 }
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
@@ -254,8 +272,8 @@ impl OrphanRegistry {
     /// Open (creating parent directories) the registry file at `path`,
     /// loading any records left by a previous run as *inherited*.
     ///
-    /// A missing file is fine; an unreadable or corrupt one is logged and
-    /// treated as empty (a daemon must still start).
+    /// A missing file is fine. An unreadable, empty or corrupt one is logged,
+    /// and what it left is unknown ([`SweepReport::registry_problem`]).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         Self::open_with(path, DEFAULT_COALESCE)
     }
@@ -285,6 +303,7 @@ impl OrphanRegistry {
                         #[cfg(windows)]
                         children: f.children,
                         gone: f.gone,
+                        boot: f.boot,
                     },
                     None,
                 ),
@@ -304,8 +323,7 @@ impl OrphanRegistry {
                 path = %path.display(),
                 why,
                 "the child registry of an earlier run is damaged: what that run left is unknown, \
-                 so no caller outside fleetd's own tree is treated as the person. Once no \
-                 process of an earlier fleetd runs, remove this file by hand to clear it"
+                 so no caller outside fleetd's own tree is treated as the person"
             );
         }
         Ok(Self {
@@ -342,6 +360,26 @@ impl OrphanRegistry {
             }
         }
         Self::open(run_dir.as_ref().join("children.json"))
+    }
+
+    /// Names the present boot of the computer: call it before [`Self::sweep`].
+    /// When the file names another boot, all its records are proven gone. When
+    /// one of the two is not known, the sweep looks at each record.
+    pub fn in_boot(&self, boot: Option<String>) {
+        let is_id =
+            |id: &String| id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+        let mut inherited = self.inner.inherited.lock();
+        inherited.boot = inherited.boot.take().filter(is_id);
+        if inherited.boot.is_some() && boot.is_some() && inherited.boot != boot {
+            let ended = std::mem::take(&mut inherited.children);
+            tracing::info!(
+                records = ended.len(),
+                "the computer restarted: no child of the previous run is left"
+            );
+            let gone = ended.iter().filter_map(|r| Some((r.pid, r.start_time?)));
+            inherited.gone.extend(gone);
+        }
+        inherited.boot = boot;
     }
 
     /// Path of the registry file.
@@ -884,13 +922,15 @@ impl Inner {
             }
             return true;
         }
-        let (mut all, gone) = {
+        let (mut all, gone, boot) = {
             let inherited = self.inherited.lock();
-            (inherited.children.clone(), inherited.gone.clone())
+            let boot = inherited.boot.clone();
+            (inherited.children.clone(), inherited.gone.clone(), boot)
         };
         all.extend(self.live.lock().values().map(|(_, rec)| rec.clone()));
         let result = serde_json::to_vec(&FileOut {
             version: FILE_VERSION,
+            boot,
             children: &all,
             gone: &gone,
         })
@@ -898,7 +938,10 @@ impl Inner {
         .and_then(|bytes| {
             let own = format!("tmp.{}", std::process::id());
             let tmp = self.path.with_extension(own);
-            std::fs::write(&tmp, bytes)?;
+            let mut file = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file.sync_all()?;
+            drop(file);
             if done() {
                 return std::fs::remove_file(&tmp);
             }
@@ -1103,6 +1146,32 @@ mod tests {
             "the sweep signals nothing: the grandchild runs and is no zombie"
         );
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 1);
+
+        // The same process table after a restart of the computer: the group
+        // id names another program. (boot in the file, boot now, survivors)
+        let named = |boot: &str| Some(format!("{boot}0000000-0000-4000-8000-000000000000"));
+        for (written, now, left) in [
+            (named("a"), named("a"), 1),
+            (None, named("a"), 1),
+            (Some("no ID".to_owned()), named("a"), 1),
+            (named("a"), None, 1),
+            (named("a"), named("b"), 0),
+        ] {
+            let case = format!("{written:?} {now:?}");
+            second.in_boot(written);
+            assert!(second.flush().await);
+            let next = OrphanRegistry::open(&path).unwrap();
+            next.in_boot(now.clone());
+            let report = next.sweep();
+            assert_eq!(report.survivors.len(), left, "{case}: {report:?}");
+            assert_eq!(report.may_be_alive(), left == 1, "{case}");
+            assert_eq!(next.has_unproven_inherited(), left == 1, "{case}");
+            assert_eq!(report.gone.len(), 1 - left, "the proof stays: {case}");
+            // The next file names the boot of its own run.
+            assert!(next.flush().await);
+            let file = OrphanRegistry::open(&path).unwrap();
+            assert_eq!(file.inner.inherited.lock().boot, now, "{case}");
+        }
     }
 
     /// A zombie runs nothing and holds no Codex thread: a record whose only
@@ -1309,6 +1378,25 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
     }
 
+    /// The link gives a temporary file that takes each write and refuses the
+    /// sync. Without a runtime each write runs on this thread.
+    #[test]
+    fn a_list_that_is_not_synced_does_not_replace_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        let reg = OrphanRegistry::open(&path).unwrap();
+        reg.record(OrphanRecord::for_pid(100_000, 0, "x"));
+        let old = std::fs::read(&path).unwrap();
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink("/dev/null", &tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_001, 0, "x"));
+        assert!(!reg.flush_now());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::remove_file(&tmp).unwrap();
+        assert!(reg.flush_now());
+        assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 2);
+    }
+
     /// Without a runtime each write runs, and logs, on this thread.
     #[test]
     fn repeated_write_failures_log_the_first_one_and_the_recovery() {
@@ -1353,19 +1441,29 @@ mod tests {
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 0);
     }
 
+    /// Each damaged list limits, and it stays as it is.
     #[test]
-    fn corrupt_file_is_treated_as_empty() {
+    fn a_damaged_file_limits_and_is_never_written_over() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("children.json");
-        std::fs::write(&path, b"{not json").unwrap();
-        let reg = OrphanRegistry::open(&path).unwrap();
-        assert_eq!(reg.inherited().len(), 0);
-        let lines = logged(|| {
-            reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
-            assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
-        });
-        assert_eq!(lines, [tracing::Level::WARN]);
-        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        let good = OrphanRegistry::open(&path).unwrap();
+        good.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+        let list = std::fs::read(&path).unwrap();
+        let cut = list[..list.len() / 2].to_vec();
+        for bytes in [Vec::new(), vec![0; list.len()], cut] {
+            std::fs::write(&path, &bytes).unwrap();
+            let reg = OrphanRegistry::open(&path).unwrap();
+            assert_eq!(reg.inherited().len(), 0);
+            let report = reg.sweep();
+            assert!(report.registry_problem.is_some(), "{bytes:?}");
+            assert!(report.may_be_alive(), "{bytes:?}");
+            let lines = logged(|| {
+                reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+                assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
+            });
+            assert_eq!(lines, [tracing::Level::WARN]);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 }
 

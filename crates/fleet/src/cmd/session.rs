@@ -362,7 +362,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
                     .into_iter()
-                    .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+                    .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
@@ -444,7 +444,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
                     .into_iter()
-                    .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+                    .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
@@ -1064,7 +1064,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     let cwd = args
         .cwd
         .as_deref()
-        .map(std::path::absolute)
+        .map(super::cli_abs)
         .transpose()
         .context("resolve --cwd")?;
     let prompt = args.prompt.map(TurnInput::text);
@@ -1673,7 +1673,7 @@ async fn delegates(ctx: &Ctx, client: &Client, parent: SessionId) -> Result<()> 
     }
     table.print("no delegates (an agent starts them with the fleet_delegate tool)")?;
     for row in &delegations {
-        if let Some(diagnostic) = &row.notice_overdue {
+        for diagnostic in row.notice_overdue.iter().chain(&row.no_sign_of_work) {
             line(&format!("{} {diagnostic}", row.delegation.child))?;
         }
     }
@@ -1869,7 +1869,7 @@ fn print_tree(nodes: &[TreeNode], prefix: &str) -> std::io::Result<()> {
                 .map_or_else(String::new, |r| format!(" ({r})")),
         ))?;
         let next = format!("{prefix}{}", if last { "   " } else { "│  " });
-        if let Some(diagnostic) = &node.row.notice_overdue {
+        for diagnostic in (node.row.notice_overdue.iter()).chain(&node.row.no_sign_of_work) {
             line(&format!("{next}{diagnostic}"))?;
         }
         for task in render::background_lines(&node.background) {
@@ -2487,8 +2487,8 @@ mod tests {
     /// A daemon without `session.handoff` (it would apply `--model` to the
     /// current harness): `set --harness` is refused before anything is sent,
     /// and the refusal names the missing feature (plan test L3).
-    #[tokio::test]
-    async fn a_handoff_to_an_older_daemon_is_refused_before_sending() {
+    #[tokio::test(start_paused = true)]
+    async fn local_handoff_refusal_precedes_a_silent_approval_read_that_times_out() {
         use fleet_protocol::{
             ClientMessage, Codec, DaemonInfo, Epoch, Manifest, ProtocolRange, RequestBody,
             ServerCodec, ServerMessage, Welcome,
@@ -2538,10 +2538,9 @@ mod tests {
             }))
             .await
             .unwrap();
-            // The first request after the refusal is the test's ping.
             loop {
                 match io.next().await {
-                    Some(Ok(Ok(ClientMessage::Request(request)))) => return request.body,
+                    Some(Ok(Ok(ClientMessage::Request(request)))) => return (request.body, io),
                     Some(Ok(Ok(_))) => {}
                     other => panic!("connection ended: {other:?}"),
                 }
@@ -2549,7 +2548,7 @@ mod tests {
         });
         let options = fleet_client::ConnectOptions {
             session_credential: None,
-            ..fleet_client::ConnectOptions::default()
+            ..crate::ctx::Ctx::connect_options()
         };
         let client = fleet_client::Client::handshake_over(a, b"token", &options)
             .await
@@ -2586,19 +2585,31 @@ mod tests {
             text.starts_with("fleet: ") && text.contains("session.handoff"),
             "{text}"
         );
-        let ping = tokio::spawn({
+        let session = fleet_core::SessionId::new();
+        let read = tokio::spawn({
             let client = client.clone();
-            async move { client.ping().await }
+            async move { client.get_session_detail(session).await }
         });
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
+        let (first, _open_socket) = tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
             .await
             .expect("the daemon saw a request")
             .unwrap();
         assert!(
-            matches!(first, RequestBody::Ping),
+            matches!(first, RequestBody::GetSessionDetail { id } if id == session),
             "nothing else was sent: {first:?}"
         );
-        ping.abort();
+        tokio::time::advance(std::time::Duration::from_secs(599)).await;
+        assert!(!read.is_finished());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+            .await
+            .expect("the CLI must stop waiting even if the daemon keeps the socket open")
+            .unwrap()
+            .unwrap_err();
+        let (code, text) = crate::report(&error.into(), true, false);
+        assert_eq!(code, 1);
+        let text = text.unwrap();
+        assert!(text.contains("get_session_detail") && text.contains("timed out"));
+        assert!(text.contains("unknown") && text.contains("may still run"));
     }
 
     /// A control character in a requested agent or model never reaches the
