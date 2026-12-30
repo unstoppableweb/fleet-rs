@@ -4310,8 +4310,11 @@ that harness is gone or at its usage limit and costs no model call.
     when every recorded identity is proven gone (a pid that now names
     another process is gone for its record). A damaged registry lifts only
     when the person removes `run/children.json` by hand and fleetd restarts.
-    A connection is placed once, when it connects: one made during the limit
-    stays unverified until it reconnects (each CLI command does).
+    A connection is placed once, when it connects, and never changes its
+    place. When the limit lifts, fleetd ends (`Goodbye{Reconnect}`) each
+    connection that only the limit held back: a caller outside with no
+    session proof. Its client connects again and is placed anew. Every other
+    connection made during the limit keeps its place until it reconnects.
   - What the person sees: `fleet daemon status` (and `--json`:
     `outside_callers_limited`, `earlier_children` with `reason` `survivor`
     or `unknown` and `why`, `earlier_children_total`,
