@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 8acd508fa..db9f0fb16 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -97,7 +97,6 @@ impl<'a> StopCall<'a> {
+ 
+ impl Drop for StopCall<'_> {
+     fn drop(&mut self) {
+-        self.2 = Arc::default(); // Before the question: this call holds the note no more.
+         self.0.stop_over(self.1);
+     }
+ }
