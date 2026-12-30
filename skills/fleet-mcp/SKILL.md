@@ -202,7 +202,9 @@ or change the settings or endpoint of another session (`fleet_session_send`,
 only if that session runs with no more autonomy than the agent: modes rank `plan` < `ask` <
 `accept_edits` < `full_access`. It cannot create, resume or fork a session into a mode above
 its own floor (`fleet_session_create`, `fleet_session_resume`, `fleet_session_fork`).
-Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can update its
+Otherwise fleetd refuses with `Unauthorized`: ask the person. A change with
+`fleet_session_set` can be refused when your own permission changed meanwhile: the session
+keeps its settings, so try again. An agent can update its
 own pending sends (`fleet_scheduled_update`) from the original process or, once that
 process stops serving it, from the same session after resume. The target must still
 be within reach. It can cancel (`fleet_scheduled_cancel`) sends its session tree scheduled.

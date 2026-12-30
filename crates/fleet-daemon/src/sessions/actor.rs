@@ -2417,7 +2417,7 @@ impl Actor {
             permission_mode: Some(mode),
             ..RowPatch::default()
         };
-        let follows = self.edit(&patch, None).await.is_ok() && new.history && read.is_ok();
+        let follows = self.edit(&patch, None, None).await.is_ok() && new.history && read.is_ok();
         (!follows).then_some((error, mode))
     }
 
@@ -2790,11 +2790,11 @@ impl Actor {
                         // right before the patch is applied.
                         Some(guard) => {
                             match self.env.deps.credentials.settled_check(|| guard()).await {
-                                Ok(_) => self.edit(&patch, mode_edit).await,
+                                Ok(seen) => self.edit(&patch, mode_edit, Some((guard, seen))).await,
                                 Err(e) => Err(CallError::Rejected(e)),
                             }
                         }
-                        None => self.edit(&patch, mode_edit).await,
+                        None => self.edit(&patch, mode_edit, None).await,
                     },
                     Err(e) => Err(CallError::Rejected(e)),
                 };
@@ -3241,6 +3241,7 @@ impl Actor {
         &mut self,
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
+        guard: Option<(crate::reach::SendGuard, u64)>,
     ) -> Result<Session, CallError> {
         {
             let row = self.live.row.lock();
@@ -3272,6 +3273,12 @@ impl Actor {
                 if model.is_some() || effort.is_some() {
                     adjusted = Some(Box::pin(self.choose_model(patch)).await?);
                 }
+            }
+            // This step can wait. Compared again before the edit has any effect.
+            if let Some((guard, seen)) = guard
+                && !self.env.deps.credentials.authority_settled(seen)
+            {
+                self.env.deps.credentials.settled_check(|| guard()).await?;
             }
         }
         let unadjusted = adjusted.is_none();
