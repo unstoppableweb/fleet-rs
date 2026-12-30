@@ -351,6 +351,31 @@ fn edit_label_puts_the_keyboard_in_the_title_field(cx: &mut TestAppContext) {
         })
         .expect("the window is open");
     assert!(typing, "the rename field has the keyboard");
+    cx.simulate_input(gui.window.into(), "typed");
+    let mut daemon = demo_daemon_summary();
+    daemon.connection += 1; // The page opens again, and the text stays.
+    gui.mailbox.push(Update::Conn(ConnState::Connected(daemon)));
+    gui.settle(cx);
+    gui.keys(cx, "enter");
+    let title = "typed".into();
+    let renamed = Action::Rename { session: id, title };
+    assert_eq!(gui.sent(cx).last(), Some(&renamed));
+    let other = gui.select(cx, |_, other| other != id); // No page gets another's text.
+    for (to, own) in [(id, None), (other, Some(other))] {
+        gui.open_menu(cx);
+        gui.click_row(cx, 0, 0);
+        cx.simulate_input(gui.window.into(), "typed");
+        gui.state.update(cx, |s, cx| {
+            s.select_session(to);
+            s.renaming = own.or(s.renaming); // The tab menu does both at once.
+            cx.notify();
+        });
+        gui.settle(cx);
+        gui.keys(cx, "enter");
+        let sent = format!("{:?}", gui.sent(cx));
+        assert_eq!(sent.contains("Rename"), own.is_some(), "{sent}");
+        assert!(!sent.contains("typed"), "{sent}");
+    }
 }
 
 #[gpui::test]
