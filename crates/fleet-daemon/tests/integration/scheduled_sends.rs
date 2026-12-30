@@ -4925,6 +4925,53 @@ async fn startup_cancels_every_pending_retry_for_an_interrupted_legacy_send() {
     kernel.shutdown().await;
 }
 
+/// The first session has a pending retry beside an unreadable `sending` record,
+/// the second only an unreadable final record, the third a stop that is newer
+/// than its unreadable `sending` record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_with_unreadable_sends_resumes_no_stop_twice() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let (mut rows, mut sends) = (Vec::new(), Vec::new());
+    for (state, stop_at) in [
+        (ScheduledState::Sending, T0),
+        (ScheduledState::OutcomeUnknown, T0),
+        (ScheduledState::Sending, Timestamp(T0.0 + 1)),
+    ] {
+        let id = session(&kernel, cwd.path()).await;
+        let row = kernel.sessions.get(id).await.unwrap();
+        let row = with_usage_stop(row, stop_at, None, UsageLimitKind::Unknown);
+        let mut unreadable = seeded_usage_send(&row, T0, stop_at, 1, "unreadable");
+        unreadable.state = state;
+        sends.push(unreadable);
+        if state == ScheduledState::Sending {
+            sends.push(seeded_usage_send(&row, T0, stop_at, 1, "retry"));
+        }
+        rows.push(row);
+    }
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), rows, sends.clone()).await;
+    let db = rusqlite::Connection::open(Paths::new(home.path()).db).unwrap();
+    let broken = "UPDATE scheduled_sends SET data = '{}' WHERE data LIKE '%\"unreadable\"%'";
+    assert_eq!(db.execute(broken, []).unwrap(), 3);
+
+    let kernel = open_unstarted(home.path(), clock).await;
+    let retry = kernel.scheduled.get(sends[1].id).await.unwrap();
+    assert_eq!(retry.state, ScheduledState::Cancelled);
+    let newer = kernel.scheduled.get(sends[4].id).await.unwrap();
+    assert_eq!(newer.state, ScheduledState::Pending);
+    let unreadable = kernel.scheduled.get(sends[0].id).await.unwrap_err();
+    let text = "cannot decode the scheduled send (internal)";
+    assert!(unreadable.message.ends_with(text), "{unreadable:?}");
+    let rows = "SELECT count(*), sum(data = '{}') FROM scheduled_sends";
+    let rows: (i64, i64) = db
+        .query_row(rows, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(rows, (5, 3), "a resume was made or a record changed");
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_recovers_newer_stops_despite_older_legacy_sends() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
