@@ -348,6 +348,10 @@ impl HarnessDriver for CodexDriver {
         HarnessKind::Codex
     }
 
+    fn thread_problem(&self) -> Option<String> {
+        self.pool.log_problem()
+    }
+
     /// A model list refreshed in the background that differs from the one
     /// held is reported (`list_harnesses` served the stale one meanwhile).
     fn on_list_changed(&self, changed: ListChanged) {

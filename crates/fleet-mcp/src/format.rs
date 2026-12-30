@@ -1301,6 +1301,7 @@ mod tests {
             earlier_children_total: 0,
             outside_callers_limited: false,
             earlier_registry_problem: None,
+            codex_threads_problem: None,
             agent_build_error: None,
             store_copy: None,
             in_job: false,
