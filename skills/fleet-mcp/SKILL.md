@@ -468,7 +468,8 @@ Create and change things:
 - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
   interruption record without sending a continuation. Refused, with the reason, if it cannot resume. `scope:
-  tree` also reopens stopped delegates, as parked (lazy).
+  tree` also reopens stopped delegates, as parked (lazy). `refused` names those that it cannot
+  reopen, and each failed one: only the person can resume that, one by one.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -596,8 +597,9 @@ Destructive (confirm with the user first):
   A session with a higher permission mode than yours is refused, also a parked one. With
   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
-  When a tree stop cannot stop all, the error gives the number and at most 20 session IDs. If it
-  says that more can still run, stop the tree again.
+  When a tree stop cannot stop all, the error gives the number, the title of the first one and at
+  most 20 session IDs. If it says that more can still run, stop the tree again. The delegates are stopped also when the
+  named session is not: then stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.

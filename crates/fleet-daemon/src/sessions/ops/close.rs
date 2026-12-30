@@ -288,7 +288,7 @@ impl Env {
                 notice: Notice {
                     severity: Severity::Info,
                     code: "ancestor_stopped".into(),
-                    message: "an ancestor session was stopped".into(),
+                    message: "a stop of an ancestor session was requested".into(),
                     limit: None,
                     compaction: None,
                 },

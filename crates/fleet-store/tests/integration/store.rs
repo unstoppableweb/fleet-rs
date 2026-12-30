@@ -80,6 +80,12 @@ async fn a_lost_job_stays_until_it_is_told() {
     let row = session();
     let id = row.id;
     store.write(WriteCmd::UpsertSession(row)).await.unwrap();
+    // Unreadable records: SQLite reads the second one, but it is not standard JSON.
+    let unreadable = ["{stored", "{\"state\":\"finished\",}"];
+    for (n, value) in unreadable.into_iter().enumerate() {
+        let (key, value) = (format!("agent-job:{id}:bad{n}"), value.into());
+        store.write(WriteCmd::PutKv { key, value }).await.unwrap();
+    }
     let job = |name: String, data| store.write(WriteCmd::AgentJob(id, name, data));
     let lost = serde_json::json!({"state": "finished", "cause": "shutdown"});
     for n in 0..=100 {
@@ -106,7 +112,13 @@ async fn a_lost_job_stays_until_it_is_told() {
     let intent = serde_json::json!({"state": "intent"});
     job("new".into(), intent).await.unwrap();
     let keys = store.read(|conn| kv::entries_with_prefix(conn, "agent-job:"));
-    assert_eq!(keys.await.unwrap().len(), 100);
+    let rows = keys.await.unwrap();
+    assert_eq!(rows.len(), 100);
+    let kept = |value: &str| rows.iter().any(|(_, row)| row == value.as_bytes());
+    assert!(
+        unreadable.into_iter().all(kept),
+        "an unreadable record stays"
+    );
 }
 
 #[tokio::test]

@@ -1733,6 +1733,7 @@ impl Kernel {
         crate::model_catalog::attach(&deps.store, &drivers, &deps.catalogs, saved_models);
         sessions.attach_scheduled(&scheduled);
         sessions.start_idle_parker();
+        sessions.start_program_watch();
         projects.start();
         if start_worktrees {
             worktrees.start();

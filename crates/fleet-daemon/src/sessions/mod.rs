@@ -87,6 +87,7 @@ mod order;
 mod pending;
 mod plugins;
 mod pool;
+mod programs;
 mod prompt_marks;
 pub use compact::CompactRequest;
 pub use pool::QueuePlace;

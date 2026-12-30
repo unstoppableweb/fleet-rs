@@ -602,6 +602,13 @@ impl SessionSlot {
         true
     }
 
+    /// A new connection replaced the one this slot was opened on: it is due
+    /// to open again, also while it loads or after it failed.
+    pub fn connection_replaced(&mut self) {
+        self.phase = Phase::Stale;
+        self.generation += 1;
+    }
+
     /// Takes the list operations the view has not applied yet.
     pub fn take_ops(&mut self) -> Vec<ListOp> {
         std::mem::take(&mut self.ops)
@@ -646,9 +653,11 @@ impl SessionSlot {
             TranscriptUpdate::Approvals(pending) => self.adopt_approvals(pending),
             TranscriptUpdate::Commands(set) => self.set_commands(*set),
             TranscriptUpdate::Plan(plan) => self.plan = plan,
+            // The late failure of an open that a new connection replaced.
+            TranscriptUpdate::Failed(_) if self.phase == Phase::Stale => {}
             TranscriptUpdate::Failed(error) => self.phase = Phase::Failed(error),
             TranscriptUpdate::Closed => {
-                if matches!(self.phase, Phase::Ready | Phase::Failed(_)) {
+                if self.phase == Phase::Ready {
                     self.phase = Phase::Stale;
                 }
             }
@@ -1542,6 +1551,8 @@ mod tests {
         assert!(slot.time_out());
         assert!(matches!(slot.phase(), Phase::Failed(_)));
         assert!(!slot.time_out(), "already failed");
+        slot.apply(TranscriptUpdate::Closed);
+        assert!(matches!(slot.phase(), Phase::Failed(_)), "no retry");
 
         let mut ready = slot_with(1);
         assert!(!ready.time_out());
