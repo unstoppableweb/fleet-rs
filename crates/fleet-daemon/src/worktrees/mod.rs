@@ -1286,11 +1286,10 @@ impl Inner {
     async fn ready(&self) -> ServiceResult<()> {
         let mut rx = self.ready.subscribe();
         tokio::select! {
+            biased;
+            () = self.deps.shutdown.cancelled() => Err(ServiceError::shutting_down()),
             r = rx.wait_for(|ready| *ready) => {
                 r.map(|_| ()).map_err(|_| ServiceError::unavailable("worktree service stopped"))
-            }
-            () = self.deps.shutdown.cancelled() => {
-                Err(ServiceError::unavailable("daemon is shutting down"))
             }
         }
     }
@@ -1454,6 +1453,140 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_core::event::TurnInput;
+
+    #[tokio::test]
+    async fn scheduled_cold_open_stays_pending_on_shutdown_during_the_cwd_lease() {
+        check_scheduled_shutdown(TurnInput::text("later"), None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_cold_open_with_attachment_stays_pending_on_shutdown() {
+        let files = crate::test_tempdir::tempdir().unwrap();
+        let note = files.path().canonicalize().unwrap().join("note.txt");
+        std::fs::write(&note, b"note").unwrap();
+        let input = TurnInput::text("later")
+            .with_attachments([fleet_core::attachment::AttachmentRequest::new(note)]);
+        check_scheduled_shutdown(input, None).await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_cold_open_with_guard_stays_pending_on_shutdown_at_the_second_lease() {
+        let guard: crate::reach::SendGuard = Arc::new(|| Box::pin(async { Ok(()) }));
+        check_scheduled_shutdown(TurnInput::text("later"), Some(guard)).await;
+    }
+
+    async fn check_scheduled_shutdown(input: TurnInput, guard: Option<crate::reach::SendGuard>) {
+        use crate::error::UnsentCause;
+        use fleet_core::event::Provenance;
+        use fleet_core::scheduled::ScheduledState;
+        use fleet_core::{Timestamp, TurnId};
+        use fleet_harness::fake::{FakeConfig, FakeDriver};
+
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::Paths::new(home.path());
+        let cwd = paths.worktrees.join("project/checkout");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let kernel = crate::test_support::open(
+            paths,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new().with(Arc::new(FakeDriver::new(FakeConfig::default()))),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        let ctx = RequestCtx::internal();
+        let request = serde_json::from_value(serde_json::json!({
+            "harness": { "kind": "fake" }, "cwd": cwd,
+        }))
+        .unwrap();
+        let session = kernel.sessions.create(&ctx, request).await.unwrap();
+        assert!(session.worktree_id.is_none());
+        kernel.sessions.park(session.id).await.unwrap();
+        let mut send = kernel
+            .scheduled
+            .schedule(
+                &ctx,
+                session.id,
+                input,
+                fleet_protocol::request::SendOptions::default(),
+                Timestamp(Timestamp::now().0 + 60_000),
+                None,
+            )
+            .await
+            .unwrap();
+        let index = &kernel.worktrees.inner;
+        index
+            .index_complete
+            .store(false, std::sync::atomic::Ordering::Release);
+        let deliver = |turn| {
+            kernel.sessions.send_turn_scheduled(
+                &ctx,
+                session.id,
+                send.input.clone(),
+                &send.options,
+                Provenance::Human,
+                turn,
+                guard.clone(),
+            )
+        };
+        let error = deliver(TurnId::new()).await.unwrap_err();
+        let expected = if guard.is_some() {
+            ErrorCode::Conflict
+        } else {
+            ErrorCode::Unavailable
+        };
+        assert_eq!(error.code, expected);
+        assert!(error.not_sent && error.unsent_cause.is_none());
+
+        index.ready.send_replace(false);
+        let turn = TurnId::new();
+        let error = {
+            let mut delivery = Box::pin(deliver(turn));
+            let stop_at_index = std::future::poll_fn(|cx| {
+                let before = index.ready.receiver_count();
+                let result = delivery.as_mut().poll(cx);
+                if index.ready.receiver_count() > before {
+                    kernel.deps.shutdown.cancel();
+                }
+                result
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), stop_at_index)
+                .await
+                .expect("scheduled send reached the worktree index")
+                .unwrap_err()
+        };
+        assert_eq!(error.unsent_cause, Some(UnsentCause::Shutdown));
+        let id = send.id;
+        send.state = ScheduledState::Sending;
+        send.turn = Some(turn);
+        kernel.scheduled.finish_test_delivery(send, error).await;
+        let stored = kernel.scheduled.get(id).await.unwrap();
+        assert_eq!(stored.state, ScheduledState::Pending);
+        assert_eq!((stored.turn, stored.error), (None, None));
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_takes_priority_over_a_ready_worktree_index() {
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let kernel = crate::test_support::open(
+            crate::Paths::new(home.path()),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        kernel.worktrees.wait_ready().await.unwrap();
+        kernel.deps.shutdown.cancel();
+        for _ in 0..32 {
+            let error = kernel.worktrees.wait_ready().await.unwrap_err();
+            assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
+        }
+        kernel.shutdown().await;
+    }
 
     #[test]
     fn a_quote_in_a_path_leaves_the_command_out() {
