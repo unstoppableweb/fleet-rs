@@ -1,0 +1,11 @@
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1986,7 +1986,7 @@
+                 // CLI may not have read it yet: it can still run.
+                 self.steers.clear();
+                 let ended = |input: &mut Unproven| {
+-                    input.steer && matches!(input.state.as_str(), "started" | "completed")
++                    input.steer && matches!(input.state.as_str(), "started" | "completed" | "")
+                 };
+                 let ended: Vec<_> = self.unproven.extract_if(.., ended).collect();
+                 for Unproven { echo, .. } in ended {

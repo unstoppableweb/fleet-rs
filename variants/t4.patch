@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12081,7 +12081,6 @@
+             Box::pin(self.settle_held_start(turn)).await;
+         }
+         // No word on them can come any more.
+-        self.lose_steers(true, None).await;
+         // Whatever the harness said last must reach the store before the
+         // session leaves the live set.
+         self.flush_items().await;

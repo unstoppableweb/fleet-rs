@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -399,7 +399,7 @@
+             Some(HeldText::Agent(from, words)) => {
+                 let may_have = usize::from(code == "delivery_unknown");
+                 // The session of a sender keeps and reads only these two.
+-                let code = ["held_turn_not_sent", "delivery_unknown"][may_have];
++                let code = ["steer_dropped", "delivery_unknown"][may_have];
+                 let end = format!("{message} {}", crate::scheduled::NEXT_STEP[may_have]);
+                 let on = turn.map_or_else(String::new, |turn| format!(", turn {turn}"));
+                 let told = format!("Message to {}{on} ({words}): {end}", self.id);

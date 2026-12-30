@@ -1,0 +1,94 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+index a1c2b87e8..02d0dd70c 100644
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -219,7 +219,6 @@ impl Actor {
+             text.shown();
+         } else if let Some(steer) = steer {
+             steer.text.shown();
+-            steer.turn = item.turn.or(steer.turn);
+         }
+     }
+ 
+@@ -281,7 +280,7 @@ impl Actor {
+                 Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
+                 continue;
+             }
+-            steer.lost = steer.lost.or(lost.then_some(may_have));
++            steer.lost = lost.then_some(may_have).or(steer.lost);
+             self.open_steers.push(steer);
+         }
+     }
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index 045f2e9b4..69d72d150 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1981,19 +1981,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+                 self.cli_active = true;
+             }
+             "idle" => {
+-                // Nothing is queued in the CLI any more, and no later `result`
+-                // lists a steer it already ended. Without such a receipt, the
+-                // CLI may not have read it yet: it can still run.
++                // Nothing is queued in the CLI any more.
+                 self.steers.clear();
+-                let ended = |input: &mut Unproven| {
+-                    input.steer && matches!(input.state.as_str(), "started" | "completed")
+-                };
+-                let ended: Vec<_> = self.unproven.extract_if(.., ended).collect();
+-                for Unproven { echo, .. } in ended {
+-                    let cancelled = false;
+-                    self.send_event(HarnessEvent::InputDeliveryUnknown { echo, cancelled })
+-                        .await;
+-                }
+                 if self.stale {
+                     // The abandoned turn's tail is over.
+                     self.stale = false;
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 115c890fd..c8fc0d576 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -1954,14 +1954,11 @@ daemon restart without a persisted counter or deleted-child records.
+     still reads `cancelled` and a `result`'s list; a prompt last reported
+     `queued` gets the notice `delivery_unknown` at the exit. At most 8 wait at once.
+   - *A lost steer.* The session actor keeps each steer of every harness, at most
+-    64, until the harness proves it (`InputSettled`). A steered report of a delegate
+-    is not in this list: the broker gives it again. The actor tells a loss one time, in
++    64, until the harness proves it (`InputSettled`). It tells a loss one time, in
+     one place (`lose_steers`): `steer_dropped` after a refusal or a cancel, and
+     `delivery_unknown` ("may have arrived") after `InputDeliveryUnknown`, at the
+-    exit, and for the oldest one over the limit. Claude reports a steer as unknown at
+-    `idle` when the CLI ended it and no `result` lists it. A sender that reads "not
+-    sent" gets no notice from the actor; Codex can show a live `steer_dropped` line
+-    for it. The text is as for a held message: whole for a person if the
++    exit, and for the oldest one over the limit. A sender that reads "not sent"
++    gets no notice. The text is as for a held message: whole for a person if the
+     chat does not show it, else the first words. A session that sent the steer gets
+     its own notice. The notice in the chat has the turn of the steer, so a fork copies it
+     only with that turn. Fleet never sends a steer again.
+diff --git a/skills/fleet-cli/SKILL.md b/skills/fleet-cli/SKILL.md
+index e2c72bd2a..ff4eecd28 100644
+--- a/skills/fleet-cli/SKILL.md
++++ b/skills/fleet-cli/SKILL.md
+@@ -1432,7 +1432,7 @@ Empty text cannot be held. If a sender loses permission, Fleet skips only
+ that message. A refused start cancels later holds with a notice for each.
+ 
+ The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
+-It also names a steer that the agent did not confirm, or a Claude prompt that still waited when claude ended; `steer_dropped` names one that the agent refused or cancelled. Fleet does not send it again.
++It also names a steer that the agent did not confirm before it ended; `steer_dropped` names one that the agent refused or cancelled. Fleet does not send it again.
+ If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
+ A held receipt confirms only that Fleet accepted the message for a later send,
+ and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index f9ce660ab..1e01309dc 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -339,8 +339,6 @@ for each of the two answers, with a line for each message, and no turn starts fo
+ look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
+ for all its notices, and a stored turn that the agent refuses can lose mail too. No notice is no proof
+ of a delivery.
+-A message that you steered into a running turn (`steered`, or `fleet_session_steer`) has the same two
+-notices when the recipient did not take it, or did not confirm it. Fleet does not send it again.
+ 
+ **Lost messages.** You also read such a notice as one line. Lines that come close together make one
+ turn if you are idle. There is no such turn after a turn that already began with a line, in plan

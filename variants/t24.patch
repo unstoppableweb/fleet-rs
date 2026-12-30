@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -281,7 +281,7 @@
+                 Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
+                 continue;
+             }
+-            steer.lost = steer.lost.or(lost.then_some(may_have));
++            steer.lost = lost.then_some(may_have).or(steer.lost);
+             self.open_steers.push(steer);
+         }
+     }

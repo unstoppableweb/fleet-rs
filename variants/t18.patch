@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -239,7 +239,7 @@
+             let bytes = |steers: &[OpenSteer]| steers.iter().map(|s| s.text.bytes()).sum::<u64>();
+             let full = self.open_steers.len() >= OPEN_STEERS;
+             let over = bytes(&self.open_steers) + text.bytes() > BYTES;
+-            let goes = |s: &&OpenSteer| s.answered && (full || over && s.text.bytes() > 0);
++            let goes = |s: &&OpenSteer| s.answered && (full || over && false);
+             let Some(oldest) = self.open_steers.iter().find(goes) else {
+                 break;
+             };

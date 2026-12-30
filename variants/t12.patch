@@ -1,0 +1,11 @@
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1816,7 +1816,7 @@
+         })
+         .await;
+         // The daemon tells the loss of a steer.
+-        (!input.steer).then_some(input.words)
++        Some(input.words)
+     }
+ 
+     /// Says what became of a message, as an item: a live notice is not stored.

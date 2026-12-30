@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -219,7 +219,6 @@
+             text.shown();
+         } else if let Some(steer) = steer {
+             steer.text.shown();
+-            steer.turn = item.turn.or(steer.turn);
+         }
+     }
+ 

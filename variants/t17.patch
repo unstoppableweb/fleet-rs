@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -413,6 +413,9 @@
+             Some(HeldText::InChat(words)) => message = format!("{message} It begins: {words}"),
+             None => {}
+         }
++        if let Some(hooks) = self.env.hooks() {
++            hooks.told(self.id, message.clone());
++        }
+         self.on_item(Item {
+             id,
+             turn,

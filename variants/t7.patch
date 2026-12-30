@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -218,7 +218,7 @@
+         if let Some(text) = prompt.and_then(|turn| self.held_text.get_mut(&turn)) {
+             text.shown();
+         } else if let Some(steer) = steer {
+-            steer.text.shown();
++            let _ = steer;
+             steer.turn = item.turn.or(steer.turn);
+         }
+     }
