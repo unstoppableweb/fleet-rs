@@ -216,6 +216,8 @@ daemon is down, the server fails to connect, saying the person must start
 fleet: ask them, and do not start it yourself. The daemon knows which session
 a stdio server runs for from its process tree and the credential, whatever its
 `--home` or the token file say. The HTTP endpoint's callers are unverified.
+The HTTP endpoint is for reading, and for sending to and controlling sessions in `plan` mode;
+when the person needs all rights, use `fleet serve mcp` over stdio.
 
 Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
 tools. Authentication uses the session credential. ACP provides the hint only

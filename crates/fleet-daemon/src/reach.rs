@@ -141,6 +141,9 @@ impl Reach {
                 crate::ctx::Evidence::Tree => "tree",
                 crate::ctx::Evidence::Both => "both",
             },
+            Caller::Unverified {
+                conflicting_session_evidence: true,
+            } => "conflicting",
             _ => "unknown",
         };
         auth.own.diagnostics = Some((caller.kind(), evidence));
@@ -474,6 +477,7 @@ fn refusal(
     let reason = match (floor, class, evidence, auth.process) {
         ("plan", "session", "credential", None) => "The credential-only session caller stays at plan because a credential does not prove membership in a live harness process tree.".to_owned(),
         ("plan", "session", ..) if auth.own.processes.is_empty() => format!("The session caller has {evidence} evidence, but no live harness binding confirms its authority, so the floor stays at plan."),
+        ("plan", "unverified", "conflicting", _) => "Fleet cannot confirm who the caller is, so the floor stays at plan. If you are the person, use the fleet app or a new terminal window.".to_owned(),
         ("plan", ..) => format!("The {class} caller has {evidence} evidence, so the floor stays at plan."),
         _ => format!("The {class} caller has {evidence} evidence, so the floor is {floor}."),
     };

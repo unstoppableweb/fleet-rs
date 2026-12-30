@@ -3431,11 +3431,13 @@ that harness is gone or at its usage limit and costs no model call.
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
-    An HTTP client that presents no session credential is unverified for
-    ordinary request policy. The lifecycle check reads the caller that the
-    daemon authenticates for the connection.
-    Each serves whoever holds its bearer, a file any same-uid process can
-    read. The kind is self-reported, but claiming it only lowers authority.
+    An HTTP client is unverified for ordinary request policy. An HTTP bridge
+    serves whoever holds its bearer, a file any same-uid process can read.
+    So the lifecycle check (`handshake::compared_caller`) uses the `plan`
+    floor for it. A bridge that runs in an agent's process tree keeps the
+    floor of that agent. For all rights, the person uses `fleet serve mcp`
+    over stdio. The kind is self-reported, but claiming it only lowers
+    authority.
     - **Agent:** fleetd is an ancestor, or the peer is in **fleetd's own Unix
       session**. A fleet client that starts the daemon in the background
       passes `--detach`, and fleetd then calls `setsid()`, but only for a
@@ -10385,6 +10387,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   caller floor. The check uses applied state.
   The check reads the caller that the daemon authenticates for the connection.
   A caller with conflicting session evidence is checked with the plan floor.
+  An unverified caller that shows a session proof counts as one. The proof can
+  be valid or unknown: a credential ends with its session, and a command can go
+  on longer. The proof that a daemon inherited does not count here. The person's
+  app and terminals show no proof. They keep stop, interrupt and park while
+  processes of an earlier fleetd run may be alive. The same caller is compared
+  for a forced worktree request (`check_worktree`). The refusal tells such a
+  caller to use the fleet app or a new terminal window.
   A refused request sends no interrupt or close to the actor that failed
   admission. A refused stop may already have cancelled a queued reopen.
   A caller that the daemon authenticates as a session is checked, whether or
