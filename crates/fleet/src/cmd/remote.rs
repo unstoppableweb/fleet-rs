@@ -69,8 +69,8 @@ async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
         RemoteCommand::Devices => {
             let remote = client.get_remote_control().await?;
             if let RemoteState::Error {
+                reason: fleet_core::remote::RemoteErrorReason::StorageUnavailable,
                 detail: Some(detail),
-                ..
             } = &remote.state
                 && detail.ends_with("devices_unreadable")
             {
@@ -154,6 +154,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
 fn print_status(remote: &RemoteControl) -> Result<()> {
     line(&format!("Remote Control: {}", remote.name))?;
     line(&format!("enabled: {}", remote.enabled))?;
+    let mut show_devices = true;
     let state = serde_json::to_value(&remote.state)?;
     line(&format!(
         "state: {}",
@@ -169,7 +170,10 @@ fn print_status(remote: &RemoteControl) -> Result<()> {
                     "A device removal is in effect but not saved yet; fleetd retries it every 30 s. \
                      If fleetd restarts before it is saved, the device's pairing comes back.",
                 )?;
-            } else if let Some(rows) = detail.strip_suffix("_unreadable") {
+            } else if reason == "storage_unavailable"
+                && let Some(rows) = detail.strip_suffix("_unreadable")
+            {
+                show_devices = !rows.ends_with("devices");
                 line(&format!(
                     "Fleet cannot read the saved {}. Remote Control stays off, and this status does not show the saved values.",
                     rows.replace('_', " ")
@@ -177,8 +181,10 @@ fn print_status(remote: &RemoteControl) -> Result<()> {
             }
         }
     }
-    line(&format!("paired devices: {}", remote.devices.len()))?;
-    print_devices(&remote.devices)?;
+    if show_devices {
+        line(&format!("paired devices: {}", remote.devices.len()))?;
+        print_devices(&remote.devices)?;
+    }
 
     line(&format!("live sessions: {}", remote.sessions.len()))?;
     let mut sessions = Table::new(&["SESSION", "DEVICE", "NAME", "KIND", "STARTED (UNIX MS)"]);

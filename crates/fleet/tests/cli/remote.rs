@@ -111,6 +111,7 @@ fn unreadable_rows_are_named_and_never_shown_as_empty() {
     runtime.block_on(db.close()).unwrap();
     let status = fleet.ok(&["remote"]);
     assert!(status.contains("cannot read the saved messaging and devices"));
+    assert!(!status.contains("No paired devices."));
     for args in ["devices", "remove x", "messaging", "messaging master on"] {
         let args: Vec<_> = ["remote"].into_iter().chain(args.split(' ')).collect();
         assert!(fleet.fail(&args).contains("cannot read the saved"));
