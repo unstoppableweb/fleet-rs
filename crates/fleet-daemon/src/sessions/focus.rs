@@ -12,9 +12,7 @@ use crate::ServiceError;
 /// The tool the agent uses for what the person must see in Focus Mode.
 pub const TOOL: &str = "fleet_send_focused_response";
 
-/// The note fleet adds, as one last text block, to every input it sends a
-/// session in Focus Mode. It never enters the send record.
-pub const NOTE: &str = "<fleet-focus>Focus Mode is on: the person sees only fleet_send_focused_response. Use it for anything that needs their attention and for replies they asked for.</fleet-focus>";
+pub use fleet_core::handoff::FOCUS_NOTE as NOTE;
 
 pub(crate) fn unavailable(
     row: &Session,
