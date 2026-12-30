@@ -336,7 +336,16 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     }
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
-            let admin = l.admins.get(&row.path).cloned();
+            let mut admin = l.admins.get(&row.path).cloned();
+            if l.admin_error.is_some()
+                && matches!(row.state, WorktreeState::Creating { .. })
+                && let Some(name) = &admin
+            {
+                let expected = worktree::admin_dir(&l.project.mirror_path, name);
+                if inner.owned_admin(&l.project, &row).await != Some(expected) {
+                    admin = None;
+                }
+            }
             let error = l.admin_error.as_ref().filter(|_| admin.is_none());
             let admin = error.cloned().map_or(Ok(admin), Err);
             inner.recover_row(&l.project, row.id, admin).await;
