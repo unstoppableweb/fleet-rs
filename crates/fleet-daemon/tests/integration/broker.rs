@@ -2907,6 +2907,7 @@ async fn restart_recovery_opens_no_idle_antigravity_delegate_below_an_ended_sess
             rig.reported(top, parent).await;
             rig.wait_idle(parent).await;
         }
+        let before = rig.session(parent).await.last_turn.map(|last| last.turn);
         let (_, child) = rig
             .delegate_row(
                 parent,
@@ -2915,8 +2916,15 @@ async fn restart_recovery_opens_no_idle_antigravity_delegate_below_an_ended_sess
             .await;
         rig.reported(parent, child.id).await;
         rig.wait_idle(child.id).await;
-        rig.wait_idle(parent).await;
-        rig.wait_idle(top).await;
+        // A report counts as notified before its turn starts, so an idle parent proves nothing.
+        for (id, before) in [(parent, before), (top, None)] {
+            wait_for("the report turn ended", || async {
+                let row = rig.session(id).await;
+                let turn = row.last_turn?.turn;
+                (row.state == SessionState::Idle && Some(turn) != before).then_some(())
+            })
+            .await;
+        }
         if case == "stopped" {
             rig.kernel.sessions.stop(top).await.unwrap();
         } else if case != "live" {
