@@ -99,14 +99,14 @@ fn enable_and_disable_round_trip_json_settings() {
 
 #[test]
 fn unreadable_rows_are_named_and_never_shown_as_empty() {
+    use fleet_store::{Store, StoreConfig, WriteCmd::PutKv};
     let fleet = Fleet::new();
-    let db = fleet_store::Store::open(fleet.home.path().join("fleet.db"), Default::default());
+    let db = Store::open(fleet.home.path().join("fleet.db"), StoreConfig::default());
     let (db, runtime) = (db.unwrap(), tokio::runtime::Runtime::new().unwrap());
     for row in ["messaging", "devices"] {
         let key = format!("remote.{row}/app.unstoppable.ai");
         let value = b"{".to_vec();
-        let write = fleet_store::WriteCmd::PutKv { key, value };
-        runtime.block_on(db.write(write)).unwrap();
+        runtime.block_on(db.write(PutKv { key, value })).unwrap();
     }
     runtime.block_on(db.close()).unwrap();
     let status = fleet.ok(&["remote"]);
