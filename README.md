@@ -313,7 +313,7 @@ Fleet refuses an approval from an agent that Fleet started.
 Another program running as your user can approve an extension. Use
 `fleet plugin approvals` to see current approvals. The notice reports a
 change but does not prove who made it.
-Removing a project approval does not remove copies in existing sessions.
+Removing a project approval removes pending session copies but keeps ready copies.
 
 ### Import from Canopy
 

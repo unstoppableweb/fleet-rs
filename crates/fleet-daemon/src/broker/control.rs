@@ -829,18 +829,20 @@ impl Inner {
             let inner = Arc::clone(&inner);
             let authority = authority.clone();
             Box::pin(async move {
-                let floor = inner.reach.queued_sender_floor(from, &authority).await;
+                let checked = inner.reach.queued_sender_floor(from, &authority).await;
                 let row = inner.sessions.get(to).await?;
                 let ceiling = inner.sessions.autonomy(to, row.permission_mode).ceiling;
-                if ceiling.within(floor) {
+                if ceiling.within(checked.unwrap_or(PermissionMode::Plan)) {
                     return Ok(());
                 }
-                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?floor, ?ceiling, "refused queued message outside sender reach");
+                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?checked, ?ceiling, "refused queued message outside sender reach");
+                let why = checked.map_or_else(
+                    || "was refused: Fleet could not check the sender or its process".to_owned(),
+                    |floor| format!("exceeds sender authority ({floor:?} < {ceiling:?})"),
+                );
                 Err(ServiceError::new(
                     ErrorCode::Unauthorized,
-                    format!(
-                        "queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"
-                    ),
+                    format!("queued message to {to} {why}"),
                 ))
             })
         })
