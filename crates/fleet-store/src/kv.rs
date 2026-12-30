@@ -38,6 +38,7 @@ pub fn boot_id() -> Option<String> {
 }
 
 /// A line for each job that can still run. An unreadable record counts as one.
+/// A database error is returned: it must never look like "there is no record".
 pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
     let boot = *BOOT;
     let mut warnings = Vec::new();
@@ -52,7 +53,10 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
         let bytes: Vec<u8> = row.get(1).unwrap_or_default();
         let data: serde_json::Value = if let Ok(raw) = bytes.as_slice().try_into() {
             let id = key.split(':').nth(1).and_then(|text| text.parse().ok());
-            let session = id.and_then(|id| crate::sessions::get(conn, id).ok().flatten());
+            let session = id
+                .map(|id| crate::sessions::get(conn, id))
+                .transpose()?
+                .flatten();
             let tree = session.and_then(|row| row.worktree_id.or(row.checkout));
             serde_json::json!({"since": i64::from_le_bytes(raw), "worktree": tree})
         } else if let Ok(data) = serde_json::from_slice(&bytes) {
