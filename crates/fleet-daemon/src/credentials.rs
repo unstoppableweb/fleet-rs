@@ -588,7 +588,6 @@ impl Credentials {
         let now = inner.process_floors.get(&identity);
         let (status, reason) = match now.map(|floor| (floor.first_binding, floor.last_binding)) {
             None if binding.is_some() => (Liveness::Gone, "gone"),
-            Some((first, _)) if os == Liveness::Current && Some(first) <= binding => (os, ""),
             Some((first, _)) if Some(first) > binding => (Liveness::Unknown, "reused"),
             Some((_, last)) if os == Liveness::Gone && Some(last) != binding => {
                 (Liveness::Unknown, "changed")

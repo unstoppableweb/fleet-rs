@@ -371,7 +371,7 @@ The local socket offers `run_extension` with `ext-host` on Linux and macOS.
 Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
-Extension data is temporary. A store can reopen empty.
+Only the probe is available now. Its data is temporary. A store can reopen empty.
 
 - `fleet run ext` lists approved extension IDs. An empty list is a success.
 - `fleet run ext probe` lists tool names, descriptions and input schemas.
@@ -384,7 +384,10 @@ Extension data is temporary. A store can reopen empty.
   process, Fleet tools and approval for the extension.
 
 Read results on stdout. With `--json`, the object contains `extensions`,
-`tools`, or `text` and `is_error`. Each object also has `temporary: true`.
+`tools`, or `text` and `is_error`. The probe has `temporary: true`.
+For a saved list, `temporary: false` means Fleet saves changes before success.
+An unreadable list stops the call (exit `3`). A failed save keeps the previous
+list (exit `1`). The limits are 1 MiB per list and 128 KiB per part.
 Read the warning and diagnostics on stderr, one `{code,message}` object per
 line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
 input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
@@ -494,8 +497,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
-  codes map to `1`—while full `fleetd.exe` startup remains blocked until
-  Windows attachment-root and file-vault support land). On Windows, IPC checks
+  codes map to `1`). On Windows, IPC checks
   match client and `fleetd` `TokenUser` SIDs under the same user account;
   mixed-elevation setups are not guaranteed to work. On Windows, `fleetd`
   stores a random 128-bit named pipe path (`\\.\pipe\fleetd-<32-hex>`) in
@@ -522,7 +524,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   discovery identity, or fallback lock/marker probe timeout or sharing conflict
   also exits `1`.
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
-  initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). After the limit lifts, the app and `fleet watch` connect again by themselves: repeat what was refused. A `fleet session attach`, a `--wait` or a wait for a new worktree that the person started during the limit ends with an error: look first what it already did (the session, the message, the worktree), then run only what is missing. fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
+  initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and whom to ask. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** ask the person at this computer. Stop no process and change nothing for this. The person runs `fleet daemon status` directly in a terminal, with the same `--home`, if they use one: it says what ends the limit. After the limit lifts, the app and `fleet watch` connect again by themselves: repeat what was refused. A `fleet session attach`, a `--wait` or a wait for a new worktree that the person started during the limit ends with an error: look first what it already did (the session, the message, the worktree), then run only what is missing. fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
   noted, pending approvals are cancelled) and starts the
   `fleetd` next to `fleet`. fleet finds `fleetd` next to the `fleet` binary, then on `PATH`,
@@ -673,7 +675,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   is out of reach. The floor never rises while the agent's harness process lives. A send
   or steer from an agent is checked when it arrives and again right before the harness
   takes it, so one whose agent was narrowed meanwhile is refused even after it was
-  accepted. The same floor applies to the fleet tools (`fleet_delegate`,
+  accepted. A change with `fleet session set` is checked again right before it takes
+  effect, and a refusal leaves the settings as they are. If the agent's own permission
+  fell, ask the person; any other refusal says itself what to do.
+  The same floor applies to the fleet tools (`fleet_delegate`,
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).
@@ -981,7 +986,7 @@ can change any. Fleet checks the agent's autonomy again at delivery. If the targ
 is then out of reach, the send fails.
 
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
-  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones.
+  soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones. An item with `error.code` `unreadable` stands in for a record that Fleet cannot read; `show`, `update` and `cancel` fail for it.
 - `fleet scheduled show <sch> [--json]` shows one send, with its text, options, turn and error.
 - `fleet scheduled update <sch> [--at T | --in D] [--text <text|->]` moves a pending send
   and/or replaces its text. Attachments and options are kept.
@@ -1521,7 +1526,7 @@ and nothing is sent. The transcript shows `[attachment NAME (KIND, SIZE) PATH]`.
 stay while the session's worktree does.
 
 The first prompt and later sends use the same file checks. Protected stores cannot be
-attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
+attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, upload staging, attachment delivery, local file references on local drives, and cleanup sweeps are supported (UNC, device, and non-local drive paths are refused with `InvalidRequest`), while scheduled sends with attachments return `Unsupported`.
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 Without full access, a caller cannot attach a file by path. Write the path into the text, or
@@ -1745,6 +1750,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   A stopped session is resumed by the next `send` (if it can resume).
   `Stopping` means the command is waiting for the result. A second Stop
   joins the active stop. Wait for the result before you resume the session.
+  With `--tree`, the stop goes on when you end the command, or when the command stops to wait
+  after 10 minutes. Run it again: it joins each close that still runs and gives its own result.
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -2658,7 +2665,7 @@ An open pairing window shows `link open until <time>` in Unix milliseconds.
 `fleet remote status --json` returns the full `RemoteControl` object.
 The `devices`, `sessions` and `pairing.pending` fields are arrays.
 The `state.kind` field names the state.
-If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off.
+If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off. If saved settings, messaging or devices cannot be read, `state.detail` ends with `_unreadable`, Remote Control stays off, and commands that need them fail.
 
 | Command | Result |
 |---|---|

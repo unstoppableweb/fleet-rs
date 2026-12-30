@@ -18,8 +18,9 @@ use crate::types::SelectionScope;
 
 pub const MAX_EXTENSION_STATE: usize = 1024 * 1024;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ExtensionState {
+    pub id: Option<[u8; 16]>,
     pub revision: i64,
     pub data: Vec<u8>,
 }
@@ -38,7 +39,8 @@ pub fn extension_state(
     query_opt(
         conn,
         "SELECT revision, CASE WHEN version=1 AND typeof(data)='blob' AND length(data)<=?3
-         AND length(digest)=32 THEN data END, CASE WHEN length(digest)=32 THEN digest END
+         AND length(digest)=32 THEN data END, CASE WHEN length(digest)=32 THEN digest END,
+         CASE WHEN length(mark)=16 THEN mark END
          FROM extension_state WHERE session=?1 AND plugin=?2",
         vec![
             blob(session.as_bytes()),
@@ -47,12 +49,14 @@ pub fn extension_state(
         ],
         |row| {
             let revision = row.get(0)?;
+            let id: Option<[u8; 16]> = row.get(3)?;
             let data: Option<Vec<u8>> = row.get(1)?;
             if let Some(data) = data
+                && id.is_some()
                 && revision > 0
                 && Sha256::digest(&data)[..] == row.get::<_, [u8; 32]>(2)?
             {
-                return Ok(ExtensionState { revision, data });
+                return Ok(ExtensionState { id, revision, data });
             }
             Err(StoreError::Corrupt("invalid extension state".into()))
         },

@@ -188,14 +188,23 @@ impl Fixture {
     }
 
     async fn install(kernel: &Kernel, dir: &std::path::Path, name: &str) -> PluginEntry {
-        let path = dir.join(name);
+        Self::install_at(kernel, dir.join(name), name).await
+    }
+
+    async fn install_at(kernel: &Kernel, path: std::path::PathBuf, name: &str) -> PluginEntry {
         fs::create_dir_all(path.join(".claude-plugin")).unwrap();
         fs::write(
             path.join(".claude-plugin/plugin.json"),
             json!({"name":name}).to_string(),
         )
         .unwrap();
-        fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
+        if name == "checklist" {
+            let bytes =
+                wat::parse_str(include_str!("../../fleet-ext-host/fixtures/state.wat")).unwrap();
+            fs::write(path.join("extension.wasm"), bytes).unwrap();
+        } else {
+            fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
+        }
         let manifest = r"
             api = '0.1'
             grants = ['tools', 'ui.session_panel']
@@ -925,6 +934,622 @@ async fn approved() -> Fixture {
     Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await
 }
 
+async fn saved_edit(calls: &Calls, rig: &Fixture, arguments: Value) -> Result<Value, WorkerError> {
+    let ctx = rig.ctx();
+    let call = rig
+        .kernel
+        .admit_fixture(&ctx, "checklist", "add", &arguments)
+        .await
+        .unwrap();
+    calls.workers.invoke(&rig.kernel, &ctx, call).await
+}
+
+#[tokio::test]
+async fn saved_lists_distinguish_missing_empty_and_full_transfers() {
+    use fleet_store::plugins::{ExtensionState, extension_state};
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    let db = &rig.kernel.deps.store;
+    let id = rig.id;
+    let read = || async {
+        db.read(move |conn| extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    db.flush().await.unwrap();
+    let before = db.stats().ops;
+    let first = saved_edit(&calls, &rig, json!({"same":true}))
+        .await
+        .unwrap();
+    assert_eq!(first["output"]["tool"]["Ok"], "0");
+    assert_eq!(db.stats().ops, before);
+    assert!(
+        db.read(move |conn| extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    assert_eq!(read().await.data, b"1");
+    for (revision, data) in [(1, vec![]), (2, vec![b'3'; 1_048_576])] {
+        db.write(WriteCmd::SaveExtensionState(
+            id,
+            "checklist".into(),
+            ExtensionState {
+                id: read().await.id,
+                revision,
+                data,
+            },
+        ))
+        .await
+        .unwrap();
+        saved_edit(&calls, &rig, json!({})).await.unwrap();
+        let row = read().await;
+        if revision == 1 {
+            assert_eq!((row.revision, row.data.len()), (2, 0));
+        } else {
+            assert_eq!(row.data.len(), 1_048_576);
+            assert_eq!(row.data[0], b'4');
+            assert!(row.data[1..].iter().all(|byte| *byte == b'3'));
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_skip_snapshot_after_escaped_overflow_and_close_after_failure() {
+    let rig = approved().await;
+    Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    let source = include_str!("../../fleet-ext-host/fixtures/state.wat")
+        .replace("      i32.const 0)", "      (if (i32.eq (local.get 3) (i32.const 7)) (then (i32.store (i32.const 8) (i32.const 200000)))) i32.const 0)")
+        .replace("(local.set $left", "(if (i32.eq (i32.load8_u (i32.const 1024)) (i32.const 50)) (then unreachable)) (local.set $left");
+    fs::write(
+        rig.dir.path().join("checklist/extension.wasm"),
+        wat::parse_str(source).unwrap(),
+    )
+    .unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.update("checklist").await.unwrap();
+    rig.enable(&plugins.get("checklist").await.unwrap()).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({"x":1})).await.unwrap()["error"],
+        "output"
+    );
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await,
+        Err(WorkerError::StateNotSaved)
+    );
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({"same":true}))
+            .await
+            .unwrap()["output"]["tool"]["Ok"],
+        "1"
+    );
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_survive_a_fifth_session_and_eviction_before_a_failed_start() {
+    use crate::ext_worker::tests::{block_compile, released, spawned};
+    let calls = Calls::new();
+    let mut sessions = Vec::new();
+    for _ in 0..5 {
+        let rig = approved().await;
+        let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+        rig.enable(&entry).await;
+        assert_eq!(
+            calls.another(&rig, "checklist").await.unwrap()["output"]["tool"]["Ok"],
+            "1"
+        );
+        sessions.push(rig);
+    }
+    let first = &sessions[0];
+    assert_eq!(
+        calls.another(first, "checklist").await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    let gone = {
+        let slot = calls.dispatch.0.lock().await;
+        let running = slot.as_ref().unwrap();
+        assert!(running.stores.is_empty());
+        released(&running.worker)
+    };
+    calls.count(first, "1").await;
+    let third = Fixture::install(&first.kernel, first.dir.path(), "third").await;
+    first.enable(&third).await;
+    let permit = block_compile(&calls.workers);
+    let mut ctx = first.ctx();
+    ctx.meta.deadline_ms = Some(3_000);
+    let call = first
+        .kernel
+        .admit_fixture(&ctx, "third", "add", &json!({}))
+        .await
+        .unwrap();
+    let mut attempt = Box::pin(calls.workers.invoke(&first.kernel, &ctx, call));
+    tokio::select! {
+        _ = gone => {}
+        reply = &mut attempt => panic!("worker did not leave before replacement: {reply:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    assert_eq!(attempt.await, Err(WorkerError::Busy));
+    tokio::time::resume();
+    drop(permit);
+    assert_eq!(spawned(&calls.workers), 2);
+    for (index, rig) in sessions.iter().enumerate() {
+        let reply = calls.another(rig, "checklist").await.unwrap();
+        assert_eq!(
+            reply["output"]["tool"]["Ok"],
+            if index == 0 { "3" } else { "2" }
+        );
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn saved_lists_survive_worker_replacement_and_failed_withdrawal() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "1"
+    );
+    let mut withdrawn = rig.record().await;
+    withdrawn.selection.extensions.clear();
+    assert!(
+        rig.kernel
+            .deps
+            .plugins
+            .insert_duplicate_selection(rig.id, withdrawn)
+            .await
+            .is_err()
+    );
+    let replacement = Calls::new();
+    assert_eq!(
+        saved_edit(&replacement, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.change(json!({"extensions":[{"op":"disable","id":"checklist"}]}))
+        .await;
+    rig.enable(&entry).await;
+    assert_eq!(
+        saved_edit(&replacement, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "3"
+    );
+    fs::write(rig.dir.path().join("checklist/README.md"), "new root").unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.update("checklist").await.unwrap();
+    rig.enable(&plugins.get("checklist").await.unwrap()).await;
+    assert_eq!(
+        calls.another(&rig, "checklist").await.unwrap()["output"]["tool"]["Ok"],
+        "4"
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_ignore_an_unchanged_edit_and_refuse_overflow() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    let db = &rig.kernel.deps.store;
+    db.flush().await.unwrap();
+    let before = db.stats().ops;
+    saved_edit(&calls, &rig, json!({"same":true}))
+        .await
+        .unwrap();
+    assert_eq!(db.stats().ops, before);
+    let failed = saved_edit(&calls, &rig, json!({"x":1})).await;
+    assert_eq!(failed, Err(WorkerError::StateTooLarge));
+    assert_eq!(
+        json!(run::failure(&failed.unwrap_err())),
+        json!({"kind":"state_too_large"})
+    );
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn saved_wrapper() -> (Fixture, Arc<Scope>, std::path::PathBuf) {
+    let rig = Fixture::with_config(
+        HarnessKind::Claude,
+        DaemonConfig {
+            canopy_roots: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
+        .await;
+    let source = rig.dir.path().join("canopy");
+    crate::import::tests::write_sample_canopy(&source, &[("search-tool", "Search")]);
+    let name = "canopy-mcp-search";
+    let wrapper = rig.kernel.deps.paths.home.join("imports/canopy").join(name);
+    let tree = wrapper.join("plugin");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        wrapper.join("import.json"),
+        r#"{"version":1,"source":"canopy","items":["mcp:search-tool/default"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        tree.join(".mcp.json"),
+        r#"{"mcpServers":{"search":{"command":"npx","args":["-y","sample-mcp"]}}}"#,
+    )
+    .unwrap();
+    let entry = Fixture::install_at(&rig.kernel, tree, name).await;
+    rig.enable(&entry).await;
+    let scope = rig
+        .kernel
+        .admit_fixture(&rig.ctx(), name, "add", &json!({}))
+        .await
+        .unwrap()
+        .scope;
+    rig.kernel
+        .deps
+        .store
+        .write(WriteCmd::SaveExtensionState(
+            rig.id,
+            name.into(),
+            fleet_store::plugins::ExtensionState::default(),
+        ))
+        .await
+        .unwrap();
+    (rig, scope, source)
+}
+
+async fn migrate_wrapper(rig: &Fixture, source: &std::path::Path) {
+    use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
+    let report = rig
+        .kernel
+        .imports
+        .apply(
+            &RequestCtx::internal(),
+            ImportSourceKind::Canopy,
+            source,
+            vec!["mcp_migration:canopy-mcp-search".into()],
+            ImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    let result = &report.results[0];
+    assert_eq!(result.outcome, ImportOutcome::Failed, "{result:?}");
+    assert!(result.message.as_ref().unwrap().contains("1 saved list"));
+}
+
+#[tokio::test]
+async fn saved_lists_refuse_migration_before_retiring_a_live_scope() {
+    let (rig, scope, source) = saved_wrapper().await;
+    migrate_wrapper(&rig, &source).await;
+    assert!(!scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_do_not_wait_for_git_but_removal_and_import_do() {
+    let (rig, scope, source) = saved_wrapper().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let plugins = &rig.kernel.deps.plugins;
+    let (reached, _release) = plugins.before_clone.arm_any();
+    let mut add = Box::pin(plugins.add(PluginSource::Git {
+        url: source.display().to_string(),
+        rev: None,
+        subdir: None,
+    }));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        _ = &mut add => panic!("Git ingestion did not start"),
+    }
+    let mut removal = Box::pin(plugins.remove("checklist"));
+    let mut import = Box::pin(migrate_wrapper(&rig, &source));
+    tokio::select! {
+        () = plugins.waiting_for_catalog.notified() => (),
+        _ = &mut removal => panic!("removal passed the clone"),
+    }
+    tokio::select! {
+        () = plugins.waiting_for_catalog.notified() => (),
+        () = &mut import => panic!("migration passed the clone"),
+    }
+    let calls = Calls::new();
+    tokio::select! {
+        edit = saved_edit(&calls, &rig, json!({})) => assert_eq!(edit.unwrap()["output"]["tool"]["Ok"], "1"),
+        _ = &mut removal => panic!("removal passed the clone"),
+        () = &mut import => panic!("migration passed the clone"),
+    }
+    drop(add);
+    assert_eq!(removal.await.unwrap_err().code, ErrorCode::Conflict);
+    import.await;
+    assert!(!scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_stop_a_marketplace_before_its_first_write() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    saved_edit(&Calls::new(), &rig, json!({})).await.unwrap();
+    let path = rig.dir.path().join("market");
+    for name in ["aaa", "checklist"] {
+        let manifest = path.join(name).join(".claude-plugin");
+        fs::create_dir_all(&manifest).unwrap();
+        fs::write(
+            manifest.join("plugin.json"),
+            json!({"name":name}).to_string(),
+        )
+        .unwrap();
+    }
+    let plugins = &rig.kernel.deps.plugins;
+    let error = plugins
+        .add_marketplace(PluginSource::Path { path, root: None }, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        plugins.get("aaa").await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert!(error.message.contains("checklist") && error.message.contains("source"));
+    assert!(!error.message.contains("--delete-lists"));
+    assert_eq!(plugins.get("checklist").await.unwrap().source, entry.source);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_refuse_removal_and_replacement_before_retiring_a_scope() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    let scope = rig
+        .kernel
+        .admit_fixture(&rig.ctx(), "checklist", "add", &json!({}))
+        .await
+        .unwrap()
+        .scope;
+    let plugins = &rig.kernel.deps.plugins;
+    assert!(plugins.remove("checklist").await.is_err());
+    assert!(!scope.retired.is_cancelled());
+    let path = rig.dir.path().join("other");
+    fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+    fs::write(
+        path.join(".claude-plugin/plugin.json"),
+        r#"{"name":"checklist"}"#,
+    )
+    .unwrap();
+    assert!(
+        plugins
+            .add(PluginSource::Path { path, root: None })
+            .await
+            .is_err()
+    );
+    assert!(!scope.retired.is_cancelled());
+    assert_eq!(plugins.get("checklist").await.unwrap().source, entry.source);
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn pause_saved_edit(
+    rig: &Fixture,
+    calls: &Calls,
+    gate: &Gate,
+    change: impl AsyncFnOnce(),
+) -> Result<Value, WorkerError> {
+    let (reached, release) = gate.arm(rig.id);
+    let mut edit = Box::pin(saved_edit(calls, rig, json!({})));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        reply = &mut edit => panic!("edit ended before pause: {reply:?}"),
+    }
+    change().await;
+    let _ = release.send(());
+    edit.await
+}
+
+#[tokio::test]
+async fn saved_lists_reject_a_first_save_after_removal_or_a_source_change() {
+    for remove in [false, true] {
+        let rig = approved().await;
+        let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+        rig.enable(&entry).await;
+        let calls = Calls::new();
+        let result = pause_saved_edit(&rig, &calls, &AFTER_REPLY, async || {
+            if remove {
+                rig.kernel.deps.plugins.remove("checklist").await.unwrap();
+            }
+            let next =
+                Fixture::install(&rig.kernel, &rig.dir.path().join("new"), "checklist").await;
+            assert_eq!(entry.root, next.root);
+            rig.enable(&next).await;
+        })
+        .await;
+        assert_eq!(result, Err(WorkerError::StateNotSaved));
+        let id = rig.id;
+        assert!(
+            rig.kernel
+                .deps
+                .store
+                .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn saved_lists_require_current_rights_after_snapshot_and_at_the_writer() {
+    for gate in [&AFTER_REPLY, &BEFORE_WRITE] {
+        let rig = approved().await;
+        let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+        rig.enable(&entry).await;
+        let calls = Calls::new();
+        saved_edit(&calls, &rig, json!({})).await.unwrap();
+        let result = pause_saved_edit(&rig, &calls, gate, async || rig.lower().await).await;
+        assert_eq!(result, Err(WorkerError::StateNotSaved));
+        assert_eq!(
+            json!(run::failure(&result.unwrap_err())),
+            json!({"kind":"state_not_saved"})
+        );
+        let id = rig.id;
+        let row = rig
+            .kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.revision, row.data), (1, vec![b'1']));
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn saved_lists_refuse_expiry_at_the_writer_after_the_caller_check() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    let result = pause_saved_edit(&rig, &calls, &BEFORE_WRITE, async || {
+        tokio::time::sleep_until(Instant::now() + fleet_protocol::extension::EXCHANGE_LIMIT).await;
+    })
+    .await;
+    assert_eq!(result, Err(WorkerError::StateNotSaved));
+    let id = rig.id;
+    assert!(
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_expire_without_ending_the_worker_or_writing() {
+    for gate in [&AFTER_WRITE, &AFTER_REPLY] {
+        let rig = approved().await;
+        let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+        rig.enable(&entry).await;
+        let other = approved().await;
+        let other_entry = Fixture::install(&other.kernel, other.dir.path(), "checklist").await;
+        other.enable(&other_entry).await;
+        let calls = Calls::new();
+        let ctx = other.ctx();
+        let next = other
+            .kernel
+            .admit_fixture(&ctx, "checklist", "add", &json!({}))
+            .await
+            .unwrap();
+        let mut waiting = Box::pin(calls.workers.invoke(&other.kernel, &ctx, next));
+        let result = pause_saved_edit(&rig, &calls, gate, async || {
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            tokio::time::pause();
+            tokio::time::advance(fleet_protocol::extension::EXCHANGE_LIMIT).await;
+            tokio::time::resume();
+        })
+        .await;
+        assert_eq!(result, Err(WorkerError::StateNotSaved));
+        assert_eq!(waiting.await.unwrap()["output"]["tool"]["Ok"], "1");
+        other.kernel.shutdown().await;
+        let id = rig.id;
+        assert!(
+            rig.kernel
+                .deps
+                .store
+                .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+            "1"
+        );
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn saved_lists_drop_a_withdrawn_edit_before_publication() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    for gate in [&AFTER_WRITE, &AFTER_REPLY, &BEFORE_WRITE] {
+        let result = pause_saved_edit(&rig, &calls, gate, async || {
+            rig.change(json!({"extensions":[{"op":"disable","id":"checklist"}]}))
+                .await;
+        })
+        .await;
+        assert!(result.is_err());
+        rig.enable(&entry).await;
+    }
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_do_not_overwrite_an_incompatible_version() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    let db = &rig.kernel.deps.store;
+    db.write(WriteCmd::SaveExtensionState(
+        rig.id,
+        "checklist".into(),
+        fleet_store::plugins::ExtensionState {
+            id: None,
+            revision: 0,
+            data: vec![b'!'],
+        },
+    ))
+    .await
+    .unwrap();
+    let result = saved_edit(&calls, &rig, json!({})).await;
+    assert_eq!(result, Err(WorkerError::StateUnreadable));
+    assert_eq!(
+        json!(run::failure(&result.unwrap_err())),
+        json!({"kind":"state_unreadable"})
+    );
+    let id = rig.id;
+    let old = db
+        .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((old.revision, old.data), (1, vec![b'!']));
+    rig.kernel.shutdown().await;
+}
+
 async fn approve_again(rig: &Fixture) {
     rig.kernel
         .sessions
@@ -1160,17 +1785,23 @@ async fn service_returns_the_same_refusal_before_install_and_without_approval() 
         .finish();
     test_tempdir::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
-    let absent = rig.run(&ctx, probe_call()).await;
+    let ask = async || {
+        let mut replies = vec![];
+        for action in [probe_call(), socket::tools(), ExtensionAction::List] {
+            replies.push(json!(rig.run(&ctx, action).await));
+        }
+        replies
+    };
+    let absent = ask().await;
     let entry = install_unapproved_probe(&rig).await;
-    let never_approved = rig.run(&ctx, probe_call()).await;
+    let never_approved = ask().await;
     enable_probe(&rig, &entry).await;
     rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
         .await;
-    let unapproved = rig.run(&ctx, probe_call()).await;
+    let unapproved = ask().await;
     drop(capture);
-    assert_eq!(json!(absent), json!({"kind":"refused"}));
-    assert_eq!(json!(never_approved), json!(absent));
-    assert_eq!(json!(unapproved), json!(absent));
+    assert_eq!(absent[..2], vec![json!({"kind":"refused"}); 2]);
+    assert_eq!([never_approved, unapproved], [absent.clone(), absent]);
     let audit: Vec<_> = fs::read_to_string(output)
         .unwrap()
         .lines()
@@ -1183,7 +1814,29 @@ async fn service_returns_the_same_refusal_before_install_and_without_approval() 
     let fields = json!({
         "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
     });
-    assert_eq!(audit, [fields.clone(), fields.clone(), fields]);
+    assert_eq!(audit[0], fields);
+    assert_eq!(audit, [&audit[..3]; 3].concat());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_before_the_call_is_unavailable_not_refused() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let workers = crate::ext_worker::tests::built();
+    rig.kernel.queue().workers.set(workers).unwrap();
+    for gate in [&DURING_READ, &BEFORE_WRITE] {
+        let ctx = rig.ctx();
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(rig.run(&ctx, probe_call()));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("early reply: {result:?}"),
+        }
+        ctx.cancel.cancel();
+        release.send(()).unwrap();
+        assert_eq!(call.await, ExtensionOutcome::Unavailable);
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -2919,7 +3572,7 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
     let error = invoke("error").await;
     assert_eq!(error["output"]["tool"]["Err"], "2");
     assert_eq!(
-        run::reply(error),
+        run::reply(error, true),
         ExtensionOutcome::Result {
             text: "2".into(),
             is_error: true,
@@ -2930,7 +3583,7 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
     let trap = invoke("trap").await;
     assert_eq!(trap["error"], "trap");
     assert!(matches!(
-        run::reply(trap),
+        run::reply(trap, true),
         ExtensionOutcome::Result { is_error: true, .. }
     ));
     calls.count(&rig, "1").await;
@@ -3024,7 +3677,7 @@ mod reply_mapping {
     #[test]
     fn invoke_errors_never_claim_the_tool_did_not_run() {
         for code in fleet_protocol::extension::ERRORS.split_whitespace() {
-            let result = reply(json!({"error":code}));
+            let result = reply(json!({"error":code}), true);
             let text = match code {
                 "trap" => "Extension tool trapped.",
                 "output" => "Extension reply too large.",
@@ -3040,7 +3693,10 @@ mod reply_mapping {
             };
             assert_eq!(result, expected);
             assert_eq!(
-                reply(json!({"error":code,"message":"guest-marker","invalidated":true})),
+                reply(
+                    json!({"error":code,"message":"guest-marker","invalidated":true}),
+                    true
+                ),
                 expected
             );
         }
@@ -3055,17 +3711,17 @@ fn service_discards_an_invalid_result_and_replaces_an_oversized_reply() {
         json!({"panel":[]}),
     ] {
         assert_eq!(
-            run::reply(json!({"output":output,"invalidated":false})),
+            run::reply(json!({"output":output,"invalidated":false}), true),
             ExtensionOutcome::Unknown
         );
     }
     let large = json!({"error":"output","invalidated":false,"message":"guest-marker"});
     assert_eq!(
-        run::reply(large),
+        run::reply(large, false),
         ExtensionOutcome::Result {
             text: "Extension reply too large.".into(),
             is_error: true,
-            temporary: true
+            temporary: false
         }
     );
 }

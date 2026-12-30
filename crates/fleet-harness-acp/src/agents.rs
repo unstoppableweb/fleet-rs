@@ -216,8 +216,9 @@ fn codex_config_env(ep: &ResolvedEndpoint) -> Vec<(String, Option<String>)> {
 /// Capabilities fleet knows about an agent *before* it has been launched.
 ///
 /// Reported by [`AcpDriver::capabilities`](crate::AcpDriver); once a process
-/// has initialized, what it actually advertised takes over. Everything
-/// defaults to `false` (conservative).
+/// has initialized, what it actually advertised takes over. The default is
+/// `false` (conservative); see [`AcpAgentConfig::known`] for what an agent
+/// starts with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KnownAgentCaps {
@@ -315,7 +316,9 @@ pub struct AcpAgentConfig {
     /// Explicit `PermissionMode` -> ACP session-mode id overrides; unlisted
     /// modes use the built-in name matching (see the crate docs).
     pub mode_overrides: Vec<(PermissionMode, String)>,
-    /// Static knowledge used before the first launch.
+    /// What fleet assumes before the first launch. `resume` starts as `true`,
+    /// which means "not known yet: start the agent and look". Its `initialize`
+    /// answer decides before any session request goes out.
     pub known: KnownAgentCaps,
     /// The agent passes `_meta.claudeCode.options.plugins` of
     /// `session/new` / `session/load` on to the Claude Code SDK it wraps
@@ -429,7 +432,10 @@ impl AcpAgentConfig {
             auth_method: None,
             permission_modes: vec![PermissionMode::Ask],
             mode_overrides: Vec::new(),
-            known: KnownAgentCaps::default(),
+            known: KnownAgentCaps {
+                resume: true,
+                ..KnownAgentCaps::default()
+            },
             claude_code_plugins: false,
             agents_dir_plugins: None,
             min_version: None,

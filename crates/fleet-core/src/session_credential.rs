@@ -310,7 +310,9 @@ pub fn redact<T: AsRef<str> + From<String>>(text: &mut T) {
     }
 }
 
-pub(crate) fn clean_blocks(blocks: &[ContentBlock]) -> Cow<'_, [ContentBlock]> {
+/// The blocks of one message as a chat shows them.
+#[must_use]
+pub fn clean_blocks(blocks: &[ContentBlock]) -> Cow<'_, [ContentBlock]> {
     let mut result = Cow::Borrowed(blocks);
     let mut full = Cow::Borrowed("");
     for block in blocks {

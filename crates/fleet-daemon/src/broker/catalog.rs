@@ -264,7 +264,7 @@ Stop one of your delegates. With `scope: session` (default) only that delegate i
 it started keep running and will still report to it. With `scope: tree` the delegate and everything below \
 it is stopped. When the delegate itself does not stop, the call fails, but the delegates below it can \
 have ended all the same. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
-Stopping a delegate is final (it \
+A tree stop goes on when your call is cancelled or runs out of time. Stopping a delegate is final (it \
 cannot be resumed); its result so far stays readable with `fleet_delegate_output`. Stopping is \
 idempotent.
 
@@ -281,7 +281,7 @@ A peer message wakes an eligible parked top-level session by default. With `wake
 the recipient is a parked delegate, the tool holds the message for the recipient’s next turn. \
 If a wake is in progress and the recipient still shows as parked, the tool holds the message and \
 gives the reason in `note`. If the recipient shows as starting, the tool can return `queued` \
-without a `note`. For a definite unsent refusal unrelated to policy, the tool can hold the message \
+without a reason in `note`. For a definite unsent refusal unrelated to policy, the tool can hold the message \
 for an eligible parked recipient. The `note` gives the error code. The tool returns an error and \
 holds nothing if the recipient is stopped, failed, or removed, if authority or launch policy blocks \
 the request, or if the outcome is unknown. A turn your message starts on a \

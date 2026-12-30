@@ -613,7 +613,7 @@ impl Env {
                                     // the actor applied the mode.
                                     mode_edit: patch
                                         .permission_mode
-                                        .map(|mode| live.mode_edit_pending(mode)),
+                                        .map(|mode| live.mode_edit_pending(mode, guard.is_some())),
                                     reply,
                                 }))
                             },

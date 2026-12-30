@@ -41,7 +41,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
-use fleet_core::handoff::InputOrigin;
+use fleet_core::handoff::{HELD_NOTICE_MARK, InputOrigin, MAIL_MARK};
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
@@ -77,11 +77,6 @@ const RESUME_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Failed resumes after which the delegation fails.
 pub(super) const MAX_RESUME_RETRIES: u32 = 8;
 const RECEIVER_READ_BUDGET: Duration = Duration::from_secs(5);
-
-/// Heads the completion notices that ride in front of a turn somebody else
-/// started (see [`Inner::prepare_turn`]), like `mail_text`'s header does for
-/// an agent message. A notice that is a turn of its own needs none.
-const HELD_NOTICE_MARK: &str = "[delegate update]";
 
 /// Ends the turn that a message starts in the open run of a delegate.
 pub(super) const OPEN_TASK: &str = "Your own task is still open; the last thing you say goes to the agent that waits for you, so repeat its result if you have one already.";
@@ -1769,8 +1764,8 @@ impl Inner {
         }
         let mut lead = String::new();
         if !entries.is_empty() {
-            // Marked, so the agent can tell what fleet reports from what the
-            // person typed after it.
+            // Marked, so the agent and the app can tell what fleet reports from
+            // what the person typed after it. A turn of its own needs no mark.
             lead.push_str(HELD_NOTICE_MARK);
             lead.push('\n');
             lead.push_str(&self.report_batch(&entries, kids));
@@ -2218,7 +2213,7 @@ impl Drop for MailWorker {
 
 /// The text a recipient sees for an agent message.
 fn mail_text(from: &SessionId, text: &str) -> (String, usize) {
-    let mut message = format!("[message from agent session {from}]\n");
+    let mut message = format!("{MAIL_MARK}{from}]\n");
     let start = message.len();
     message.push_str(text);
     (message, start)

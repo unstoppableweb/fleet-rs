@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use fleet_core::scheduled::{ScheduledSend, ScheduledState};
+use fleet_core::event::TurnInput;
+use fleet_core::scheduled::{ScheduledBy, ScheduledSend, ScheduledState};
 use fleet_core::{ScheduledSendId, SessionId, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
@@ -20,6 +21,8 @@ pub struct ScheduledFilter {
     pub session: Option<SessionId>,
     /// Only these states.
     pub states: Vec<ScheduledState>,
+    /// Show a stand-in for an unreadable record. If not set, it is an error.
+    pub stand_ins: bool,
 }
 
 fn send_col(row: &rusqlite::Row<'_>) -> Result<ScheduledSend> {
@@ -89,6 +92,24 @@ pub fn get(conn: &Connection, id: ScheduledSendId) -> Result<Option<ScheduledSen
     )
 }
 
+/// What a client list shows for an unreadable record: its columns and a fixed
+/// text, nothing from its data.
+fn stand_in(row: &rusqlite::Row<'_>) -> Result<ScheduledSend> {
+    let text = "This scheduled send cannot be read.";
+    Ok(serde_json::from_value(serde_json::json!({
+        "id": ScheduledSendId::from_uuid(Uuid::from_bytes(row.get(1)?)),
+        "session": SessionId::from_uuid(Uuid::from_bytes(row.get(2)?)),
+        "state": row.get::<_, String>(3)?,
+        "due_at": row.get::<_, i64>(4)?,
+        "created_at": row.get::<_, i64>(5)?,
+        "updated_at": row.get::<_, i64>(5)?,
+        "input": TurnInput::text(text),
+        "created_by": ScheduledBy::Unknown,
+        "error": { "code": "unreadable", "message": text },
+        "revision": 0,
+    }))?)
+}
+
 /// The records matching `filter`, soonest due first (then by id), keyset
 /// paged on `(due_at, id)`. A page also stops once its records' JSON passes
 /// `max_bytes` (it always holds at least one record), so a page of large
@@ -113,7 +134,12 @@ pub fn list(
             full = true;
             break;
         }
-        rows.push(send_col(row)?);
+        rows.push(match send_col(row) {
+            Err(StoreError::Serde(_) | StoreError::Corrupt(_)) if filter.stand_ins => {
+                stand_in(row)?
+            }
+            send => send?,
+        });
     }
     let cursor_of =
         |last: &ScheduledSend| Cursor::from_order(last.due_at.as_millis(), last.id.as_bytes());
@@ -132,7 +158,9 @@ pub fn list(
 fn list_query(filter: &ScheduledFilter, page: &Page) -> Result<(String, Vec<Value>)> {
     let (due, id) = after_order(page)?;
     let mut params = vec![Value::Integer(due), blob(&id)];
-    let mut sql = String::from("SELECT data FROM scheduled_sends WHERE (due_at, id) > (?1, ?2)");
+    let mut sql = String::from(
+        "SELECT data, id, session_id, state, due_at, updated_at FROM scheduled_sends WHERE (due_at, id) > (?1, ?2)",
+    );
     if let Some(session) = filter.session {
         params.push(blob(session.as_bytes()));
         let _ = write!(sql, " AND session_id = ?{}", params.len());
@@ -177,6 +205,7 @@ mod tests {
             let filter = ScheduledFilter {
                 session: None,
                 states,
+                stand_ins: false,
             };
             let (sql, params) = list_query(&filter, &Page::default()).unwrap();
             let plan = store

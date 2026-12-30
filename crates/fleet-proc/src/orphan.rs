@@ -166,7 +166,7 @@ pub struct SweepReport {
     pub incomplete: Vec<Incomplete>,
     /// The registry file itself could not be read or parsed, so what the
     /// earlier run left is unknown. The file is left as it is (never
-    /// written over) until the person removes it by hand.
+    /// written over).
     pub registry_problem: Option<String>,
     /// Records proven gone: the leader pid is absent or names another
     /// process, and the record's own group is proven empty (Windows `job_owned`
@@ -323,8 +323,7 @@ impl OrphanRegistry {
                 path = %path.display(),
                 why,
                 "the child registry of an earlier run is damaged: what that run left is unknown, \
-                 so no caller outside fleetd's own tree is treated as the person. Once no \
-                 process of an earlier fleetd runs, remove this file by hand to clear it"
+                 so no caller outside fleetd's own tree is treated as the person"
             );
         }
         Ok(Self {
@@ -1442,19 +1441,29 @@ mod tests {
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 0);
     }
 
+    /// Each damaged list limits, and it stays as it is.
     #[test]
-    fn corrupt_file_is_treated_as_empty() {
+    fn a_damaged_file_limits_and_is_never_written_over() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("children.json");
-        std::fs::write(&path, b"{not json").unwrap();
-        let reg = OrphanRegistry::open(&path).unwrap();
-        assert_eq!(reg.inherited().len(), 0);
-        let lines = logged(|| {
-            reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
-            assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
-        });
-        assert_eq!(lines, [tracing::Level::WARN]);
-        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        let good = OrphanRegistry::open(&path).unwrap();
+        good.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+        let list = std::fs::read(&path).unwrap();
+        let cut = list[..list.len() / 2].to_vec();
+        for bytes in [Vec::new(), vec![0; list.len()], cut] {
+            std::fs::write(&path, &bytes).unwrap();
+            let reg = OrphanRegistry::open(&path).unwrap();
+            assert_eq!(reg.inherited().len(), 0);
+            let report = reg.sweep();
+            assert!(report.registry_problem.is_some(), "{bytes:?}");
+            assert!(report.may_be_alive(), "{bytes:?}");
+            let lines = logged(|| {
+                reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+                assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
+            });
+            assert_eq!(lines, [tracing::Level::WARN]);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 }
 

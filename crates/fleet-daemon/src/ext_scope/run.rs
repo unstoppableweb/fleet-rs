@@ -56,6 +56,7 @@ impl Kernel {
                 arguments,
             } => (extension, Some(tool), Value::Object(arguments)),
         };
+        let temporary = name != super::state::CHECKLIST;
         let target = self
             .extension_target_at(ctx, request.session, received, tool.is_none())
             .await;
@@ -74,6 +75,10 @@ impl Kernel {
                     };
                 })
                 .map_err(|error| match (error.code, error.unsent_cause) {
+                    // Only a daemon stop or a closed connection cancels. Neither is a refusal.
+                    (ErrorCode::Unauthorized, _) if ctx.cancel.is_cancelled() => {
+                        Outcome::Unavailable
+                    }
                     (ErrorCode::Unauthorized, _) => Outcome::Refused,
                     (ErrorCode::InvalidRequest, _) => Outcome::InvalidInput,
                     (ErrorCode::ResourceExhausted, Some(UnsentCause::Busy)) => Outcome::SessionBusy,
@@ -88,7 +93,7 @@ impl Kernel {
                     .then_some(name)
                     .into_iter()
                     .collect(),
-                temporary: true,
+                temporary,
             },
             Ok(Package::Absent) => Outcome::Refused,
             Ok(Package::Tools(tools, _)) => Outcome::Tools {
@@ -100,13 +105,16 @@ impl Kernel {
                         input_schema: tool.input_schema,
                     })
                     .collect(),
-                temporary: true,
+                temporary,
             },
             Ok(Package::Call(call)) => match self.extension_workers().await {
-                Ok(pool) => pool
-                    .invoke(self, ctx, *call)
-                    .await
-                    .map_or_else(|error| failure(&error), reply),
+                Ok(pool) => match pool.invoke(self, ctx, *call).await {
+                    Err(WorkerError::Denied {
+                        may_have_run: false,
+                    }) if ctx.cancel.is_cancelled() => Outcome::Unavailable,
+                    Ok(value) => reply(value, temporary),
+                    Err(error) => failure(&error),
+                },
                 Err(error) => failure(&error),
             },
         }
@@ -138,7 +146,7 @@ impl Audit {
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> Result<T, Outcome> {
         let call = match outcome {
-            Outcome::Result { .. } => true,
+            Outcome::Result { .. } | Outcome::StateTooLarge | Outcome::StateNotSaved => true,
             Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
             _ => return Ok(std::future::poll_fn(write).await),
         };
@@ -181,7 +189,9 @@ impl Audit {
 
     pub(crate) fn delivered(mut self, outcome: &Outcome) {
         self.result = match outcome {
-            Outcome::Result { is_error: true, .. } => "tool_error",
+            Outcome::Result { is_error: true, .. }
+            | Outcome::StateTooLarge
+            | Outcome::StateNotSaved => "tool_error",
             Outcome::Result { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => {
                 "success"
             }
@@ -207,6 +217,9 @@ impl Drop for Audit {
 
 pub(super) fn failure(reason: &WorkerError) -> Outcome {
     match reason {
+        WorkerError::StateUnreadable => Outcome::StateUnreadable,
+        WorkerError::StateNotSaved => Outcome::StateNotSaved,
+        WorkerError::StateTooLarge => Outcome::StateTooLarge,
         WorkerError::InvalidInput => Outcome::InvalidInput,
         WorkerError::Busy => Outcome::Busy,
         WorkerError::ReplyBusy => Outcome::ReplyBusy,
@@ -225,7 +238,7 @@ pub(super) fn failure(reason: &WorkerError) -> Outcome {
     }
 }
 
-pub(super) fn reply(mut reply: Value) -> Outcome {
+pub(super) fn reply(mut reply: Value, temporary: bool) -> Outcome {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum Output {
@@ -242,6 +255,6 @@ pub(super) fn reply(mut reply: Value) -> Outcome {
     Outcome::Result {
         is_error: text.is_err(),
         text: text.unwrap_or_else(std::convert::identity),
-        temporary: true,
+        temporary,
     }
 }

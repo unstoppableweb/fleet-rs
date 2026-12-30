@@ -494,7 +494,8 @@ daemon restart without a persisted counter or deleted-child records.
     write retires the process, and the thread stays refused (in memory) until
     that stop is confirmed, so no waiting open loads it in between; a log that cannot be read refuses every load
     of an existing Codex thread (retryable `unavailable`) and is not written
-    over until it is repaired or removed; a process whose existence cannot
+    over: an agent asks the person at the computer and removes nothing, and
+    the log of fleetd can name the file; a process whose existence cannot
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
@@ -521,8 +522,12 @@ daemon restart without a persisted counter or deleted-child records.
     sets `stop_accepted` on `Timeout` only for a request that started or joined
     a Stop, and only when the harness has accepted the close or has already ended.
     MCP reports `Stopping` (`in_progress`) only with that receipt.
-    A tree Stop never sets it: when its time runs out below an ACP session,
-    the rest of the tree can run on.
+    A tree Stop never sets it. The time limit of its request ends only the
+    answer: an error which says that Fleet still stops the tree. The same holds
+    when its caller leaves, or when a harness drops the call of its tool. A client
+    that sends no time limit waits for the result: the app without an end, the CLI
+    for 10 minutes. A second tree Stop walks the tree again, joins each close that
+    still runs, and gives its own result. A shutdown of the daemon ends the walk.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,
@@ -659,7 +664,9 @@ daemon restart without a persisted counter or deleted-child records.
     "The fleet daemon restarted and interrupted your last turn. Continue
     where you left off. If all of that work was already complete, do not do it
     again: give its result once more. If you are not sure, check the state
-    first (files, branch, tasks) and then go on." The record keeps `mid_turn`
+    first (files, branch, tasks) and then go on. A message that you sent and
+    that still waited at the restart can be gone: look into the chat of its
+    receiver before you send it again." The record keeps `mid_turn`
     also when the turn completed during the shutdown, and the text covers this
     case: the outcome does not decide, because without this turn a waiting
     delegate could stay stopped, an unread report would not wake its parent,
@@ -2070,9 +2077,8 @@ daemon restart without a persisted counter or deleted-child records.
   verify the opened handle against the admitted file identity), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
   other than this session's own copies, and attachment metadata a client put
-  in `content` itself (only the daemon sets it). On Windows, requests with
-  non-empty `attachments` return `Unsupported` before client-supplied metadata
-  validation because attachment delivery is disabled on Windows. `kind` is `image` only for
+  in `content` itself (only the daemon sets it). On Windows, scheduled sends
+  with attachments still return `Unsupported`. `kind` is `image` only for
   PNG, JPEG, GIF and WebP recognised by content; everything else is `file`
   with a media type from the extension. Bytes with no path (a pasted
   screenshot) are uploaded first with `stage_attachment` (at most 6 MiB, one
@@ -3078,7 +3084,11 @@ Two rules hold at every step:
   released it; an actor that owns the session by then keeps its row, and
   only the marker is written); a crash after the commit
   on a target that cannot resume leaves it parked with its debt (a fresh
-  open, the full history), never `Failed`.
+  open, the full history), never `Failed`. An ACP target differs: at the
+  daemon start its answer is not known, so the row also keeps its native ID and
+  the next turn starts the agent. If the agent then says no, Fleet does not open
+  it fresh: this turn and later ones are refused and not sent, and the row stays
+  parked with its debt and its history. The person goes on in a new session.
 
 **Apply invariants.** Every apply path keeps these; a change to one is
 checked against all ten:
@@ -3206,7 +3216,12 @@ the marked row back until the failure is recorded. A rollback to an old
 harness that can resume writes nothing before the reopen: the row keeps
 `applying` and the stopped list until the reopen succeeded and its
 `handoff_interrupted` notice told the work. A harness that cannot resume always opens
-fresh, and its owed context then carries the full history. Until the commit,
+fresh, and its owed context then carries the full history. The exception is an
+ACP agent with a saved ID that has not answered since the daemon start: it counts
+as able to resume. So a failed handoff away from it clears `applying`, and an
+interrupted apply rolls back to it. If it then says no, the turn is refused and not
+sent. While `applying` is set, the next turn takes the way back and opens it fresh.
+Without `applying`, later turns are refused too. Until the commit,
 reads show neither the target row nor its capabilities; a worktree removal
 or a lost reach before a commit attempt commits nothing; a refused open
 revokes its grants before it waits for the close. While an interrupted attempt still has stopped work to tell, a new queue
@@ -3621,7 +3636,9 @@ that harness is gone or at its usage limit and costs no model call.
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
     `call` is a change and requires an extension, a tool and an arguments object.
-    Neither policy category grants remote access. Debug output and decode
+    Neither policy category grants remote access. A request with invalid
+    metadata or an undecodable payload leaves one `fleet::audit` record with
+    `result` `invalid` and none of its input. Debug output and decode
     errors omit payloads. The `extension_outcome` response distinguishes
     discovery, tool results, invalid input, unavailability, refusal and an
     unknown outcome. Discovery and tool results include `temporary`.
@@ -3736,7 +3753,8 @@ that harness is gone or at its usage limit and costs no model call.
     - `send_turn` and `steer`;
     - `resume_interrupted`, for every target it expands to, before any;
     - `schedule_send`;
-    - `update_session_settings`, with any new mode also within the floor;
+    - `update_session_settings`, with any new mode also within the floor. Both
+      are compared at the request, and again right before the edit is applied;
     - `update_session_endpoint` and the session plugin methods;
     - `stop_session` and `interrupt`. With tree scope, for each session of the
       tree (an interrupt: each live one), before any.
@@ -4218,7 +4236,9 @@ that harness is gone or at its usage limit and costs no model call.
   From 200 programs the agent gets one steer. From 50, with less than 15 % of
   the memory available, the steer is urgent. Each comes at most one time for a
   command. If no turn runs, Fleet starts none: the log gets one line, and a
-  later look can still warn. Failed looks give one log line until a look
+  later look can still warn. At the second look with 200 programs and less than
+  15 % of the memory available, the parent of the agent gets one line, as for a
+  delegate that did not start. Failed looks give one log line until a look
   succeeds. It reads no argument and no environment, and it signals nothing.
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
   - Both stop paths close spawn admission before taking the child snapshot.
@@ -4331,8 +4351,8 @@ that harness is gone or at its usage limit and costs no model call.
   - Lifting it: `fleetd` looks again every 10 seconds, read only (no signal,
     not even a signal-0 probe), at the records it kept, and lifts the limit
     when every recorded identity is proven gone (a pid that now names
-    another process is gone for its record). A damaged registry lifts only
-    when the person removes `run/children.json` by hand and fleetd restarts.
+    another process is gone for its record). A damaged registry does not lift
+    by itself.
     A connection is placed once, when it connects, and never changes its
     place. When the limit lifts, fleetd ends (`Goodbye{Reconnect}`) each
     connection that only the limit held back: a caller outside with no
@@ -4346,29 +4366,15 @@ that harness is gone or at its usage limit and costs no model call.
     process that runs now and its own start second (as `ps -o lstart=` shows
     it, in the CLI's time zone), as `still running`; anything else as `cannot be confirmed`,
     never as something to stop by its pid. A person-only action refused
-    because of the limit carries the cause and the same recovery (one
-    function, `fleet_protocol::leftover_recovery`, with the daemon's pid and
-    its resolved home): (1) for each `still running` row, check that `ps -o
-    lstart=,command= -p <pid>` shows exactly the start time and the program
-    that the row shows, then stop it yourself; never stop a row that
-    cannot be confirmed. The limit lifts by itself within about 10 seconds
-    once every row is gone. Only if a row that cannot be confirmed, or a
-    damaged registry, remains: (2) send SIGTERM once to fleetd's own pid:
-    `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the
-    limit); (3) wait until that fleetd process has exited (`ps -p <fleetd
-    pid>` lists nothing): fleetd closes its socket before it writes the
-    registry, so `fleet daemon status` saying it is not running is too
-    early; (4) only then remove `<home>/run/children.json` (the text names
-    the resolved path). Removing it does not prove that the leftovers are
-    gone, so do it only after step 1; (5) run `fleet --home <home> daemon
-    start`, with the same home (the text names it, quoted for the shell).
-    After the limit lifts, the app connects again by itself; the text says
-    to repeat what was refused. fleet starts fleetd on demand as a detached
-    process; it is not a system service, and `fleet daemon stop` and
-    `restart` stay person-only, so they are refused during the limit. An
-    agent reports the leftovers to its person or lead and stops nothing.
-    fleet never signals a saved pid. No recheck re-reads the registry file:
-    removing it only clears what the next start reads.
+    because of the limit carries the cause and whom to ask. An agent can read
+    each of these texts, this document too, so they name no way to end the
+    limit: an agent asks the person at the computer and stops nothing, and the
+    person runs `fleet daemon status` directly in a terminal, with the same
+    `--home`, if they use one. After the limit ends, an app that is open
+    connects again by itself. fleet starts fleetd on demand as a detached
+    process; it is not a system service, and `fleet daemon stop` and `restart`
+    stay person-only, so they are refused during the limit. fleet never
+    signals a saved pid. No recheck reads the registry file again.
   - A worktree removal reads the records, too. Without force, a leftover that
     works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
@@ -4848,6 +4854,8 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   owners stop, preserving or removing the old database’s WAL/SHM before replacing
   the main file. SQLite cannot reliably identify an unrelated leftover WAL as a
   restore error. A hardlinked snapshot must first be copied to a single-link file.
+- A session, turn, delegation, broker-delivery or ACP-operation row that the start reads
+  and cannot decode stops the start. The error names only the table; the row stays.
 - An older daemon refuses to open a store with a newer schema. The store does
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
@@ -5530,7 +5538,10 @@ updates instead:
   lock says that the add never ended (`initializing`, and no index). It never deletes a
   folder: without the link nothing proves that Fleet made it. The row becomes
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
-  A lookup error fails the row, too.
+  At startup, an unreadable registration does not prevent recovery of an
+  interrupted creation if the checkout and a readable registration point to
+  each other. Otherwise the listing error fails the row. A keyed retry still
+  fails the row on a lookup error.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
@@ -6371,7 +6382,9 @@ Implementation notes:
   run whose future is dropped (a client disconnected, the last worktree of a
   repository was detached) frees its scope, so the scope can catch up again.
   The slow starts of a batch are logged as one summary line. Each catch-up also
-  tries to restore the registration name of a managed worktree that has none. It
+  tries to restore the registration name of a managed worktree that has none.
+  Fleet logs a skipped unreadable registration at warning level during startup
+  discovery and at debug level during restoration. The restore step
   reads files only, starts no git process, and takes a name only after it has
   checked both Git links, the project and that the name is free. This runs at
   the start, at a late catch-up and with the sweep below. With a watcher that
@@ -8493,8 +8506,9 @@ mode fleet authorized: the session row's mode, which a harness report may
 lower but never raise, so a resume never starts from a mode the agent gave
 itself. (b) During the connection it only goes off, at once and under the lock,
 before the daemon acknowledges anything: on a downgrade edit (when the daemon
-registers it, `HarnessSession::begin_mode_edit`), an agent mode report below
-full access or an unmapped one, any mode edit that fails, is stale, or is
+registers it, `HarnessSession::begin_mode_edit`; one that can still be refused
+only holds them from then, and withdraws them at its switch), an agent mode
+report below full access or an unmapped one, any mode edit that fails, is stale, or is
 unsupported or deferred, and any failure or doubt at open (a full-access switch
 that fails, a start mode fleet cannot map with no lower mode to report). A mode
 edit's timeout is decided under the lock against its completion: either the
@@ -8799,7 +8813,7 @@ The store owns the durable intent and outcome described above.
 
 | Runtime state | Owner and transition | Resume action |
 |---|---|---|
-| Closed | No live claim and no unresolved intent. A restore claims the saved key before selecting a connection. | Resume the active ACP adapter's saved ID even without any turns. If that adapter cannot resume, refuse before opening and keep the row unchanged. If the saved conversation cannot be opened, report the failure and keep the record; do not replay history into a new conversation. A row with no saved ACP ID, or with an ID saved by a different harness or adapter, keeps the existing fresh-open and handoff rules. |
+| Closed | No live claim and no unresolved intent. A restore claims the saved key before selecting a connection. | Resume the active ACP adapter's saved ID even without any turns. If that adapter cannot resume, refuse before opening and keep the row unchanged. An adapter that has not started since the daemon start counts as able: start it, and let its `initialize` answer decide before any session request. If it says no, refuse, send nothing and keep the saved ID. If the saved conversation cannot be opened, report the failure and keep the record; do not replay history into a new conversation. A row with no saved ACP ID, or with an ID saved by a different harness or adapter, keeps the existing fresh-open and handoff rules. |
 | Opening | A restore or a checked creation target owns the key through attach and publication. Close can revoke readiness before publication. | Wait for readiness or retirement. Reuse only the same Fleet session's ready actor. |
 | Open | A ready attachment owns the key. Reuse and close acceptance check the same claim. | Reuse the ready actor only if that check wins against close. |
 | Forking | One fork holds the source reservation and claims the checked target before publication. The commit claim, not native open, decides its order against teardown. | Wait for the source claim to change, then recheck the actor and intent. |
@@ -10721,8 +10735,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  `note`. The actor of a new session without a first turn asks the queue when the
-  session leaves `starting`. A hosted chat gets its first turn from its maker.
+  reason in `note`. The `note` of each answer `queued` or `held_until_next_turn`
+  ends with "A restart of Fleet can lose this message." The actor of a new
+  session without a first turn asks the queue when the session leaves
+  `starting`. A hosted chat gets its first turn from its maker.
   For a definite unsent refusal unrelated to policy, the tool can
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds
@@ -10780,7 +10796,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Each stop that an agent session asks for first compares the agent with the session:
   with the mode that a live harness runs, else with the mode that the row shows. A
   tree stop compares each session of the tree before the first one changes, a tree
-  interrupt each live one, so a refusal changes nothing. When the named session does
+  interrupt each live one, so a refusal changes nothing. The named session is asked
+  first. When its close begins, the sessions below it close beside it, at most 256 at a
+  time as in a shutdown, so none of them waits for a slow one. The tree is read again
+  after the end of the named session, which can start nothing more then. Until then the
+  named session can still refuse, so what waits for it stays in line. A delegate
+  whose close runs ends its run with its session, not with the last of its own
+  delegates. When the named session does
   not close for another reason, the sessions below it are stopped all the same. From
   then on it is only their parent: its own start and what waits for it go on. When Fleet
   cannot compare it any more, the stop ends there and says so. When a
@@ -12354,16 +12376,26 @@ the component. `wit/fleet-extension.wit` defines the guest interface.
 **Saved extension state.** Fleet keeps one versioned BLOB of at most 1 MiB
 per session UUID and catalog name in its private database. A read checks the
 length before copying and verifies the digest. Only a missing row means first
-use. A save compares the revision in the writer transaction. It never creates
-a missing parent. Session and plugin deletion cascade. Disable, update and
+use. Each row has a random 16-byte mark. The writer checks the mark and
+revision together. A new installation cannot reuse the old mark. A save
+never creates a missing parent. Session and plugin deletion cascade.
+Fleet refuses a change of catalog source while the plugin has saved lists.
+Fleet compares the stored sources exactly. It does not infer aliases for a
+Git URL, revision, subdirectory, local path or root. A marketplace checks
+all source changes before its first catalog write. Other write failures can
+still leave some entries installed.
+An update from the same source can change the content digest. Disable, update and
 close keep the row. A fork gets a new key. Database backups include the lists.
 This keeps removal atomic and avoids a second set of files to recover.
 
 **Standalone extension worker.** `fleet-ext-host` binds the base WIT world.
 An explicit saved open also requires both `saved-extension` exports. Use a
-fresh instance per saved edit. Restore before the tool. Only tool success
-or a button action permits a snapshot. Transfer at most eight consecutive
-128 KiB pieces per direction. Only the last can be short. The offset counts
+fresh instance per saved edit. Omit restore only if no row exists. A false
+restore result rejects the data. Never invoke the tool after a refusal.
+The worker permits a snapshot only after it encodes a successful tool reply
+or button action within the frame limit. Transfer
+at most eight consecutive 128 KiB pieces per direction. Only the last can
+be short. The offset counts
 bytes. A final empty first piece means empty data, not a missing list.
 All steps share the fuel and epoch budget. No guest chooses a storage key.
 The daemon checks the caller at the first byte of each state frame. It
@@ -12390,8 +12422,11 @@ With no arguments, list approved extensions. With one extension ID, list
 its tools and their object schemas. A call also needs a tool name and one
 JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
 excess input. A person adds `--session <ID>` to each form. The daemon checks
-the caller and target. Warn on stderr before use that a store can reopen
-empty. Keep results on stdout. `--json` changes the format, not the status.
+the caller and target. Before use, warn on stderr that a probe can reopen
+empty or that this version cannot run the checklist or save a list.
+An unreadable list stops the tool before it runs (exit 3). A failed save
+keeps the previous list (exit 1). Give both size limits if a list or a piece
+is too large. Keep results on stdout. `--json` changes the format, not the status.
 Identify `run ext` from the arguments, not the program name or usage text.
 Report syntax errors with a fixed message. If stdout fails, report the
 write failure on stderr in the selected format. Keep the known exit status.
@@ -12421,6 +12456,7 @@ full access or a replaced credential refuses the call before the first
 `invoke` byte. After that byte, discard the reply and return `Unknown`.
 If the target still qualifies but the authority check cannot finish, return
 `Busy` before the call or `ReplyBusy` after it. Do not repeat a sent call.
+A daemon stop before the call is not a refusal.
 Check the root mark under the same lock that orders hosted input. Keep the
 lock for one nonblocking action. If the action must wait, release the lock
 and check the mark again on wake. For each check, limit the wait to three
@@ -12435,6 +12471,26 @@ be on. The approval must be current, settled and valid for tools (§10, Extensio
 consent). A project default cannot substitute for a session approval.
 
 Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
+Dispatch uses the saved path for `checklist`. Only tests admit it. The first
+checklist pin must specify and test the exact initial snapshot of that component.
+
+Under exclusive dispatch, read the committed list, then use a fresh guest
+for one edit. Close it even on failure. This avoids a second mutable copy
+after rollback or loss of a reply. One 3 s deadline covers open through
+writer admission. If no row exists, compare the snapshot to the initial bytes
+of the fresh guest. Otherwise compare it to the stored bytes, even for an empty
+row. Equal bytes cause no write. For a change, take the list lock before
+the final caller check and keep it through commit. An edit does not wait for
+a Git clone. Catalog changes take the catalog lock first and the list lock
+after ingestion, before the selection lock. Removal and import check for
+saved lists under both locks before they move a wrapper or retire a scope.
+Recheck retirement, cancellation, shutdown, authority and deadline
+at the writer. A change to the global authority number can refuse a save
+even if another session caused the change. Count the refusal without retry.
+Keep dispatch through commit. A later refusal to release the
+reply cannot undo a commit. Eviction never starts a save. A new instance
+restores the committed bytes even after a failed withdrawal.
+
 Consent to a different root cannot replace the pin. The daemon reads the
 complete stored root into a bounded file map. It verifies the digest before
 it reads tool metadata or takes component bytes from that map. Both operations
@@ -12470,9 +12526,10 @@ starting a task. Do not use the generic request timeout. Allow up to 5 seconds f
 discovery or 60 seconds for a call. Use a shorter client limit if present.
 The target lookup, package read and all waits use this same deadline.
 Check it before submitting the read and before returning the admission.
-Check it again at the first byte of each `open` and `invoke`. An expired
-request cannot start another action. Let a sent exchange finish and
-discard a late reply. Never repeat the call.
+Check it again at the first byte of each `open`, `restore`, `invoke` and
+`snapshot`. After expiry, start no new tool or transfer. Let a sent frame
+finish within its own worker limit. Discard a late reply and close the saved
+instance. The caller deadline alone does not end the worker. Never repeat the call.
 
 Serve admitted calls in submission order. Only the head can reserve dispatch.
 The head gives up its turn at handoff, not at reply. A call cannot pass the
@@ -12505,16 +12562,19 @@ and plugin switch stay active and unchanged. The daemon retires a scope before
 it writes a withdrawal.
 If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
-approval after withdrawal also gets a new, empty store.
+approval after withdrawal also gets a new, empty store. For saved lists,
+restore the last commit before running the next tool.
 The daemon checks the caller and the scope when it writes the first byte of
-`open` or `invoke` and again when it accepts the tool reply. Start the
-three-second exchange clock after the first guarded write. A wait for the
+`open`, `restore`, `invoke` or `snapshot` and again when it accepts the tool
+reply. For ordinary calls, start the three-second exchange clock after the
+first guarded write. A wait for the
 root lock uses the earlier root or request deadline, not the worker clock.
 A lower permission mode blocks the reply but does not close the store. The
 daemon never repeats a sent call.
 
 Return tool text with a flag for a tool error. Use fixed text for a trap or
-an oversized reply. Mark data as temporary. After the first `invoke` byte,
+an oversized reply. Mark probe data as temporary and saved lists as persistent.
+After the first `invoke` byte,
 report an unknown result if the caller loses permission or the reply is
 missing or invalid. Distinguish a busy reply check from a busy admission.
 Send the response in a separate frame through the guarded writer. Before
@@ -12579,7 +12639,9 @@ After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,
 quarantine the pair for 60 seconds. The person sees `Busy, try again.` without
 the reason. Try again after the wait or use another approved digest. Fleet
-never retries automatically. A completed invoke clears the pair. A daemon
+never retries automatically. An ordinary invoke clears the pair when it
+returns a non-protocol reply. A saved edit must also finish its save, if
+required, before it clears the pair. A daemon
 restart clears all records.
 
 An approved new root of the same extension replaces the old worker between
@@ -12627,14 +12689,21 @@ code or plugin consent decisions. Its inputs are:
    then one or more `chunk` frames with base64 `data`, then `compile`.
    The worker checks the exact byte count and component digest before its
    single compile attempt. This digest is not the plugin root used for consent.
-2. `open`, `invoke` and `close` with a `scope` of two unsigned 64-bit numbers,
-   `session` and `activation`. The process fixes the component identity.
+2. `open`, `restore`, `invoke`, `snapshot` and `close` with a `scope` of two
+   unsigned 64-bit numbers, `session` and `activation`. The process fixes
+   the component identity.
    An `invoke` carries an `operation` with an `op` of `call-tool`, `render`
    or `on-event` and the WIT arguments (use `arguments_json` for the JSON string).
-3. The worker returns `ok: true`, an `output` with `invalidated`, or a fixed
-   `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
+3. An `open` with `saved: true` selects the saved WIT world. For `restore`,
+   send `offset`, base64 `data` and `last`. For `snapshot`, send `offset`
+   and receive base64 `data` and `last`. Both success replies repeat `scope`
+   and `offset`. A restore also returns `ok: true`. Invalid guest data does
+   not end the worker. Close the instance after a refusal, unless a trap
+   already removed it.
+4. For other requests the worker returns `ok: true`, an `output` with
+   `invalidated`, or a fixed `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
    or the string `event`. A trap removes only the affected store. A closed
-   scope loses its state. End of input releases all stores and compiled code.
+   scope loses only its in-memory state. End of input releases all stores and compiled code.
 
 The module `fleet_protocol::extension` holds all limits of the worker. A record
 of an earlier extension worker does not delay the start of an ACP adapter.
@@ -12661,8 +12730,10 @@ argument, an empty environment, `/` as its directory and no stderr.
   space. On macOS only the watchdog enforces the limit.
 - **Time.** A start has 10 seconds, with the upload and the compile. The daemon
   checks cancellation and the deadline before each spawn attempt, including
-  retries when the executable is busy. Each `open`,
-  `invoke` and `close` has 3 seconds. The two-second limit of the worker must
+  retries when the executable is busy. Each `open`, `restore`, `invoke`,
+  `snapshot` and `close` has at most 3 seconds. A saved edit has 3 seconds
+  to reach the writer. A sent frame and cleanup can finish after that deadline.
+  The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
@@ -12689,8 +12760,10 @@ argument, an empty environment, `/` as its directory and no stderr.
 
 One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
-The 256 MiB total bounds linear memory, not process RSS. Instantiation and
-each invocation get 10 million fuel units and a two-second epoch deadline.
+The 256 MiB total bounds linear memory, not process RSS. Ordinary instances
+get 10 million fuel units and a two-second epoch deadline at instantiation
+and again for each invocation. A saved instance gets that budget only once,
+at instantiation. Restore, invocation and snapshot use the remaining budget.
 Guest transfers have a separate 256 KiB lifting budget. The worker compiles
 without memory images and precomputed tables, because their size follows the
 declared sizes and not the upload. Memories and tables get their data at `open`.
@@ -12796,6 +12869,16 @@ manifest, so a client only calls what the daemon serves):
 Clone failures are reported as `cloning <url without credentials>: <git's own
 message>`; the scratch path and the command line never reach a client.
 
+**Plugin removal.** Without `delete_lists: true`, Fleet refuses removal if
+any saved list exists. The refusal gives the count and the command
+`fleet plugin rm NAME --delete-lists`. Desktop and older clients omit the
+flag. The writer checks again before deletion. Confirmation deletes all lists
+under the current name, even if the catalog entry is unreadable. It does not
+confirm a count or version. A save or reinstall between refusal and confirmation
+can therefore lose new lists. Adding or updating the same name from the same
+source keeps the lists. Import migration deletes only its own `canopy-mcp-*`
+wrapper keys. It never confirms deletion of saved lists.
+
 **Extension consent.** The default is off. `inventory.extension.grants` lists
 the sorted manifest grants. An empty list means none. For older catalog entries
 without that field, update the plugin before review. The digest is the complete
@@ -12827,6 +12910,7 @@ approval inactive. The earlier approval stays valid, so an agent can switch
 on an approved extension. Catalog removal clears it. A changed root or grant set, or
 loss of the executable member, marks it stale until the person approves again.
 This includes changes outside the extension files and a return to old content.
+A change of source makes the approval stale even if the content is identical.
 Fleet publishes the catalog and affected selections in one store batch under
 the selection lock. Each changed selection advances one generation. Sessions
 publish `session_plugins`. Projects publish `catalog_changed` for `project_plugins`.
@@ -13556,7 +13640,7 @@ origin before opening the page. The key Canopy web then lists is named "Fleet
   no token and no key. Refresh adds the entitlements and the persisted `expired`
   flag to the same public snapshot.
 - Fleet's device id is `kv` `canopy.device_id`. Fleet mints it, and it is not
-  Canopy desktop's.
+  Canopy desktop's. If it is unreadable, only a new sign-in is refused and the row stays.
 - `start_canopy_sign_in` checks that the vault can write before the browser
   opens, and refuses with `storage_unavailable` if it cannot. So no key is
   minted that fleet could not keep.
@@ -13864,6 +13948,7 @@ The OS keychain must be available to seal or read the identity key.
 If storage is unavailable, `get_remote_control` reports `enabled: false` and
 `state: {kind: error, reason: storage_unavailable}`.
 The saved enable preference remains. A late keychain answer can start the host.
+If the settings, messaging or devices row does not decode, fleetd starts, Remote Control stays off (`detail: <row>_unreadable`) and no save replaces that row.
 No private identity key or per-run remote secret appears in a public answer or event.
 
 **Pairing.** This phase accepts `browser` and `hosted` controllers.
@@ -14880,9 +14965,9 @@ SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
 implements the Windows NTFS attachment directory workspace,
-`discard_staged_uploads`, local file references, and cleanup sweeps, while
-public upload staging, attachment delivery, and scheduled attachments remain
-unsupported on Windows until `fleet-core` Windows delivery preparation lands.
+upload staging, attachment delivery, `discard_staged_uploads`, local file
+references on local drives, and cleanup sweeps, while scheduled sends with
+attachments return `Unsupported` on Windows.
 In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
 normalization attempt and each path open checks the deadline and stop flag
 before running, path opens pass validated verbatim (`\\?\`) paths, and

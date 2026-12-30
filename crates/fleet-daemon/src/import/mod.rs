@@ -1115,6 +1115,54 @@ pub(crate) mod tests {
         assert_eq!(valid.item(&server_id).unwrap().state, ImportState::Conflict);
     }
 
+    #[tokio::test]
+    async fn saved_lists_stop_wrapper_migration_and_removal_before_retirement() {
+        let env = CanopyEnv::open(&[("search-tool", "Search")], None).await;
+        let wrapper = env
+            .stage_mcp(&env.home.join("imports"), "mcp:search-tool/default")
+            .await;
+        let plugin = "canopy-mcp-search";
+        let session = fleet_core::SessionId::new();
+        rusqlite::Connection::open(&env.kernel.deps.paths.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions(id,root_id,harness,state,data,created_at,last_active_at)
+             VALUES (?1,?1,'claude','idle','{}',1,1)",
+                [session.as_bytes()],
+            )
+            .unwrap();
+        let store = &env.kernel.deps.store;
+        store
+            .write(fleet_store::WriteCmd::SaveExtensionState(
+                session,
+                plugin.into(),
+                fleet_store::plugins::ExtensionState::default(),
+            ))
+            .await
+            .unwrap();
+        let report = env
+            .apply(
+                &[ImportItemId::from("mcp_migration:canopy-mcp-search")],
+                false,
+            )
+            .await;
+        let result = &report.results[0];
+        assert_eq!(result.outcome, ImportOutcome::Failed, "{result:?}");
+        assert!(result.message.as_ref().unwrap().contains("1 saved list"));
+        let ledger = wrapper.join("import.json");
+        std::fs::write(&ledger, "invalid ledger").unwrap();
+        let error = env.kernel.deps.plugins.remove(plugin).await.unwrap_err();
+        assert!(error.message.contains("1 saved list"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(ledger).unwrap(), "invalid ledger");
+        assert!(
+            store
+                .read(move |conn| fleet_store::plugins::extension_state(conn, session, plugin))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
     /// An unreadable plugin is not absent: nothing is imported beside or over it.
     #[tokio::test]
     async fn an_unreadable_wrapper_refuses_its_skill_server_and_migration() {

@@ -363,6 +363,10 @@ for a follow-up that was dropped.
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
+So does a line about a delegate whose command has very many programs while little
+memory is available. Fleet does not stop that command. This line does not resume a
+parked top-level chat. It can resume a parked delegate that has an open run. It never
+comes in the answer of a wait: it waits for the next turn.
 
 With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
 In an open run of a delegate, a line about a lost message starts no turn.
@@ -404,11 +408,12 @@ The last answer of its run goes to its parent, and the turn tells it so. If that
 Other idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
-or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
+or `held_until_next_turn`. For the last two, `note` ends with "A restart of Fleet can lose this message."
+A peer message wakes an eligible parked top-level session by default.
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
-starting, the tool can return `queued` without a `note`: a new session without a first turn starts
+starting, the tool can return `queued` without a reason in `note`: a new session without a first turn starts
 one for the message when its start is complete. While Fleet must still
 continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
 held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.

@@ -117,7 +117,8 @@ The person can use these repeatable flags on `fleet session plugins` and
   `declared` uses the manifest grants. `tools_only` requires `tools`.
   `panel_only` requires `ui.session_panel`.
 - `--disable-extension ID` removes only the approval. A changed digest or grant
-  makes an approval stale. Review the current member before enabling it again.
+  makes an approval stale. A different source also makes the approval stale,
+  even for identical content. Review the current member before enabling it again.
 
 For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
 `fleet plugin approvals` reads all pages without marking rows seen. It shows the
@@ -139,6 +140,12 @@ With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
 The project command above removes the project approval and pending session copies.
 The list marks a copy `pending` until an Idle successfully settles the copy. JSON uses `approval.pending_from`.
 `fleet plugin rm <name>` removes the plugin and its approvals everywhere.
+If Fleet reports saved lists, stop. Tell the person the number of lists.
+Only the person can confirm with `fleet plugin rm <name> --delete-lists`.
+This deletes all lists under that name, including later saves and reinstalls.
+Disabling a plugin keeps its lists. A new approved version from the same
+source can read them. Fleet compares the stored sources exactly. If an add
+conflicts with saved lists, use the original source. Do not delete the lists.
 If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.

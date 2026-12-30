@@ -35,7 +35,6 @@ pub use ops::AttachmentSweepSummary;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-#[cfg(any(unix, test))]
 use std::io::Write as _;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -49,7 +48,6 @@ use fleet_core::attachment::{
     Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
     MAX_PER_MESSAGE, SNIFF_BYTES, Size, classify, disk_name,
 };
-#[cfg(any(unix, test))]
 use fleet_core::attachment::{MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION};
 use fleet_core::event::{ContentBlock, TurnInput};
 use fleet_core::file_lock::FileLock;
@@ -115,7 +113,6 @@ pub struct Attachments {
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
     /// One upload at a time for each session, or two of them pass the limit together.
-    #[cfg(any(unix, test))]
     uploads: Arc<KeyedLocks>,
     pub(crate) sweep_requested: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-support")]
@@ -292,7 +289,6 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
-            #[cfg(any(unix, test))]
             uploads: Arc::default(),
             sweep_requested: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -526,12 +522,6 @@ impl Attachments {
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
-        #[cfg(windows)]
-        if !input.attachments.is_empty() {
-            return Err(ServiceError::unsupported(
-                "attachment delivery is unavailable on this platform",
-            ));
-        }
         refuse_forged(&input)?;
         if input.attachments.is_empty() {
             self.reference_blocks(&input, receiver, false).await?;
@@ -539,11 +529,6 @@ impl Attachments {
                 input,
                 undo: Undo::default(),
             });
-        }
-        if !cfg!(unix) {
-            return Err(ServiceError::unsupported(
-                "attachment delivery is unavailable on this platform",
-            ));
         }
         self.resolve_local(session, input, hide_diagnostics, receiver)
             .await
@@ -932,32 +917,15 @@ impl Attachments {
     /// `Conflict` when the session already holds
     /// [`fleet_core::attachment::MAX_STAGED_PER_SESSION`] unsent uploads,
     /// `Internal` when the folder cannot be written.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "Unix stages uploads asynchronously in the attachment workspace"
-        )
-    )]
     pub async fn stage(
         &self,
         session: SessionId,
         name: String,
         data: Vec<u8>,
     ) -> ServiceResult<StagedAttachment> {
-        #[cfg(not(unix))]
-        {
-            let _ = (session, name, data);
-            Err(ServiceError::unsupported(
-                "attachment staging is unavailable on this platform",
-            ))
-        }
-        #[cfg(unix)]
         self.stage_local(session, name, data).await
     }
 
-    #[cfg(any(unix, test))]
     async fn stage_local(
         &self,
         session: SessionId,
@@ -1047,11 +1015,6 @@ impl Attachments {
     ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
-        }
-        if !cfg!(unix) && send.is_some() {
-            return Err(ServiceError::unsupported(
-                "attachment delivery is unavailable on this platform",
-            ));
         }
         self.staged_uploads_local_for(session, send, hide_details, resolve_staged)
             .await
@@ -2210,15 +2173,20 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_stage_request_returns_unsupported() {
+    async fn windows_stage_request_stores_resolves_and_discards() {
         let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
         let store = Attachments::new(&Paths::new(base.path()));
-        let err = store
+        let up = store
             .stage(session, "up.txt".into(), b"s".to_vec())
             .await
-            .unwrap_err();
-        assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
-        assert!(!store.session_dir(session).exists());
+            .unwrap();
+        let in_stg = up.path.parent().and_then(Path::file_name) == Some(OsStr::new(STAGED));
+        let req = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&up.path)]);
+        let _ = store.resolve(session, req).await.unwrap();
+        let got = fs::read(store.session_dir(session).join("up.txt")).unwrap();
+        let ex = store.stage(session, "x.txt".into(), b"x".into()).await;
+        store.staged_uploads(session, None).await.unwrap();
+        assert!(in_stg && !up.path.exists() && !ex.unwrap().path.exists() && got == b"s");
     }
 
     #[tokio::test]
@@ -2319,16 +2287,8 @@ mod tests {
                 drop(Directory::session(base.path(), session).unwrap());
             }
             assert_eq!(
-                store
-                    .stage(session, "up.txt".into(), b"s".to_vec())
-                    .await
-                    .unwrap_err()
-                    .code,
-                fleet_protocol::ErrorCode::Unsupported
-            );
-            assert_eq!(
                 store.resolve(session, input()).await.unwrap_err().code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
             assert_eq!(
                 store
@@ -2336,7 +2296,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
             assert_eq!(
                 store
@@ -2344,7 +2304,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
             assert_eq!(store.access_counts(), (0, 0));
             if attempt == 0 {
@@ -2360,8 +2320,8 @@ mod tests {
         for raw in bad {
             let r = AttachmentRequest::new(raw);
             let i = TurnInput::text("u").with_attachments(vec![r.clone()]);
-            let e1 = store.resolve_local(session, i, false, None).await;
-            let e2 = store.staged_uploads_local(session, Some(vec![r])).await;
+            let e1 = store.resolve_with_privacy(session, i, true, None).await;
+            let e2 = store.staged_uploads(session, Some(vec![r])).await;
             let (e1, e2) = (e1.unwrap_err(), e2.unwrap_err());
             assert_eq!((e1.code, e2.code), (inv, inv));
             assert!(e1.not_sent && e2.not_sent && store.access_counts() == (0, 0));
@@ -2384,7 +2344,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
         }
         assert!(
@@ -2401,6 +2361,8 @@ mod tests {
                 .is_none()
         );
         assert_eq!(store.access_counts(), (0, 0));
+        let up = store.stage(session, "u.txt".into(), b"s".into()).await;
+        assert_eq!(fs::read(up.unwrap().path).unwrap(), b"s");
         let local_probe = base.path().join("probe.txt");
         assert!(
             store
@@ -2679,7 +2641,9 @@ mod tests {
                 vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
                 ..crate::config::DaemonConfig::default()
             },
-            crate::DriverRegistry::new(),
+            crate::DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::new(
+                fleet_harness::fake::FakeConfig::default(),
+            ))),
             fleet_proc::Supervisor::new(),
             crate::endpoints::RoutingConfig::default(),
             &fleet_proc::SweepReport::default(),
@@ -3252,14 +3216,10 @@ fn main() {
         assert!(stg(&miss, true).await.unwrap().is_some());
         let mut inp = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&miss)]);
         *inp.meta.stored_only() = true;
-        #[cfg(unix)]
         let res = store.resolve_with_privacy(sid, inp, false, None).await;
-        #[cfg(not(unix))]
-        let res = store.resolve_local(sid, inp, false, None).await;
         let res = res.map_err(ServiceError::not_sent).unwrap_err();
         let want = (inv, true, crate::reach::FILES_REFUSED.to_owned());
         assert_eq!(shape(res), want);
-        #[cfg(unix)]
         {
             let f = Some(vec![AttachmentRequest::new(&miss)]);
             let pe = store.staged_uploads_for(sid, f, true).await;
@@ -3309,5 +3269,123 @@ fn main() {
         }
         store.staged_uploads(sid, None).await.unwrap();
         assert!(!live.path.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_kernel_attachments_end_to_end() {
+        use crate::ctx::{Caller, RequestCtx};
+        use crate::win_fs::{create_test_junction, tests::create_raw_ntfs_junction as mkj};
+        use fleet_core::event::ItemBody;
+        use fleet_protocol::request::{CreateSession, RequestBody as RB, SendOptions};
+        use fleet_protocol::{error::ErrorCode as EC, response::ResponseBody as Res};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let att = |p: &Path| AttachmentRequest::new(p);
+        let d = tmp.path();
+        let (home, work, ext) = (d.join("h"), d.join("w"), d.join("e"));
+        let (local, out) = (work.join("note.txt"), ext.join("out.txt"));
+        for (dir, f) in [(&work, &local), (&ext, &out)] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(f, b"ok").unwrap();
+        }
+        let (ju, je) = (work.join("lu"), work.join("le"));
+        mkj(&ju, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
+        create_test_junction(&je, &ext);
+        let (k, _lock) = test_claude_kernel(&home).await;
+        let ctx = RequestCtx::internal();
+        let mut r: CreateSession = serde_json::from_str(r#"{"harness":{"kind":"fake"}}"#).unwrap();
+        r.cwd = Some(work.clone());
+        r.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
+        let snd = |session, fs: Vec<_>| RB::SendTurn {
+            session,
+            input: TurnInput::text("m").with_attachments(fs),
+            options: SendOptions::default(),
+            if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+            source_label: None,
+        };
+        let stg = |session, n: &str| RB::StageAttachment {
+            session,
+            name: n.into(),
+            data: b"up".into(),
+        };
+        let got = |r| match r {
+            Res::AttachmentStaged(a) => a,
+            o => panic!("{o:?}"),
+        };
+        let s1 = k.sessions.create(&ctx, r.clone()).await.unwrap().id;
+        let up = got(k.handle(&ctx, stg(s1, "up.txt")).await.unwrap());
+        let rq = snd(s1, vec![att(&up.path), att(&local), att(&out)]);
+        k.handle(&ctx, rq).await.unwrap();
+        while k.sessions.stats().turns_ended < 1 || k.sessions.stats().counters.running > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let dir = |s: SessionId| home.join("attachments").join(s.to_string());
+        let has = |p: &Path, n| p.join(n).is_file();
+        assert!(!up.path.exists() && has(&dir(s1), "up.txt") && has(&dir(s1), "note.txt"));
+        assert!(has(&dir(s1), "out.txt"));
+        let pg = fleet_protocol::page::PageRequest::default();
+        let pg = k.sessions.transcript(s1, pg).await.unwrap();
+        let mut names = Vec::new();
+        for i in &pg.items {
+            if let ItemBody::Message { content, .. } = &i.body {
+                for b in content {
+                    names.extend(b.as_attachment().map(|(_, a)| &*a.name));
+                }
+            }
+        }
+        assert_eq!(names, ["up.txt", "note.txt", "out.txt"]);
+        for (raw, tok) in [
+            (r"\\192.0.2.1\s\a.txt".into(), Some("192.0.2.1")),
+            (r"\\?\UNC\192.0.2.1\s\a.txt".into(), Some("192.0.2.1")),
+            (work.join("NUL.txt"), Some("NUL")),
+            (work.join("CON"), Some("CON")),
+            (ju.join("a.txt"), None),
+            (je.join("out.txt"), None),
+        ] {
+            let rq = snd(s1, vec![att(&local), att(&raw)]);
+            let e = k.handle(&ctx, rq).await.unwrap_err();
+            assert_eq!((e.code, e.not_sent), (EC::InvalidRequest, true), "{raw:?}");
+            assert!(tok.is_none_or(|t| !e.message.contains(t)), "{raw:?}: {e}");
+        }
+        let sc = RB::ScheduleSend {
+            session: s1,
+            input: TurnInput::text("t").with_attachments(vec![att(&local)]),
+            options: SendOptions::default(),
+            due_at: fleet_core::Timestamp(fleet_core::Timestamp::now().0 + 60_000),
+            every_s: None,
+        };
+        assert_eq!(k.handle(&ctx, sc).await.unwrap_err().code, EC::Unsupported);
+        let lk = got(k.handle(&ctx, stg(s1, "locked.pdf")).await.unwrap());
+        crate::win_fs::test_apply_sddl(&lk.path, "D:P(A;;FR;;;OW)", false);
+        let rq = snd(s1, vec![att(&local), att(&lk.path)]);
+        let le = k.handle(&ctx, rq).await.unwrap_err();
+        let want = "locked.pdf: Fleet can't send this upload, because an earlier crash left it read-only. Attach the original file again.";
+        assert!(le.code == EC::InvalidRequest && le.not_sent && le.message == want);
+        let mut rc = RequestCtx::internal();
+        rc.caller = Caller::Unverified {
+            conflicting_session_evidence: false,
+        };
+        let re = k.handle(&rc, snd(s1, vec![att(&local)])).await.unwrap_err();
+        let refused = crate::reach::FILES_REFUSED;
+        assert!(re.code == EC::InvalidRequest && re.not_sent && re.message == refused);
+        assert!(!has(&dir(s1), "note-2.txt"));
+        r.harness.agent = Some("fake:chunks=8,interval_ms=1500".into());
+        let s2 = k.sessions.create(&ctx, r).await.unwrap().id;
+        k.handle(&ctx, snd(s2, vec![])).await.unwrap();
+        let bu = got(k.handle(&ctx, stg(s2, "busy.txt")).await.unwrap());
+        let pair = vec![att(&local), att(&bu.path)];
+        let e1 = k.handle(&ctx, snd(s2, pair.clone())).await.unwrap_err();
+        let st = RB::Steer {
+            session: s2,
+            input: TurnInput::text("s").with_attachments(pair),
+            source_label: None,
+        };
+        let e2 = k.handle(&ctx, st).await.unwrap_err();
+        assert!(e1.code == EC::Conflict && e2.code == EC::Unsupported && bu.path.exists());
+        assert!(!has(&dir(s2), "note.txt") && !has(&dir(s2), "busy.txt"));
+        let disc = RB::DiscardStagedUploads { session: s2 };
+        assert!(k.handle(&ctx, disc).await.unwrap() == Res::Ok && !bu.path.exists());
+        k.deps.shutdown.cancel();
     }
 }

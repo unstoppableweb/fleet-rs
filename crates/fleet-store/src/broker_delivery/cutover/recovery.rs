@@ -279,7 +279,8 @@ async fn recover(
         }
         let mut after = [0; 16];
         loop {
-            let page = read(store, move |conn| pending_admission(conn, after)).await?;
+            let page = read(store, move |conn| pending_admission(conn, after)).await;
+            let page = page.map_err(|e| e.in_table("delegations"))?;
             let Some(last) = page.last() else { break };
             after = *last.child.as_bytes();
             for record in page {
@@ -348,6 +349,8 @@ async fn recover_reopen_markers(store: &Store) -> Result<()> {
             .await;
             match result {
                 Ok(page) => break page,
+                // A repeat cannot repair a row.
+                Err(error @ crate::StoreError::Corrupt(_)) => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, "could not read persisted reopen markers");
                     tokio::time::sleep(Duration::from_millis(100)).await;

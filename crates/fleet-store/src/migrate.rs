@@ -144,6 +144,9 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0039_extension_state.sql"),
     },
+    Step {
+        sql: include_str!("migrations/0040_extension_state_mark.sql"),
+    },
 ];
 
 pub(crate) const PERSON_WAKE_VERSION: usize = 36;
@@ -818,6 +821,32 @@ mod tests {
             user_version(&Connection::open(path).unwrap()).unwrap(),
             version_of(previous)
         );
+    }
+
+    #[test]
+    fn extension_state_upgrade_marks_existing_lists_and_refuses_old_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut conn) = open(&dir);
+        run(&mut conn, &path, &STEPS[..39]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,root_id,harness,state,data,created_at,last_active_at)
+             VALUES (zeroblob(16),zeroblob(16),'claude','idle','{}',1,1);
+             INSERT INTO plugins VALUES ('notes','{}',1),('tasks','{}',1);
+             INSERT INTO extension_state(session,plugin,revision,data,digest)
+             SELECT zeroblob(16),name,3,X'01',zeroblob(32) FROM plugins;",
+        )
+        .unwrap();
+        run(&mut conn, &path, STEPS).unwrap();
+        let marks: i64 = conn.query_row(
+            "SELECT count(DISTINCT mark) FROM extension_state WHERE length(mark)=16 AND revision=3 AND data=X'01'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(marks, 2);
+        drop(conn);
+        assert!(matches!(
+            crate::Store::open_with_steps(&path, &crate::StoreConfig::default(), &STEPS[..39]),
+            Err(StoreError::SchemaTooNew { supported: 39, .. })
+        ));
     }
 
     #[test]

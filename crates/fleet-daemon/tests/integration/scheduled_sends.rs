@@ -4926,8 +4926,8 @@ async fn startup_cancels_every_pending_retry_for_an_interrupted_legacy_send() {
 }
 
 /// The first session has a pending retry beside an unreadable `sending` record,
-/// the second only an unreadable final record, the third a stop that is newer
-/// than its unreadable `sending` record. The fourth has a waiting retry that is
+/// the second only an unreadable final record, the third an unreadable `sending`
+/// record; the stops of both are newer than the record. The fourth has a waiting retry that is
 /// unreadable at the first start only, beside a send with an unknown outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_skips_unreadable_sends_and_holds_back_their_usage_resumes() {
@@ -4937,7 +4937,7 @@ async fn startup_skips_unreadable_sends_and_holds_back_their_usage_resumes() {
     let (mut rows, mut sends) = (Vec::new(), Vec::new());
     for (state, stop_at) in [
         (ScheduledState::Sending, T0),
-        (ScheduledState::OutcomeUnknown, T0),
+        (ScheduledState::OutcomeUnknown, Timestamp(T0.0 + 1)),
         (ScheduledState::Sending, Timestamp(T0.0 + 1)),
         (ScheduledState::Pending, T0),
     ] {
@@ -4970,6 +4970,40 @@ async fn startup_skips_unreadable_sends_and_holds_back_their_usage_resumes() {
     let unreadable = kernel.scheduled.get(sends[0].id).await.unwrap_err();
     let text = "cannot decode the scheduled send (internal)";
     assert!(unreadable.message.ends_with(text), "{unreadable:?}");
+
+    // A stand-in keeps the place of each unreadable record in the pages.
+    let (mut listed, mut page) = (Vec::new(), fleet_protocol::PageRequest::first(1));
+    loop {
+        let got = kernel.scheduled.list(None, Vec::new(), page.clone()).await;
+        let got = got.unwrap();
+        assert_eq!(got.items.len(), 1);
+        listed.extend(got.items);
+        page.after = got.next;
+        if page.after.is_none() {
+            break;
+        }
+    }
+    let mut expected: Vec<_> = sends.iter().map(|send| (send.due_at, send.id)).collect();
+    expected.sort_unstable();
+    let places: Vec<_> = listed.iter().map(|send| (send.due_at, send.id)).collect();
+    assert_eq!(places, expected);
+    let stand_ins = listed.iter().filter(|send| {
+        let code = send.error.as_ref().map(|error| error.code.as_str());
+        code == Some("unreadable")
+    });
+    let mut stand_ins: Vec<_> = stand_ins.map(|s| (s.id, s.session, s.state)).collect();
+    stand_ins.sort_unstable_by_key(|stand_in| stand_in.0);
+    let mut broken: Vec<_> = [0, 2, 3, 5]
+        .map(|ix: usize| (sends[ix].id, sends[ix].session, sends[ix].state))
+        .to_vec();
+    broken.sort_unstable_by_key(|record| record.0);
+    assert_eq!(stand_ins, broken);
+    let shown = listed.iter().find(|send| send.id == sends[0].id).unwrap();
+    assert_eq!(shown.text(), "This scheduled send cannot be read.");
+    assert_eq!(shown.created_by, ScheduledBy::Unknown);
+    let maker = (&shown.creator, shown.by_person, &shown.client);
+    assert_eq!(maker, (&None, false, &None));
+
     let rows = "SELECT count(*), sum(data = '{}') FROM scheduled_sends";
     let rows: (i64, i64) = db
         .query_row(rows, [], |row| Ok((row.get(0)?, row.get(1)?)))

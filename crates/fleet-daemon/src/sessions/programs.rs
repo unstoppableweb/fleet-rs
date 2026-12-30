@@ -29,6 +29,8 @@ struct Note {
     told: Option<bool>,
     /// The log has the line that no agent got a warning.
     logged: bool,
+    /// The looks that found it large with little memory. The parent hears at the second.
+    grave: usize,
 }
 
 #[derive(Default)]
@@ -105,6 +107,20 @@ impl SessionManager {
         futures::future::join_all(commands.map(|command| self.warn_of(command, available))).await;
     }
 
+    fn tell_parent(&self, agent: SessionId, programs: usize, name: &str) {
+        let row = self.env.index.live(agent).map(|live| live.shown_row());
+        let parent = row.as_ref().and_then(|row| row.parent);
+        if let (Some(row), Some(parent), Some(hooks)) = (row, parent, self.env.hooks()) {
+            let text = format!(
+                "A command of delegate {} ({agent}) had {programs} programs, most often `{name}`, \
+                 with little memory left. Fleet stopped nothing. If you do not expect it, call \
+                 fleet_delegate_message about it, or fleet_delegate_stop to stop the delegate.",
+                row.title
+            );
+            hooks.told_of_delegate(parent, text);
+        }
+    }
+
     async fn warn_of(&self, command: &mut AgentCommand<Note>, available: Option<u32>) {
         let (programs, name, note) = (command.programs, &command.name, &mut command.note);
         // Without an agent only the log gets a line, from the plain number.
@@ -112,6 +128,12 @@ impl SessionManager {
         let Some(urgent) = urgency(programs, available) else {
             return;
         };
+        if urgent && programs >= MANY {
+            note.grave += 1;
+            if let (Some(agent), 2) = (note.agent, note.grave) {
+                self.tell_parent(agent, programs, name);
+            }
+        }
         if note.told >= Some(urgent) {
             return;
         }
@@ -127,7 +149,10 @@ impl SessionManager {
             let steer = self.steer_guarded(agent, TurnInput::text(text), Provenance::System, None);
             let steer = tokio::time::timeout(SEND_LIMIT, steer).await;
             // Without an answer it counts as sent: it can still arrive.
-            sent = !matches!(steer, Ok(Err(error)) if error.not_sent);
+            sent = !matches!(&steer, Ok(Err(error)) if error.not_sent);
+            if sent && !matches!(steer, Ok(Ok(()))) {
+                tracing::warn!(session = %agent, %programs, ?steer, "a warning may be lost");
+            }
         }
         if sent {
             note.told = Some(urgent);
@@ -135,6 +160,27 @@ impl SessionManager {
             // No turn runs, or no agent is known. A later look tries again.
             tracing::warn!(session = ?note.agent, %programs, name, "very many programs, no agent told");
         }
+    }
+}
+
+#[cfg(test)]
+impl SessionManager {
+    /// Looks that find one command of `agent`: the programs, and the memory. Gives
+    /// the number of lines after each look.
+    pub(crate) async fn looks_find<const N: usize>(
+        &self,
+        agent: SessionId,
+        looks: [(usize, u32); N],
+        lines: impl Fn() -> usize,
+    ) -> [usize; N] {
+        let (mut watch, mut found) = (Watch::default(), [0; N]);
+        for ((programs, memory), found) in looks.into_iter().zip(&mut found) {
+            let command = watch.commands.entry(42).or_default();
+            (command.programs, command.note.agent) = (programs, Some(agent));
+            Box::pin(self.warn_of_programs(&mut watch, Ok(Some(memory)))).await;
+            *found = lines();
+        }
+        found
     }
 }
 
@@ -217,8 +263,14 @@ mod tests {
                 finds(&rig, &mut watch, agent, (programs, memory)).await;
             }
         }
-        let count = |text: &str| logs.text().matches(text).count();
-        assert_eq!((count("failed-look"), count("no agent told")), (1, 2));
+        let text = logs.text();
+        // Other tests write to the same log: only these two lines have this number.
+        let own = |line: &&str| line.contains("no agent told") && line.contains("programs=8231");
+        let found = (
+            text.matches("failed-look").count(),
+            text.lines().filter(own).count(),
+        );
+        assert_eq!(found, (1, 2));
         rig.kernel.shutdown().await;
     }
 
@@ -240,6 +292,7 @@ mod tests {
         let held = TurnInput::text("held");
         let held = sessions.steer_guarded(id, held, Provenance::System, Some(guard));
         let mut held = std::pin::pin!(held);
+        let logs = crate::secrets::log_capture::logs();
         assert!(futures::poll!(held.as_mut()).is_pending());
         tokio::time::pause();
         let look = finds(&rig, &mut watch, Some(id), (240, 90));
@@ -247,6 +300,8 @@ mod tests {
         look.expect("the look ends before the next one");
         tokio::time::resume();
         assert_eq!(watch.commands[&42].note.told, Some(false));
+        let line = format!("a warning may be lost session={id} programs=240");
+        assert!(logs.text().contains(&line), "the log says it");
         GATE.add_permits(9);
         rig.kernel.shutdown().await;
     }

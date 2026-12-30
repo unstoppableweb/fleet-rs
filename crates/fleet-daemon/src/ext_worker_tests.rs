@@ -66,6 +66,10 @@ pub(super) fn attempted(pid: u32) {
     }
 }
 
+pub(crate) fn block_compile(workers: &ExtWorkers) -> tokio::sync::SemaphorePermit<'_> {
+    workers.slots.compiles.try_acquire().unwrap()
+}
+
 pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
 }
@@ -331,19 +335,51 @@ async fn saved_snapshot_replies_check_scope_and_position() {
     request["saved"] = json!(true);
     assert_eq!(worker.exchange(&request).await.unwrap()["ok"], true);
     let scope = request["scope"].clone();
+    let fetch = json!({"op":"snapshot","scope":scope,"offset":0});
+    let mut read = invoke();
+    read["operation"]["arguments_json"] = json!(r#"{"same":true}"#);
+    assert_eq!(
+        worker.exchange(&read).await.unwrap()["output"]["tool"]["Ok"],
+        "0"
+    );
+    assert_eq!(worker.exchange(&fetch).await.unwrap()["data"], "MA==");
+    assert_eq!(
+        worker
+            .exchange(&json!({"op":"close","scope":scope}))
+            .await
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(worker.exchange(&request).await.unwrap()["ok"], true);
     let restore = json!({"op":"restore","scope":scope,"offset":0,"data":"Mw==","last":true});
     assert_eq!(worker.exchange(&restore).await.unwrap()["ok"], true);
     assert_eq!(
         worker.exchange(&invoke()).await.unwrap()["output"]["tool"]["Ok"],
         "4"
     );
-    let fetch = json!({"op":"snapshot","scope":scope,"offset":0});
     let reply = worker.exchange(&fetch).await.unwrap();
     assert_eq!(
         reply,
         json!({"scope":scope,"offset":0,"data":"NA==","last":true})
     );
     worker.stop().await;
+}
+
+#[tokio::test]
+async fn saved_replies_must_match_the_scope_offset_and_request() {
+    let scope = open(1)["scope"].take();
+    let fetch = json!({"op":"snapshot","scope":scope,"offset":0});
+    for (id, session, offset) in [(4, 2, 0), (4, 1, STATE_CHUNK), (3, 1, 0)] {
+        let frame = json!({"id":id,"reply":{"scope":open(session)["scope"],"offset":offset,"data":"NA==","last":true}});
+        let script = Script::new(&(answer(&frame.to_string(), "") + SILENT));
+        let pool = workers(&script.program());
+        let mut worker = pool.start(b"x").await.unwrap();
+        assert_eq!(
+            worker.exchange(&fetch).await,
+            Err(ended(End::Protocol, false))
+        );
+        all_slots_return(&pool).await;
+    }
 }
 
 #[tokio::test]

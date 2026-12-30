@@ -1371,8 +1371,9 @@ impl Inner {
             "to": to,
             "delivery": delivery,
         });
-        if let Some(note) = note {
-            out["note"] = note.into();
+        if matches!(delivery, "queued" | "held_until_next_turn") {
+            let why = note.map_or_else(String::new, |why| format!("{why}. "));
+            out["note"] = format!("{why}A restart of Fleet can lose this message.").into();
         }
         Ok(out)
     }

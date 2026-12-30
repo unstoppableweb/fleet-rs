@@ -963,6 +963,7 @@ async fn open_session_inner(
     let refusal = Arc::new(parking_lot::Mutex::new(None));
     let refused = Arc::clone(&refusal);
     let bindings = Arc::clone(&process_bindings);
+    let opened_by = Arc::clone(&driver);
     let open_driver = async move {
         managed_open_check?;
         let attempt = async |candidate: SessionSpec, events| {
@@ -1406,6 +1407,11 @@ async fn open_session_inner(
         ))
         .await;
     }
+    // The open taught the driver whether this agent can resume. The event that
+    // says so comes later, and an eviction can ask before the actor reads it.
+    caps.resume = opened_by
+        .capabilities(session.harness.agent.as_deref())
+        .resume;
     let resumable = caps.resume && session.native.id.is_some();
     // The session has the focused-response tool when the thread it opened has it:
     // in-band tools (not on a started Codex thread that recorded none) or the HTTP route.

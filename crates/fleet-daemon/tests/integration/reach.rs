@@ -2656,6 +2656,19 @@ mod request_contracts {
             )),
         )
         .await;
+        denied(
+            &rig.kernel,
+            &ctx,
+            RequestBody::UpdateSessionSettings {
+                handoff: None,
+                id: owner.id,
+                model: Change::Set("not-taken".into()),
+                reasoning_effort: Change::Keep,
+                permission_mode: None,
+                speed: None,
+            },
+        )
+        .await;
         assert_eq!(rows(&rig.kernel).await, before);
 
         process.stop().await;

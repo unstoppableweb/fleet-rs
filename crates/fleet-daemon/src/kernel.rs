@@ -2616,7 +2616,8 @@ impl Kernel {
                 let files = Box::pin(self.limit_files(&auth, &mut input)).await;
                 let keyed = ctx.meta.idempotency_key.is_some()
                     && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed, files);
+                let guard =
+                    request_send_guard(&self.reach, &ctx.caller, session, keyed, files, None);
                 let before = self.scheduled.usage_mark(session);
                 let mut send = None;
                 let continuation = if keyed || ctx.caller.is_person() {
@@ -2719,7 +2720,8 @@ impl Kernel {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
                 let files = Box::pin(self.limit_files(&auth, &mut input)).await;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, false, files);
+                let guard =
+                    request_send_guard(&self.reach, &ctx.caller, session, false, files, None);
                 let _staged = self
                     .attachments
                     .staged_uploads_for(
@@ -2877,7 +2879,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id, false, false),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, false, false, None),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -2945,19 +2947,16 @@ impl Kernel {
                     ))
                     .await;
                 }
-                let auth = self.reach.authority(&ctx.caller).await;
-                self.reach.check_reach(&auth, id).await?;
-                if let Some(mode) = permission_mode {
-                    crate::reach::Reach::check_mode(
-                        &auth,
-                        mode,
-                        &format!("change the mode of session {id}"),
-                    )?;
+                let caller = &ctx.caller;
+                let guard =
+                    request_send_guard(&self.reach, caller, id, false, false, permission_mode);
+                if let Some(check) = &guard {
+                    check().await?;
                 }
                 // Boxed: a settings edit is rare, and its row patch would size
                 // every request's future.
                 Box::pin(self.sessions.update_settings_from(
-                    &ctx.caller,
+                    (caller, guard),
                     id,
                     model,
                     reasoning_effort,
@@ -3225,8 +3224,9 @@ impl Kernel {
                     .await;
                 Ok(S::Plugin(entry))
             }
-            R::RemovePlugin { name } => {
-                let change = self.deps.plugins.remove(&name).await?;
+            R::RemovePlugin { name, delete_lists } => {
+                let plugins = &self.deps.plugins;
+                let change = plugins.remove_with_lists(&name, delete_lists).await?;
                 self.sessions
                     .plugins_catalog_changed(change.affected_sessions)
                     .await;
@@ -3843,6 +3843,7 @@ fn request_send_guard(
     target: SessionId,
     keyed: bool,
     files: bool,
+    mode: Option<PermissionMode>,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3855,6 +3856,10 @@ fn request_send_guard(
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
             reach.check_reach(&auth, target).await?;
+            if let Some(mode) = mode {
+                let action = format!("change the mode of session {target}");
+                crate::reach::Reach::check_mode(&auth, mode, &action)?;
+            }
             reach.check_files(&auth, files).await?;
             if keyed && !reach.verified_sender(&caller, &auth) {
                 return Err(ServiceError::conflict("sender no longer verified").not_sent());
@@ -3899,7 +3904,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id, false, false),
+                request_send_guard(&self.reach, &ctx.caller, id, false, false, None),
             )
             .await
             .map(ResponseBody::Session)

@@ -99,7 +99,7 @@ pub(in crate::broker_delivery) fn submission_transport(
     let Some(outcome) = outcome.filter(|value| value != "submitting") else {
         return Ok(None);
     };
-    let submission: Submission = serde_json::from_str(&outcome)?;
+    let submission: Submission = super::operation_outcome(&outcome)?;
     let transport = (submission.transport).of_boot(submission.boot, *crate::kv::BOOT);
     Ok(
         (Some(submission.turn) == owner.turn && Some(submission.attempt) == owner.dispatch_attempt)

@@ -455,6 +455,8 @@ enum AcpFixtureResume {
     Steer,
     LoadOnly,
     Unsupported,
+    /// Like `Unsupported`, but Fleet learns it only from the agent.
+    SaysNo,
     WithoutClose,
 }
 
@@ -524,7 +526,7 @@ fn acp_lifecycle_drivers(
     claude_fails: &Arc<AtomicBool>,
     resume: AcpFixtureResume,
 ) -> (DriverRegistry, Supervisor) {
-    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
+    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
 
     let script = r#"
         model=fast; effort=low; other=large
@@ -545,6 +547,7 @@ fn acp_lifecycle_drivers(
         }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            printf '%s\n' "$line" >> "$2/requests"
             case "$line" in
                 *'"initialize"'*)
                     if [ -f "$2/block-initialize" ]; then
@@ -637,12 +640,12 @@ fn acp_lifecycle_drivers(
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}},"_meta":{"fleet":{"steer":true}}}"#
         }
         AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
-        AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
+        AcpFixtureResume::Unsupported | AcpFixtureResume::SaysNo => {
+            r#"{"sessionCapabilities":{"close":{}}}"#
+        }
         AcpFixtureResume::WithoutClose => r#"{"sessionCapabilities":{"resume":{}}}"#,
     };
     let supervisor = Supervisor::new();
-    let mut known = KnownAgentCaps::default();
-    known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
     let command = if cwd.join("missing-program-fixture").is_file() {
         cwd.join("synthetic-missing-agent")
     } else {
@@ -657,8 +660,8 @@ fn acp_lifecycle_drivers(
             caps,
             cwd.to_str().unwrap(),
         ])
-        .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude)
-        .known(known);
+        .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude);
+    agent.known.resume &= !matches!(resume, AcpFixtureResume::Unsupported);
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
     agent.require_model = matches!(resume, Guarded);
     agent.elicitation_form = true;
@@ -2667,6 +2670,128 @@ async fn acp_saved_id_without_resume_keeps_the_zero_turn_row() {
             .unwrap()
     );
     rig.kernel.shutdown().await;
+}
+
+/// Restarts the daemon on `row`, whose agent no longer runs. The new driver has
+/// started no agent, and `requests` holds only what comes from now on.
+async fn restart_acp(rig: &mut Rig, row: Session, resume: AcpFixtureResume) {
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
+    rig.kernel.shutdown().await;
+    std::fs::write(rig.cwd.path().join("requests"), []).unwrap();
+    let (home, cwd) = (rig.home.path(), rig.cwd.path());
+    rig.kernel = open_acp_lifecycle_kernel(home, cwd, &rig.log, &rig.claude_fails, resume).await;
+}
+
+#[tokio::test]
+async fn a_restart_resumes_a_saved_acp_chat_before_any_new_session() {
+    for crash in [false, true] {
+        let mut rig = acp_lifecycle_rig(Resume).await;
+        let id = parked_acp_fixture(&rig).await;
+        let mut row = rig.get(id).await;
+        let native = row.native.id.clone().unwrap();
+        if crash {
+            row.state = SessionState::Idle;
+        }
+        restart_acp(&mut rig, row, Resume).await;
+        let row = rig.get(id).await;
+        assert_eq!(row.state, SessionState::Parked, "crash: {crash}");
+        let cause = crash.then_some(fleet_core::model::InterruptionCause::Crash);
+        assert_eq!(row.interrupted.map(|record| record.cause), cause);
+        rig.turn(id, "still there?").await.unwrap();
+        let requests = std::fs::read_to_string(rig.cwd.path().join("requests")).unwrap();
+        let mut sent = requests.lines();
+        let resumed = sent.find(|line| line.contains(r#""session/resume""#));
+        assert!(resumed.is_some_and(|line| line.contains(&native)));
+        assert!(!requests.contains(r#""session/new""#));
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// `owed`: the crash came before the context of a handoff to this agent went
+/// out. The chat then waits with its debt; Fleet does not open it fresh.
+/// `away`: after a clean restart, a handoff to a target that fails to open.
+#[tokio::test]
+async fn an_acp_agent_that_cannot_resume_says_so_and_the_chat_stays() {
+    let owed = Some(fleet_core::ItemId::new());
+    for (owed, away) in [(None, false), (owed, false), (None, true)] {
+        let mut rig = acp_lifecycle_rig(AcpFixtureResume::SaysNo).await;
+        let mut request = create_req(rig.cwd.path());
+        request.harness = acp_fixture_harness();
+        let ctx = RequestCtx::internal();
+        let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+        rig.turn(id, "the first question").await.unwrap();
+        rig.kernel.sessions.stop(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        let native = row.native.id.clone();
+        row.state = if away {
+            SessionState::Parked
+        } else {
+            SessionState::Idle
+        };
+        row.handoff.get_or_insert_with(Default::default).due = owed;
+        restart_acp(&mut rig, row, AcpFixtureResume::SaysNo).await;
+        if away {
+            rig.queue(id, CLAUDE, None, false).await.unwrap();
+            rig.claude_fails.store(true, Ordering::Relaxed);
+            assert!(rig.turn(id, "move").await.unwrap_err().not_sent);
+            assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 1);
+        }
+        for why in [
+            "the agent supports neither session/load nor session/resume",
+            "the ACP adapter cannot resume its saved native conversation",
+        ] {
+            let error = rig.turn(id, "still there?").await.unwrap_err();
+            assert!(error.not_sent);
+            assert_eq!(error.message, why);
+            let row = rig.get(id).await;
+            assert_eq!(row.state, SessionState::Parked);
+            assert_eq!(row.native.id, native);
+            assert_eq!(row.handoff.and_then(|handoff| handoff.due), owed);
+            let requests = std::fs::read_to_string(rig.cwd.path().join("requests")).unwrap();
+            assert_eq!(requests.lines().count(), 1, "one start, no session request");
+        }
+        let items = rig.items(id).await;
+        assert!(format!("{items:?}").contains("the first question"));
+        let moves = transitions(&items);
+        assert_eq!(moves.len(), usize::from(away));
+        assert!(moves.iter().all(|(_, to)| !to.rebuilt));
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The eviction asks before the actor reads the agent's answer from its events.
+/// The chat has no saved ID, so the agent opens a new one, as for a new chat.
+#[tokio::test]
+async fn an_early_eviction_parks_only_an_acp_chat_that_can_resume() {
+    for (resume, parks) in [(Resume, true), (AcpFixtureResume::SaysNo, false)] {
+        let rig = acp_lifecycle_rig(resume).await;
+        let sessions = &rig.kernel.sessions;
+        let id = rig.create().await.id;
+        sessions.park(id).await.unwrap();
+        let mut row = rig.get(id).await;
+        row.harness = acp_fixture_harness();
+        row.native = NativeRef::default();
+        let write = fleet_store::WriteCmd::UpsertSession(row);
+        rig.kernel.deps.store.write(write).await.unwrap();
+        let (held, release) = sessions.handoff_commit_pause().arm(id);
+        let evict = async {
+            tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+            let mut park = Box::pin(sessions.park(id));
+            assert!(futures::poll!(&mut park).is_pending(), "queued");
+            release.send(()).unwrap();
+            park.await
+        };
+        let ctx = RequestCtx::internal();
+        let scope = fleet_protocol::StopScope::Session;
+        let open = Box::pin(sessions.resume(&ctx, id, scope));
+        let (_, parked) = tokio::join!(open, evict);
+        assert_eq!(parked.is_ok(), parks, "{parked:?}");
+        if !parks {
+            rig.turn(id, "still there?").await.unwrap();
+        }
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -7428,8 +7553,10 @@ async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
     let diagnostic = store
         .read(move |conn| fleet_store::sessions::get(conn, id))
         .await
-        .unwrap_err();
-    assert!(diagnostic.to_string().contains(DETAIL));
+        .unwrap_err()
+        .to_string();
+    let table = "corrupt row: a row in the table `sessions` is unreadable";
+    assert_eq!(diagnostic, table);
     let refusal = rig.turn(id, "apply handoff").await.unwrap_err();
     store
         .write(fleet_store::WriteCmd::UpsertSession(prior))
@@ -7437,6 +7564,8 @@ async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
         .unwrap();
     assert_eq!(refusal.code, fleet_protocol::ErrorCode::Internal);
     assert_eq!(refusal.message, "the session could not be read; retry");
+    let shown = format!("{refusal:?}");
+    assert!(!shown.contains(DETAIL) && !shown.contains(table));
     assert!(refusal.not_sent);
     rig.kernel.shutdown().await;
 }

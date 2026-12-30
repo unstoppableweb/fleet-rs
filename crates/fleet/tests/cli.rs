@@ -1475,10 +1475,10 @@ fn status_json_starts_the_daemon_and_reports_it() {
 /// A damaged child registry from an earlier run: what it left is unknown, so
 /// no caller outside fleetd's own processes is the person until it is gone.
 /// The status says so (JSON and text), a person-only action is refused with
-/// the cause and the recovery, and the file is left as it is. No earlier
+/// the cause and whom to ask, and the file is left as it is. No earlier
 /// process exists here: the damaged file alone is the evidence.
 #[test]
-fn a_damaged_earlier_registry_limits_outside_callers_and_says_how_to_recover() {
+fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
     use std::os::unix::fs::DirBuilderExt as _;
     let fleet = Fleet::new();
     let run = fleet.home.path().join("run");
@@ -1499,38 +1499,24 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_how_to_recover() {
     assert!(problem.contains("parsed"), "{problem}");
     assert_eq!(status["caller"]["kind"], "unverified");
 
-    let text = fleet.ok(&["status"]);
+    // Without the variables of an agent, so that only the pipe hides the way.
+    let mut piped = fleet.cmd(&["status"]);
+    piped.env_remove("FLEET_SESSION_CREDENTIAL");
+    piped.env_remove("FLEET_SESSION_HOME");
+    let text = String::from_utf8(piped.output().unwrap().stdout).unwrap();
     assert!(
         text.contains("no caller outside fleetd's own processes"),
         "{text}"
     );
-    // The recovery names this home's registry by its resolved path.
-    let registry = run.join("children.json");
-    let remove = format!("(4) only then remove {}", registry.display());
-    assert!(text.contains(&remove), "{text}");
-    // The restart keeps this home (not the person's default one).
-    let start = format!(
-        "(5) run `fleet --home {} daemon start`",
-        run.parent().expect("the home").display()
-    );
-    assert!(text.contains(&start), "{text}");
-    assert!(
-        text.contains("(2) send SIGTERM once to fleetd's own pid"),
-        "{text}"
-    );
-
+    assert!(text.contains("child registry is damaged"), "{text}");
     let refused = fleet.fail(&["harnesses", "set", "claude", "--setting-sources", "default"]);
-    for needed in [
-        "processes left by an earlier fleetd run",
-        "fleet daemon status",
-        "never stop a row that cannot be confirmed",
-        "(3) wait until that fleetd process has exited",
-        remove.as_str(),
-        "does not prove that the leftovers are gone",
-        start.as_str(),
-        "never signals a saved process id",
-    ] {
-        assert!(refused.contains(needed), "{needed}: {refused}");
+    // An agent can read both (this output is no terminal): neither names the way.
+    for shown in [&text, &refused] {
+        assert!(
+            shown.contains("An agent asks the person at this computer"),
+            "{shown}"
+        );
+        assert!(!shown.contains("children.json"), "{shown}");
     }
     // The only evidence of what the earlier run left is never written over.
     assert_eq!(
@@ -6426,6 +6412,28 @@ fn names(value: &Value) -> Vec<&str> {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn plugin_removal_sends_consent_only_with_delete_lists() {
+    for confirmed in [false, true] {
+        let mut args = vec!["plugin", "rm", "notes"];
+        let mut params = serde_json::json!({"name":"notes"});
+        if confirmed {
+            args.push("--delete-lists");
+            params["delete_lists"] = Value::Bool(true);
+        }
+        let request = serde_json::json!({"method":"remove_plugin","params":params});
+        let expected = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::json!(expected), request);
+        let ok = serde_json::json!({"ok":{"type":"ok"}});
+        let list = (
+            fleet_protocol::RequestBody::ListPlugins,
+            serde_json::json!({"ok":{"type":"plugins","data":[]}}),
+        );
+        let output = run_scripted_cli(&args, [list, (expected, ok)]).await;
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 #[test]
