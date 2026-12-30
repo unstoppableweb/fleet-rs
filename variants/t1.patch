@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index c4139a916..98301d73f 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -632,7 +632,7 @@ impl Inner {
+         senders: &[(SessionId, String)],
+     ) {
+         let stops = (st.stop_answers.get(&child)).filter(|(answer, _)| answer.strong_count() > 0);
+-        for (sender, words) in senders {
++        for (sender, words) in senders.iter().take(1) {
+             if stops.is_none_or(|(_, callers)| !callers.contains(sender)) {
+                 let (inner, sender) = (Arc::clone(self), *sender);
+                 let (open, close) = [(" (", ")"), ("", "")][usize::from(words.is_empty())];

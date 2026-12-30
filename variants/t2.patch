@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index c4139a916..edc5cce19 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -633,7 +633,7 @@ impl Inner {
+     ) {
+         let stops = (st.stop_answers.get(&child)).filter(|(answer, _)| answer.strong_count() > 0);
+         for (sender, words) in senders {
+-            if stops.is_none_or(|(_, callers)| !callers.contains(sender)) {
++            if stops.is_none_or(|_| true) {
+                 let (inner, sender) = (Arc::clone(self), *sender);
+                 let (open, close) = [(" (", ")"), ("", "")][usize::from(words.is_empty())];
+                 let line = format!("Follow-up to {child}{open}{words}{close} was not sent.");
