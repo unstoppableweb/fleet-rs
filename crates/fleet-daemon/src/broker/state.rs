@@ -1145,8 +1145,9 @@ impl Notices {
         std::mem::take(&mut self.entries)
     }
 
-    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first
-    /// those that start this turn.
+    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first the
+    /// answers that a run must hear, also after a reopen held them all, then those that start this
+    /// turn. So what it takes has such an answer or a report if the batch has one.
     pub(crate) fn take_for_delivery(&mut self, quiet: Duration, max: usize) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
         let mut entries = self.take();
@@ -1158,7 +1159,7 @@ impl Notices {
                 entry.timing = *timing;
             }
         }
-        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+        entries.sort_by_key(|e| e.told.as_ref().map(|(_, lost)| (*lost, e.hold != Hold::No)));
         let reports = entries.partition_point(|entry| entry.told.is_none());
         self.restore(entries.split_off(reports.max(max).min(entries.len())));
         entries
@@ -1798,6 +1799,13 @@ impl State {
             + self.notices.get(&id).map_or(0, |n| {
                 u32::from(n.delivering || n.has_news() || !n.steered.is_empty())
             })
+    }
+
+    /// Whether the open run of `parent` must hear something of its batch in `life`. Without that
+    /// the batch gets no slot, no place in line and no turn in the run.
+    pub(super) fn run_hears(&mut self, parent: SessionId, life: Life) -> bool {
+        let run = self.runs.contains_key(&parent);
+        run && (self.notices_in(parent, life)).is_some_and(|batch| batch.holds_run())
     }
 
     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
