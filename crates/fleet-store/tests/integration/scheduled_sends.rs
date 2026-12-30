@@ -389,7 +389,8 @@ async fn review4_accepted_receipts_are_history_and_do_not_load_at_startup() {
             .read(move |conn| scheduled::accepted_usage_sibling(
                 conn,
                 session_id,
-                Some(Timestamp(7))
+                Some(Timestamp(7)),
+                None
             ))
             .await
             .unwrap()
@@ -399,7 +400,8 @@ async fn review4_accepted_receipts_are_history_and_do_not_load_at_startup() {
             .read(move |conn| scheduled::accepted_usage_sibling(
                 conn,
                 session_id,
-                Some(Timestamp(8))
+                Some(Timestamp(8)),
+                None
             ))
             .await
             .unwrap()

@@ -797,8 +797,11 @@ impl ScheduledSendService {
                 || ambiguous.contains(&(send.session, stop_at))
                 || {
                     let session = send.session;
+                    let made = is_automatic_usage_retry(&send).then_some(send.created_at.0);
                     self.store
-                        .read(move |conn| scheduled::accepted_usage_sibling(conn, session, stop_at))
+                        .read(move |conn| {
+                            scheduled::accepted_usage_sibling(conn, session, stop_at, made)
+                        })
                         .await?
                 } {
                 false

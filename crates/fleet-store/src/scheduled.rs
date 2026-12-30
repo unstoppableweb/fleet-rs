@@ -59,19 +59,22 @@ pub fn open(conn: &Connection) -> Result<(Vec<ScheduledSend>, HashMap<SessionId,
 }
 
 /// Checks known acceptance before a competing usage-limit retry can fire.
+/// For one `made` by the daemon, also an unknown outcome since that time.
 pub fn accepted_usage_sibling(
     conn: &Connection,
     session: SessionId,
     stop_at: Option<Timestamp>,
+    made: Option<i64>,
 ) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE session_id = ?1 \
-           AND state = 'sending' AND json_extract(data, '$.error.code') = 'accepted_turn_pending' \
+           AND (state = 'sending' AND json_extract(data, '$.error.code') = 'accepted_turn_pending' \
+             OR state = 'outcome_unknown' AND updated_at >= ?3) \
            AND json_extract(data, '$.created_by.kind') = 'usage_limit' \
            AND (?2 IS NULL OR json_extract(data, '$.created_by.stop_at') = ?2 \
              OR (json_extract(data, '$.created_by.stop_at') IS NULL \
                AND json_extract(data, '$.created_at') >= ?2)))",
-        rusqlite::params![session.as_bytes(), stop_at.map(Timestamp::as_millis)],
+        rusqlite::params![session.as_bytes(), stop_at.map(Timestamp::as_millis), made],
         |row| row.get(0),
     )?)
 }

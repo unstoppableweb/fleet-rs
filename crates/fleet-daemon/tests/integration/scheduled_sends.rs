@@ -4927,9 +4927,10 @@ async fn startup_cancels_every_pending_retry_for_an_interrupted_legacy_send() {
 
 /// The first session has a pending retry beside an unreadable `sending` record,
 /// the second only an unreadable final record, the third a stop that is newer
-/// than its unreadable `sending` record.
+/// than its unreadable `sending` record. The fourth has a waiting retry that is
+/// unreadable at the first start only, beside a send with an unknown outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_with_unreadable_sends_resumes_no_stop_twice() {
+async fn startup_skips_unreadable_sends_and_holds_back_their_usage_resumes() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let clock = ManualClock::new(T0);
     let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
@@ -4938,6 +4939,7 @@ async fn startup_with_unreadable_sends_resumes_no_stop_twice() {
         (ScheduledState::Sending, T0),
         (ScheduledState::OutcomeUnknown, T0),
         (ScheduledState::Sending, Timestamp(T0.0 + 1)),
+        (ScheduledState::Pending, T0),
     ] {
         let id = session(&kernel, cwd.path()).await;
         let row = kernel.sessions.get(id).await.unwrap();
@@ -4945,8 +4947,12 @@ async fn startup_with_unreadable_sends_resumes_no_stop_twice() {
         let mut unreadable = seeded_usage_send(&row, T0, stop_at, 1, "unreadable");
         unreadable.state = state;
         sends.push(unreadable);
-        if state == ScheduledState::Sending {
-            sends.push(seeded_usage_send(&row, T0, stop_at, 1, "retry"));
+        let mut readable = seeded_usage_send(&row, T0, stop_at, 1, "retry");
+        if state == ScheduledState::Pending {
+            readable.state = ScheduledState::Sending;
+        }
+        if state != ScheduledState::OutcomeUnknown {
+            sends.push(readable);
         }
         rows.push(row);
     }
@@ -4954,9 +4960,9 @@ async fn startup_with_unreadable_sends_resumes_no_stop_twice() {
     seed_scheduled_rows(home.path(), rows, sends.clone()).await;
     let db = rusqlite::Connection::open(Paths::new(home.path()).db).unwrap();
     let broken = "UPDATE scheduled_sends SET data = '{}' WHERE data LIKE '%\"unreadable\"%'";
-    assert_eq!(db.execute(broken, []).unwrap(), 3);
+    assert_eq!(db.execute(broken, []).unwrap(), 4);
 
-    let kernel = open_unstarted(home.path(), clock).await;
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
     let retry = kernel.scheduled.get(sends[1].id).await.unwrap();
     assert_eq!(retry.state, ScheduledState::Cancelled);
     let newer = kernel.scheduled.get(sends[4].id).await.unwrap();
@@ -4968,7 +4974,25 @@ async fn startup_with_unreadable_sends_resumes_no_stop_twice() {
     let rows: (i64, i64) = db
         .query_row(rows, [], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap();
-    assert_eq!(rows, (5, 3), "a resume was made or a record changed");
+    assert_eq!(rows, (7, 4), "a resume was made or a record changed");
+    let unknown = kernel.scheduled.get(sends[6].id).await.unwrap();
+    assert_eq!(unknown.state, ScheduledState::OutcomeUnknown);
+    kernel.shutdown().await;
+
+    let hidden = sends[5].clone();
+    let mut queued = hidden.clone();
+    queued.id = ScheduledSendId::new();
+    queued.creator = Some(ScheduledCreator::Person);
+    let (hidden_id, queued_id) = (hidden.id, queued.id);
+    seed_scheduled_rows(home.path(), Vec::new(), vec![hidden, queued]).await;
+    let kernel = open_unstarted(home.path(), clock).await;
+    let hidden = kernel.scheduled.get(hidden_id).await.unwrap();
+    assert_eq!(hidden.state, ScheduledState::Cancelled);
+    kernel.start_scheduled_sends();
+    let queued = final_record(&kernel, queued_id).await;
+    assert_eq!(queued.state, ScheduledState::Sent, "a person queued it");
+    let turns = turns_started(&kernel, hidden.session).await;
+    assert_eq!(turns, [queued.turn.unwrap()]);
     kernel.shutdown().await;
 }
 
