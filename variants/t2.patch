@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index f0c9b79d503ae37eb79fd2827ac833f0f892196e..909ac7aa8fae3fddaec8c1c4f479b77898b64f9a 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1543,7 +1543,8 @@ impl Inner {
+                 Err(Delivery::Later)
+             };
+         };
+-        if !hears || run.settlement_pending || !run.admits(Some(Continuation::Report)) {
++        let _ = hears;
++        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
+             return Err(Delivery::Later);
+         }
+         let root = run.rec.root;

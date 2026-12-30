@@ -1,0 +1,60 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index f0c9b79d503ae37eb79fd2827ac833f0f892196e..4862744781b2752a3f23c8efc7536dc5c4225068 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1022,17 +1022,13 @@ impl Inner {
+         let (entries, kids, lost) = {
+             let mut st = self.state.lock();
+             // A run can have begun since the first look.
+-            let waiting = st.run_hears(parent, life);
++            let waiting = st.runs.contains_key(&parent);
+             let limits = self.limits();
+             let may_wake = steer.is_none() && st.line_may_wake(&row);
+             // A steer names stored reports.
+             let max = [0, MAX_NOTICE_LINES][usize::from(steer.is_none())];
+             let mut entries = match st.notices_in(parent, life) {
+                 Some(n) if waiting || n.wakes(may_wake) => {
+-                    // Advice asks one time. If the turn is refused, it waits for the next one.
+-                    if !waiting && !n.wakes(false) {
+-                        n.hold_all();
+-                    }
+                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                     // A second steer could end without an echo, too: a repeat waits for a turn.
+                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
+@@ -1210,11 +1206,8 @@ impl Inner {
+                             return Delivery::Held;
+                         }
+                         Ok(Some(row)) if idle_recheck && row.state == SessionState::Idle => {
+-                            return if lost {
+-                                Delivery::Held
+-                            } else {
+-                                Delivery::Retry
+-                            };
++                            let _ = lost;
++                            return Delivery::Retry;
+                         }
+                         Ok(None) => return Delivery::Undeliverable,
+                         Err(_) => return Delivery::ReadRetry,
+@@ -1543,7 +1536,8 @@ impl Inner {
+                 Err(Delivery::Later)
+             };
+         };
+-        if !hears || run.settlement_pending || !run.admits(Some(Continuation::Report)) {
++        let _ = hears;
++        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
+             return Err(Delivery::Later);
+         }
+         let root = run.rec.root;
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 99f8e892e4a833a2aaac180300ddbd001e1fc638..5d0842c577f1eda2f081cf7ee4ddc684f8ae90f7 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1159,7 +1159,7 @@ impl Notices {
+                 entry.timing = *timing;
+             }
+         }
+-        entries.sort_by_key(|e| e.told.as_ref().map(|(_, lost)| (*lost, e.hold != Hold::No)));
++        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+         let reports = entries.partition_point(|entry| entry.told.is_none());
+         self.restore(entries.split_off(reports.max(max).min(entries.len())));
+         entries

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 99f8e892e4a833a2aaac180300ddbd001e1fc638..5d0842c577f1eda2f081cf7ee4ddc684f8ae90f7 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1159,7 +1159,7 @@ impl Notices {
+                 entry.timing = *timing;
+             }
+         }
+-        entries.sort_by_key(|e| e.told.as_ref().map(|(_, lost)| (*lost, e.hold != Hold::No)));
++        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+         let reports = entries.partition_point(|entry| entry.told.is_none());
+         self.restore(entries.split_off(reports.max(max).min(entries.len())));
+         entries

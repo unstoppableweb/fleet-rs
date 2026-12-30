@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index f0c9b79d503ae37eb79fd2827ac833f0f892196e..09163e21fb9872032ff8e06aec653a5089e5d555 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1022,7 +1022,7 @@ impl Inner {
+         let (entries, kids, lost) = {
+             let mut st = self.state.lock();
+             // A run can have begun since the first look.
+-            let waiting = st.run_hears(parent, life);
++            let waiting = st.runs.contains_key(&parent);
+             let limits = self.limits();
+             let may_wake = steer.is_none() && st.line_may_wake(&row);
+             // A steer names stored reports.

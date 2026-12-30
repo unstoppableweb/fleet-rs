@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index f0c9b79d503ae37eb79fd2827ac833f0f892196e..0774f24deab497a01eddc54878af4f1343ac57f9 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1029,10 +1029,6 @@ impl Inner {
+             let max = [0, MAX_NOTICE_LINES][usize::from(steer.is_none())];
+             let mut entries = match st.notices_in(parent, life) {
+                 Some(n) if waiting || n.wakes(may_wake) => {
+-                    // Advice asks one time. If the turn is refused, it waits for the next one.
+-                    if !waiting && !n.wakes(false) {
+-                        n.hold_all();
+-                    }
+                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                     // A second steer could end without an echo, too: a repeat waits for a turn.
+                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;

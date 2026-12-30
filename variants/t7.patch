@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 99f8e892e4a833a2aaac180300ddbd001e1fc638..db17591602f64bf1d695e44b7a24f0cdd4d37322 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1805,7 +1805,8 @@ impl State {
+     /// the batch gets no slot, no place in line and no turn in the run.
+     pub(super) fn run_hears(&mut self, parent: SessionId, life: Life) -> bool {
+         let run = self.runs.contains_key(&parent);
+-        run && (self.notices_in(parent, life)).is_some_and(|batch| batch.holds_run())
++        let _ = life;
++        run && (self.notices.get(&parent)).is_none_or(Notices::holds_run)
+     }
+ 
+     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
