@@ -3528,9 +3528,22 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
         r"C:\w\repo.",
         r"C:\w\repo ",
         r"C:\w\CON",
+        r"\\server\share",
+        "C://foo",
         "file://token@host/share/repo?secret=1",
     ] {
         let p = PathBuf::from(bad);
+        let j = serde_json::json!({"harness":{"kind":"claude"},"cwd":bad});
+        let cs: fleet_protocol::CreateSession = serde_json::from_value(j).unwrap();
+        let imp = fleet_core::import::ImportSourceKind::Canopy;
+        chk(cl.create_session(cs.clone()).await);
+        chk(cl.create_session_with_turn(cs.clone()).await);
+        let sub = cl.create_session_with_turn_and_subscribe(cs).await;
+        chk(sub.map(|_| ()));
+        chk(cl.detect_imports(None, vec![p.clone()]).await);
+        chk(cl.scan_import(imp, p.clone()).await);
+        let opt = fleet_core::import::ImportOptions::default();
+        chk(cl.apply_import(imp, p.clone(), vec![], opt).await);
         chk(cl.add_project(ap(Src::Local { path: p.clone() })).await);
         chk(cl.add_project(ap(rem.clone()).seeded_from(p.clone())).await);
         chk(cl.update_project(pid, Some(p.clone()), None).await);
@@ -3539,11 +3552,19 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
         let AttachOutcome::Failed(pe) = &r[0].outcome else {
             panic!("{r:?}")
         };
-        assert!(r.len() == 1 && r[0].path == p && pe.code == ErrorCode::InvalidRequest);
-        assert!(clean(&pe.message));
+        assert!(
+            r.len() == 1
+                && r[0].path.as_os_str().is_empty()
+                && pe.code == ErrorCode::InvalidRequest
+        );
+        assert!(clean(&pe.message) && !pe.message.contains("invalid Windows path"));
+        if bad == "C://foo" {
+            assert!(pe.message.contains("doubled separator") && !pe.message.contains("not a URL"));
+        }
     }
-    let (g1, bad, g2) = (abs_work("wt1"), PathBuf::from(r"C:\w\CON"), abs_work("wt2"));
-    let (c2, ps) = (cl.clone(), vec![g1.clone(), bad.clone(), g2.clone()]);
+    let (g1, c2) = (std::path::absolute("wt1").unwrap(), cl.clone());
+    let g2 = abs_work("wt2");
+    let ps = vec!["wt1".into(), r"C:\w\CON".into(), g2.clone()];
     let call = tokio::spawn(async move { c2.attach_worktrees(pid, ps).await });
     let req = fake.request().await;
     let RequestBody::AttachWorktrees { paths: got, .. } = req.body else {
@@ -3560,8 +3581,9 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
     fake.respond(req.id, ResponseBody::WorktreesAttached(rs))
         .await;
     let out = call.await.unwrap().unwrap();
+    let empty = PathBuf::new();
     let ps: Vec<_> = out.iter().map(|r| &r.path).collect();
-    assert_eq!(ps, [&g1, &bad, &g2]);
+    assert_eq!(ps, [&g1, &empty, &g2]);
     assert!(out[0].outcome.entry().is_some() && out[2].outcome.entry().is_some());
     assert!(
         matches!(&out[1].outcome, AttachOutcome::Failed(e) if e.code == ErrorCode::InvalidRequest)

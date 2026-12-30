@@ -959,7 +959,7 @@ impl CreatedWrapper {
 pub(super) fn occupied_message(plugin: &str) -> String {
     format!(
         "The folder `imports/canopy/{plugin}` has no matching catalog entry; \
-         move it aside or remove it if no longer needed, then rescan."
+         move it aside, because it can hold the only copy of its source, then rescan."
     )
 }
 

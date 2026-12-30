@@ -291,7 +291,7 @@ impl Journal {
                         OperationState::Failed {
                             reason,
                             settled: true,
-                        } => format!("{reason}. Stop this session, then send the message again."),
+                        } => format!("{reason}. Stop this session, then resume it."),
                         OperationState::Failed { reason, .. } => reason,
                     };
                     return Err(StoreError::Refused(message));

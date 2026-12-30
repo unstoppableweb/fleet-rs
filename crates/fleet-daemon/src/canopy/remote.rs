@@ -128,12 +128,19 @@ impl crate::Kernel {
         };
         let (tree, project) = (request.worktree, request.project);
         let index = self.worktrees.clone();
-        index.wait_ready().await.map_err(|_| Unconfirmed)?;
-        if index.index_incomplete_for(tree) {
-            return Err(Unconfirmed);
-        }
+        tokio::time::timeout(Duration::from_secs(10), index.wait_ready())
+            .await
+            .map_err(|_| Unconfirmed)?
+            .map_err(|_| Unconfirmed)?;
+        let unavailable = index.index_incomplete_for(tree);
         {
             let inner = remote.inner.lock();
+            if !admitted(&inner) || !active(&mut || {}) {
+                return Err(Unauthorized);
+            }
+            if unavailable {
+                return Err(Unconfirmed);
+            }
             let mut chats = inner.slack.threads.values().flat_map(HashMap::values);
             if chats.any(|chat| *chat == id) {
                 return Err(Missing);
@@ -770,7 +777,10 @@ impl RemoteService {
             return Err(DENY);
         }
         let trees = sessions.worktrees();
-        trees.wait_ready().await.map_err(|_| DENY)?;
+        tokio::time::timeout(Duration::from_secs(10), trees.wait_ready())
+            .await
+            .map_err(|_| DENY)?
+            .map_err(|_| DENY)?;
         let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
         let Some(row) = get().await? else {
             return Ok((missing(), Arc::new(enabled)));

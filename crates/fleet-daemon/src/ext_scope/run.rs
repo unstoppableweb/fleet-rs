@@ -74,6 +74,10 @@ impl Kernel {
                     };
                 })
                 .map_err(|error| match (error.code, error.unsent_cause) {
+                    // Only a daemon stop or a closed connection cancels. Neither is a refusal.
+                    (ErrorCode::Unauthorized, _) if ctx.cancel.is_cancelled() => {
+                        Outcome::Unavailable
+                    }
                     (ErrorCode::Unauthorized, _) => Outcome::Refused,
                     (ErrorCode::InvalidRequest, _) => Outcome::InvalidInput,
                     (ErrorCode::ResourceExhausted, Some(UnsentCause::Busy)) => Outcome::SessionBusy,
@@ -103,10 +107,12 @@ impl Kernel {
                 temporary: true,
             },
             Ok(Package::Call(call)) => match self.extension_workers().await {
-                Ok(pool) => pool
-                    .invoke(self, ctx, *call)
-                    .await
-                    .map_or_else(|error| failure(&error), reply),
+                Ok(pool) => match pool.invoke(self, ctx, *call).await {
+                    Err(WorkerError::Denied {
+                        may_have_run: false,
+                    }) if ctx.cancel.is_cancelled() => Outcome::Unavailable,
+                    result => result.map_or_else(|error| failure(&error), reply),
+                },
                 Err(error) => failure(&error),
             },
         }

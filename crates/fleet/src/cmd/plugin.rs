@@ -106,11 +106,22 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
             }
         }
         PluginCommand::Rm { name } => {
+            // Only an unreadable entry has no root.
+            let unreadable = client.list_plugins().await.is_ok_and(|entries| {
+                let same = |e: &PluginEntry| e.name == name && e.root.is_empty();
+                entries.iter().any(same)
+            });
             client
                 .remove_plugin(name.as_str())
                 .await
                 .context("remove plugin")?;
             super::project::removed(ctx, "plugin", &name)?;
+            if unreadable {
+                crate::out::note(&format!(
+                    "Fleet could not read the entry of `{name}`, so the plugin's files stay in the Fleet home. \
+                     If the folder `imports/canopy/{name}` exists, it can hold the only copy of the source. Keep it."
+                ));
+            }
         }
         PluginCommand::Skills { plugin } => {
             let entries = client.list_plugins().await.context("list plugins")?;
@@ -146,6 +157,7 @@ async fn add_marketplace(ctx: &Ctx, client: &Client, args: MarketplaceArgs) -> R
     }
     let only: Vec<CompactString> = args.only.iter().map(CompactString::from).collect();
     let entries = client
+        .with_timeout(Some(Ctx::LONG_REQUEST))
         .add_marketplace_only(source, only)
         .await
         .context("add marketplace")?;
@@ -199,7 +211,12 @@ async fn update(ctx: &Ctx, client: &Client, args: PluginUpdateArgs) -> Result<Ex
                 name,
                 status: "failed",
                 plugin: None,
-                error: Some(error.to_string()),
+                error: Some(match error {
+                    fleet_client::ClientError::Timeout { .. } => {
+                        format!("{error}. {}", crate::UNKNOWN_RESULT)
+                    }
+                    _ => error.to_string(),
+                }),
             },
         });
     }
@@ -511,8 +528,7 @@ fn plugin_source(args: &PluginSourceArgs) -> Result<PluginSource> {
     }
     // The daemon resolves relative paths against its own directory.
     #[cfg(windows)]
-    fleet_core::win_fs::check_plain_path_components(Path::new(text))
-        .with_context(|| format!("resolve {text}"))?;
+    super::check_cli_path(Path::new(text))?;
     let path = std::path::absolute(Path::new(text)).with_context(|| format!("resolve {text}"))?;
     Ok(PluginSource::Path { path, root: None })
 }
@@ -953,6 +969,10 @@ mod tests {
             subdir: None,
         };
         assert!(plugin_source(&mk(r"C:\plugins\p.")).is_err());
+        for bad in [r"\\server\share", r"C:\w\repo."] {
+            let e = plugin_source(&mk(bad)).unwrap_err().to_string();
+            assert!(["server", "repo"].iter().all(|s| !e.contains(s)), "{e}");
+        }
         let g = plugin_source(&mk("https://host./p.git")).unwrap();
         assert!(matches!(g, PluginSource::Git { .. }));
     }

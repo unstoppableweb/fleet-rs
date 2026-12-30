@@ -42,6 +42,11 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             params.default_branch = branch.map(Into::into);
             params.background = background;
             params.seed_from.clone_from(&seed_from);
+            let client = if background {
+                client
+            } else {
+                client.with_timeout(Some(Ctx::LONG_REQUEST))
+            };
             let project = client.add_project(params).await.context("add project")?;
             if ctx.json {
                 json(&project)?;
@@ -166,6 +171,7 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             let has_source = source.is_some();
             let updated = match (source, reuse) {
                 (Some(source), Some(reuse)) => client
+                    .with_timeout(Some(Ctx::LONG_REQUEST))
                     .set_project_source_with_options(
                         id,
                         source,
@@ -175,6 +181,7 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
                     .await
                     .context("set project source and reuse policy")?,
                 (Some(source), None) => client
+                    .with_timeout(Some(Ctx::LONG_REQUEST))
                     .set_project_source_with_options(id, source, None, allow_unrelated_history)
                     .await
                     .context("set project source")?,
@@ -234,6 +241,8 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             let id = resolve::project(&client, &project).await?;
             // Resolved here, against this shell's directory: the daemon refuses
             // relative paths (and `canonicalize` also checks the path exists).
+            #[cfg(windows)]
+            super::check_cli_path(&path)?;
             let path = std::fs::canonicalize(&path)
                 .with_context(|| format!("resolve {}", path.display()))?;
             let updated = client
@@ -359,8 +368,7 @@ fn project_source(arg: &str) -> Result<ProjectSource> {
             || arg.starts_with(r"\\")
             || arg.starts_with("//");
         if loc || !(arg.contains("://") || arg.contains('@') && arg.contains(':')) {
-            fleet_core::win_fs::check_plain_path_components(path)
-                .with_context(|| format!("resolve {arg}"))?;
+            super::check_cli_path(path)?;
         }
     }
     if path.exists() {
@@ -380,6 +388,7 @@ fn project_source(arg: &str) -> Result<ProjectSource> {
 mod tests {
     use fleet_test_tempdir as tempfile;
 
+    use super::super::cli_abs;
     use super::*;
 
     #[test]
@@ -413,6 +422,14 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         assert!(project_source(&format!("{}.", repo.display())).is_err());
+        for bad in [r"\\server\share", "C://foo", r"C:\w\CON"] {
+            let e = project_source(bad).unwrap_err().to_string();
+            assert!(["server", "foo", "CON"].iter().all(|s| !e.contains(s)));
+        }
+        for raw in [r"\\s\sh", "https://tok@h/r", r"C:\w\r.", r"C:\w\r "] {
+            let s = cli_abs(raw.as_ref()).unwrap_err().to_string();
+            assert!(["tok", r"\s\", r"\r"].iter().all(|k| !s.contains(k)), "{s}");
+        }
         for u in ["https://host./r.git", "git@host.:org/r.git"] {
             let r = project_source(u).unwrap();
             assert!(matches!(r, ProjectSource::Remote { .. }));
@@ -422,5 +439,7 @@ mod tests {
     #[test]
     fn anything_else_is_an_error() {
         assert!(project_source("definitely/not/here").is_err());
+        #[cfg(not(windows))]
+        assert!(cli_abs("/tmp/a@b:1.".as_ref()).is_ok_and(|p| p.as_os_str() == "/tmp/a@b:1."));
     }
 }

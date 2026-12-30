@@ -52,9 +52,8 @@ fn absolute(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn check_client_path(path: &std::path::Path) -> Result<()> {
-    fleet_core::win_fs::check_plain_path_components(path)
-        .map_err(|e| ClientError::io("invalid Windows path", e))
+pub(crate) fn check_client_path(path: &std::path::Path) -> Result<()> {
+    fleet_core::check_local_path(path, false, false).map_err(|e| ClientError::io(e.to_string(), e))
 }
 
 #[cfg(windows)]
@@ -687,7 +686,7 @@ impl Client {
                 match check_abs(path.clone()) {
                     Ok(p) => (v.push(p), s.push(None)).0,
                     Err(e) => s.push(Some(AttachResult {
-                        path,
+                        path: PathBuf::new(),
                         outcome: fail(e),
                     })),
                 }

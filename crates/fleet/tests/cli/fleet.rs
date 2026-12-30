@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use fleet_test_tempdir as tempfile;
 use serde_json::Value;
 
-use crate::daemon_guard::{ChildGuard, HomeGuard};
+use crate::daemon_guard::{ChildGuard, HomeGuard, TEST_CONFIG};
 
 pub(super) fn fleetd_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("FLEETD_BIN").filter(|v| !v.is_empty()) {
@@ -81,11 +81,8 @@ impl Fleet {
             .prefix("fl")
             .tempdir_in("/tmp")
             .unwrap();
-        std::fs::write(
-            home.path().join("config.toml"),
-            "[agents.build]\nenabled = false\n",
-        )
-        .expect("disable ferric in the CLI test home");
+        std::fs::write(home.path().join("config.toml"), TEST_CONFIG)
+            .expect("write the config of the CLI test home");
         Arc::new(home)
     }
 

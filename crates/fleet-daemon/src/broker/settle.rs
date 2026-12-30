@@ -7,7 +7,7 @@
 //! run `settling` so that no other path settles it in between.
 //! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -85,6 +85,8 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
+/// After this many looks with no sign of work (`last_active_at`), 4 hours, the row has the mark.
+const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
@@ -264,6 +266,9 @@ pub(super) struct Outcome {
     /// The parent already knows (it stopped the delegate itself, or the
     /// launch failure was reported to its own tool call): no notice.
     pub(super) silent: bool,
+    /// The ID of its end, from before the look asked the session. The store refuses the end if a
+    /// turn of the agent began or ended after it.
+    since: Option<Uuid>,
 }
 
 impl Outcome {
@@ -275,6 +280,7 @@ impl Outcome {
             item: None,
             excerpt: String::new(),
             silent: false,
+            since: None,
         }
     }
 
@@ -708,6 +714,8 @@ impl Inner {
         });
         run.retry_wait.clone_from(&retry_wait);
         if outcome.status == DelegationStatus::Completed {
+            // A later turn of the agent refuses the end with this answer, as after a look.
+            outcome.since = Some(Uuid::now_v7());
             run.retries = 0;
             run.capacity_progress = None;
         }
@@ -804,6 +812,7 @@ impl Inner {
                 st.mail_tries.entry(child).and_modify(|n| *n = 0);
                 if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
                     inner.report_unsent(&st, child, &authority.followups);
+                    inner.tell_lost(&st, child, &authority.senders);
                 }
                 if retry_turn && let Some(ended) = st.ends.get(&child) {
                     let outcome =
@@ -980,13 +989,19 @@ impl Inner {
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        self.tell(to, text, lost, false);
+    }
+
+    /// As `told`. The end of a `job` is no answer, but it starts a turn, also after a reopen.
+    pub(super) fn tell(self: &Arc<Self>, to: SessionId, text: String, lost: bool, job: bool) {
         let mut st = self.state.lock();
         // In a run, a turn for a lost message would take the place of the delegate's answer.
         let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
         if skip || self.delivery.get().is_none() {
             return;
         }
-        let news = if lost { Hold::Lost } else { Hold::No };
+        let news = if lost && !job { Hold::Lost } else { Hold::No };
+        let held = [Hold::ForPerson, Hold::UntilOpen][usize::from(job)];
         st.told += 1;
         let entry = NoticeEntry {
             unconfirmed_children: Vec::new(),
@@ -998,8 +1013,8 @@ impl Inner {
             reason: None,
             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
-            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
-            told: Some(text),
+            hold: [news, held][usize::from(st.away.contains_key(&to))],
+            told: Some((text, lost)),
         };
         let now = tokio::time::Instant::now().into_std();
         st.notices_of(to, now).add(entry, now);
@@ -1101,17 +1116,21 @@ impl Inner {
         });
     }
 
+    fn own_work(row: Option<&Session>) -> bool {
+        row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0)
+    }
+
     /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
     /// look after an own turn asks for both, and for `waking_mail`. A normal end and
     /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
-        let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
+        let own = Self::own_work(row);
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
         let others = st.fresh_scans.contains_key(&parent)
             || st
                 .notices
                 .get(&parent)
-                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
             || st.kids_of(parent) != 0
             || st.runs.get(&parent).is_some_and(person);
         (own, others)
@@ -1458,6 +1477,7 @@ impl Inner {
             }
             if over.is_some() {
                 let text = inner.excerpt_of(child, item).await;
+                let since = Some(Uuid::now_v7());
                 // The row reads idle before the hook of a next turn. The actor answers after it.
                 let asked = inner.sessions.actor_step(child).await;
                 #[cfg(test)]
@@ -1480,7 +1500,7 @@ impl Inner {
                     && let Some((_, saved)) = &mut run.wait_completion
                     && saved.status == DelegationStatus::Completed
                 {
-                    (saved.item, saved.excerpt) = (Some(item), text);
+                    (saved.item, saved.excerpt, saved.since) = (Some(item), text, since);
                     let timer = (run.background_wait)
                         .take_if(|w| matches!(w.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
                     again = run.background_wait.is_some();
@@ -1581,6 +1601,8 @@ impl Inner {
         let scope = if delivery {
             EndScope::Delivery(st.runs.get_mut(&ev.session).map(|run| {
                 run.notify_wake_undo();
+                // The cut turn came after the answer that is owed a look.
+                run.owed = None;
                 let stamp = Uuid::now_v7();
                 run.pending_end = Some(stamp);
                 (GenerationId::from(&run.rec), stamp)
@@ -1768,6 +1790,7 @@ impl Inner {
     pub(super) async fn look_at_runs(self: &Arc<Self>) {
         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
         for child in runs {
+            self.look_for_silence(child);
             if let Some(seen) = self.look(child) {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
@@ -1789,6 +1812,42 @@ impl Inner {
         // Without a proof it is tried again later.
         run.stuck = (seen, looks % STUCK_LOOKS);
         seen.filter(|_| looks == STUCK_LOOKS)
+    }
+
+    /// Counts the looks that see no new sign of work. Tells nobody and ends nothing.
+    fn look_for_silence(&self, child: SessionId) {
+        let mut st = self.state.lock();
+        let row = self.sessions.live_row(child);
+        let own = Self::own_work(row.as_ref());
+        let Some(run) = st.runs.get(&child) else {
+            return;
+        };
+        let waits = run.retry_wait.is_some() || run.rec.waiting_on.is_some();
+        // A report behind a turn is no reason for the turn. A run that did not start has none.
+        let reason = match row.as_ref().map(|row| &row.state) {
+            _ if own || run.rec.status == DelegationStatus::Queued => true,
+            Some(SessionState::AwaitingApproval { .. }) => true,
+            Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
+            _ => waits || Self::open_work(&st, child, None).1,
+        };
+        let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+        if let Some(run) = st.runs.get_mut(&child) {
+            let same = seen.is_some() && run.silence.0 == seen;
+            let looks = run.silence.1.saturating_add(1);
+            run.silence = (seen, if same { looks } else { 0 });
+        }
+    }
+
+    /// The delegates in `rows` whose run still shows no sign of work.
+    pub(super) fn silent_delegates(&self, rows: &[Delegation]) -> HashSet<SessionId> {
+        let st = self.state.lock();
+        let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+        let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+        let silent = runs.filter(|run| {
+            run.silence.1 >= SILENT_LOOKS
+                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
+        });
+        silent.map(|run| run.rec.child).collect()
     }
 
     /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes
@@ -1967,7 +2026,7 @@ impl Inner {
         outcome: Outcome,
         proof: Option<SettlementProof>,
     ) {
-        let exhausted = outcome.capacity_exhausted;
+        let (exhausted, since) = (outcome.capacity_exhausted, outcome.since);
         let Some(record) = self.settlement_record(st, child, outcome) else {
             return;
         };
@@ -1999,7 +2058,7 @@ impl Inner {
         run.settlement_retry = proof
             .and_then(SettlementProof::waiting)
             .map(|_| Arc::default());
-        let ticket = self.persist.settle_tracked(record.clone(), proof);
+        let ticket = self.persist.settle_tracked(record.clone(), proof, since);
         let signal = run.settlement_retry.clone();
         let inner = Arc::clone(self);
         // The store repeats an end until it has a verdict, but only an end with a proof.
@@ -2157,11 +2216,15 @@ impl Inner {
             inner.gates.settlement_receipt_ready.pause(child).await;
             if verdict == SettlementCommit::OwnTurn {
                 let mut state = inner.state.lock();
-                // Nothing looks at a session that has ended: its end goes on as before.
-                let ended = state.ends.contains_key(&child);
-                if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
-                    && !ended
-                {
+                let ended = state.ends.get(&child).cloned();
+                if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run)) {
+                    // Nothing looks at a session that has ended: its run ends as the session did.
+                    if let Some(end) = ended {
+                        run.settlement_pending = false;
+                        let outcome = Outcome::new(end.status, Some(end.reason)).silent(end.silent);
+                        inner.begin_durable_settlement(&mut state, child, outcome);
+                        return;
+                    }
                     // The run waits again. Only the look after that turn closes it.
                     run.retire_wait_settlement();
                     let outcome = Outcome::new(DelegationStatus::Completed, None);
@@ -2183,8 +2246,14 @@ impl Inner {
                 if failures.is_power_of_two() {
                     tracing::warn!(?generation, failures, "retrying refused wait settlement");
                 }
-                let next =
-                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
+                let next = inner.retry_wait_settlement(
+                    &record,
+                    operation,
+                    original,
+                    signal,
+                    same_run,
+                    &mut backoff,
+                );
                 let retry = tokio::select! {
                     biased;
                     () = inner.deps.shutdown.cancelled() => None,
@@ -2267,6 +2336,7 @@ impl Inner {
     async fn retry_wait_settlement(
         self: &Arc<Self>,
         record: &Delegation,
+        operation: Uuid,
         original: OwnedEnd,
         retry: &tokio::sync::Notify,
         same_run: impl Fn(&super::state::Run) -> bool,
@@ -2339,7 +2409,9 @@ impl Inner {
                         }
                         end.key = owner.key;
                         let proof = Some(SettlementProof::Turn(end));
-                        return Some(self.persist.settle_tracked(record.clone(), proof));
+                        // The same ID: the store still sees a turn since the first try.
+                        let id = Some(operation);
+                        return Some(self.persist.settle_tracked(record.clone(), proof, id));
                     }
                     OwnerPhase::Reserved if notified || !run.matches_owner(owner.key) => continue,
                     OwnerPhase::Reserved => WakeReservation {
@@ -2708,8 +2780,8 @@ impl Inner {
         let continues = Self::continues(run, outcome.status);
         // A silent settlement (the parent stopped it) still wakes a parent
         // waiting for its delegates when it was the last: nothing else would
-        // ever end that parent's run. Not a tree stop's: that parent is going
-        // away too, and the stop stays silent.
+        // ever end that parent's run. Not a tree stop's: that parent was asked to
+        // stop, too. If it lives on, `reconcile_parent_wait_locked` ends its wait.
         let last_for_waiting = !continues
             && outcome.reason.as_deref() != Some("ancestor_stopped")
             && st.kids_of(parent) == 1
@@ -2804,6 +2876,7 @@ impl Inner {
             // Not at a shutdown: the next start tells the sender.
             if let Some((_, _, Some(authority))) = followup.take().filter(|_| !self.closing()) {
                 self.report_unsent(st, child, &authority.followups);
+                self.tell_lost(st, child, &authority.senders);
             }
         }
         let continues = followup.is_some();
@@ -2811,6 +2884,7 @@ impl Inner {
             // A follow-up in line, or with a slot and not sent yet, ends with its run.
             if let Some(job) = st.take_queued_message(child) {
                 self.fail_unsent(child, job.followups());
+                self.tell_lost(st, child, job.senders());
             }
             if let Some(run) = st.runs.get(&child)
                 && let Some((_, sender)) = &run.retry_sender
@@ -2969,14 +3043,16 @@ impl Inner {
     /// rooted at `tree`: cancel the delegations of those sessions that are
     /// still waiting in the queue, and the spawns that are starting a session
     /// under them right now (they would otherwise start under a stopped
-    /// ancestor, past the stop's walk). Only that tree's state is touched.
-    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
-        let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
+    /// ancestor, past the stop's walk). Only that tree's state is touched. `false`: this
+    /// session did not close, so its own start and work go on.
+    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &HashMap<SessionId, bool>) {
         let doomed = {
             let mut st = self.state.lock();
-            let doomed = st.cancel_in(tree, &in_tree);
+            let doomed = st.cancel_in(tree, ids);
+            self.publish_waits(&mut st);
             for job in &doomed {
                 self.report_unsent(&st, job.owner(), job.followups());
+                self.tell_lost(&st, job.owner(), job.senders());
             }
             doomed
         };

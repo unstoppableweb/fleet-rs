@@ -87,6 +87,7 @@ mod order;
 mod pending;
 mod plugins;
 mod pool;
+mod programs;
 mod prompt_marks;
 pub use compact::CompactRequest;
 pub use pool::QueuePlace;
@@ -100,6 +101,7 @@ mod settings;
 mod source_use;
 mod tabs;
 mod tree;
+use tree::Compared;
 mod turn_signal;
 mod usage;
 
@@ -928,6 +930,14 @@ impl SessionManager {
                 // No longer pinned: possibly an eviction victim again.
                 self.env.admission.maybe_victim();
             }
+        }
+    }
+
+    /// New activity of the live session `id`: the last resort for room waits again.
+    pub(crate) fn touch(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            let now = fleet_core::Timestamp::now().as_millis();
+            live.last_active.store(now, Ordering::Relaxed);
         }
     }
 
@@ -2728,14 +2738,14 @@ impl SessionManager {
     /// Covers every stage: sessions still queued for admission are cancelled,
     /// sessions whose harness is opening are stopped as soon as the open
     /// returns, live ones are closed. Returns how many live sessions were
-    /// closed.
+    /// closed. A caller in `by` is compared again in each round and in each close.
     ///
     /// # Errors
     ///
     /// `Unavailable` if sessions still hold the checkout after the budget
     /// (150 s, a little more than the open timeout).
-    pub async fn stop_in_worktree(&self, worktree: WorktreeId) -> ServiceResult<usize> {
-        self.env.stop_in_worktree(worktree).await
+    pub async fn stop_in_worktree(&self, id: WorktreeId, by: Compared) -> ServiceResult<usize> {
+        self.env.stop_in_worktree(id, by).await
     }
 
     pub(crate) async fn clear_removed_worktree_usage(

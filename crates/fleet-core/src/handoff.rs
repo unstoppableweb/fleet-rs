@@ -467,6 +467,12 @@ impl InputMeta {
         &mut self.fields().stored_only
     }
 
+    /// Whether the sender is limited to copies stored for the receiver.
+    #[must_use]
+    pub fn is_stored_only(&self) -> bool {
+        self.0.as_deref().is_some_and(|f| f.stored_only)
+    }
+
     /// Keeps the daemon's descriptor for delivery; never serialized with a turn.
     pub fn add_copy(&mut self, copy: crate::attachment::paths::PreparedAttachment) {
         self.fields().copies.push(copy);
@@ -720,5 +726,13 @@ mod tests {
             }
             .covers_task(&shown)
         );
+    }
+
+    #[test]
+    fn is_stored_only_does_not_allocate_and_tracks_flag() {
+        let mut meta = InputMeta::default();
+        assert!(!meta.is_stored_only() && meta.0.is_none());
+        *meta.stored_only() = true;
+        assert!(meta.is_stored_only());
     }
 }

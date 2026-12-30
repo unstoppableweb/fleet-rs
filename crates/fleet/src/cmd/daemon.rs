@@ -280,6 +280,7 @@ async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     };
     let pid = client.daemon().pid;
     client
+        .with_timeout(Some(timeout.max(Ctx::REQUEST_TIMEOUT)))
         .shutdown_and_wait(timeout)
         .await
         .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -440,6 +441,7 @@ where
     }
     let old = client.daemon().pid;
     client
+        .with_timeout(None)
         .shutdown_and_wait(timeout)
         .await
         .with_context(|| format!("stopping fleetd (pid {old})"))?;
@@ -474,6 +476,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RestartRunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
+                .with_timeout(None)
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -500,6 +503,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
+                .with_timeout(Some(timeout.max(Ctx::REQUEST_TIMEOUT)))
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
@@ -706,8 +710,8 @@ fn leftover_lines(status: &DaemonStatus, home: &str, tz: &jiff::tz::TimeZone) ->
     }
     if status.outside_callers_limited {
         lines.push(format!(
-            "warning: {} Connections opened during the limit must reconnect after it lifts (each \
-             fleet command does).",
+            "warning: {} After the limit lifts, the app connects again by itself. Then repeat \
+             what was refused.",
             fleet_protocol::leftover_recovery(status.daemon.pid, &safe(home))
         ));
     }
@@ -787,6 +791,19 @@ fn duration(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_shutdown_timeout_keeps_the_restart_instructions() {
+        let timeout = fleet_client::ClientError::Timeout {
+            method: "shutdown",
+            after: Duration::from_mins(15),
+        };
+        let error = restart_error(timeout.into(), std::path::Path::new("home"));
+        let (code, text) = crate::report(&error, false, false);
+        assert_eq!(code, 1);
+        let text = text.unwrap();
+        assert!(text.contains("still stopping") && text.contains("daemon start"));
+    }
+
     /// A status as the daemon sends it (the JSON wire names), with two
     /// leftovers and a damaged registry. No daemon, no process.
     fn limited_status() -> DaemonStatus {
@@ -860,7 +877,7 @@ mod tests {
         let recovery = &lines[5];
         assert!(recovery.contains(&fleet_protocol::leftover_recovery(1, "/srv/fleet-b")));
         assert!(recovery.contains("(5) run `fleet --home /srv/fleet-b daemon start`"));
-        assert!(recovery.contains("must reconnect"), "{recovery}");
+        assert!(recovery.contains("connects again by itself"), "{recovery}");
         // Nothing left: nothing printed.
         let mut clear = limited_status();
         clear.outside_callers_limited = false;

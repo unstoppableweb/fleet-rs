@@ -56,6 +56,12 @@ fleet plugin rm ud-rust                                # also removes it from ev
   during import. You may remove them by hand when you no longer need them.
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
+- VERSION `unreadable` in `fleet plugin list` marks a stored entry that Fleet cannot read.
+  Fleet refuses its update, replacement and import. The person can remove it with
+  `fleet plugin rm` and the exact name. Its files stay; a folder `imports/canopy/<name>`
+  can hold the only copy of the source, so keep it. A new session that
+  selects the plugin is refused. An existing session runs without it, and the chat says so at
+  the start of each turn.
 - `fleet plugin skills` marks a valid extension as `executable`. In JSON,
   `inventory.extension` gives its ID and executable mark. Fleet reports a warning
   if it refuses an extension. The rest of the plugin stays available.
@@ -131,7 +137,7 @@ extension can require another review. JSON lists only current approvals.
 With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
 64 KiB per row returns no rows. The error gives the limit and the amount found.
 The project command above removes the project approval and pending session copies.
-The list marks a copy `pending` until the session first commits Idle. JSON uses `approval.pending_from`.
+The list marks a copy `pending` until an Idle successfully settles the copy. JSON uses `approval.pending_from`.
 `fleet plugin rm <name>` removes the plugin and its approvals everywhere.
 If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an

@@ -232,7 +232,7 @@ own or reported background work. A queued one says what it waits for (`waiting_o
 `max_live_sessions`, a free session of the daemon) and its `queue_position` (`queue_position_over` when \
 it is more than 1000 back); it starts by itself. `notice_overdue` on a delegate's row means it is \
 still owed a completion notice from one of its own delegates and can read that result with \
-`fleet_delegate_output`. Use `under` to list a delegate's own delegates, and `status: active` to see only unfinished work. \
+`fleet_delegate_output`. `no_sign_of_work` says that it has shown none for hours and that Fleet sees no reason. Use `under` to list a delegate's own delegates, and `status: active` to see only unfinished work. \
 Use `status: delivery` to inspect exact child generations, including unread and accepted reports, \
 unknown or unresolved deliveries, requests that need to be made again, and storage errors. \
 For reports omitted from a notice, pair the returned child and generation with `fleet_delegate_output`. \
@@ -262,7 +262,8 @@ more autonomy than you, or its mode cannot be verified), `conflict` (delegate is
 const STOP_DESC: &str = "\
 Stop one of your delegates. With `scope: session` (default) only that delegate is stopped: any delegates \
 it started keep running and will still report to it. With `scope: tree` the delegate and everything below \
-it is stopped. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
+it is stopped. When the delegate itself does not stop, the call fails, but the delegates below it can \
+have ended all the same. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
 Stopping a delegate is final (it \
 cannot be resumed); its result so far stays readable with `fleet_delegate_output`. Stopping is \
 idempotent.

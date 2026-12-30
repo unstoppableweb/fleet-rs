@@ -214,6 +214,8 @@ impl Env {
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
     ) -> ServiceResult<()> {
+        // As for an edit: this must see the failure that an ended actor stored.
+        self.store().flush().await?;
         let mut session = self.load(id).await?;
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
@@ -286,7 +288,7 @@ impl Env {
                 notice: Notice {
                     severity: Severity::Info,
                     code: "ancestor_stopped".into(),
-                    message: "an ancestor session was stopped".into(),
+                    message: "a stop of an ancestor session was requested".into(),
                     limit: None,
                     compaction: None,
                 },

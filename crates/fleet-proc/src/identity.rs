@@ -206,6 +206,9 @@ pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
     imp::group_members(pgid)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use imp::parent_and_name;
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use imp::group_members_in;
 
@@ -631,6 +634,14 @@ mod imp {
         // for this all-integer struct) and the kernel filled it completely
         // (`written == size`).
         Ok(unsafe { info.assume_init() })
+    }
+
+    /// Its parent and the first characters of its program name, never an argument.
+    pub(crate) fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+        let info = short_info(pid).ok()?;
+        let name = info.pbsi_comm.map(libc::c_char::cast_unsigned);
+        let name = String::from_utf8_lossy(name.split(|byte| *byte == 0).next()?);
+        Some((info.pbsi_ppid, name.escape_debug().to_string()))
     }
 
     pub(super) fn exists(pid: u32) -> Option<bool> {

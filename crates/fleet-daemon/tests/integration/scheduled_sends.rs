@@ -1390,7 +1390,7 @@ async fn review3_forced_removal_during_reopen_does_not_erase_acceptance() {
         .await
         .unwrap()
         .unwrap();
-    let removal = kernel.sessions.stop_in_worktree(entry.worktree.id);
+    let removal = kernel.sessions.stop_in_worktree(entry.worktree.id, None);
     tokio::pin!(removal);
     assert!(futures::poll!(&mut removal).is_pending());
     dispatch.send(()).unwrap();
@@ -4922,6 +4922,77 @@ async fn startup_cancels_every_pending_retry_for_an_interrupted_legacy_send() {
     let sends = usage_resumes(&kernel, id).await;
     assert_eq!(sends.len(), 3);
     assert!(sends.iter().all(|send| send.state.is_terminal()));
+    kernel.shutdown().await;
+}
+
+/// The first session has a pending retry beside an unreadable `sending` record,
+/// the second only an unreadable final record, the third a stop that is newer
+/// than its unreadable `sending` record. The fourth has a waiting retry that is
+/// unreadable at the first start only, beside a send with an unknown outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_skips_unreadable_sends_and_holds_back_their_usage_resumes() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let (mut rows, mut sends) = (Vec::new(), Vec::new());
+    for (state, stop_at) in [
+        (ScheduledState::Sending, T0),
+        (ScheduledState::OutcomeUnknown, T0),
+        (ScheduledState::Sending, Timestamp(T0.0 + 1)),
+        (ScheduledState::Pending, T0),
+    ] {
+        let id = session(&kernel, cwd.path()).await;
+        let row = kernel.sessions.get(id).await.unwrap();
+        let row = with_usage_stop(row, stop_at, None, UsageLimitKind::Unknown);
+        let mut unreadable = seeded_usage_send(&row, T0, stop_at, 1, "unreadable");
+        unreadable.state = state;
+        sends.push(unreadable);
+        let mut readable = seeded_usage_send(&row, T0, stop_at, 1, "retry");
+        if state == ScheduledState::Pending {
+            readable.state = ScheduledState::Sending;
+        }
+        if state != ScheduledState::OutcomeUnknown {
+            sends.push(readable);
+        }
+        rows.push(row);
+    }
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), rows, sends.clone()).await;
+    let db = rusqlite::Connection::open(Paths::new(home.path()).db).unwrap();
+    let broken = "UPDATE scheduled_sends SET data = '{}' WHERE data LIKE '%\"unreadable\"%'";
+    assert_eq!(db.execute(broken, []).unwrap(), 4);
+
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let retry = kernel.scheduled.get(sends[1].id).await.unwrap();
+    assert_eq!(retry.state, ScheduledState::Cancelled);
+    let newer = kernel.scheduled.get(sends[4].id).await.unwrap();
+    assert_eq!(newer.state, ScheduledState::Pending);
+    let unreadable = kernel.scheduled.get(sends[0].id).await.unwrap_err();
+    let text = "cannot decode the scheduled send (internal)";
+    assert!(unreadable.message.ends_with(text), "{unreadable:?}");
+    let rows = "SELECT count(*), sum(data = '{}') FROM scheduled_sends";
+    let rows: (i64, i64) = db
+        .query_row(rows, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(rows, (7, 4), "a resume was made or a record changed");
+    let unknown = kernel.scheduled.get(sends[6].id).await.unwrap();
+    assert_eq!(unknown.state, ScheduledState::OutcomeUnknown);
+    kernel.shutdown().await;
+
+    let hidden = sends[5].clone();
+    let mut queued = hidden.clone();
+    queued.id = ScheduledSendId::new();
+    queued.creator = Some(ScheduledCreator::Person);
+    let (hidden_id, queued_id) = (hidden.id, queued.id);
+    seed_scheduled_rows(home.path(), Vec::new(), vec![hidden, queued]).await;
+    let kernel = open_unstarted(home.path(), clock).await;
+    let hidden = kernel.scheduled.get(hidden_id).await.unwrap();
+    assert_eq!(hidden.state, ScheduledState::Cancelled);
+    kernel.start_scheduled_sends();
+    let queued = final_record(&kernel, queued_id).await;
+    assert_eq!(queued.state, ScheduledState::Sent, "a person queued it");
+    let turns = turns_started(&kernel, hidden.session).await;
+    assert_eq!(turns, [queued.turn.unwrap()]);
     kernel.shutdown().await;
 }
 

@@ -165,7 +165,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             .iter()
             .any(|r| r.origin == WorktreeOrigin::Owned)
         {
-            match worktree::list_admin_dirs(&project.mirror_path).await {
+            match worktree::discover_admin_dirs(&project.mirror_path, &mut admin_error).await {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");

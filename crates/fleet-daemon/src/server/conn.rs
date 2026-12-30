@@ -227,11 +227,7 @@ async fn serve_inner(
             tracing::warn!("rejecting connection from a different user");
             return;
         };
-        #[cfg(all(
-            test,
-            feature = "ext-host",
-            any(target_os = "linux", target_os = "macos")
-        ))]
+        #[cfg(test)]
         let peer_pid = super::EXTENSION_TEST_PID
             .try_with(|pid| *pid)
             .unwrap_or(peer_pid);
@@ -296,6 +292,7 @@ async fn serve_inner(
         let wh = handshake::DeadlineIo(wh, dl);
         (rd, wh, (class, skew), 0u32, guard)
     };
+    let unlimited = peer;
     // While processes of an earlier fleetd run may be alive, no caller
     // outside this daemon's own tree and session is the person.
     let (peer, limited_by_earlier_run) =
@@ -337,6 +334,16 @@ async fn serve_inner(
         .set_max_frame_len(MAX_FRAME_LEN);
 
     let client = accepted.hello.client.clone();
+    // Whether the limit alone holds this caller back: with no session proof,
+    // its own class makes it the person.
+    let only_limited = limited_by_earlier_run
+        && accepted.direct_proof
+        && matches!(accepted.caller, crate::ctx::Caller::Unverified { .. })
+        && handshake::policy_caller(
+            &handshake::caller_of(unlimited, None, |_| None),
+            client.kind,
+        )
+        .is_person();
     let understands = Understands {
         shapes: accepted.hello.approval_shapes(),
         queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
@@ -410,6 +417,8 @@ async fn serve_inner(
 
     let idle = tokio::time::sleep(opts.idle_timeout);
     tokio::pin!(idle);
+    let limit_over = shared.kernel.leftovers_gone();
+    tokio::pin!(limit_over);
     let mut decode_failures = 0u32;
     let mut writer_done = false;
 
@@ -418,6 +427,10 @@ async fn serve_inner(
             biased;
             () = shared.stop.cancelled() => {
                 break CloseMode::Goodbye(GoodbyeReason::Shutdown);
+            }
+            // Never lifted in place: the client connects again.
+            () = &mut limit_over, if only_limited => {
+                break CloseMode::Goodbye(GoodbyeReason::Reconnect);
             }
             joined = &mut writer => {
                 writer_done = true;
@@ -441,6 +454,11 @@ async fn serve_inner(
                         break CloseMode::Goodbye(GoodbyeReason::ProtocolViolation);
                     }
                     Some(Ok(Err(failure))) => {
+                        if let fleet_protocol::Salvage::Request { method, .. } = &failure.salvage
+                            && method.as_deref() == Some("run_extension")
+                        {
+                            conn.audit_invalid_extension();
+                        }
                         decode_failures += 1;
                         tracing::debug!(
                             error = %failure,
@@ -563,6 +581,10 @@ impl Conn {
         }
     }
 
+    fn audit_invalid_extension(&self) {
+        tracing::info!(target: "fleet::audit", caller = self.caller.kind(), phase = "request", result = "invalid", "run_extension");
+    }
+
     async fn on_request(&mut self, request: Request) -> Flow {
         #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
         let received = Instant::now();
@@ -570,6 +592,9 @@ impl Conn {
         self.requests += 1;
         self.shared.metrics.requests.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = meta.validate() {
+            if matches!(body, RequestBody::RunExtension(_)) {
+                self.audit_invalid_extension();
+            }
             return self.reply(id, Err(error)).await;
         }
         // Every request is audited and gated here, once, before any method is
@@ -1299,8 +1324,8 @@ fn earlier_run_limit_hint(fleetd_pid: u32, home: &str) -> String {
         "This caller was not treated as the person because processes left by an earlier \
          fleetd run may still be running (it stopped without cleaning up); until every one is \
          gone, no caller outside fleetd's own processes is the person. List them with `fleet \
-         daemon status`. {} Connections opened during the limit must reconnect after it lifts \
-         (each CLI command does).",
+         daemon status`. {} After the limit lifts, the app connects again by itself. Then \
+         repeat what was refused.",
         fleet_protocol::leftover_recovery(fleetd_pid, home)
     )
 }
@@ -1386,6 +1411,7 @@ async fn queued_reply(
     const WAIT: Duration = Duration::from_secs(30);
     let caller = ctx.caller.clone();
     let (out, pending) = mpsc::channel(1);
+    let queue = out.clone();
     let (close, mode) = watch::channel(None);
     let shutdown = CloseMode::Goodbye(GoodbyeReason::Shutdown);
     let understands = Understands {
@@ -1523,6 +1549,17 @@ async fn queued_reply(
             },
         ),
     );
+    // Without a goodbye the writer ends when the mode's sender is gone: after
+    // it took the reply.
+    let writer = async {
+        let end = async {
+            if !goodbye {
+                let _ = queue.reserve().await;
+                drop(close);
+            }
+        };
+        tokio::join!(writer, end).0
+    };
     if scripted {
         let mut writes = futures::stream::FuturesUnordered::new();
         writes.push(Box::pin(tokio::task::unconstrained(writer)));
@@ -3158,7 +3195,7 @@ mod earlier_run_limit_tests {
             "(5) run `fleet --home /srv/fleet-b daemon start`",
             "An agent reports the leftovers to its person or lead and stops nothing",
             "fleet never signals a saved process id",
-            "must reconnect",
+            "the app connects again by itself. Then repeat what was refused",
         ];
         let mut at = 0;
         for step in steps {
@@ -3181,6 +3218,98 @@ mod earlier_run_limit_tests {
             explain_earlier_run_limit(Ok(ResponseBody::Pong), Some(&hint)),
             Ok(ResponseBody::Pong)
         ));
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod end_of_limit_tests {
+    use fleet_client::{Client, ConnectOptions, DisconnectReason::Goodbye, Paths};
+    use fleet_protocol::CallerKind;
+
+    use super::*;
+    use crate::server::{EXTENSION_TEST_PID, Server, ServerOptions};
+
+    /// A client as the test runner, or as the process that the caller's scope
+    /// names. `then` runs after fleetd looked at the limit for it.
+    async fn connect(server: &Server, options: &ConnectOptions, then: impl FnOnce()) -> Client {
+        let shared = &server.inner.shared;
+        let paths = Paths::new(&shared.kernel.deps.paths.home);
+        let serving = async {
+            let (stream, _) = server.inner.listener.accept().await.unwrap();
+            let guard = ConnGuard::new(&shared.metrics);
+            let runner = || fleet_proc::parent_pid(std::process::id());
+            let peer = EXTENSION_TEST_PID.try_with(|pid| *pid);
+            let peer = peer.unwrap_or_else(|_| runner());
+            let conn = serve(Arc::clone(shared), stream, 1, guard);
+            let mut conn = Box::pin(EXTENSION_TEST_PID.scope(peer, conn));
+            assert!(futures::poll!(&mut conn).is_pending());
+            then();
+            tokio::spawn(conn);
+        };
+        let (client, ()) = tokio::join!(Client::connect_with(&paths, options), serving);
+        client.unwrap()
+    }
+
+    async fn placed(client: &Client) -> CallerKind {
+        client.daemon_status().await.unwrap().caller.unwrap().kind
+    }
+
+    async fn assert_told_to_reconnect(client: &Client) {
+        let end = tokio::time::timeout(Duration::from_secs(30), client.closed()).await;
+        assert_eq!(end.unwrap(), Goodbye(GoodbyeReason::Reconnect));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_limit_ends_only_what_it_alone_held_back() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let (config, drivers) = (crate::DaemonConfig::default(), crate::DriverRegistry::new());
+        let (home, children) = (crate::Paths::new(dir.path()), fleet_proc::Supervisor::new());
+        let kernel = crate::test_support::open(home, config, drivers, children).await;
+        let server = Server::bind(kernel.unwrap(), ServerOptions::default()).await;
+        let mut server = server.unwrap();
+        // fleetd shares the session of process 1, and the test runner is outside. In a container
+        // the runner can be in that session: then fleetd leads one with no process in it.
+        let own = fleet_proc::session_id(std::process::id());
+        let init = fleet_proc::session_id(1).filter(|id| own != Some(*id));
+        let shared = Arc::get_mut(&mut server.inner.shared).unwrap();
+        shared.sessions.daemon = init.map_or(DaemonSession::Leads(u32::MAX), DaemonSession::Shares);
+        let kernel = Arc::clone(&shared.kernel);
+        let gone = fleet_proc::SweepReport::default();
+        let mut found = gone.clone();
+        found.registry_problem = Some("damaged".into());
+        let mut person = ConnectOptions::new(ClientKind::Gui, "limit-test");
+        person.session_credential = None;
+        let (mut bridge, mut agent) = (person.clone(), person.clone());
+        bridge.client.kind = ClientKind::McpHttp;
+        let (key, _guard) = kernel.deps.credentials.issue(SessionId::new());
+        agent.session_credential = Some(key);
+        let remote = person.clone().remote(kernel.remote_secret(), None);
+        kernel.set_leftovers(&found);
+        let app = connect(&server, &person, || ()).await;
+        let bridge = connect(&server, &bridge, || ()).await;
+        let agent = connect(&server, &agent, || ()).await;
+        let remote = connect(&server, &remote, || ()).await;
+        let mut cat = tokio::process::Command::new("cat");
+        cat.stdin(std::process::Stdio::piped()).kill_on_drop(true);
+        let cat = cat.spawn().unwrap();
+        let of = |pid| EXTENSION_TEST_PID.scope(pid, connect(&server, &person, || ()));
+        let (shared_session, own_tree) = (of(Some(1)).await, of(cat.id()).await);
+        kernel.set_leftovers(&found); // Still limited: this ends nothing.
+        assert_eq!(placed(&app).await, CallerKind::Unverified);
+        let late = connect(&server, &person, || kernel.set_leftovers(&gone)).await;
+        assert_told_to_reconnect(&late).await;
+        assert_told_to_reconnect(&app).await;
+        assert_eq!(placed(&bridge).await, CallerKind::Unverified);
+        assert_eq!(placed(&agent).await, CallerKind::Unverified);
+        assert_eq!(placed(&remote).await, CallerKind::Remote);
+        if init.is_some() {
+            assert_eq!(placed(&shared_session).await, CallerKind::Unverified);
+        }
+        assert_eq!(placed(&own_tree).await, CallerKind::Session);
+        let again = connect(&server, &person, || ()).await;
+        assert_eq!(placed(&again).await, CallerKind::Person);
+        kernel.shutdown().await;
     }
 }
 

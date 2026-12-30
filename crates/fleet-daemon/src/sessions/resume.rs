@@ -146,9 +146,12 @@ impl Env {
         self.check_open()?;
         // Snapshot the exact stopped descendants before any row edits or
         // reopen. Tree-scope authorization and execution share this list.
+        let mut failed = Vec::new();
         let stopped: Vec<SessionId> = if scope == StopScope::Tree {
-            self.subtree(id)
-                .await?
+            let nodes = self.subtree(id).await?;
+            let state = SessionStateTag::Failed;
+            failed.extend(nodes.iter().filter(|n| n.state == state).map(|n| n.id));
+            nodes
                 .into_iter()
                 .filter(|node| node.state == SessionStateTag::Stopped)
                 .map(|node| node.id)
@@ -348,6 +351,17 @@ impl Env {
                         });
                     }
                 }
+            }
+            // Named only: the person opens each of them by itself.
+            for session in failed {
+                let reason = match self.get_session(session).await.map(|row| row.state) {
+                    Ok(SessionState::Failed { reason }) => {
+                        format!("session {session} failed ({reason}); only a person can resume it")
+                    }
+                    Ok(_) => continue,
+                    Err(error) => error.message,
+                };
+                outcome.refused.push(ResumeRefusal { session, reason });
             }
         }
         if !outcome.resumed.is_empty() {
@@ -1007,7 +1021,9 @@ fn with_next_step(mut error: ServiceError) -> ServiceError {
         }
         _ => "The transcript stays readable. To go on, start a new session",
     };
-    error.message = format!("{}. {next}.", error.message.trim_end_matches('.'));
+    // The refusal of an open native close already ends with this step.
+    let said = (error.message).trim_end_matches("Stop this session, then resume it.");
+    error.message = format!("{}. {next}.", said.trim_end_matches(['.', ' ']));
     error
 }
 

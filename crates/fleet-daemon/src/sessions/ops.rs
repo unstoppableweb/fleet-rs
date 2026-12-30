@@ -434,16 +434,21 @@ pub(super) async fn check_target(
     id: SessionId,
     live: Option<&Live>,
 ) -> ServiceResult<()> {
+    let refused = |error: ServiceError| error.unsent(UnsentCause::CallerRefused);
     let Some(live) = live else {
-        let row = env.load(id).await?;
-        return Reach::check_target_mode(auth, id, row.permission_mode);
+        let row = env.load(id).await.map_err(|mut error| {
+            let text = format!("Fleet could not compare the permissions of session {id}");
+            error.message = format!("{text}, so it went no further: {}", error.message);
+            refused(error)
+        })?;
+        return Reach::check_target_mode(auth, id, row.permission_mode).map_err(refused);
     };
     let ceiling = {
         let settings = live.settings.lock();
         let turn = *live.turn_mode.lock();
         super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
     };
-    Reach::check_target_mode(auth, live.id, ceiling)
+    Reach::check_target_mode(auth, live.id, ceiling).map_err(refused)
 }
 
 impl Env {
@@ -481,7 +486,23 @@ impl Env {
             return Err(refusal);
         }
         let files = Some(input.attachments.clone());
-        let staged = self.attachments.staged_uploads(id, files).await;
+        let mut hide = input.meta.is_stored_only();
+        if !hide && !input.attachments.is_empty() {
+            let may_apply = !matches!(&plan.dispatch_fence, Some(f) if f.capacity.is_some())
+                && super::handoff::may_hand_off(
+                    &provenance,
+                    options.is_some_and(|o| o.if_state.is_some()),
+                    plan.held_first() || plan.usage_stop.is_some(),
+                    plan.scheduled,
+                );
+            let st = self.store();
+            let s = st.read(move |c| fleet_store::sessions::get(c, id)).await;
+            hide = s.map_or(true, |s| {
+                s.and_then(|s| s.handoff)
+                    .is_some_and(|h| h.applying.is_some() || (may_apply && h.pending.is_some()))
+            });
+        }
+        let staged = self.attachments.staged_uploads_for(id, files, hide).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses
@@ -1086,6 +1107,9 @@ impl Env {
         if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
+            if self.deps.shutdown.is_cancelled() {
+                return Err(refuse(ServiceError::shutting_down()));
+            }
             return Err(refuse(error));
         }
         // Held until the turn has started (or the start failed).
@@ -1397,7 +1421,7 @@ impl Env {
         if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
             && let Some(hooks) = self.hooks()
         {
-            hooks.told(id, notice.message.clone());
+            hooks.told(id, notice.message.clone(), true);
         }
         loop {
             let changed = self.index.slot_changed();
@@ -1537,7 +1561,7 @@ impl Env {
                 .hold_for_cwd_preflight(&session.cwd, applying_handoff)
                 .await
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.unsent_cause == Some(UnsentCause::Shutdown) {
                         e
                     } else {
                         ServiceError::conflict(format!(
@@ -2631,6 +2655,19 @@ impl Env {
         )
         .await
         .map(drop)
+    }
+
+    /// Compares in the close itself. After a refusal the next round compares again and says why.
+    pub(super) fn recheck(self: &Arc<Self>, auth: &CallerAuthority, live: &Arc<Live>) -> ParkGuard {
+        let all = Arc::new((Arc::clone(self), auth.clone(), Arc::clone(live)));
+        let reach: Option<SendGuard> = Some(Arc::new(move || {
+            let all = Arc::clone(&all);
+            Box::pin(async move { check_target(&all.0, &all.1, all.2.id, Some(&all.2)).await })
+        }));
+        ParkGuard {
+            reach,
+            dispatch_fence: None,
+        }
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an

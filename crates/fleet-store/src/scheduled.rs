@@ -1,15 +1,17 @@
 //! Read helpers for scheduled sends (migration 0014).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use fleet_core::scheduled::{ScheduledSend, ScheduledState};
 use fleet_core::{ScheduledSendId, SessionId, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
+use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::page::{Cursor, Page, Paged};
-use crate::repo::{after_order, blob, json_col, query_opt, query_rows};
+use crate::repo::{after_order, blob, fixed_json_col, query_opt, query_rows};
 
 /// Which scheduled sends [`list`] returns. Empty fields do not restrict.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,35 +22,59 @@ pub struct ScheduledFilter {
     pub states: Vec<ScheduledState>,
 }
 
+fn send_col(row: &rusqlite::Row<'_>) -> Result<ScheduledSend> {
+    fixed_json_col(row, 0, "cannot decode the scheduled send (internal)")
+}
+
 /// Pending and recoverable sending records, soonest due first. One-shot
 /// sends with known acceptance and a pending receipt stay in history.
-pub fn open(conn: &Connection) -> Result<Vec<ScheduledSend>> {
-    query_rows(
+/// Logs and skips unreadable ones; the map has the last change of those that
+/// were `sending`, by session, because they may have been sent.
+pub fn open(conn: &Connection) -> Result<(Vec<ScheduledSend>, HashMap<SessionId, Timestamp>)> {
+    let mut maybe_sent = HashMap::new();
+    let sends = query_rows(
         conn,
-        "SELECT data FROM scheduled_sends INDEXED BY scheduled_sends_open \
+        "SELECT data, id, session_id, state = 'sending', updated_at FROM scheduled_sends INDEXED BY scheduled_sends_open \
          WHERE state IN ('pending', 'sending') \
            AND (state <> 'sending' OR json_extract(data, '$.error.code') IS NOT 'accepted_turn_pending' \
                 OR json_extract(data, '$.every_s') IS NOT NULL) \
          ORDER BY due_at, id",
         Vec::new(),
-        |row| json_col(row, 0),
-    )
+        |row| match send_col(row) {
+            Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => {
+                let id = ScheduledSendId::from_uuid(Uuid::from_bytes(row.get(1)?));
+                let session = SessionId::from_uuid(Uuid::from_bytes(row.get(2)?));
+                tracing::warn!(%id, %session, "unreadable scheduled send");
+                if row.get(3)? {
+                    let at = Timestamp(row.get(4)?);
+                    let last = maybe_sent.entry(session).or_insert(at);
+                    *last = at.max(*last);
+                }
+                Ok(None)
+            }
+            send => send.map(Some),
+        },
+    )?;
+    Ok((sends.into_iter().flatten().collect(), maybe_sent))
 }
 
 /// Checks known acceptance before a competing usage-limit retry can fire.
+/// For one `made` by the daemon, also an unknown outcome since that time.
 pub fn accepted_usage_sibling(
     conn: &Connection,
     session: SessionId,
     stop_at: Option<Timestamp>,
+    made: Option<i64>,
 ) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE session_id = ?1 \
-           AND state = 'sending' AND json_extract(data, '$.error.code') = 'accepted_turn_pending' \
+           AND (state = 'sending' AND json_extract(data, '$.error.code') = 'accepted_turn_pending' \
+             OR state = 'outcome_unknown' AND updated_at >= ?3) \
            AND json_extract(data, '$.created_by.kind') = 'usage_limit' \
            AND (?2 IS NULL OR json_extract(data, '$.created_by.stop_at') = ?2 \
              OR (json_extract(data, '$.created_by.stop_at') IS NULL \
                AND json_extract(data, '$.created_at') >= ?2)))",
-        rusqlite::params![session.as_bytes(), stop_at.map(Timestamp::as_millis)],
+        rusqlite::params![session.as_bytes(), stop_at.map(Timestamp::as_millis), made],
         |row| row.get(0),
     )?)
 }
@@ -59,7 +85,7 @@ pub fn get(conn: &Connection, id: ScheduledSendId) -> Result<Option<ScheduledSen
         conn,
         "SELECT data FROM scheduled_sends WHERE id = ?1",
         vec![blob(id.as_bytes())],
-        |row| json_col(row, 0),
+        send_col,
     )
 }
 
@@ -87,7 +113,7 @@ pub fn list(
             full = true;
             break;
         }
-        rows.push(json_col::<ScheduledSend>(row, 0)?);
+        rows.push(send_col(row)?);
     }
     let cursor_of =
         |last: &ScheduledSend| Cursor::from_order(last.due_at.as_millis(), last.id.as_bytes());

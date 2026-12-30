@@ -2471,7 +2471,11 @@ fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
 fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> {
     #[cfg(windows)]
     if windows {
-        fleet_git::git_clone_source_arg(url).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        fleet_git::git_clone_source_arg(url).map_err(|e| {
+            let s = e.to_string();
+            let s = s.strip_prefix("invalid argument: ").unwrap_or(&s);
+            ServiceError::invalid(s.split_once(": ").map_or(s, |(h, _)| h))
+        })?;
     }
     if windows {
         let local = url
@@ -3084,15 +3088,10 @@ fn is_local_windows_drive(drive: u8) -> bool {
 }
 
 fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
-    require_absolute(path, what)?;
     #[cfg(windows)]
-    if windows_local_drive_letter(path).is_none() {
-        return Err(ServiceError::invalid(format!(
-            "{what} {}: must be a local drive path",
-            fleet_git::error::redact(&path.display().to_string())
-        )));
-    }
-    Ok(())
+    fleet_core::check_local_path(path, true, true)
+        .map_err(|e| ServiceError::invalid(e.to_string()))?;
+    require_absolute(path, what)
 }
 
 #[cfg(windows)]
@@ -3281,6 +3280,15 @@ where
             })
         }
         ProjectSource::Remote { url } => {
+            #[cfg(windows)]
+            if url
+                .trim_start()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+                && url.ends_with(char::is_whitespace)
+            {
+                return Err(ServiceError::invalid("invalid repository URL"));
+            }
             let url = url.trim().to_owned();
             if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
                 return Err(ServiceError::invalid("invalid repository URL"));
@@ -3938,6 +3946,10 @@ mod tests {
                 "{bad_url}"
             );
         }
+        let url = format!("file:///{repo_slash} ");
+        assert!(prepare(ProjectSource::Remote { url }, dirs).await.is_err());
+        let ue = parse_local_file_url_for("file:///C:/sec:tok/r", true).unwrap_err();
+        assert!(!ue.message.contains("sec") && !ue.message.starts_with("invalid arg"));
 
         for bad_syntax in ["C:repo.git", r"C:\repo.git", "C:/repo.git"] {
             assert!(
@@ -4997,13 +5009,11 @@ mod tests {
             .await
             .unwrap_err()
             .message;
-        assert!(lm.contains("dot or space") && lm.contains(r"C:\w\repo."));
-        assert!(
-            require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
-                .unwrap_err()
-                .message
-                .contains(r"\\srv\sh\r")
-        );
+        assert!(lm.contains("dot or space") && !lm.contains(r"C:\w\repo."));
+        let m = require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
+            .unwrap_err()
+            .message;
+        assert!(m.contains("UNC") && !m.contains(r"\\srv\sh\r"));
         let cio = checkout_io_error(Path::new(r"C:\w\r"), &Error::new(K::TimedOut, na_m));
         assert!(cio.message.contains(r"C:\w\r") && cio.message.contains("try again"));
         let (rsrc, git) = (tmp.path().join("rsrc"), &k.deps.git);

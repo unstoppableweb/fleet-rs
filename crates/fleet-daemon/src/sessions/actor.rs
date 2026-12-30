@@ -2606,6 +2606,7 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Steer(c) => {
+                    drop(c.input);
                     let error = CallError::Gone.into_service(self.id).not_sent();
                     let _ = c.reply.send(Err(error.into()));
                 }
@@ -2731,16 +2732,21 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::Steer(c) => {
+                let refuse = |input, error| {
+                    drop(input);
+                    Err(error)
+                };
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
+                        drop(c.input);
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
                             Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
-                            Err(error) => Err(error),
+                            Err(error) => refuse(c.input, error),
                         },
-                        Err(error) => Err(error),
+                        Err(error) => refuse(c.input, error),
                     },
                     _ => self.steer(c.input, &c.provenance, c.guard).await,
                 };
@@ -2925,7 +2931,7 @@ impl Actor {
                     self.closing_ancestor = true;
                     self.emit_ancestor_notice(
                         "ancestor_stopped",
-                        "an ancestor session was stopped",
+                        "a stop of an ancestor session was requested",
                     );
                 }
                 self.stop_accepted = accepted;
@@ -3684,6 +3690,7 @@ impl Actor {
         let mut ended_unsent = false;
         let mut known_unsent = true;
         let result = if let Err(error) = explicit_steer_preflight {
+            drop(input);
             Err(error)
         } else if steering {
             if let Some(active) = self
@@ -3700,11 +3707,13 @@ impl Actor {
                     })
                     .map(|()| active)
             } else {
+                drop(input);
                 Err(ServiceError::conflict("no turn is running to steer")
                     .not_sent()
                     .into())
             }
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
+            drop(input);
             let closed = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed));
             Err(if scheduled && closed {
                 self.scheduled_close_before_dispatch()
@@ -8492,6 +8501,12 @@ impl Actor {
             }
             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {
                 Box::pin(self.on_turn_started(turn)).await;
+                // The start of a turn clears the notices in the app.
+                let text = self.live.plugins.lease.unreadable.lock().join("; ");
+                if !text.is_empty() {
+                    let notice = super::plugins::notice(Severity::Warning, "plugin_warning", text);
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
             }
             HarnessEvent::Event(EventKind::TurnEnded {
                 turn,
@@ -12672,11 +12687,7 @@ impl Actor {
         if idle && self.pending_copies {
             self.pending_copies = read_error.is_some() || !acknowledged;
             if self.pending_copies {
-                tracing::warn!(
-                    session = %self.id,
-                    error = read_error.as_ref().map(|error| error.message.as_str()),
-                    "session approval copies stay pending until the next Idle"
-                );
+                warn_copy_retry(self.id, read_error.as_ref());
             }
         }
         if let Err(e) = result {
@@ -13479,9 +13490,33 @@ fn handoff_unreadable() -> ServiceError {
         .not_sent()
 }
 
+fn warn_copy_retry(session: SessionId, error: Option<&ServiceError>) {
+    let code = error.map(|error| tracing::field::debug(error.code));
+    tracing::warn!(%session, code, "session approval copies stay pending until the next Idle");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_retry_warning_logs_only_the_error_code() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&path).unwrap())
+            .with_ansi(false)
+            .finish();
+        crate::test_tempdir::keep_log_lines();
+        let error = ServiceError::internal("test approval detail");
+        tracing::subscriber::with_default(subscriber, || {
+            warn_copy_retry(SessionId::new(), Some(&error));
+        });
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.contains("session approval copies stay pending until the next Idle"));
+        assert!(log.contains("code=Internal"));
+        assert!(!log.contains(&error.message));
+    }
 
     #[test]
     fn not_dispatched_busy_remains_retryable_and_unsent() {
