@@ -98,6 +98,26 @@ fn enable_and_disable_round_trip_json_settings() {
 }
 
 #[test]
+fn unreadable_rows_are_named_and_never_shown_as_empty() {
+    let fleet = Fleet::new();
+    let db = fleet_store::Store::open(fleet.home.path().join("fleet.db"), Default::default());
+    let (db, runtime) = (db.unwrap(), tokio::runtime::Runtime::new().unwrap());
+    for row in ["messaging", "devices"] {
+        let key = format!("remote.{row}/app.unstoppable.ai");
+        let value = b"{".to_vec();
+        let write = fleet_store::WriteCmd::PutKv { key, value };
+        runtime.block_on(db.write(write)).unwrap();
+    }
+    runtime.block_on(db.close()).unwrap();
+    let status = fleet.ok(&["remote"]);
+    assert!(status.contains("cannot read the saved messaging and devices"));
+    for args in ["devices", "remove x", "messaging", "messaging master on"] {
+        let args: Vec<_> = ["remote"].into_iter().chain(args.split(' ')).collect();
+        assert!(fleet.fail(&args).contains("cannot read the saved"));
+    }
+}
+
+#[test]
 fn unknown_device_returns_exit_one_and_error_json() {
     let fleet = Fleet::new();
     let output = fleet.output(&["remote", "remove", "unknown-device", "--json"]);

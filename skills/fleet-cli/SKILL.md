@@ -2650,7 +2650,7 @@ An open pairing window shows `link open until <time>` in Unix milliseconds.
 `fleet remote status --json` returns the full `RemoteControl` object.
 The `devices`, `sessions` and `pairing.pending` fields are arrays.
 The `state.kind` field names the state.
-If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off.
+If the OS keychain is unavailable, `state.reason` is `storage_unavailable` and Remote Control stays off. If saved settings, messaging or devices cannot be read, `state.detail` ends with `_unreadable`, Remote Control stays off, and commands that need them fail.
 
 | Command | Result |
 |---|---|

@@ -68,6 +68,14 @@ async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
         RemoteCommand::Disconnect { session } => client.disconnect_remote_session(session).await?,
         RemoteCommand::Devices => {
             let remote = client.get_remote_control().await?;
+            if let RemoteState::Error {
+                detail: Some(detail),
+                ..
+            } = &remote.state
+                && detail.ends_with("devices_unreadable")
+            {
+                bail!("Fleet cannot read the saved Remote Control devices.");
+            }
             return if ctx.json {
                 json(&remote.devices).map_err(Into::into)
             } else {
@@ -161,6 +169,11 @@ fn print_status(remote: &RemoteControl) -> Result<()> {
                     "A device removal is in effect but not saved yet; fleetd retries it every 30 s. \
                      If fleetd restarts before it is saved, the device's pairing comes back.",
                 )?;
+            } else if let Some(rows) = detail.strip_suffix("_unreadable") {
+                line(&format!(
+                    "Fleet cannot read the saved {}. Remote Control stays off, and this status does not show the saved values.",
+                    rows.replace('_', " ")
+                ))?;
             }
         }
     }
