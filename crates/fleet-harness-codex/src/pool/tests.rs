@@ -1124,6 +1124,7 @@ async fn an_unreadable_log_refuses_every_thread_and_is_not_overwritten() {
         assert!(matches!(refused, CodexError::QuarantineLog(_)));
         // An agent can read it: whom to ask, and no file.
         let text = refused.to_string();
+        // The MCP bridge looks for these words (fleet-mcp, `client_message`).
         assert!(text.contains("An agent asks the person"), "{text}");
         assert!(!text.contains("codex-quarantine"), "{text}");
         let lease = pool.acquire(&profile("a")).await.unwrap();

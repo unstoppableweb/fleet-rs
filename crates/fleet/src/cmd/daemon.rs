@@ -610,7 +610,7 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
     }
     // An agent can run this too: the way out is for the terminal of the person.
     let agent = std::env::var_os(fleet_core::session_credential::SESSION_CREDENTIAL_ENV).is_some();
-    let home = (std::io::stdout().is_terminal() && !agent).then_some(home);
+    let home = for_person(std::io::stdout().is_terminal(), agent, std::env::var_os).then_some(home);
     for line in leftover_lines(status, home, &jiff::tz::TimeZone::system()) {
         out::line(&line)?;
     }
@@ -641,6 +641,12 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the reader can be the person: a `terminal`, and no agent. A shared
+/// agent process has no session credential, only the home of its Fleet.
+fn for_person<T>(terminal: bool, agent: bool, var: fn(&'static str) -> Option<T>) -> bool {
+    terminal && !agent && var(fleet_core::SESSION_HOME_ENV).is_none()
 }
 
 /// The `fleet daemon status` lines about an earlier fleetd run's leftovers:
@@ -721,7 +727,7 @@ fn leftover_lines(
     if status.outside_callers_limited {
         let way = match (home, &status.earlier_registry_problem) {
             (None, _) => fleet_protocol::response::LEFTOVER_ASK.to_owned(),
-            (_, None) => "This ends by itself about 10 seconds after the last of these programs \
+            (_, None) => "Fleet looks about every 10 seconds; this ends when it confirms that all \
                           ended. You can stop a `still running` program yourself, but only if `ps \
                           -o lstart=,command= -p <pid>` shows exactly its start time and its \
                           program. Never stop one that cannot be confirmed. A restart of the \
@@ -735,10 +741,7 @@ fn leftover_lines(
                 safe(home.trim_end_matches('/'))
             ),
         };
-        lines.push(format!(
-            "warning: {way} After the limit ends, the app connects again by itself. Then repeat \
-             what was refused."
-        ));
+        lines.push(format!("warning: {way} Then repeat what was refused."));
     }
     lines
 }
@@ -856,6 +859,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_terminal_outside_of_each_agent_gets_the_way_out() {
+        let none = |_: &'static str| None::<()>;
+        let home = |name: &'static str| (name == "FLEET_SESSION_HOME").then_some(());
+        assert!(for_person(true, false, none));
+        assert!(!for_person(false, false, none), "no terminal");
+        assert!(!for_person(true, true, none), "an agent session");
+        assert!(!for_person(true, false, home), "a shared agent process");
+    }
+
+    #[test]
     fn the_status_lists_each_leftover_with_its_reason_and_the_recovery() {
         let utc = jiff::tz::TimeZone::UTC;
         let lines = leftover_lines(&limited_status(), Some("/srv/fleet-b/"), &utc);
@@ -912,7 +925,7 @@ mod tests {
         good.earlier_registry_problem = None;
         let last = |status: &DaemonStatus, home| leftover_lines(status, home, &utc).pop().unwrap();
         let home = Some("/srv/fleet-b");
-        assert!(last(&good, home).contains("ends by itself about 10 seconds after"));
+        assert!(last(&good, home).contains("this ends when it confirms that all ended."));
         assert!(last(&good, home).contains("only if `ps -o lstart=,command= -p <pid>` shows"));
         assert!(!last(&good, home).contains("children.json"));
         // No terminal, or an agent session in one: whom to ask, and no way.

@@ -1473,7 +1473,11 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
     assert!(problem.contains("parsed"), "{problem}");
     assert_eq!(status["caller"]["kind"], "unverified");
 
-    let text = fleet.ok(&["status"]);
+    // Without the variables of an agent, so that only the pipe hides the way.
+    let mut piped = fleet.cmd(&["status"]);
+    piped.env_remove("FLEET_SESSION_CREDENTIAL");
+    piped.env_remove("FLEET_SESSION_HOME");
+    let text = String::from_utf8(piped.output().unwrap().stdout).unwrap();
     assert!(
         text.contains("no caller outside fleetd's own processes"),
         "{text}"

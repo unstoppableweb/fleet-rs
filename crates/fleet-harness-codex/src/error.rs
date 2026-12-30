@@ -59,7 +59,7 @@ pub enum CodexError {
     /// The quarantine log could not be read, so which threads an earlier
     /// app-server may still hold is not known.
     #[error(
-        "Fleet refuses each resume and fork of a Codex thread: its list of the threads that an earlier run may still hold is damaged ({0}). To try again does not help. An agent asks the person at this computer and removes nothing. The log of fleetd names the file"
+        "Fleet refuses each resume and fork of a Codex thread: its list of the threads that an earlier run may still hold is damaged ({0}). To try again does not help. An agent asks the person at this computer and removes nothing. The log of fleetd can name the file"
     )]
     QuarantineLog(String),
 }

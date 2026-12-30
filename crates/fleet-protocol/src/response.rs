@@ -659,7 +659,7 @@ pub struct DaemonStatus {
 /// How each reader learns what ends the limit. It can be an agent, so the way
 /// itself stands only in `fleet daemon status`, in a terminal of the person.
 pub const LEFTOVER_ASK: &str = "An agent asks the person at this computer and stops nothing. The \
-     person runs `fleet daemon status` directly in a terminal: it says what ends this.";
+     person runs `fleet daemon status` in a terminal (same `--home`, if used): it says what to do.";
 
 /// Why an [`EarlierChild`] is listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

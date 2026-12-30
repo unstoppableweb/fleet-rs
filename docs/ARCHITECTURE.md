@@ -495,7 +495,7 @@ daemon restart without a persisted counter or deleted-child records.
     that stop is confirmed, so no waiting open loads it in between; a log that cannot be read refuses every load
     of an existing Codex thread (retryable `unavailable`) and is not written
     over: an agent asks the person at the computer and removes nothing, and
-    the log of fleetd names the file; a process whose existence cannot
+    the log of fleetd can name the file; a process whose existence cannot
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
@@ -4350,12 +4350,12 @@ that harness is gone or at its usage limit and costs no model call.
     because of the limit carries the cause and whom to ask. An agent can read
     each of these texts, this document too, so they name no way to end the
     limit: an agent asks the person at the computer and stops nothing, and the
-    person runs `fleet daemon status` directly in a terminal. After the limit
-    ends, the app connects again by itself; the text says to repeat what was
-    refused. fleet starts fleetd on demand as a detached process; it is not a
-    system service, and `fleet daemon stop` and `restart` stay person-only, so
-    they are refused during the limit. fleet never signals a saved pid. No
-    recheck reads the registry file again.
+    person runs `fleet daemon status` directly in a terminal, with the same
+    `--home`, if they use one. After the limit ends, an app that is open
+    connects again by itself. fleet starts fleetd on demand as a detached
+    process; it is not a system service, and `fleet daemon stop` and `restart`
+    stay person-only, so they are refused during the limit. fleet never
+    signals a saved pid. No recheck reads the registry file again.
   - A worktree removal reads the records, too. Without force, a leftover that
     works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
