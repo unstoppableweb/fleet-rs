@@ -922,17 +922,18 @@ fn manual_event() -> io::Result<OwnedHandle> {
 }
 
 fn finish_pending(mut p: PendingWait, done: Option<tokio::sync::oneshot::Sender<()>>) -> bool {
-    if let Some((tx, wake)) = wait_cleanup_sender() {
-        match tx.send(WaitCleanupReq { wait: p, done }) {
-            Ok(()) => {
+    if let Some(cur) = wait_cleanup_sender(None) {
+        match send_with_respawn(&cur, WaitCleanupReq { wait: p, done }, wait_cleanup_sender) {
+            Ok(wake) => {
                 // SAFETY: `Arc<OwnedHandle>` owns `wake` across `SetEvent` (no wait callback).
                 if unsafe { wt::SetEvent(wake.as_raw_handle().cast()) } != 0 {
                     return true;
                 }
-                tracing::warn!(error = %io::Error::last_os_error(), "cleanup wake failed");
+                let err = io::Error::last_os_error();
+                tracing::warn!(error = %err, "cleanup wake failed");
                 return false;
             }
-            Err(mpsc::SendError(r)) => p = r.wait,
+            Err(w) => p = w,
         }
     }
     // SAFETY: `p` owns its event; bounded 5 s wait frees only on `WAIT_OBJECT_0`.
@@ -945,12 +946,13 @@ fn finish_pending(mut p: PendingWait, done: Option<tokio::sync::oneshot::Sender<
 impl ProcessWait {
     fn unregister_with(
         &mut self,
+        mk_ev: impl FnOnce() -> io::Result<OwnedHandle>,
         unreg: impl FnOnce(HANDLE, HANDLE) -> io::Result<()>,
     ) -> Option<PendingWait> {
         let h = std::mem::replace(&mut self.wait_handle.0, ptr::null_mut());
         (!h.is_null()).then_some(())?;
         let (sig, proc) = (Arc::clone(&self.signal), Arc::clone(&self.process));
-        let ev = match manual_event() {
+        let ev = match mk_ev() {
             Ok(ev) => ev,
             Err(e) => {
                 park_global((None, sig, proc), Some(&e));
@@ -969,7 +971,7 @@ impl ProcessWait {
         }
     }
     fn unregister(&mut self) -> Option<PendingWait> {
-        self.unregister_with(|h, ev| {
+        self.unregister_with(manual_event, |h, ev| {
             // SAFETY: `ProcessWait` owns single-use `h`; `PendingWait` owns `ev` until signaled/parked.
             (unsafe { UnregisterWaitEx(h, ev) } != 0)
                 .then_some(())
@@ -991,10 +993,10 @@ struct WaitCleanupReq<W = PendingWait> {
     done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-type CleanupSender = (mpsc::Sender<WaitCleanupReq>, Arc<OwnedHandle>);
+type CleanupSender<W = PendingWait> = Arc<(mpsc::Sender<WaitCleanupReq<W>>, Arc<OwnedHandle>)>;
 
 // Up to 63 active WaitForMultipleObjects events (64 minus wake); excess items
-// or items left on failure/unwind drop and park automatically via `PendingWait`.
+// finish if signaled (else park); items left on failure/unwind park on drop.
 fn run_wait_cleanup<W>(
     rx: mpsc::Receiver<WaitCleanupReq<W>>,
     wake: HANDLE,
@@ -1008,7 +1010,7 @@ fn run_wait_cleanup<W>(
             loop {
                 match rx.try_recv() {
                     Ok(r) if act.len() < MAX_ACTIVE_WAITS => act.push(r),
-                    Ok(_) => {}
+                    Ok(r) => finish(r.wait),
                     Err(_) => break,
                 }
             }
@@ -1019,7 +1021,8 @@ fn run_wait_cleanup<W>(
                 }
                 // SAFETY: Caller owns `wake` (`Arc<OwnedHandle>`) for loop (no callback); reset.
                 if unsafe { wt::ResetEvent(wake) } == 0 {
-                    tracing::error!(error = %io::Error::last_os_error(), "cleanup reset failed");
+                    let err = io::Error::last_os_error();
+                    tracing::error!(error = %err, "cleanup reset failed");
                     break 'outer;
                 }
             }
@@ -1039,7 +1042,8 @@ fn run_wait_cleanup<W>(
             finish(r.wait);
             let _ = r.done.map(|c| c.send(()));
         } else {
-            tracing::error!(error = %io::Error::last_os_error(), rc, "cleanup wait failed");
+            let err = io::Error::last_os_error();
+            tracing::error!(error = %err, rc, "cleanup wait failed");
             break 'outer;
         }
     }
@@ -1054,9 +1058,10 @@ fn run_wait_cleanup<W>(
 /// `Drop` must never block a Tokio async worker thread, and queue depth is
 /// naturally bounded 1:1 by the number of exited children whose wait
 /// unregistration is in flight.
-fn wait_cleanup_sender() -> Option<CleanupSender> {
+fn wait_cleanup_sender(dead: Option<&CleanupSender>) -> Option<CleanupSender> {
     static SENDER: Mutex<Option<CleanupSender>> = Mutex::new(None);
-    get_or_spawn_cleanup(&SENDER, || {
+    let stale = |c: &CleanupSender| dead.is_some_and(|d| Arc::ptr_eq(c, d));
+    get_or_spawn_cleanup(&SENDER, stale, || {
         let wake = Arc::new(manual_event()?);
         let wt_ev = Arc::clone(&wake);
         let (tx, rx) = mpsc::channel::<WaitCleanupReq>();
@@ -1066,21 +1071,36 @@ fn wait_cleanup_sender() -> Option<CleanupSender> {
                 let w = wt_ev.as_raw_handle().cast();
                 run_wait_cleanup(rx, w, PendingWait::event, PendingWait::free_after_signal);
             })
-            .map(|_| (tx, wake))
+            .map(|_| Arc::new((tx, wake)))
     })
 }
 
 fn get_or_spawn_cleanup<T: Clone>(
     slot: &Mutex<Option<T>>,
+    stale: impl FnOnce(&T) -> bool,
     spawn: impl FnOnce() -> io::Result<T>,
 ) -> Option<T> {
     let mut g = slot.lock();
-    if g.is_none() {
+    if g.as_ref().is_none_or(stale) {
         *g = spawn()
             .inspect_err(|e| tracing::warn!(error = %e, "cleanup thread failed"))
             .ok();
     }
     g.clone()
+}
+
+fn send_with_respawn<W>(
+    cur: &CleanupSender<W>,
+    req: WaitCleanupReq<W>,
+    respawn: impl FnOnce(Option<&CleanupSender<W>>) -> Option<CleanupSender<W>>,
+) -> Result<Arc<OwnedHandle>, W> {
+    match cur.0.send(req) {
+        Ok(()) => Ok(Arc::clone(&cur.1)),
+        Err(mpsc::SendError(r)) => match respawn(Some(cur)) {
+            Some(n) => n.0.send(r).map(|()| Arc::clone(&n.1)).map_err(|e| e.0.wait),
+            None => Err(r.wait),
+        },
+    }
 }
 
 /// Win32 thread-pool wait callback for child process exit.
@@ -2033,7 +2053,7 @@ mod tests {
         let (sig, calls) = (Arc::new(ExitSignal::new()), std::cell::Cell::new(0usize));
         let mut pw = mk_pw(&sig);
         let io_p = wf::ERROR_IO_PENDING.cast_signed();
-        let pend = pw.0.unregister_with(|_, _| {
+        let pend = pw.0.unregister_with(manual_event, |_, _| {
             calls.set(calls.get() + 1);
             Err(io::Error::from_raw_os_error(io_p))
         });
@@ -2042,10 +2062,18 @@ mod tests {
         assert!(calls.get() == 1 && Arc::strong_count(&sig) >= 2);
         let (s_un, s_ok) = (Arc::new(ExitSignal::new()), Arc::new(ExitSignal::new()));
         let (mut pw_un, mut pw_ok) = (mk_pw(&s_un), mk_pw(&s_ok));
-        let p_un = pw_un.0.unregister_with(|_, _| Ok(()));
+        let me = manual_event;
+        let p_un = pw_un.0.unregister_with(me, |_, _| Ok(()));
         assert!(p_un.is_some() && (drop((pw_un, p_un)), Arc::strong_count(&s_un) >= 2).1);
-        let p_ok = pw_ok.0.unregister_with(|_, ev| (set(ev), Ok(())).1);
+        let p_ok = pw_ok.0.unregister_with(me, |_, ev| (set(ev), Ok(())).1);
         assert!(p_ok.is_none() && (drop(pw_ok), Arc::strong_count(&s_ok) == 1).1);
+        let (s_ev, s_er) = (ns(), ns());
+        let (mut pw_ev, mut pw_er) = (mk_pw(&s_ev), mk_pw(&s_er));
+        let (w1, w2) = (&mut pw_ev.0, &mut pw_er.0);
+        let p_ev = w1.unregister_with(|| Err(io::Error::other("e")), |_, _| panic!());
+        let p_er = w2.unregister_with(me, |_, _| Err(io::Error::other("e")));
+        assert!(p_ev.is_none() && w1.wait_handle.0.is_null() && Arc::strong_count(&s_ev) >= 2);
+        assert!(p_er.is_none() && w2.wait_handle.0.is_null() && Arc::strong_count(&s_er) >= 2);
         let s_ns = Arc::new(ExitSignal::new());
         mk_p(mk(), &s_ns).free_after_signal();
         assert!(Arc::strong_count(&s_ns) >= 2);
@@ -2104,6 +2132,20 @@ mod tests {
             Arc::strong_count(&sb),
             Arc::strong_count(&sa),
         );
+        let mut live = Vec::new();
+        for _ in 1..MAX_ACTIVE_WAITS {
+            let e = mk();
+            live.push(e.as_raw_handle().cast());
+            tx.send(req(mk_p(e, &ns()), None)).unwrap();
+        }
+        let ((es, eu), (ss, su), (ds, du)) = ((mk(), mk()), (ns(), ns()), (one(), one()));
+        set(es.as_raw_handle().cast());
+        tx.send(req(mk_p(es, &ss), Some(ds.0))).unwrap();
+        tx.send(req(mk_p(eu, &su), Some(du.0))).unwrap();
+        set(w_raw);
+        assert!(tm(ds.1).is_err() && tm(du.1).is_err());
+        assert!(Arc::strong_count(&ss) == 1 && Arc::strong_count(&su) >= 2);
+        live.into_iter().for_each(set);
         drop((set(ha), tx));
         h.join().unwrap();
         assert!(got == (true, 1, 2) && Arc::strong_count(&sa) == 1);
@@ -2132,11 +2174,25 @@ mod tests {
         drop(tx_s);
         hs.join().unwrap();
         assert!(before == Err(Empty) && after.is_ok() && dr.load(Ordering::Acquire));
-        let slot: Mutex<Option<u32>> = Mutex::new(None);
-        let fail = || Err(io::Error::other("x"));
-        assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
-        assert_eq!(get_or_spawn_cleanup(&slot, || Ok(42)), Some(42));
-        assert_eq!(get_or_spawn_cleanup(&slot, fail), Some(42));
+        let (slot, n) = (Mutex::new(None), std::cell::Cell::new(0));
+        let kept = std::cell::RefCell::new(None);
+        let get = |d: Option<&CleanupSender<u32>>, live: Option<bool>| {
+            let st = |c: &CleanupSender<u32>| d.is_some_and(|x| Arc::ptr_eq(c, x));
+            get_or_spawn_cleanup(&slot, st, || {
+                let (live, ch) = (live.ok_or_else(|| io::Error::other("x"))?, mpsc::channel());
+                n.set(n.get() + 1);
+                *kept.borrow_mut() = live.then_some(ch.1);
+                Ok(Arc::new((ch.0, Arc::new(mk()))))
+            })
+        };
+        assert!(get(None, None).is_none());
+        let s1 = get(None, Some(false)).unwrap();
+        let ok = send_with_respawn(&s1, req(7, None), |d| get(d, Some(true))).is_ok();
+        let s2 = get(Some(&s1), None).unwrap();
+        assert!(ok && !Arc::ptr_eq(&s1, &s2) && Arc::ptr_eq(&get(None, None).unwrap(), &s2));
+        assert!(n.get() == 2 && kept.borrow_mut().take().unwrap().try_recv().unwrap().wait == 7);
+        let fb = send_with_respawn(&s2, req(9, None), |d| get(d, Some(false)));
+        assert!(fb.unwrap_err() == 9 && n.get() == 3);
         rt.block_on(async {
             tokio::time::pause();
             let ((_tx, rx), sig, t0) = (one(), ns(), tokio::time::Instant::now());
