@@ -1358,6 +1358,11 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
 }
 
 #[tokio::test]
+async fn restart_recovers_worktree_reuse_beside_an_unreadable_registration() -> TestResult {
+    restart_reuse("unreadable sibling").await
+}
+
+#[tokio::test]
 async fn restart_keeps_the_files_of_a_reuse_with_a_relative_registration() -> TestResult {
     restart_reuse("relative").await
 }
@@ -1466,10 +1471,11 @@ async fn restart_reuse(case: &str) -> TestResult {
     let branch = "restart-reuse";
     git(&project.mirror_path, &["branch", branch, &base_oid])?;
 
+    let clean = matches!(case, "clean" | "unreadable sibling");
     if case.contains("<name>") {
         git(&old.path, &["checkout", "-q", "--detach"])?;
         git(&old.path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
-    } else if case != "clean" {
+    } else if !clean {
         let file = if case == "README" {
             case
         } else {
@@ -1483,7 +1489,9 @@ async fn restart_reuse(case: &str) -> TestResult {
     std::fs::create_dir_all(target.parent().ok_or("cache file has no parent")?)?;
     std::fs::write(&target, &target_bytes)?;
     let target_inode = std::fs::metadata(&target)?.ino();
-    if case == "MERGE_HEAD" {
+    if case == "unreadable sibling" {
+        std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
+    } else if case == "MERGE_HEAD" {
         std::fs::write(admin_path.join(case), format!("{base_oid}\n"))?;
     } else if case.contains("registration") {
         std::fs::remove_file(admin_path.join("gitdir"))?;
@@ -1561,7 +1569,7 @@ async fn restart_reuse(case: &str) -> TestResult {
         let row = kernel.worktrees.get(new.id).await?;
         match &row.state {
             WorktreeState::Ready => break row,
-            WorktreeState::Failed { reason } if case != "clean" => {
+            WorktreeState::Failed { reason } if !clean => {
                 let named = if case == "relative" {
                     "not absolute"
                 } else {
@@ -1584,7 +1592,7 @@ async fn restart_reuse(case: &str) -> TestResult {
             state => return Err(format!("reuse recovery timed out in {state:?}").into()),
         }
     };
-    assert_eq!(case, "clean", "the checkout must stay");
+    assert!(clean, "the checkout must stay");
     assert_eq!(recovered.path, old.path);
     assert_eq!(recovered.branch, branch);
     assert_eq!(git(&recovered.path, &["rev-parse", "HEAD"])?, base_oid);
