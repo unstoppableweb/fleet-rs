@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 188d891373a7aad9d96b5c746a9f880b8105f9f1..97b30694e336c0f9086773b366cc1499ab8b6e6a 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1816,7 +1816,7 @@ impl Inner {
+         let Some(run) = st.runs.get(&child) else {
+             return;
+         };
+-        let waits = run.retry_wait.is_some() || run.rec.waiting_on.is_some();
++        let waits = run.retry_wait.is_some();
+         // A report behind a turn is no reason for the turn. A run that did not start has none.
+         let reason = match row.as_ref().map(|row| &row.state) {
+             _ if own || run.rec.status == DelegationStatus::Queued => true,

@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 188d891373a7aad9d96b5c746a9f880b8105f9f1..67c438bb9a2f557dbb6c66e71de28d71e63cde87 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1838,8 +1838,7 @@ impl Inner {
+         let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+         let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+         let silent = runs.filter(|run| {
+-            run.silence.1 >= SILENT_LOOKS
+-                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
++            run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
+         });
+         silent.map(|run| run.rec.child).collect()
+     }

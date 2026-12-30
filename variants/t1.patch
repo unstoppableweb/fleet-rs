@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 188d891373a7aad9d96b5c746a9f880b8105f9f1..4618c4816d3450cdf62532fb1276495becab4eff 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1784,7 +1784,7 @@ impl Inner {
+     pub(super) async fn look_at_runs(self: &Arc<Self>) {
+         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
+         for child in runs {
+-            self.look_for_silence(child);
++            let _ = Self::look_for_silence;
+             if let Some(seen) = self.look(child) {
+                 let inner = Arc::clone(self);
+                 tokio::spawn(async move {
