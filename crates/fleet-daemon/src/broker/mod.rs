@@ -308,6 +308,8 @@ pub(crate) struct Gates {
     pub(crate) late_lookup: crate::test_gate::FailOnce,
     pub(crate) late_read: crate::test_gate::Gate,
     pub(crate) late_snapshot: crate::test_gate::Gate,
+    /// A notice delivery, before it asks for a slot, and again before it takes its entries.
+    pub(crate) slot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
     /// The same, after its last look at the life of the batch.

@@ -1791,6 +1791,12 @@ impl State {
             })
     }
 
+    /// Whether only advice waits for `parent` in an open run. No slot and no turn is for that.
+    pub(super) fn only_advice(&self, parent: SessionId) -> bool {
+        let batch = self.notices.get(&parent);
+        self.runs.contains_key(&parent) && batch.is_some_and(|batch| !batch.holds_run())
+    }
+
     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
     /// such a turn, and not while the person is to act. Else lost messages could go in a circle.
     pub(super) fn line_may_wake(&self, row: &fleet_core::model::Session) -> bool {

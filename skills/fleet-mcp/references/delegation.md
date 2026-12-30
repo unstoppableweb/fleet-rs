@@ -223,7 +223,7 @@ own children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. This does not mark the report read or change the
 delegate's status or queue place. An optional `no_sign_of_work` says that the delegate has shown none
 for 4 hours (no turn started or ended, no approval, no output in a turn) and that Fleet sees no
-reason. A top-level session also gets this line, one time for each run. A delegate that waits does
+reason. A top-level session can also get this line, one time for each run. A delegate that waits does
 not: it finds the line only here. Fleet ends nothing: look at the transcript, then wait, write to
 the delegate or stop it. A queued one (status or
 phase `queued`) carries `waiting_on`: `max_tree_concurrency` (a slot of your tree) or

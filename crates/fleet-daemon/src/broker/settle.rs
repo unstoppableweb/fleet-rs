@@ -85,8 +85,7 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
-/// After this many looks with no sign of work, 4 hours, the parent of a run is told. A turn that
-/// starts or ends, an approval and output in a turn are signs (`last_active_at`).
+/// After this many looks with no sign of work (`last_active_at`), 4 hours, the parent is told.
 const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";

@@ -924,12 +924,12 @@ impl Inner {
             {
                 return Delivery::Later;
             }
-            let run = st.runs.contains_key(&parent);
+            let advice = st.only_advice(parent);
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
             // Here, before it takes a slot.
-            if run && !batch.holds_run() {
+            if advice {
                 return Delivery::Held;
             }
             if fallback_only
@@ -979,6 +979,8 @@ impl Inner {
             return self.hold_launch_refusal(parent, life, error).await;
         }
 
+        #[cfg(test)]
+        self.gates.slot.pause(parent).await;
         // A delegate's notice turn is part of its run: it needs a slot (a
         // steered notice rides the turn that holds one).
         if steer.is_none() {
@@ -1010,6 +1012,8 @@ impl Inner {
             }
         }
 
+        #[cfg(test)]
+        self.gates.slot.pause(parent).await;
         // Reports the parent missed while it was stopped wait for its next
         // turn from a person, however late this timer fires: they become a
         // turn of their own only with a delegate that settled since (or for a
@@ -1017,13 +1021,17 @@ impl Inner {
         // The count includes the settlements in this batch, not later ones.
         let (entries, kids, lost) = {
             let mut st = self.state.lock();
-            let waiting = st.runs.contains_key(&parent);
+            let waiting = st.runs.contains_key(&parent) && !st.only_advice(parent);
             let limits = self.limits();
             let may_wake = steer.is_none() && st.line_may_wake(&row);
             // A steer names stored reports.
             let max = [0, MAX_NOTICE_LINES][usize::from(steer.is_none())];
             let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.wakes(may_wake) => {
+                    // Advice asks one time. If the turn is refused, it waits for the next one.
+                    if !waiting && !n.wakes(false) {
+                        n.hold_all();
+                    }
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
                     // A second steer could end without an echo, too: a repeat waits for a turn.
                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
@@ -1201,7 +1209,11 @@ impl Inner {
                             return Delivery::Held;
                         }
                         Ok(Some(row)) if idle_recheck && row.state == SessionState::Idle => {
-                            return Delivery::Retry;
+                            return if lost {
+                                Delivery::Held
+                            } else {
+                                Delivery::Retry
+                            };
                         }
                         Ok(None) => return Delivery::Undeliverable,
                         Err(_) => return Delivery::ReadRetry,
@@ -1521,6 +1533,7 @@ impl Inner {
             return Err(Delivery::Later);
         };
         let cap = self.limits().tree_concurrency_cap();
+        let advice = st.only_advice(parent);
         let Some(run) = st.runs.get_mut(&parent) else {
             return if reserved.is_none() {
                 Ok(None)
@@ -1528,7 +1541,7 @@ impl Inner {
                 Err(Delivery::Later)
             };
         };
-        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
+        if advice || run.settlement_pending || !run.admits(Some(Continuation::Report)) {
             return Err(Delivery::Later);
         }
         let root = run.rec.root;
