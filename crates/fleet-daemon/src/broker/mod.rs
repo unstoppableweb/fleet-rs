@@ -546,9 +546,9 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
-    fn told(&self, session: SessionId, text: String) {
+    fn told(&self, session: SessionId, text: String, lost: bool) {
         if let Some(inner) = self.0.upgrade() {
-            inner.told(session, text, true);
+            inner.told(session, text, lost);
         }
     }
 

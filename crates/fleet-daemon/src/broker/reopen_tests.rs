@@ -14993,6 +14993,30 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Not with enough memory, below 200 programs, or at the first look.
+#[tokio::test]
+async fn a_parent_hears_one_time_of_a_large_command_with_little_memory() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = Box::pin(rig.root()).await;
+    let child = Box::pin(rig.idle_waiting_delegate(root)).await;
+    for (looks, lines) in [
+        (&[(729, 90), (729, 90), (729, 90)][..], 0),
+        (&[(199, 9), (199, 9), (199, 9)], 0),
+        (&[(960, 9)], 0),
+        (&[(960, 9), (960, 9), (960, 9)], 1),
+    ] {
+        Box::pin(rig.kernel.sessions.looks_find(child, looks)).await;
+        assert_eq!(rig.queued(root).len(), lines, "{looks:?}");
+    }
+    let delivery = Box::pin(rig.inner().deliver_now(root)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, root, 1).await;
+    let line = format!("({child}) had 960 programs");
+    assert!(texts[0].contains(&line), "{texts:?}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// A tab in which the person is to act, or that a usage limit stopped, gets no
 /// turn for the line. At a limit a report waits, too: the person's turn has both.
 /// A tab that recovery continues gets no turn for a line before that, either.
