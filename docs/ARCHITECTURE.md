@@ -1548,7 +1548,10 @@ daemon restart without a persisted counter or deleted-child records.
     as `TurnPlan.turn` to the live start and to `resume_and_start`), so a
     daemon that stops mid-send never sends twice. A start skips and logs an
     unreadable record and holds back the usage resumes it may have sent, but not
-    after a clock step back or for an accepted send without a receipt. The CLI
+    after a clock step back or for an accepted send without a receipt. Each reply
+    and event has `[redacted]` in place of a session credential in the text, and an
+    update that keeps this mark is refused; the store and the delivery have the
+    whole text (`ScheduledSend::to_stored`). The CLI
     (`fleet session schedule`) or MCP (`fleet_schedule_send`) returns the
     scheduled record, not a delivery receipt. Poll `fleet scheduled show`
     or `fleet_scheduled_send` for the delivery outcome:
