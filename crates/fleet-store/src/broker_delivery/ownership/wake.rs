@@ -212,6 +212,8 @@ pub(in crate::broker_delivery) fn claim(
     Ok(Some(grant))
 }
 
+/// The receipt of the claim that `owner` holds. `None`: it is missing or not valid. A failure of
+/// the database is an error.
 pub(in crate::broker_delivery) fn reserved_wake(
     conn: &Connection,
     session: SessionId,
@@ -220,9 +222,9 @@ pub(in crate::broker_delivery) fn reserved_wake(
     let Some(reservation) = owner.key.reservation else {
         return Ok(None);
     };
-    let result: Option<String> = conn
+    let row: Option<Option<(WakeReservation, Vec<u8>)>> = conn
         .prepare_cached(
-            "SELECT outcome FROM broker_delivery_owner_operations
+            "SELECT outcome, request_fingerprint FROM broker_delivery_owner_operations
              WHERE session_id = ?1 AND session_incarnation = ?2 AND reservation_id = ?3
                AND kind = ?4 AND json_valid(outcome)",
         )?
@@ -233,14 +235,18 @@ pub(in crate::broker_delivery) fn reserved_wake(
                 reservation.as_uuid(),
                 CLAIM
             ],
-            |row| row.get(0),
+            |row| {
+                let wake = row.get_ref(0)?.as_str().ok();
+                let wake = wake.and_then(|text| serde_json::from_str(text).ok());
+                Ok(wake.zip(row.get_ref(1)?.as_blob().ok().map(<[u8]>::to_vec)))
+            },
         )
         .optional()?;
-    let Some(result) = result else {
+    let Some((wake, fingerprint)) = row.flatten() else {
         return Ok(None);
     };
-    let wake: WakeReservation = serde_json::from_str(&result)?;
-    Ok((wake.receiver == session
+    Ok((fingerprint == super::fingerprint(wake)?
+        && wake.receiver == session
         && wake.reservation == reservation
         && Some(wake.waiting.stamp) == owner.turn
         && Some(wake.waiting.wait) == owner.wait)
