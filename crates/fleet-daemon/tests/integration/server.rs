@@ -1977,6 +1977,81 @@ async fn subscription_filters_are_capped_and_order_independent() {
     d.finish().await;
 }
 
+// Titles, scheduled records and their events show no session credential, and
+// the shown text cannot replace the stored one.
+#[tokio::test]
+async fn a_scheduled_text_and_a_title_show_no_session_credential() {
+    use fleet_core::event::{ContentBlock, TurnInput};
+    let d = start().await;
+    let features = vec![fleet_protocol::handshake::feature::SCHEDULED_SENDS.into()];
+    let mut client = Client::connect_with(&d.paths, Codec::MessagePack, features).await;
+    client.subscribe(SubscriptionFilter::default(), None).await;
+    // The value goes over two blocks.
+    let foreign = SessionId::new();
+    let secret = "ab".repeat(32);
+    let (left, right) = secret.split_at(40);
+    let whole = [format!("t {foreign}.{left}"), format!("{right} end")];
+    let shown = [format!("t {foreign}.[redacted]"), " end".to_owned()];
+    let title = shown[0].clone();
+    let [whole, shown] = [whole, shown].map(|texts| texts.map(|text| ContentBlock::Text { text }));
+    let mut input = TurnInput::text("");
+    input.content = whole.to_vec();
+    let mut create = create_request(&d.paths.home, "fake", None);
+    if let RequestBody::CreateSession(create) = &mut create {
+        create.initial_prompt = Some(input.clone());
+    }
+    let Ok(ResponseBody::Session(session)) = client.call(create).await else {
+        panic!("expected the session");
+    };
+    assert_eq!(session.title, title);
+
+    let record = |reply: Result<ResponseBody, ProtoError>| match reply {
+        Ok(ResponseBody::ScheduledSend(send)) => *send,
+        Ok(ResponseBody::ScheduledSends(page)) => page.items[0].clone(),
+        other => panic!("expected a record, got {other:?}"),
+    };
+    let due_at = Timestamp(Timestamp::now().0 + 3_600_000);
+    let schedule = RequestBody::ScheduleSend {
+        session: session.id,
+        input,
+        options: fleet_protocol::request::SendOptions::default(),
+        due_at,
+        every_s: None,
+    };
+    let made = record(client.call(schedule).await);
+    let id = made.id;
+    let list = RequestBody::ListScheduledSends {
+        session: None,
+        states: Vec::new(),
+        page: fleet_protocol::PageRequest::default(),
+    };
+    let listed = record(client.call(list).await);
+    let update = |text: Option<&str>| RequestBody::UpdateScheduledSend {
+        id,
+        due_at: Some(due_at),
+        text: text.map(Into::into),
+        expected_revision: None,
+    };
+    let moved = record(client.call(update(None)).await);
+    let event = loop {
+        if let EventBody::ScheduledSendUpserted(send) = client.expect_event().await.body {
+            break *send;
+        }
+    };
+    for send in [made, listed, moved, event] {
+        assert_eq!(send.input.content, shown);
+    }
+    let refused = client.call(update(Some("x [redacted]"))).await;
+    assert!(refused.unwrap_err().message.contains("Replace [redacted]"));
+    let kept = d.kernel.scheduled.get(id).await.unwrap();
+    assert_eq!((kept.revision, &kept.input.content[..]), (2, &whole[..]));
+    // Without a hidden value in the record, the mark is a normal text.
+    for text in ["plain", "a [redacted] word"] {
+        assert_eq!(record(client.call(update(Some(text))).await).text(), text);
+    }
+    d.finish().await;
+}
+
 fn create_request(cwd: &Path, agent: &str, prompt: Option<&str>) -> RequestBody {
     RequestBody::CreateSession(fleet_protocol::request::CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),

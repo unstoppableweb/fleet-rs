@@ -1797,7 +1797,7 @@ impl WriteCmd {
                 state: send.state.as_str(),
                 due_at: send.due_at.as_millis(),
                 updated_at: send.updated_at.as_millis(),
-                data: serde_json::to_string(&send)?,
+                data: send.to_stored()?,
             },
             Self::PruneScheduledSends { before } => Op::PruneScheduledSends(before.as_millis()),
             Self::DiscardPendingCopies => Op::DiscardPendingCopies,

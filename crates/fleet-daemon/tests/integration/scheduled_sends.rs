@@ -684,11 +684,13 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
             .unwrap();
     }
     let pending = recurring(&kernel, target, "not dispatched before shutdown").await;
+    // The store and the harness get the whole text, also of a hidden value.
+    let whole = format!("overdue control {target}.{}", "ab".repeat(32));
     let control = request_schedule(
         &kernel,
         &RequestCtx::internal(),
         receipt_target,
-        "overdue control",
+        &whole,
         Timestamp(T0.0 + 90_000),
     )
     .await;
@@ -735,7 +737,7 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
     assert!(turns.contains(&receipt_turn) && turns.contains(&control_turn));
     assert_eq!(
         *deliveries.lock().unwrap(),
-        [(control_turn, TurnInput::text("overdue control").content)]
+        [(control_turn, TurnInput::text(whole).content)]
     );
     kernel.shutdown().await;
 }

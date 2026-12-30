@@ -1,12 +1,15 @@
 //! Scheduled sends: a message the daemon sends to a session at a due time,
 //! through the same path as an immediate `send_turn`.
 
+use std::borrow::Cow;
+
 use compact_str::CompactString;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::event::{ContentBlock, TurnInput};
 use crate::ids::{ProjectId, ScheduledSendId, SessionId, TurnId};
 use crate::model::{PermissionMode, SendOptions};
+use crate::session_credential::clean_blocks;
 use crate::time::Timestamp;
 
 /// Furthest ahead a send may be scheduled: 366 days, in milliseconds.
@@ -184,7 +187,20 @@ pub struct ScheduledOccurrence {
     pub error: Option<ScheduledError>,
 }
 
+/// The message as a chat shows it.
+fn shown<S: Serializer>(input: &TurnInput, to: S) -> Result<S::Ok, S::Error> {
+    let mut shown = Cow::Borrowed(input);
+    if let Cow::Owned(content) = clean_blocks(&input.content) {
+        shown.to_mut().content = content;
+    }
+    shown.serialize(to)
+}
+
 /// A message to send to a session at `due_at`.
+///
+/// Its serialized form is the one that people and agents read, in every reply
+/// and event: a session credential in the text is `[redacted]`. Only the store
+/// needs the whole text ([`ScheduledSend::to_stored`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledSend {
     /// Identity.
@@ -196,6 +212,7 @@ pub struct ScheduledSend {
     pub project: Option<ProjectId>,
     /// What to send. Files in `attachments` are read and copied when it is
     /// sent, not when it is scheduled.
+    #[serde(serialize_with = "shown")]
     pub input: TurnInput,
     /// `if_state` and `steer`, checked when it is sent.
     #[serde(default)]
@@ -243,6 +260,13 @@ pub struct ScheduledSend {
 }
 
 impl ScheduledSend {
+    /// The JSON for the store, with the whole text: Fleet sends it later.
+    pub fn to_stored(&self) -> serde_json::Result<String> {
+        let mut data = serde_json::to_value(self)?;
+        data["input"] = serde_json::to_value(&self.input)?;
+        Ok(data.to_string())
+    }
+
     /// The text of the message: its text blocks, joined by blank lines.
     #[must_use]
     pub fn text(&self) -> String {
