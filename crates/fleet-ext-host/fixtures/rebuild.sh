@@ -9,5 +9,5 @@ for name in guest refused; do
   wasm-tools parse "$name.wat" -o "$name.wasm"
   wasm-tools validate "$name.wasm"
 done
-wasm-tools component targets ../../../wit guest.wasm
+wasm-tools component targets --world extension ../../../wit guest.wasm
 shasum -a 256 guest.wasm refused.wasm > SHA256SUMS

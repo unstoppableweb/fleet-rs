@@ -43,6 +43,60 @@ fn upload(component: &[u8]) -> Vec<Value> {
 }
 
 #[test]
+fn saved_world_transfers_a_full_list_and_checks_offsets() {
+    let bytes = wat::parse_str(include_str!("../fixtures/state.wat")).unwrap();
+    let mut requests = upload(&bytes);
+    let scope = json!({"session":1,"activation":1});
+    requests.push(json!({"op":"open","scope":scope,"saved":true}));
+    let mut pieces = Vec::new();
+    for index in 0..8 {
+        let data = BASE64.encode(&vec![index; 131_072]);
+        requests.push(json!({"op":"restore","scope":scope,"offset":usize::from(index)*131_072,"data":data,"last":index==7}));
+        pieces.push(data);
+    }
+    requests.push(call(1, 1));
+    for index in 0..8 {
+        requests.push(json!({"op":"snapshot","scope":scope,"offset":index*131_072}));
+    }
+    requests.push(json!({"op":"snapshot","scope":scope,"offset":131_072}));
+    let replies = exchange(&requests);
+    assert!(
+        replies[3..12].iter().all(|reply| reply["ok"] == true),
+        "{:?}",
+        &replies[3..12]
+    );
+    pieces[0] = BASE64.encode(&[&[1_u8][..], &vec![0; 131_071]].concat());
+    for (index, data) in pieces.iter().enumerate() {
+        assert_eq!(
+            replies[4 + index],
+            json!({"scope":scope,"offset":index*131_072,"ok":true})
+        );
+        assert_eq!(
+            replies[13 + index],
+            json!({"scope":scope,"offset":index*131_072,"data":data,"last":index==7})
+        );
+    }
+    assert_eq!(replies[21]["error"], "protocol");
+}
+
+#[test]
+fn saved_world_requires_both_exports_and_complete_pieces() {
+    let scope = json!({"session":1,"activation":1});
+    let start = json!({"op":"open","scope":scope,"saved":true});
+    let mut plain = upload(GUEST);
+    plain.push(start.clone());
+    assert_eq!(exchange(&plain)[3]["error"], "instantiate");
+    let bytes = wat::parse_str(include_str!("../fixtures/state.wat")).unwrap();
+    let mut requests = upload(&bytes);
+    requests.push(start);
+    requests.push(json!({"op":"restore","scope":scope,"offset":0,"data":"MQ==","last":false}));
+    requests.push(call(1, 1));
+    let replies = exchange(&requests);
+    assert_eq!(replies[4]["error"], "protocol");
+    assert_eq!(replies[5]["error"], "protocol");
+}
+
+#[test]
 fn refuses_a_non_world_import() {
     assert_eq!(exchange(&upload(REFUSED))[2], json!({"error":"import"}));
 }
