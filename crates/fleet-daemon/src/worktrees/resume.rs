@@ -473,6 +473,8 @@ impl Inner {
     }
 
     pub(super) async fn retry_admins(self: Arc<Self>, ids: Vec<WorktreeId>) {
+        use WorktreeState::{Archived, Failed};
+
         let signal = self.state.read().admin_changed.clone();
         let start = tokio::time::Instant::now();
         let retry = async {
@@ -484,8 +486,8 @@ impl Inner {
                     let st = self.state.read();
                     for entry in ids.iter().filter_map(|id| st.get(*id)) {
                         let row = &entry.row;
-                        let ready = row.origin.is_owned() && row.state == WorktreeState::Ready;
-                        if ready && entry.admin.is_none() {
+                        let active = !matches!(row.state, Archived | Failed { .. });
+                        if active && row.origin.is_owned() && entry.admin.is_none() {
                             groups.entry(row.project_id).or_default().push(row.clone());
                         }
                     }
@@ -504,7 +506,8 @@ impl Inner {
                     continue;
                 }
                 delays.next();
-                for (id, rows) in groups {
+                for (id, mut rows) in groups {
+                    rows.retain(|row| row.state == WorktreeState::Ready);
                     self.restore_admins(id, rows).await;
                 }
             }
@@ -792,7 +795,7 @@ mod tests {
     async fn registration_retries_end_on_removal_exhaustion_and_shutdown() {
         let home = crate::test_tempdir::tempdir().unwrap();
         let kernel = crate::test_support::open(
-            crate::Paths::new(home.path()),
+            crate::Paths::new(home.path().canonicalize().unwrap()),
             crate::DaemonConfig::default(),
             crate::DriverRegistry::new(),
             fleet_proc::Supervisor::default(),
@@ -801,11 +804,12 @@ mod tests {
         .unwrap();
         kernel.worktrees.wait_ready().await.unwrap();
         let inner = &kernel.worktrees.inner;
+        let path = inner.deps.paths.worktrees.join("demo/test");
         let insert = || {
             let id = WorktreeId::new();
             let row = serde_json::json!({
                 "id": id, "project_id": ProjectId::new(), "slug": "test", "branch": "topic",
-                "base_ref": "refs/heads/main", "path": "test", "origin": "owned",
+                "base_ref": "refs/heads/main", "path": path, "origin": "owned",
                 "state": WorktreeState::Ready, "created_at": 1
             });
             let row = serde_json::from_value(row).unwrap();
@@ -819,6 +823,37 @@ mod tests {
         inner.state.write().remove(id).unwrap();
         assert!(futures::poll!(&mut removed).is_ready());
         assert!(inner.state.read().get(id).is_none());
+
+        let id = insert();
+        let project = inner.state.read().get(id).unwrap().row.project_id;
+        let mirror = inner.deps.paths.mirror(project);
+        let record = serde_json::json!({
+            "id": project, "slug": "demo", "name": "demo", "mirror_path": mirror,
+            "source": {"kind": "local", "path": path}, "default_branch": "main", "created_at": 1
+        });
+        let write = WriteCmd::UpsertProject(serde_json::from_value(record).unwrap());
+        inner.deps.store.write(write).await.unwrap();
+        let admin = mirror.join("worktrees/test");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+        std::fs::write(admin.join("gitdir"), path.join(".git").to_str().unwrap()).unwrap();
+        let mut refused = std::pin::pin!(inner.clone().retry_admins(vec![id]));
+        assert!(futures::poll!(&mut refused).is_pending());
+        inner.state.write().get_mut(id).unwrap().row.state = WorktreeState::Removing {
+            op: fleet_core::OperationId::new(),
+        };
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(futures::poll!(&mut refused).is_pending());
+        inner.state.write().get_mut(id).unwrap().row.state = WorktreeState::Ready;
+        tokio::time::advance(Duration::from_secs(25)).await;
+        let started = Instant::now();
+        while futures::poll!(&mut refused).is_pending() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::task::yield_now().await;
+        }
+        let (restored, _) = inner.state.write().remove(id).unwrap();
+        assert_eq!(restored.admin.as_deref(), Some("test"));
 
         let id = insert();
         let mut exhausted = std::pin::pin!(inner.clone().retry_admins(vec![id]));

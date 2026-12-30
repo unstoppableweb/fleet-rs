@@ -6415,11 +6415,14 @@ Implementation notes:
   discovery and at debug level during restoration. The restore step
   reads files only, starts no git process, and takes a name only after it has
   checked both Git links, the project and that the name is free. This runs at
-  the start, at a late catch-up and with the sweep below. After startup or
-  creation, managed `Ready` rows still without a name get up to three more
-  checks, grouped by project, at about 5, 30 and 120 seconds. Removal, success
-  or shutdown ends the retries. One warning gives the count still unnamed
-  after the last pass.
+  the start, at a late catch-up and with the sweep below. Managed `Ready` rows
+  without a name at startup or creation get up to three more checks at about
+  5, 30 and 120 seconds. Startup groups its rows by project; each creation
+  has its own checks. A pending removal does not end retries, but completed
+  removal, a final state, success or shutdown does. After the last check,
+  one warning gives the count still unnamed and no further retry runs.
+  Losing a name later does not start retries. Catch-up and the sweep can
+  still restore it.
 
   **A stream not known to deliver is swept.** A user repository cannot be
   probed per root (nothing may be written into it) and its control directory
