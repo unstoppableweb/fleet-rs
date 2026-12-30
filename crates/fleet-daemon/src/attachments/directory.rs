@@ -254,7 +254,6 @@ impl Directory {
         Self::from_open(PathBuf::new(), fd)
     }
 
-    #[cfg(test)]
     pub(super) fn with_claim_dispose<T>(
         &self,
         name: &OsStr,
@@ -724,7 +723,6 @@ impl Directory {
         Ok(file)
     }
 
-    #[cfg(test)]
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
         if super::ops::is_reserved_user_name(OsStr::new(name)) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
