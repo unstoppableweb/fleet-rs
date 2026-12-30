@@ -1030,8 +1030,8 @@ impl Inner {
                         n.hold_all();
                     }
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
-                    n.park_lines
-                        .extend(entries.iter().filter(|e| e.told.is_some()).cloned());
+                    let lines = entries.iter().filter(|e| e.told.is_some());
+                    n.park_lines = lines.cloned().collect();
                     // A second steer could end without an echo, too: a repeat waits for a turn.
                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
                     n.restore(entries.extract_if(.., repeat).collect());
