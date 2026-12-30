@@ -12366,7 +12366,10 @@ or a button action permits a snapshot. Transfer at most eight consecutive
 128 KiB pieces per direction. Only the last can be short. The offset counts
 bytes. A final empty first piece means empty data, not a missing list.
 All steps share the fuel and epoch budget. No guest chooses a storage key.
-It does not start with Fleet. Discovery does not start it either.
+The daemon checks the caller at the first byte of each state frame. It
+matches each data reply to the request ID, scope and byte offset before
+decoding the data. A partial transfer cannot publish a list.
+The worker does not start with Fleet. Discovery does not start it either.
 The default build and install do not include it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.

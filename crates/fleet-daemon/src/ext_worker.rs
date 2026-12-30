@@ -18,7 +18,8 @@ use data_encoding::{BASE64, HEXLOWER};
 use fleet_proc::{Child, EnvPolicy, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::extension::{
     CHECK_LIMIT, DRAIN_LIMIT, ERRORS, EXCHANGE_LIMIT, KILL_PAUSE, KILL_REPORT, MAX_COMPILES,
-    MAX_FRAME, MAX_PROCESS_MEMORY, MAX_WORKERS, START_LIMIT, WATCH_INTERVAL,
+    MAX_FRAME, MAX_PROCESS_MEMORY, MAX_STATE, MAX_WORKERS, START_LIMIT, STATE_CHUNK,
+    WATCH_INTERVAL,
 };
 use fleet_protocol::{Codec, Frame, FrameCodec};
 use parking_lot::Mutex;
@@ -51,6 +52,12 @@ pub enum End {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WorkerError {
+    #[error("cannot read the saved extension list")]
+    StateUnreadable,
+    #[error("the extension list exceeds 1 MiB")]
+    StateTooLarge,
+    #[error("the extension list was not saved")]
+    StateNotSaved,
     #[error("extension request too large")]
     InvalidInput,
     #[error("extension busy, try again")]
@@ -569,7 +576,20 @@ fn expected(op: &Value, reply: &Value) -> bool {
     match (reply.as_object().map_or(0, serde_json::Map::len), error) {
         (1, Some(code)) => ERRORS.split(' ').any(|known| known == code),
         (3, Some("output" | "trap")) => invoke && invalidated && reply["message"].is_string(),
-        (1, None) => !invoke && reply["ok"] == true,
+        (1, None) => !invoke && op != "restore" && op != "snapshot" && reply["ok"] == true,
+        (3, None) => {
+            op == "restore"
+                && reply["ok"] == true
+                && reply["scope"].is_object()
+                && reply["offset"].is_u64()
+        }
+        (4, None) => {
+            op == "snapshot"
+                && reply["last"].is_boolean()
+                && reply["data"].is_string()
+                && reply["scope"].is_object()
+                && reply["offset"].is_u64()
+        }
         (2, None) => invoke && invalidated && field("output").is_some(),
         _ => false,
     }
@@ -640,6 +660,72 @@ impl Worker {
         self.guarded(request, None).await
     }
 
+    #[expect(dead_code, reason = "used by the next saved dispatch change")]
+    pub(crate) async fn restore(
+        &mut self,
+        scope: &Value,
+        caller: &crate::ext_scope::CallerCheck<'_>,
+        data: &[u8],
+    ) -> Result<(), WorkerError> {
+        if data.len() > MAX_STATE {
+            return Err(WorkerError::StateUnreadable);
+        }
+        let mut offset = 0;
+        loop {
+            let end = (offset + STATE_CHUNK).min(data.len());
+            let request = json!({"op":"restore","scope":scope,"offset":offset,
+                "data":BASE64.encode(&data[offset..end]),"last":end==data.len()});
+            let reply = self.guarded(&request, Some(caller)).await?;
+            if reply["ok"] != true {
+                return Err(WorkerError::StateUnreadable);
+            }
+            if end == data.len() {
+                return Ok(());
+            }
+            offset = end;
+        }
+    }
+
+    #[expect(dead_code, reason = "used by the next saved dispatch change")]
+    pub(crate) async fn snapshot(
+        &mut self,
+        scope: &Value,
+        caller: &crate::ext_scope::CallerCheck<'_>,
+    ) -> Result<Vec<u8>, WorkerError> {
+        let mut bytes = Vec::new();
+        loop {
+            let request = json!({"op":"snapshot","scope":scope,"offset":bytes.len()});
+            let reply = self
+                .guarded(&request, Some(caller))
+                .await
+                .map_err(|_| WorkerError::StateNotSaved)?;
+            if reply["error"] == "state_size" {
+                return Err(WorkerError::StateTooLarge);
+            }
+            let last = reply["last"].as_bool().ok_or(WorkerError::StateNotSaved)?;
+            let encoded = reply["data"].as_str().ok_or(WorkerError::StateNotSaved)?;
+            if encoded.len() > BASE64.encode_len(STATE_CHUNK) {
+                return Err(WorkerError::StateTooLarge);
+            }
+            let piece = BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| WorkerError::StateNotSaved)?;
+            if piece.len() > STATE_CHUNK || bytes.len() + piece.len() > MAX_STATE {
+                return Err(WorkerError::StateTooLarge);
+            }
+            if (!last && piece.len() != STATE_CHUNK) || (piece.is_empty() && !bytes.is_empty()) {
+                return Err(WorkerError::StateNotSaved);
+            }
+            bytes.extend_from_slice(&piece);
+            if last {
+                return Ok(bytes);
+            }
+            if bytes.len() == MAX_STATE {
+                return Err(WorkerError::StateTooLarge);
+            }
+        }
+    }
+
     pub(crate) async fn guarded(
         &mut self,
         request: &Value,
@@ -682,7 +768,12 @@ impl Worker {
                 Err(reason) => return Ok(Err(reason)),
             };
             self.silent()?;
-            let good = answer.id == self.id && expected(&request["op"], &answer.reply);
+            let good = answer.id == self.id
+                && expected(&request["op"], &answer.reply)
+                && (!matches!(request["op"].as_str(), Some("snapshot" | "restore"))
+                    || answer.reply["error"].is_string()
+                    || (answer.reply["scope"] == request["scope"]
+                        && answer.reply["offset"] == request["offset"]));
             good.then_some(Ok(answer.reply)).ok_or(End::Protocol)
         });
         // The clock of a start runs until the compile ends.
