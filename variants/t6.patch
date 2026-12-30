@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index ddcbc70..22e8cb9 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3043,7 +3043,6 @@ impl Inner {
+         let doomed = {
+             let mut st = self.state.lock();
+             let doomed = st.cancel_in(tree, ids);
+-            self.publish_waits(&mut st);
+             for job in &doomed {
+                 self.report_unsent(&st, job.owner(), job.followups());
+                 self.tell_lost(&st, job.owner(), job.senders());

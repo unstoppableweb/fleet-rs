@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 6c1a98f..28f1534 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2330,7 +2330,7 @@ impl State {
+         };
+         let ends = |id: &SessionId| in_tree.get(id) == Some(&true);
+         for (child, spawn) in &tree.spawning {
+-            if in_tree.contains_key(&spawn.parent) || ends(child) {
++            if in_tree.contains_key(&spawn.parent) || in_tree.contains_key(child) {
+                 spawn.cancel_for_stop(*child, &mut self.intents);
+             }
+         }

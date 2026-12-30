@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/tree.rs b/crates/fleet-daemon/src/sessions/tree.rs
+index 2f3a88b..208030e 100644
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -157,7 +157,6 @@ impl Env {
+             // The root did not stop. The sessions below it still do.
+             failures.push((root, error));
+             // They share the first list, which has the root as stopping. Each round has its own.
+-            stopping.announced.call_once(|| {});
+         }
+         let mut end = None;
+         for round in 0..=MAX_ROUNDS {
