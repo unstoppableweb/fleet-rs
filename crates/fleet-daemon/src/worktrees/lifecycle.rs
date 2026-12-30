@@ -1361,6 +1361,7 @@ impl Inner {
         project: &Project,
         id: WorktreeId,
         admin: Result<Option<CompactString>, String>,
+        listing_error: Option<&str>,
     ) -> bool {
         let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
             Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
@@ -1386,10 +1387,15 @@ impl Inner {
                 let registered =
                     matches!(admin, Ok(Some(_))).then(|| row.path.display().to_string());
                 let checkout = match tokio::fs::symlink_metadata(row.path.join(".git")).await {
+                    Ok(_) if registered.is_some() => {
+                        let link = super::boot::link_name(&project.mirror_path, &row).await;
+                        Ok(link.map(|(_, name)| name))
+                    }
                     Ok(_) => admin,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
                     Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
                 };
+                let unverified = listing_error.filter(|_| matches!(checkout, Ok(None)));
                 let checkout = match checkout {
                     Ok(Some(admin)) => {
                         match worktree::add_unfinished(&project.mirror_path, &admin).await {
@@ -1441,6 +1447,7 @@ impl Inner {
                                 || "interrupted".to_owned(),
                                 |kept| format!("create interrupted; registration kept for {kept}"),
                             ),
+                        _ if let Some(error) = unverified => error.to_owned(),
                         _ => format!(
                             "create interrupted; look into the folder first; files kept at {}. If no Git \
                              still works there and nothing in it is needed: `fleet wt rm {} --force`",
@@ -1530,7 +1537,7 @@ impl Inner {
             } else {
                 Ok(None)
             };
-            if self.recover_row(&project, id, admin).await
+            if self.recover_row(&project, id, admin, None).await
                 || tokio::time::Instant::now() >= deadline
             {
                 return;

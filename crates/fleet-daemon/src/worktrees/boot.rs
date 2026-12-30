@@ -1,7 +1,7 @@
 //! Startup: load the index, settle interrupted work, start watching.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use fleet_store::{MAX_PAGE_LIMIT, Page, StoreError, WriteCmd, kv, projects, work
 use futures::StreamExt as _;
 
 use super::index::{Attachment, Index};
-use super::resume::Scope;
+use super::resume::{CHECK_CONCURRENCY, CHECK_DEADLINE, Scope};
 use super::snapshot::{self, Fingerprint, Saved, Snapshot};
 use super::status::{WatchKey, WatchTarget, WatchUrgency};
 use super::{BASE_RESOLUTION_CONCURRENCY, Inner};
@@ -50,6 +50,27 @@ struct Stored {
     snapshot: Option<Vec<u8>>,
     /// Where the attached worktrees keep their git state (no git to find out).
     attachments: Vec<GitAttachment>,
+}
+
+pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf, CompactString)> {
+    let path = row.path.clone();
+    let read = tokio::task::spawn_blocking(move || attach::resolve_link(&path));
+    let Ok(attach::CheckoutLink::GitDir(dir)) = read.await else {
+        return None;
+    };
+    let name = dir.file_name()?.to_str()?;
+    let expected = worktree::admin_dir(mirror, name);
+    if dir != expected && tokio::fs::canonicalize(expected).await.ok()? != dir {
+        return None;
+    }
+    let raw = tokio::fs::read_to_string(dir.join("gitdir")).await.ok()?;
+    let back = dir.join(raw.trim_end_matches(['\r', '\n']));
+    if back.file_name()? != ".git" {
+        return None;
+    }
+    let parent = back.parent()?;
+    let same = parent == row.path || tokio::fs::canonicalize(parent).await.ok()? == row.path;
+    same.then(|| (row.path.clone(), name.into()))
 }
 
 pub(super) async fn boot(inner: Arc<Inner>) {
@@ -161,10 +182,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         let mut admin_error = None;
         // Registered checkouts straight from `<mirror>/worktrees/*/gitdir`:
         // one readdir, no git process. Only owned worktrees live there.
-        let admins: HashMap<PathBuf, CompactString> = if rows
-            .iter()
-            .any(|r| r.origin == WorktreeOrigin::Owned)
-        {
+        let mut admins: HashMap<PathBuf, CompactString> = if has_owned {
             match worktree::discover_admin_dirs(&project.mirror_path, &mut admin_error, true).await
             {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
@@ -177,6 +195,22 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         } else {
             HashMap::new()
         };
+        if admin_error.is_some() {
+            let mut checks = Vec::new();
+            for row in &rows {
+                if row.origin == WorktreeOrigin::Owned
+                    && row.state == WorktreeState::Ready
+                    && admins.remove(&row.path).is_some()
+                {
+                    let check = link_name(&project.mirror_path, row);
+                    checks.push(async move { tokio::time::timeout(CHECK_DEADLINE, check).await });
+                }
+            }
+            let mut results = futures::stream::iter(checks).buffer_unordered(CHECK_CONCURRENCY);
+            while let Some(result) = results.next().await {
+                admins.extend(result.ok().flatten());
+            }
+        }
         let mut git: HashMap<WorktreeId, Attachment> = attachments
             .into_iter()
             .map(|a| {
@@ -336,19 +370,12 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     }
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
-            let mut admin = l.admins.get(&row.path).cloned();
-            if l.admin_error.is_some()
-                && matches!(row.state, WorktreeState::Creating { .. })
-                && let Some(name) = &admin
-            {
-                let expected = worktree::admin_dir(&l.project.mirror_path, name);
-                if inner.owned_admin(&l.project, &row).await != Some(expected) {
-                    admin = None;
-                }
-            }
+            let admin = l.admins.get(&row.path).cloned();
             let error = l.admin_error.as_ref().filter(|_| admin.is_none());
             let admin = error.cloned().map_or(Ok(admin), Err);
-            inner.recover_row(&l.project, row.id, admin).await;
+            inner
+                .recover_row(&l.project, row.id, admin, l.admin_error.as_deref())
+                .await;
         }
     }
     // Every watcher boot needs, the projects' mirrors and the user repositories

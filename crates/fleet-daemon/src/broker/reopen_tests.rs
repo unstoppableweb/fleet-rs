@@ -15105,6 +15105,36 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Not with enough memory, below 200 programs, or at the first look. It comes at the
+/// second look with little memory, also after a look with enough of it. A turn starts,
+/// also for a parent that waits in a run of its own.
+#[tokio::test]
+async fn a_parent_hears_one_time_of_a_large_command_with_little_memory() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = Box::pin(rig.root()).await;
+    let waiting = Box::pin(rig.idle_waiting_delegate(root)).await;
+    let working = *rig.inner().state.lock().kids[&waiting].first().unwrap();
+    for (parent, agent) in [(root, waiting), (waiting, working)] {
+        for (looks, lines) in [
+            ([(729, 15); 4], [0; 4]),
+            ([(199, 14); 4], [0; 4]),
+            ([(200, 14), (200, 15), (200, 14), (200, 14)], [0, 0, 1, 1]),
+        ] {
+            let queued = || rig.queued(parent).len();
+            let found = rig.kernel.sessions.looks_find(agent, looks, queued);
+            assert_eq!(Box::pin(found).await, lines, "{parent}: {looks:?}");
+        }
+        let turns = rig.user_texts(parent).await.len() + 1;
+        let delivery = Box::pin(rig.inner().deliver_now(parent)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "{parent}");
+        let texts = texts_of_turns(&rig, parent, turns).await;
+        let line = format!("({agent}) had 200 programs");
+        assert!(texts[turns - 1].contains(&line), "{texts:?}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// A tab in which the person is to act, or that a usage limit stopped, gets no
 /// turn for the line. At a limit a report waits, too: the person's turn has both.
 /// A tab that recovery continues gets no turn for a line before that, either.

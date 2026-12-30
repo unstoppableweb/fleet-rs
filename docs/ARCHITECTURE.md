@@ -4236,7 +4236,9 @@ that harness is gone or at its usage limit and costs no model call.
   From 200 programs the agent gets one steer. From 50, with less than 15 % of
   the memory available, the steer is urgent. Each comes at most one time for a
   command. If no turn runs, Fleet starts none: the log gets one line, and a
-  later look can still warn. Failed looks give one log line until a look
+  later look can still warn. At the second look with 200 programs and less than
+  15 % of the memory available, the parent of the agent gets one line, as for a
+  delegate that did not start. Failed looks give one log line until a look
   succeeds. It reads no argument and no environment, and it signals nothing.
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
   - Both stop paths close spawn admission before taking the child snapshot.
@@ -5536,10 +5538,17 @@ updates instead:
   lock says that the add never ended (`initializing`, and no index). It never deletes a
   folder: without the link nothing proves that Fleet made it. The row becomes
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
-  At startup, an unreadable registration does not prevent recovery of an
-  interrupted creation if the checkout and a readable registration point to
-  each other. Otherwise the listing error fails the row. A keyed retry still
-  fails the row on a lookup error.
+  On startup or a keyed retry, recovery uses the registration named by the
+  checkout only if it belongs to the project mirror and points back to the
+  checkout's `.git` file. A second registration for the same path does not
+  choose the name. If the startup listing is partial and the folder remains,
+  recovery reports the listing error for unverified links. An error checking
+  `.git` itself is reported directly. If the folder is missing but the listing
+  names its registration, recovery reports `registration kept for <path>`.
+  A keyed retry still fails on a lookup error.
+  With a partial listing, Fleet also checks both links before using a name
+  for an owned `Ready` row or adopting its saved status. An unverified row
+  stays `Ready` without a name so a later catch-up can check it again.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
@@ -14336,7 +14345,10 @@ controller code over the stub relay.
 
 ## 11. Interfaces
 
-- **CLI `fleet`**: thin client; human and `--json` output. After the fact, a
+- **CLI `fleet`**: thin client; human and `--json` output. With `--json`, an
+  error that ends a command is one JSON line on stderr with `code` (the
+  protocol's `ErrorCode`, or `unknown` when the command has no code) and `message`;
+  `skills/fleet-cli` lists the exceptions. After the fact, a
   turn that failed or was interrupted reads in `session transcript` as `turn
   failed: <message>` / `turn interrupted` (and an error notice as `error:
   <message>`), in `session show` as a `last turn` row, and in `session list` as

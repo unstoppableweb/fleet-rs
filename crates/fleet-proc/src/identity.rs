@@ -209,6 +209,13 @@ pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
 #[cfg(target_os = "macos")]
 pub(crate) use imp::parent_and_name;
 
+/// A program name for the text of an agent: no line break and no backtick.
+#[cfg(any(target_os = "macos", test))]
+fn shown_name(bytes: &[u8]) -> Option<String> {
+    let name = String::from_utf8_lossy(bytes.split(|byte| *byte == 0).next()?);
+    Some(name.escape_debug().to_string().replace('`', "'"))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use imp::group_members_in;
 
@@ -640,8 +647,7 @@ mod imp {
     pub(crate) fn parent_and_name(pid: u32) -> Option<(u32, String)> {
         let info = short_info(pid).ok()?;
         let name = info.pbsi_comm.map(libc::c_char::cast_unsigned);
-        let name = String::from_utf8_lossy(name.split(|byte| *byte == 0).next()?);
-        Some((info.pbsi_ppid, name.escape_debug().to_string()))
+        Some((info.pbsi_ppid, super::shown_name(&name)?))
     }
 
     pub(super) fn exists(pid: u32) -> Option<bool> {
@@ -1092,6 +1098,12 @@ mod tests {
         assert_eq!(session_id_from_raw(0), None);
         assert_eq!(session_id_from_raw(-1), None);
         assert_eq!(session_id_from_raw(42), Some(42));
+    }
+
+    #[test]
+    fn a_hostile_program_name_cannot_leave_its_place_in_a_text() {
+        let shown = shown_name("a`\n\u{1b}[2J\u{202e}\0rest".as_bytes());
+        assert_eq!(shown.as_deref(), Some(r"a'\n\u{1b}[2J\u{202e}"));
     }
 
     #[test]
