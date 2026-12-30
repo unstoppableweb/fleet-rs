@@ -4517,18 +4517,12 @@ async fn dispatch_trace_omits_reservation_and_child_ids() {
 async fn failed_kernel_open_allows_a_same_process_retry_with_the_same_drivers() {
     tokio::time::timeout(WAIT, async {
         let mut rig = Rig::new().await;
-        let root = rig.root().await;
         rig.kernel.shutdown().await;
 
         let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
-        let send = fleet_core::ScheduledSendId::new();
-        db.execute(
-            "INSERT INTO scheduled_sends (id, session_id, state, due_at, updated_at, data) \
-             VALUES (?1, ?2, 'pending', 0, 0, '{}')",
-            rusqlite::params![send.as_bytes().as_slice(), root.as_bytes().as_slice()],
-        )
-        .unwrap();
-        let decode_error = fleet_store::scheduled::open(&db).unwrap_err();
+        db.execute_batch("ALTER TABLE scheduled_sends RENAME TO away")
+            .unwrap();
+        let read_error = fleet_store::scheduled::open(&db).unwrap_err();
         let probe = Arc::new(ControlledFake::default());
         let driver = Arc::clone(&probe);
         let drivers = DriverRegistry::new().with(driver);
@@ -4541,13 +4535,10 @@ async fn failed_kernel_open_allows_a_same_process_retry_with_the_same_drivers() 
             )
         };
         let error = open().await.unwrap_err();
-        assert_eq!(error, decode_error.into());
+        assert_eq!(error, read_error.into());
 
-        db.execute(
-            "DELETE FROM scheduled_sends WHERE id = ?1",
-            [send.as_bytes().as_slice()],
-        )
-        .unwrap();
+        db.execute_batch("ALTER TABLE away RENAME TO scheduled_sends")
+            .unwrap();
         drop(db);
         rig.kernel = open().await.expect("retry opens the same database");
         rig.kernel.worktrees.wait_ready().await.unwrap();
@@ -12370,7 +12361,7 @@ async fn person_send_expires_seven_days_after_end() {
         let snapshot = || {
             (
                 fleet_store::sessions::get(&db, session).unwrap().unwrap(),
-                fleet_store::scheduled::open(&db).unwrap(),
+                fleet_store::scheduled::open(&db).unwrap().0,
                 fleet_store::broker_delivery::owner_snapshot(&db, session)
                     .unwrap()
                     .unwrap(),

@@ -37,7 +37,7 @@ use fleet_core::{EndpointId, ScheduledSendId, SessionId, Timestamp, TurnId};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::{ErrorCode, Page, PageRequest};
 use fleet_store::scheduled::{self, ScheduledFilter};
-use fleet_store::{Store, WriteCmd, sessions};
+use fleet_store::{Store, StoreError, WriteCmd, sessions};
 use futures::future::BoxFuture;
 use outcome::{DeliveryEvidence, DeliveryOutcome, classify_scheduled_send};
 #[cfg(feature = "test-support")]
@@ -631,11 +631,12 @@ impl ScheduledSendService {
         {
             tracing::warn!(%error, "could not prune old scheduled sends");
         }
-        let (open, interrupted) = store
+        let (open, interrupted, maybe_sent) = store
             .read(|conn| {
                 let mut open = Open::default();
                 let mut interrupted = Vec::new();
-                for send in scheduled::open(conn)? {
+                let (sends, maybe_sent) = scheduled::open(conn)?;
+                for send in sends {
                     if send.state == ScheduledState::Sending {
                         let native_end = if send.every_s.is_some()
                             && send
@@ -660,7 +661,7 @@ impl ScheduledSendService {
                         open.insert(send);
                     }
                 }
-                Ok((open, interrupted))
+                Ok((open, interrupted, maybe_sent))
             })
             .await?;
         let service = Arc::new(Self {
@@ -691,7 +692,7 @@ impl ScheduledSendService {
             fire_attempts: AtomicUsize::new(0),
         });
         service
-            .reconcile_usage_limits(auto_resume_usage_limit, &interrupted)
+            .reconcile_usage_limits(auto_resume_usage_limit, &interrupted, maybe_sent)
             .await?;
         for (mut send, native_end) in interrupted {
             let outcome = classify_scheduled_send(DeliveryEvidence::Interrupted { native_end });
@@ -737,9 +738,9 @@ impl ScheduledSendService {
         &self,
         auto_resume: bool,
         interrupted: &[(ScheduledSend, bool)],
+        mut ambiguous_legacy: HashMap<SessionId, Timestamp>,
     ) -> ServiceResult<()> {
         let mut ambiguous = HashSet::new();
-        let mut ambiguous_legacy = HashMap::<SessionId, Timestamp>::new();
         for (send, _) in interrupted {
             if let ScheduledBy::UsageLimit { stop_at, .. } = send.created_by {
                 if stop_at.is_none() {
@@ -796,8 +797,11 @@ impl ScheduledSendService {
                 || ambiguous.contains(&(send.session, stop_at))
                 || {
                     let session = send.session;
+                    let made = is_automatic_usage_retry(&send).then_some(send.created_at.0);
                     self.store
-                        .read(move |conn| scheduled::accepted_usage_sibling(conn, session, stop_at))
+                        .read(move |conn| {
+                            scheduled::accepted_usage_sibling(conn, session, stop_at, made)
+                        })
                         .await?
                 } {
                 false
@@ -963,10 +967,15 @@ impl ScheduledSendService {
         loop {
             let filter = filter.clone();
             let requested = page.clone();
-            let listed = self
+            let listed = match self
                 .store
                 .read(move |conn| scheduled::list(conn, &filter, &requested, MAX_PAGE_BYTES))
-                .await?;
+                .await
+            {
+                // An unreadable record may be the one.
+                Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => return Ok(true),
+                listed => listed?,
+            };
             if listed.rows.iter().any(|send| match &send.created_by {
                 ScheduledBy::UsageLimit {
                     stop_at: guarded, ..

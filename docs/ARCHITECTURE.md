@@ -1538,7 +1538,9 @@ daemon restart without a persisted counter or deleted-child records.
     race has exactly one winner. `sending` is written **with the turn id
     before delivery** (`SessionManager::send_turn_scheduled` passes it down
     as `TurnPlan.turn` to the live start and to `resume_and_start`), so a
-    daemon that stops mid-send never sends twice. Scheduling through the CLI
+    daemon that stops mid-send never sends twice. A start skips and logs an
+    unreadable record and holds back the usage resumes it may have sent, but not
+    after a clock step back or for an accepted send without a receipt. The CLI
     (`fleet session schedule`) or MCP (`fleet_schedule_send`) returns the
     scheduled record, not a delivery receipt. Poll `fleet scheduled show`
     or `fleet_scheduled_send` for the delivery outcome:
