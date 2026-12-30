@@ -1107,6 +1107,9 @@ impl Env {
         if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
+            if self.deps.shutdown.is_cancelled() {
+                return Err(refuse(ServiceError::shutting_down()));
+            }
             return Err(refuse(error));
         }
         // Held until the turn has started (or the start failed).
@@ -1418,7 +1421,7 @@ impl Env {
         if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
             && let Some(hooks) = self.hooks()
         {
-            hooks.told(id, notice.message.clone());
+            hooks.told(id, notice.message.clone(), true);
         }
         loop {
             let changed = self.index.slot_changed();
@@ -1558,7 +1561,7 @@ impl Env {
                 .hold_for_cwd_preflight(&session.cwd, applying_handoff)
                 .await
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.unsent_cause == Some(UnsentCause::Shutdown) {
                         e
                     } else {
                         ServiceError::conflict(format!(

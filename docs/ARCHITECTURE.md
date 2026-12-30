@@ -4362,13 +4362,13 @@ that harness is gone or at its usage limit and costs no model call.
     the resolved path). Removing it does not prove that the leftovers are
     gone, so do it only after step 1; (5) run `fleet --home <home> daemon
     start`, with the same home (the text names it, quoted for the shell).
-    Connections opened during the limit must reconnect after it lifts. fleet
-    starts fleetd on demand as a detached process; it is not a system
-    service, and `fleet daemon stop` and `restart` stay person-only, so they
-    are refused during the limit. An agent reports the leftovers to its
-    person or lead and stops nothing. fleet never signals a saved pid. No
-    recheck re-reads the registry file: removing it only clears what the
-    next start reads.
+    After the limit lifts, the app connects again by itself; the text says
+    to repeat what was refused. fleet starts fleetd on demand as a detached
+    process; it is not a system service, and `fleet daemon stop` and
+    `restart` stay person-only, so they are refused during the limit. An
+    agent reports the leftovers to its person or lead and stops nothing.
+    fleet never signals a saved pid. No recheck re-reads the registry file:
+    removing it only clears what the next start reads.
   - A worktree removal reads the records, too. Without force, a leftover that
     works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
@@ -7075,7 +7075,25 @@ output or notices. For a `fleet bg` job, the event and the turn come one time at
 exit proof, while the result is kept. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner writes no log file. Session values are taken out of the output before
-a reply has it. No message comes at the end of an agent command.
+a reply has it.
+
+**Message at the end of an agent command.** The session gets one line of Fleet
+(see "Fleet's own lines"): the program, the job ID, and the exit code, the signal
+or the time limit (`Record::tell`).
+
+- *No output.* The line is a message of the chat, and a paired reader on the web gets
+  the messages of each top-level chat. So the output is only in the answer of `--get`.
+- *Order.* The worker tells the session before the slot of the job is free, at most
+  250 ms after the exit proof if the output is still open. A running job
+  blocks park, and the line then pins the session. In the other order Fleet could
+  park the idle session first, and a parked tab gets no turn. The line also counts as
+  activity, so the last resort for room waits one more second. If the turn does not
+  start in this time, the line waits for the next message of the person.
+- *One time.* The line is in memory only. After an unknown result it is not sent again.
+  A stop of the session or a restart of Fleet loses it, and the job record does not show this.
+- *None* when `stop`, the end of the session or a lower mode ended the job, when the exit
+  proof is missing or comes late, and when delegation is off. A line that waits when the
+  mode goes down stays: it promises no output.
 
 *Who can start a job.*
 
@@ -7100,8 +7118,8 @@ stay open in a marked chat.
 
 | End or event | Job | Slots and checkout | Record | Session |
 | --- | --- | --- | --- | --- |
-| Exit | The result stays for at most 15 minutes, and only the last 16 of each owner stay. | Free at the exit proof. | `finished`, exit | Can park. |
-| Time limit or `stop` | Supervised shutdown. | Free at the exit proof. | `finished`, `timed_out` or `stopped` | Can park at the exit proof. |
+| Exit | The result stays for at most 15 minutes, and only the last 16 of each owner stay. | Free after the session is told, at most 250 ms after the exit proof. | `finished`, exit | Can park. |
+| Time limit or `stop` | Supervised shutdown. | Free after the session is told, at most 250 ms after the exit proof. | `finished`, `timed_out` or `stopped` | Can park when the slot is free. |
 | Session stop, handoff, lower mode, end of the harness | Supervised shutdown. The result is gone. | Free at the exit proof. | `finished`, first cause | As the event says. |
 | Exit without proof | `end not known`, no output | Kept until the proof, or until fleetd exits. | Open | Can park 15 minutes after the time limit. |
 | Idle park, eviction, agent park | Goes on. | Kept. | Open | Not parked. |
@@ -7126,7 +7144,8 @@ A refused park does not cancel a fork that already captured the session.
 After a permission downgrade, Fleet closes the old command channel. If an
 exit is unconfirmed, the pool keeps the timer and tracks the waiter by
 its original epoch and job ID, separate from new requests.
-A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
+A confirmed end stops blocking after the session is told, at most 250 ms after
+the exit proof. At cutoff Fleet logs the job ID
 and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
@@ -11327,6 +11346,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       reopen: at most 32 entries with lines. So lines never push out the answer
       that a run needs. A line that it does not list stays in the batch. More than 32 reports are all accepted, and the text names
       `fleet_delegates`.
+    - The end of an agent command is such a line, too, but has no notice (see "Message at
+      the end of an agent command"). It stands behind an answer to a call, and it always starts
+      a turn, also after a turn that a line started, in plan mode, with an open plan or
+      question, and when it comes during a reopen (`Inner::tell`).
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn

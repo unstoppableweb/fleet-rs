@@ -1058,7 +1058,8 @@ pub(crate) enum RunCommand {
     /// this folder, which must be in the checkout of the session. Fleet keeps only the absolute
     /// entries of a supplied PATH. The command takes argv, not a shell: use
     /// `-- env FOO=1 make test`, not `-- FOO=1 make test`.
-    /// No message comes at its end: read the status with --get. A restart of Fleet stops it.
+    /// At its end the session gets one message without the output. Read the output with --get.
+    /// If a restart of Fleet stops it, no end message comes: your next turn names the lost job.
     /// If Fleet says that the job may have started, do not retry. Inspect the worktree.
     BackgroundCmd {
         /// Read the status and, after the end, the output.
