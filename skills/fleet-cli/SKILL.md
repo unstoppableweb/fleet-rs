@@ -1749,9 +1749,10 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
   `Stopping` means the command is waiting for the result. A second Stop
-  joins the active stop. Wait for the result before you resume the session.
-  With `--tree`, the stop goes on when you end the command, or when the command stops to wait
-  after 10 minutes. Run it again: it joins each close that still runs and gives its own result.
+  joins the active stop of a live session. While a parked session is being stopped, it answers
+  a conflict: try again. Wait for the result before you resume the session.
+  With `--tree`, the stop goes on when you end the command, or when the command stops waiting
+  after 10 minutes. Run it again: it joins each live close that still runs and gives its own result.
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
