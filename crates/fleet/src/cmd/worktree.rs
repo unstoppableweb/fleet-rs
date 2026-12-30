@@ -494,6 +494,7 @@ async fn new(
             None => None,
         };
         let entry = client
+            .with_timeout(Some(Ctx::LONG_REQUEST))
             .reuse_worktree(ReuseWorktree {
                 project,
                 worktree,

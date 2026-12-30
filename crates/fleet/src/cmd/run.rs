@@ -325,7 +325,7 @@ async fn background(ctx: &Ctx, command: BackgroundCommand) -> Result<ExitCode> {
         }
         Ok(ResponseBody::BackgroundJob(job)) => print_job(ctx, job),
         Err(Disconnected(_) | Timeout { .. }) if starts => {
-            bail!("No answer. The job may have started. Do not retry. Inspect the worktree.")
+            bail!("Result unknown. The job may still run in Fleet. Do not retry. Check its state.")
         }
         Err(error) => Err(error.into()),
         Ok(_) => bail!("unexpected response to background_command"),

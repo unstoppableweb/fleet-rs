@@ -451,7 +451,7 @@ where
 fn restart_error(error: anyhow::Error, home: &std::path::Path) -> anyhow::Error {
     match error.downcast_ref::<fleet_client::ClientError>() {
         Some(fleet_client::ClientError::Timeout {
-            method: "daemon exit" | "shutdown",
+            method: "daemon exit",
             ..
         }) => anyhow::anyhow!(
             "{error:#}; it is still stopping, and this command started no new fleetd. Run \
