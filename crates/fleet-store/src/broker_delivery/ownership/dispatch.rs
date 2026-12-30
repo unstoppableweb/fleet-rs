@@ -1,6 +1,6 @@
 use fleet_core::SessionId;
 use rusqlite::{Connection, OptionalExtension, named_params, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::Result;
@@ -65,7 +65,14 @@ struct Submission {
     attempt: i64,
     transport: DispatchTransport,
     /// Missing in rows written before this field existed.
+    #[serde(default, deserialize_with = "stored_boot")]
     boot: Option<Uuid>,
+}
+
+/// A boot that is nil or not readable counts as none: the process itself decides.
+pub(super) fn stored_boot<'de, D: Deserializer<'de>>(row: D) -> Result<Option<Uuid>, D::Error> {
+    let boot = serde_json::from_value(serde_json::Value::deserialize(row)?).ok();
+    Ok(boot.filter(|id: &Uuid| !id.is_nil()))
 }
 
 pub(in crate::broker_delivery) fn submission_transport(

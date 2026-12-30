@@ -110,6 +110,7 @@ struct ProviderObservation {
     turn: TurnId,
     transport: Option<DispatchTransport>,
     /// Missing in rows written before this field existed.
+    #[serde(default, deserialize_with = "super::dispatch::stored_boot")]
     boot: Option<Uuid>,
 }
 

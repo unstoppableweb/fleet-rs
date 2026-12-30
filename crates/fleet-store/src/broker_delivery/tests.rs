@@ -4149,7 +4149,8 @@ async fn assert_restart_transport(
 #[tokio::test]
 async fn a_stored_process_of_another_boot_is_gone() {
     let (pid, start_time, other) = (11, 101, Uuid::from_u128(1));
-    let process = DispatchTransport::Process(TransportProcess { pid, start_time });
+    let leader = TransportProcess { pid, start_time };
+    let process = DispatchTransport::Process(leader);
     assert_eq!(process.of_boot(Some(other), None), process);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.db");
@@ -4171,8 +4172,28 @@ async fn a_stored_process_of_another_boot_is_gone() {
     assert!(later().unwrap().is_none());
     let sql = "UPDATE broker_delivery_owner_operations SET outcome = replace(outcome, ?1, ?2)
         WHERE instr(outcome, ?1)";
-    let changed = db.execute(sql, (crate::kv::boot_id(), other.to_string()));
-    assert_eq!(changed.unwrap(), 2, "each record names its boot");
+    let owner = owner_snapshot(&db, claim.session).unwrap().unwrap();
+    let named = |boot: Uuid| format!("\"boot\":\"{boot}\"");
+    let mut stored = named(crate::kv::BOOT.unwrap());
+    for (boot, left) in [
+        ("\"old row\":1".to_owned(), Some(leader)),
+        ("\"boot\":7".to_owned(), Some(leader)),
+        ("\"boot\":\"no ID\"".to_owned(), Some(leader)),
+        (named(Uuid::nil()), Some(leader)),
+        (named(other), None),
+    ] {
+        let changed = db.execute(sql, (&stored, &boot));
+        assert_eq!(changed.unwrap(), 2, "each record names its boot");
+        for provider_fence in [None, owner.provider_fence] {
+            let record = OwnerSnapshot {
+                provider_fence,
+                ..owner
+            };
+            let read = cutover::owner_process(&db, claim.session, record);
+            assert_eq!(read.unwrap(), left, "{boot} {provider_fence:?}");
+        }
+        stored = boot;
+    }
     assert!(later().unwrap().is_some());
     let import = cutover::activate_store(&store).await.unwrap();
     let start = cutover::recover_generations_after_restart(&store, import, Timestamp(20), []);
