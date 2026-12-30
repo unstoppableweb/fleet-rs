@@ -481,10 +481,14 @@ impl Env {
             return Err(refusal);
         }
         let files = Some(input.attachments.clone());
-        let staged = self
-            .attachments
-            .staged_uploads_for(id, files, input.meta.is_stored_only())
-            .await;
+        let mut hide = input.meta.is_stored_only();
+        if !hide && !input.attachments.is_empty() {
+            let st = self.store();
+            let s = st.read(move |c| fleet_store::sessions::get(c, id)).await;
+            let h = s.ok().flatten().and_then(|s| s.handoff);
+            hide = h.is_some_and(|h| h.applying.is_some() || h.pending.is_some());
+        }
+        let staged = self.attachments.staged_uploads_for(id, files, hide).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses

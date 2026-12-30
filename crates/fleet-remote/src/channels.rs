@@ -16,6 +16,7 @@ pub(crate) const STALE: &str = "desktop:session-snapshot-stale";
 /// A served answer: a small value, or a shared snapshot answer.
 pub(crate) enum Reply {
     Value(Value),
+    AcceptedSlack(Value),
     Prepared(Arc<Prepared>),
 }
 
