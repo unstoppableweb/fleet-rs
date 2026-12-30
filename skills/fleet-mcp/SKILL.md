@@ -514,7 +514,9 @@ Create and change things:
 
   During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
   idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
-  of the continuation setting.
+  of the continuation setting. The delegate stays parked while a session above it is stopped
+  or missing. If a session above it failed, Fleet does not open it at daemon start, but this
+  tool can.
 
   For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
@@ -590,6 +592,7 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  A failed session stays `failed` after a Stop, and only the person can resume it.
   A session with a higher permission mode than yours is refused, also a parked one. With
   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
