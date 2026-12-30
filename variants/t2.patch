@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/tree.rs b/crates/fleet-daemon/src/sessions/tree.rs
+index 488980e..563f4c9 100644
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -161,7 +161,7 @@ impl Env {
+         for round in 0..=MAX_ROUNDS {
+             // In this order a start that is too early to be ended here has a row below.
+             let mut found = TreeStop::new(tree, root, &nodes);
+-            found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
++            found.stays = failures.iter().map(|(id, _)| *id).find(|_| false);
+             found.announce(self);
+             #[cfg(feature = "test-support")]
+             self.close_pauses.tree_stop.pause(root).await;

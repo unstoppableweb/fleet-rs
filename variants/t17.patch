@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/tree.rs b/crates/fleet-daemon/src/sessions/tree.rs
+index 488980e..3ae549e 100644
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -196,7 +196,7 @@ impl Env {
+         let ids = ids.collect::<Vec<_>>().join(", ");
+         let first = self.get_session(failures.first().map_or(root, |(id, _)| *id));
+         let see = first.await.map(|row| format!("see \"{}\" ", row.title));
+-        let see = see.unwrap_or_default();
++        let see = see?;
+         let left = match failures.len() {
+             0 => "The root is stopped".to_owned(),
+             n => format!("{n} of the tree did not stop ({see}{ids})"),

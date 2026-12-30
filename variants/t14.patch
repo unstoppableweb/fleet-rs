@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/tree.rs b/crates/fleet-daemon/src/sessions/tree.rs
+index 488980e..c25d7a4 100644
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -155,7 +155,7 @@ impl Env {
+                 return Err(error);
+             }
+             // The root did not stop. The sessions below it still do.
+-            failures.push((root, error));
++            drop(error);
+         }
+         let mut end = None;
+         for round in 0..=MAX_ROUNDS {

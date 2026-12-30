@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/tree.rs b/crates/fleet-daemon/src/sessions/tree.rs
+index 488980e..9ac9a3b 100644
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -205,7 +205,7 @@ impl Env {
+             (None, None) => return Ok(()),
+             // Nothing is below the root.
+             (None, Some((_, first))) if attempted.is_empty() => return Err(first),
+-            (None, Some((_, first))) => (first, "the others had ended when this was read"),
++            (None, Some((_, first))) => (first, "the others are stopped"),
+             (Some(end), _) => (end, "more can still run below, so stop the tree again"),
+         };
+         let text = format!("{left}, {rest}: {}", error.message);

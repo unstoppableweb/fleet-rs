@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 01446d5..1d58eb1 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1110,7 +1110,7 @@ impl SessionHooks for Hooks {
+ 
+     fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId], stays: Option<SessionId>) {
+         if let Some(inner) = self.0.upgrade() {
+-            let ends = sessions.iter().map(|id| (*id, Some(*id) != stays));
++            let ends = sessions.iter().map(|id| (*id, Some(*id) != stays || true));
+             inner.tree_stopping(tree, &ends.collect());
+         }
+     }

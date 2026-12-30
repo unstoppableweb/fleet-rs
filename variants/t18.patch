@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 7d493c7..1cee0d3 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -150,7 +150,7 @@ impl Env {
+         let stopped: Vec<SessionId> = if scope == StopScope::Tree {
+             let nodes = self.subtree(id).await?;
+             let state = SessionStateTag::Failed;
+-            failed.extend(nodes.iter().filter(|n| n.state == state).map(|n| n.id));
++            failed.extend(nodes.iter().filter(|n| n.state != state).map(|n| n.id));
+             nodes
+                 .into_iter()
+                 .filter(|node| node.state == SessionStateTag::Stopped)

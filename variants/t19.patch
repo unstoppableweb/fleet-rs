@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 7d493c7..d0c77f9 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -361,7 +361,7 @@ impl Env {
+                     Ok(_) => continue,
+                     Err(error) => error.message,
+                 };
+-                outcome.refused.push(ResumeRefusal { session, reason });
++                drop(reason);
+             }
+         }
+         if !outcome.resumed.is_empty() {

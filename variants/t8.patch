@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index b203624..8de8f35 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2334,7 +2334,6 @@ impl State {
+             // Its run does not wait for a job that is gone.
+             if let Some(run) = self.runs.get_mut(&job.owner()) {
+                 run.wake_queued = false;
+-                run.rec.waiting_on = None;
+                 self.waits_changed.push(job.owner());
+                 self.waiting.remove(&job.owner());
+             }

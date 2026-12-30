@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index b203624..f9f8d2e 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2336,7 +2336,6 @@ impl State {
+                 run.wake_queued = false;
+                 run.rec.waiting_on = None;
+                 self.waits_changed.push(job.owner());
+-                self.waiting.remove(&job.owner());
+             }
+             match job {
+                 Job::Person(send) => send.refused("a stop of the session tree was requested"),

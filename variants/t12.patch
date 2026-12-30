@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index a2c01fd..849e320 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3003,7 +3003,6 @@ impl Inner {
+             self.publish_waits(&mut st);
+             for job in &doomed {
+                 self.report_unsent(&st, job.owner(), job.followups());
+-                self.tell_lost(&st, job.owner(), job.senders());
+             }
+             doomed
+         };

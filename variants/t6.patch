@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index b203624..ef52db7 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2325,7 +2325,7 @@ impl State {
+         let mut doomed = Vec::new();
+         let mut keep = VecDeque::with_capacity(tree.queue.len());
+         for job in tree.queue.drain(..) {
+-            let below = matches!(&job, Job::Spawn(j) if in_tree.contains_key(&j.parent));
++            let below = matches!(&job, Job::Spawn(j) if ends(&j.parent));
+             if !below && !ends(&job.owner()) {
+                 keep.push_back(job);
+                 continue;

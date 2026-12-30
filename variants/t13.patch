@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index b203624..6866c66 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -298,7 +298,7 @@ impl Job {
+     pub(super) fn senders(&self) -> &[(SessionId, String)] {
+         match self {
+             // Before a retry, the agent had the text.
+-            Self::Resume(j) if j.retry.is_none() => {
++            Self::Resume(j) => {
+                 j.authority.as_ref().map_or(&[], |auth| &auth.senders)
+             }
+             _ => &[],

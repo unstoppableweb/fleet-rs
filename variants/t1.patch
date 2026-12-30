@@ -1,0 +1,602 @@
+diff --git a/crates/fleet-daemon/src/broker/catalog.rs b/crates/fleet-daemon/src/broker/catalog.rs
+index 3573a1b29..4780b640c 100644
+--- a/crates/fleet-daemon/src/broker/catalog.rs
++++ b/crates/fleet-daemon/src/broker/catalog.rs
+@@ -262,8 +262,7 @@ more autonomy than you, or its mode cannot be verified), `conflict` (delegate is
+ const STOP_DESC: &str = "\
+ Stop one of your delegates. With `scope: session` (default) only that delegate is stopped: any delegates \
+ it started keep running and will still report to it. With `scope: tree` the delegate and everything below \
+-it is stopped. When the delegate itself does not stop, the call fails, but the delegates below it can \
+-have ended all the same. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
++it is stopped. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
+ Stopping a delegate is final (it \
+ cannot be resumed); its result so far stays readable with `fleet_delegate_output`. Stopping is \
+ idempotent.
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 01446d592..a843efbf5 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1108,10 +1108,9 @@ impl SessionHooks for Hooks {
+         }
+     }
+ 
+-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId], stays: Option<SessionId>) {
++    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
+         if let Some(inner) = self.0.upgrade() {
+-            let ends = sessions.iter().map(|id| (*id, Some(*id) != stays));
+-            inner.tree_stopping(tree, &ends.collect());
++            inner.tree_stopping(tree, sessions);
+         }
+     }
+ }
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index a2c01fd1c..7ce3bdc24 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -7,7 +7,7 @@
+ //! run `settling` so that no other path settles it in between.
+ //! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
+ 
+-use std::collections::{HashMap, HashSet};
++use std::collections::HashSet;
+ use std::ops::Bound::{Excluded, Unbounded};
+ use std::sync::{Arc, Weak};
+ use std::time::Duration;
+@@ -2731,8 +2731,8 @@ impl Inner {
+         let continues = Self::continues(run, outcome.status);
+         // A silent settlement (the parent stopped it) still wakes a parent
+         // waiting for its delegates when it was the last: nothing else would
+-        // ever end that parent's run. Not a tree stop's: that parent was asked to
+-        // stop, too. If it lives on, `reconcile_parent_wait_locked` ends its wait.
++        // ever end that parent's run. Not a tree stop's: that parent is going
++        // away too, and the stop stays silent.
+         let last_for_waiting = !continues
+             && outcome.reason.as_deref() != Some("ancestor_stopped")
+             && st.kids_of(parent) == 1
+@@ -2994,16 +2994,14 @@ impl Inner {
+     /// rooted at `tree`: cancel the delegations of those sessions that are
+     /// still waiting in the queue, and the spawns that are starting a session
+     /// under them right now (they would otherwise start under a stopped
+-    /// ancestor, past the stop's walk). Only that tree's state is touched. `false`: this
+-    /// session did not close, so its own start and work go on.
+-    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &HashMap<SessionId, bool>) {
++    /// ancestor, past the stop's walk). Only that tree's state is touched.
++    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
++        let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
+         let doomed = {
+             let mut st = self.state.lock();
+-            let doomed = st.cancel_in(tree, ids);
+-            self.publish_waits(&mut st);
++            let doomed = st.cancel_in(tree, &in_tree);
+             for job in &doomed {
+                 self.report_unsent(&st, job.owner(), job.followups());
+-                self.tell_lost(&st, job.owner(), job.senders());
+             }
+             doomed
+         };
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index b203624c5..84d470d41 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -297,10 +297,7 @@ impl Job {
+     /// The senders of a follow-up, each with its own words.
+     pub(super) fn senders(&self) -> &[(SessionId, String)] {
+         match self {
+-            // Before a retry, the agent had the text.
+-            Self::Resume(j) if j.retry.is_none() => {
+-                j.authority.as_ref().map_or(&[], |auth| &auth.senders)
+-            }
++            Self::Resume(j) => j.authority.as_ref().map_or(&[], |auth| &auth.senders),
+             _ => &[],
+         }
+     }
+@@ -2305,39 +2302,31 @@ impl State {
+     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
+     /// in the tree rooted at `root`): cancels the spawns of the tree that are
+     /// starting a session under them, and removes the queued work of those
+-    /// sessions. `false`: this one did not close, so its own start and work stay.
+-    /// Returns the cancelled work of delegations (to settle); a
++    /// sessions. Returns the cancelled work of delegations (to settle); a
+     /// queued notice turn just never happens.
+-    pub(crate) fn cancel_in(
+-        &mut self,
+-        root: SessionId,
+-        in_tree: &HashMap<SessionId, bool>,
+-    ) -> Vec<Job> {
++    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
+         let Some(tree) = self.trees.get_mut(&root) else {
+             return Vec::new();
+         };
+-        let ends = |id: &SessionId| in_tree.get(id) == Some(&true);
+         for (child, spawn) in &tree.spawning {
+-            if in_tree.contains_key(&spawn.parent) || ends(child) {
++            if in_tree.contains(&spawn.parent) || in_tree.contains(child) {
+                 spawn.cancel_for_stop(*child, &mut self.intents);
+             }
+         }
+         let mut doomed = Vec::new();
+         let mut keep = VecDeque::with_capacity(tree.queue.len());
+         for job in tree.queue.drain(..) {
+-            let below = matches!(&job, Job::Spawn(j) if in_tree.contains_key(&j.parent));
+-            if !below && !ends(&job.owner()) {
++            let hit = match &job {
++                Job::Spawn(j) => in_tree.contains(&j.parent) || in_tree.contains(&j.child),
++                Job::Resume(j) => in_tree.contains(&j.child),
++                Job::Person(j) => in_tree.contains(&j.generation.child),
++                Job::Wake { parent } => in_tree.contains(parent),
++            };
++            if !hit {
+                 keep.push_back(job);
+                 continue;
+             }
+             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+-            // Its run does not wait for a job that is gone.
+-            if let Some(run) = self.runs.get_mut(&job.owner()) {
+-                run.wake_queued = false;
+-                run.rec.waiting_on = None;
+-                self.waits_changed.push(job.owner());
+-                self.waiting.remove(&job.owner());
+-            }
+             match job {
+                 Job::Person(send) => send.refused("a stop of the session tree was requested"),
+                 Job::Wake { .. } => {}
+@@ -3045,7 +3034,7 @@ mod tests {
+         assert!(st.take_queued(root, other).is_some());
+         assert!(st.take_followup(d).is_some());
+         assert_eq!(st.take_mail(me).len(), 1);
+-        let doomed = st.cancel_in(root, &HashMap::from([(me, true)]));
++        let doomed = st.cancel_in(root, &HashSet::from([me]));
+         assert_eq!(doomed.len(), 1, "the spawn of a stopped parent");
+         assert_eq!(st.queued_bytes, 0);
+         // Restoring taken mail puts it (and its bytes) back, in order.
+@@ -3085,57 +3074,20 @@ mod tests {
+         assert_eq!(st.pump(root, 8, &reservation_issuer()).len(), 2);
+         let (ta, tb) = (token(&st, a), token(&st, b));
+         st.note_intent(a, "launch_failed", true);
+-        assert_eq!(st.cancel_in(root, &HashMap::from([(under, true)])).len(), 0);
++        assert_eq!(st.cancel_in(root, &HashSet::from([under])).len(), 0);
+         assert!(ta.is_cancelled() && !tb.is_cancelled());
+         assert_eq!(st.intents[&a].reason, "ancestor_stopped");
+         assert!(st.intents[&a].silent);
+         // Another tree's state is not looked at.
+         let ts = token(&st, b);
+         assert_eq!(
+-            st.cancel_in(SessionId::new(), &HashMap::from([(elsewhere, true)]))
++            st.cancel_in(SessionId::new(), &HashSet::from([elsewhere]))
+                 .len(),
+             0
+         );
+         assert!(!ts.is_cancelled());
+     }
+ 
+-    /// `stays` did not close: its work goes on, the start below it ends. `ends` waits no more. Its
+-    /// retry follows a text that the agent had, so nobody reads that the text was lost.
+-    #[test]
+-    fn a_tree_stop_keeps_the_work_of_a_session_that_did_not_close() {
+-        let (root, mut st) = (SessionId::new(), State::default());
+-        let (stays, ends) = (idle_delegate(&mut st, root), idle_delegate(&mut st, root));
+-        for parent in [stays, ends] {
+-            st.runs.get_mut(&parent).unwrap().wake_queued = true;
+-            st.push_job(root, Job::Wake { parent }, false);
+-        }
+-        st.push_job(root, spawn_job(SessionId::new(), stays, root, "p"), false);
+-        let mut retry = resume(ends, "again");
+-        if let Job::Resume(job) = &mut retry {
+-            job.retry = Some(RetryWait {
+-                capacity: None,
+-                id: Uuid::now_v7(),
+-                cancel: CancellationToken::new(),
+-                reopening: false,
+-            });
+-            job.authority = Some(QueuedAuthority {
+-                floor: PermissionMode::Ask,
+-                processes: crate::reach::HarnessProcesses::default(),
+-                senders: vec![(root, "sent before".into())],
+-                followups: Vec::new(),
+-            });
+-        }
+-        st.push_job(root, retry, false);
+-        st.waits_changed.clear();
+-        let doomed = st.cancel_in(root, &HashMap::from([(stays, false), (ends, true)]));
+-        assert_eq!((doomed.len(), st.trees[&root].queue.len()), (2, 1));
+-        assert_eq!(doomed.iter().flat_map(Job::senders).count(), 0);
+-        assert!(st.runs[&stays].wake_queued && !st.runs[&ends].wake_queued);
+-        assert_eq!(st.runs[&ends].rec.waiting_on, None);
+-        assert_eq!(st.waiting, BTreeSet::from([stays]));
+-        assert!(st.waits_changed.contains(&ends));
+-    }
+-
+     #[test]
+     fn delegates_are_never_pinned_but_top_level_sessions_are() {
+         let root = SessionId::new();
+diff --git a/crates/fleet-daemon/src/error.rs b/crates/fleet-daemon/src/error.rs
+index 2e520d324..98cc4368f 100644
+--- a/crates/fleet-daemon/src/error.rs
++++ b/crates/fleet-daemon/src/error.rs
+@@ -22,8 +22,6 @@ pub(crate) enum UnsentCause {
+     /// A stop of the session ended its reopen.
+     ReopenStopped,
+     HeldSenderRefused,
+-    /// The caller may not act on this session, or Fleet could not compare them.
+-    CallerRefused,
+     /// Reports that another turn has left the queue: the same message can go now.
+     ReportsLeft,
+     /// A running turn blocked a scheduled send that cannot be steered.
+diff --git a/crates/fleet-daemon/src/scheduled/outcome.rs b/crates/fleet-daemon/src/scheduled/outcome.rs
+index 3b1b914b7..ab9f89dc1 100644
+--- a/crates/fleet-daemon/src/scheduled/outcome.rs
++++ b/crates/fleet-daemon/src/scheduled/outcome.rs
+@@ -54,7 +54,6 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
+                 | UnsentCause::WaitExpiryCheck
+                 | UnsentCause::ReopenStopped
+                 | UnsentCause::HeldSenderRefused
+-                | UnsentCause::CallerRefused
+                 | UnsentCause::ReportsLeft
+                 | UnsentCause::WakeOpenRefused
+                 | UnsentCause::OpeningInProgress
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 1ca322149..3c87a0e9d 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -2929,7 +2929,7 @@ impl Actor {
+                     self.closing_ancestor = true;
+                     self.emit_ancestor_notice(
+                         "ancestor_stopped",
+-                        "a stop of an ancestor session was requested",
++                        "an ancestor session was stopped",
+                     );
+                 }
+                 self.stop_accepted = accepted;
+diff --git a/crates/fleet-daemon/src/sessions/hooks.rs b/crates/fleet-daemon/src/sessions/hooks.rs
+index b597d1dfa..577c53c43 100644
+--- a/crates/fleet-daemon/src/sessions/hooks.rs
++++ b/crates/fleet-daemon/src/sessions/hooks.rs
+@@ -523,10 +523,9 @@ pub trait SessionHooks: Send + Sync + 'static {
+ 
+     /// A tree stop is about to stop `sessions` (the named session and all its
+     /// descendants known so far), all of them in the session tree rooted at
+-    /// `tree`. Called again for the sessions found by each re-walk. `stays` did not close:
+-    /// only the starts below it end.
+-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId], stays: Option<SessionId>) {
+-        let _ = (tree, sessions, stays);
++    /// `tree`. Called again for the sessions found by each re-walk.
++    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
++        let _ = (tree, sessions);
+     }
+ 
+     /// `session`'s running turn entered its harness's native wait for its
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index b60ed9a32..7ee4ac1d5 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -434,21 +434,16 @@ pub(super) async fn check_target(
+     id: SessionId,
+     live: Option<&Live>,
+ ) -> ServiceResult<()> {
+-    let refused = |error: ServiceError| error.unsent(UnsentCause::CallerRefused);
+     let Some(live) = live else {
+-        let row = env.load(id).await.map_err(|mut error| {
+-            let text = format!("Fleet could not compare the permissions of session {id}");
+-            error.message = format!("{text}, so it went no further: {}", error.message);
+-            refused(error)
+-        })?;
+-        return Reach::check_target_mode(auth, id, row.permission_mode).map_err(refused);
++        let row = env.load(id).await?;
++        return Reach::check_target_mode(auth, id, row.permission_mode);
+     };
+     let ceiling = {
+         let settings = live.settings.lock();
+         let turn = *live.turn_mode.lock();
+         super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
+     };
+-    Reach::check_target_mode(auth, live.id, ceiling).map_err(refused)
++    Reach::check_target_mode(auth, live.id, ceiling)
+ }
+ 
+ impl Env {
+diff --git a/crates/fleet-daemon/src/sessions/ops/close.rs b/crates/fleet-daemon/src/sessions/ops/close.rs
+index f51550689..804f8a438 100644
+--- a/crates/fleet-daemon/src/sessions/ops/close.rs
++++ b/crates/fleet-daemon/src/sessions/ops/close.rs
+@@ -288,7 +288,7 @@ impl Env {
+                 notice: Notice {
+                     severity: Severity::Info,
+                     code: "ancestor_stopped".into(),
+-                    message: "a stop of an ancestor session was requested".into(),
++                    message: "an ancestor session was stopped".into(),
+                     limit: None,
+                     compaction: None,
+                 },
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 7d493c772..36bef19bd 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -146,12 +146,9 @@ impl Env {
+         self.check_open()?;
+         // Snapshot the exact stopped descendants before any row edits or
+         // reopen. Tree-scope authorization and execution share this list.
+-        let mut failed = Vec::new();
+         let stopped: Vec<SessionId> = if scope == StopScope::Tree {
+-            let nodes = self.subtree(id).await?;
+-            let state = SessionStateTag::Failed;
+-            failed.extend(nodes.iter().filter(|n| n.state == state).map(|n| n.id));
+-            nodes
++            self.subtree(id)
++                .await?
+                 .into_iter()
+                 .filter(|node| node.state == SessionStateTag::Stopped)
+                 .map(|node| node.id)
+@@ -352,17 +349,6 @@ impl Env {
+                     }
+                 }
+             }
+-            // Named only: the person opens each of them by itself.
+-            for session in failed {
+-                let reason = match self.get_session(session).await.map(|row| row.state) {
+-                    Ok(SessionState::Failed { reason }) => {
+-                        format!("session {session} failed ({reason}); only a person can resume it")
+-                    }
+-                    Ok(_) => continue,
+-                    Err(error) => error.message,
+-                };
+-                outcome.refused.push(ResumeRefusal { session, reason });
+-            }
+         }
+         if !outcome.resumed.is_empty() {
+             tracing::info!(
+diff --git a/crates/fleet-daemon/src/sessions/tree.rs b/crates/fleet-daemon/src/sessions/tree.rs
+index 488980ec6..5053eda3c 100644
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -9,8 +9,7 @@
+ //!   level (`sessions::descendants`): O(subtree), iterative, no recursion,
+ //!   capped at [`MAX_TREE`] sessions;
+ //! - the named session goes first (so it can start nothing new), then its
+-//!   descendants, with at most [`TREE_CONCURRENCY`] in flight. They are stopped
+-//!   also when the named session does not close, unless the caller may not stop it;
++//!   descendants, with at most [`TREE_CONCURRENCY`] in flight;
+ //! - a descendant is told why before it goes: a stopped one gets an
+ //!   `ancestor_stopped` notice, an interrupted one `ancestor_interrupted`;
+ //! - a stop re-walks the tree for sessions created while it was running
+@@ -29,7 +28,7 @@ use super::actor::{CallError, ClosePolicy, Command};
+ use super::ops::check_target;
+ use super::{SessionManager, env::Env};
+ use crate::ctx::Caller;
+-use crate::error::{ServiceError, ServiceResult, UnsentCause};
++use crate::error::{ServiceError, ServiceResult};
+ use crate::reach::{CallerAuthority, Reach};
+ 
+ /// Largest subtree a tree operation accepts.
+@@ -47,8 +46,6 @@ pub(super) struct TreeStop {
+     announced: std::sync::Once,
+     tree: SessionId,
+     ids: Vec<SessionId>,
+-    /// The named session, when it did not close: only the starts below it end.
+-    stays: Option<SessionId>,
+ }
+ 
+ impl TreeStop {
+@@ -60,14 +57,13 @@ impl TreeStop {
+             ids: std::iter::once(root)
+                 .chain(nodes.iter().map(|node| node.id))
+                 .collect(),
+-            stays: None,
+         }
+     }
+ 
+     pub(super) fn announce(&self, env: &Env) {
+         if let Some(hooks) = env.hooks() {
+             self.announced
+-                .call_once(|| hooks.tree_stopping(self.tree, &self.ids, self.stays));
++                .call_once(|| hooks.tree_stopping(self.tree, &self.ids));
+         }
+     }
+ }
+@@ -139,7 +135,7 @@ impl Env {
+         let tree = self.get_session(root).await?.root;
+         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
+         let auth = &self.check_targets(admission, &stopping.ids).await?;
+-        let closed = self.close_session(
++        self.close_session(
+             root,
+             CloseMode::Stop,
+             ClosePolicy::Stop,
+@@ -147,22 +143,14 @@ impl Env {
+             Some(Arc::clone(&stopping)),
+             admission,
+             None,
+-        );
++        )
++        .await?;
+         let mut attempted: HashSet<SessionId> = HashSet::new();
+         let mut failures: Vec<(SessionId, ServiceError)> = Vec::new();
+-        if let Err(error) = closed.await {
+-            if error.unsent_cause == Some(UnsentCause::CallerRefused) {
+-                return Err(error);
+-            }
+-            // The root did not stop. The sessions below it still do.
+-            failures.push((root, error));
+-        }
+         let mut end = None;
+         for round in 0..=MAX_ROUNDS {
+             // In this order a start that is too early to be ended here has a row below.
+-            let mut found = TreeStop::new(tree, root, &nodes);
+-            found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
+-            found.announce(self);
++            TreeStop::new(tree, root, &nodes).announce(self);
+             #[cfg(feature = "test-support")]
+             self.close_pauses.tree_stop.pause(root).await;
+             // After a failed read the last list counts, and the next round reads again.
+@@ -194,18 +182,13 @@ impl Env {
+         }
+         let ids = failures.iter().take(20).map(|(id, _)| id.to_string());
+         let ids = ids.collect::<Vec<_>>().join(", ");
+-        let first = self.get_session(failures.first().map_or(root, |(id, _)| *id));
+-        let see = first.await.map(|row| format!("see \"{}\" ", row.title));
+-        let see = see.unwrap_or_default();
+         let left = match failures.len() {
+             0 => "The root is stopped".to_owned(),
+-            n => format!("{n} of the tree did not stop ({see}{ids})"),
++            n => format!("{n} of the tree did not stop ({ids})"),
+         };
+         let (error, rest) = match (end, failures.into_iter().next()) {
+             (None, None) => return Ok(()),
+-            // Nothing is below the root.
+-            (None, Some((_, first))) if attempted.is_empty() => return Err(first),
+-            (None, Some((_, first))) => (first, "the others had ended when this was read"),
++            (None, Some((_, first))) => (first, "the others are stopped"),
+             (Some(end), _) => (end, "more can still run below, so stop the tree again"),
+         };
+         let text = format!("{left}, {rest}: {}", error.message);
+diff --git a/crates/fleet-mcp/src/server.rs b/crates/fleet-mcp/src/server.rs
+index d84094055..2815bf8de 100644
+--- a/crates/fleet-mcp/src/server.rs
++++ b/crates/fleet-mcp/src/server.rs
+@@ -331,7 +331,7 @@ struct ResumedView {
+     state: &'static str,
+     /// Sessions reopened by this call (empty: nothing was stopped).
+     resumed: Vec<String>,
+-    /// Stopped descendants that could not be reopened, and failed ones, with the reason.
++    /// Stopped descendants that could not be reopened, with the reason.
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     refused: Vec<RefusedView>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+diff --git a/crates/fleet-protocol/src/response.rs b/crates/fleet-protocol/src/response.rs
+index e3011c7ad..b4868ca23 100644
+--- a/crates/fleet-protocol/src/response.rs
++++ b/crates/fleet-protocol/src/response.rs
+@@ -1365,8 +1365,7 @@ pub struct ResumeOutcome {
+     /// Newly reopened descendants with saved choices to reaffirm.
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub model_reaffirm: Vec<ResumeReaffirmation>,
+-    /// Stopped descendants that could not be reopened, and failed ones, which
+-    /// only the person resumes, one by one (tree scope only).
++    /// Stopped descendants (tree scope only) that could not be reopened.
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub refused: Vec<ResumeRefusal>,
+ }
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index ee60bf888..deee253fe 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -751,7 +751,7 @@ daemon restart without a persisted counter or deleted-child records.
+     stopped descendants, but only as `parked`: starting a process per
+     delegate of a large tree at once is what admission exists to prevent, and
+     a parked delegate resumes on its first message anyway; those that cannot
+-    be reopened, and each failed one, are listed in the answer (`refused`), not failed.
++    be reopened are listed in the answer (`refused`), not failed.
+   - *Fork* (`fork_session`, `fleet session fork`, `fleet_session_fork`, the
+     GUI's **Fork** in the session's `…` menu) makes a **new top-level session
+     in the same worktree** (or cwd) from a settled one, with the source's
+@@ -9449,8 +9449,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
+     pair as a parked choice. It does not open the harness or send a prompt.
+   - *Operations while unresolved.* Send, compaction, normal close, park,
+     stop and idle parking check the stored attempt, not the retry timer.
+-    The root passes this check before its close cancels its broker work.
+-    When it does not pass, a tree stop ends only what is below it.
++    The root passes this check before a tree stop cancels broker work.
+     They wait or refuse while it owns work; an orphan cannot send or
+     compact until reaffirmed. Keep both the prior confirmation and a new
+     edit intent in the store until the edit settles. A rejection with the
+@@ -10731,12 +10730,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+   Each stop that an agent session asks for first compares the agent with the session:
+   with the mode that a live harness runs, else with the mode that the row shows. A
+   tree stop compares each session of the tree before the first one changes, a tree
+-  interrupt each live one, so a refusal changes nothing. When the named session does
+-  not close for another reason, the sessions below it are stopped all the same. From
+-  then on it is only their parent: its own start and what waits for it go on. When Fleet
+-  cannot compare it any more, the stop ends there and says so. When a
+-  tree stop cannot stop each session, the answer gives their number, the title of the
+-  first one and at most 20 IDs. When it did
++  interrupt each live one, so a refusal changes nothing. When a tree stop cannot
++  stop each session, the answer gives their number and at most 20 IDs. When it did
+   not see the end of the tree, the answer is an error that says so. A stop takes
+   each message that waits behind the run or in the queue of the tree, or that is on
+   its way to the harness (the store has it as `held`), so nothing starts a run with
+@@ -11246,9 +11241,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+       agent whose `fleet_delegate_stop` runs has no line. A successful stop answer
+       names the follow-up (`unsent_followups`). After a stop that failed, only the
+       notice in the transcript names a follow-up that was dropped.
+-      There is also no line after a restart, or for a retry that waits in the
+-      queue: the agent had its text. A tree stop tells the senders as each other
+-      stop does. Fleet sends nothing again by itself.
++      There is also no line at a tree stop of the
++      delegate for a text in the queue, or after a restart. Fleet sends nothing
++      again by itself.
+     - A line about a lost message starts a turn in an idle tab only if Fleet
+       did not start the last turn of the tab with a line, and only if the tab is
+       not in plan mode and has no open plan, question or interruption
+@@ -11351,8 +11346,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     unless it is a delegate waiting for its delegates (its turn over) and this
+     was its last one: nothing else would ever wake it to end its run, so it
+     gets that notice turn like any other. A tree stop's settlement
+-    (`ancestor_stopped`) stays silent: that parent was asked to stop, too. When it
+-    lives on, its run ends all the same.
++    (`ancestor_stopped`) stays silent: that parent is going away too.
+   - *What is left.* Every notice (a turn of its own or a `[delegate update]`
+     lead) ends with how many of the recipient's delegates are still running
+     or queued (`(2 of your delegates are still running; …)`, or `(none of your
+diff --git a/skills/fleet-cli/SKILL.md b/skills/fleet-cli/SKILL.md
+index 254981e9d..0ab1c4086 100644
+--- a/skills/fleet-cli/SKILL.md
++++ b/skills/fleet-cli/SKILL.md
+@@ -1719,8 +1719,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
+   interrupt a session with a higher permission mode than its own. A stop also looks at parked
+   and stopped sessions, an interrupt at live ones only. With `--tree`, one such session refuses
+   the whole command and nothing changes. When `stop --tree` cannot stop all, the error gives
+-  the number, the title of the first one and at most 20 session IDs. If it says that more can
+-  still run, stop the tree again. The descendants are stopped also when the named session is not: then stop the tree again.
++  the number and at most 20 session IDs. If it says that more can still run, stop the tree again.
+   Stopping only the
+   parent ends pending retries for its delegates. Other delegate work continues.
+   A stopped session is resumed by the next `send` (if it can resume).
+@@ -1739,8 +1738,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
+   also clears any interruption record without sending a continuation. What its delegates reported
+   meanwhile waits for your next `send`. `--tree` also reopens its stopped descendants, as
+   `parked` (each starts on its first message; any that cannot resume are listed on
+-  stderr, also each failed one, which only the person can resume, one by one). It is refused, with
+-  the reason, when the harness cannot resume or no
++  stderr). It is refused, with the reason, when the harness cannot resume or no
+   conversation id was recorded; a live session is left alone. Use it after a
+   daemon restart or crash left sessions stopped, and to undo a `stop`. A delegate you
+   resume can then be messaged again by its parent.
+diff --git a/skills/fleet-mcp/SKILL.md b/skills/fleet-mcp/SKILL.md
+index ae5aaf451..4c7bf98a9 100644
+--- a/skills/fleet-mcp/SKILL.md
++++ b/skills/fleet-mcp/SKILL.md
+@@ -468,8 +468,7 @@ Create and change things:
+ - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
+   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
+   interruption record without sending a continuation. Refused, with the reason, if it cannot resume. `scope:
+-  tree` also reopens stopped delegates, as parked (lazy). `refused` names those that it cannot
+-  reopen, and each failed one: only the person can resume that, one by one.
++  tree` also reopens stopped delegates, as parked (lazy).
+   During session start or resume, Fleet can retry a Claude or Codex spawn once
+   if the program file is missing.
+   If the file is still missing after the retry, Codex returns an internal
+@@ -597,9 +596,8 @@ Destructive (confirm with the user first):
+   A session with a higher permission mode than yours is refused, also a parked one. With
+   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
+   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
+-  When a tree stop cannot stop all, the error gives the number, the title of the first one and at
+-  most 20 session IDs. If it says that more can still run, stop the tree again. The delegates are stopped also when the
+-  named session is not: then stop the tree again.
++  When a tree stop cannot stop all, the error gives the number and at most 20 session IDs. If it
++  says that more can still run, stop the tree again.
+   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
+   not return the result yet. A second Stop joins the active stop. Check the
+   session before you resume it. A timeout alone does not confirm acceptance.
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index 3cbb8f57a..f9e7e3c35 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -371,8 +371,7 @@ recorded as failed, and the parent gets the reason. The first-turn check
+ still applies.
+ 
+ `fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
+-`tree`: it and everything below). When the delegate itself does not stop, a `tree` call
+-fails, but the delegates below it can have ended all the same. Stopping is idempotent and, for
++`tree`: it and everything below). Stopping is idempotent and, for
+ you, final: only a user can reopen it (`fleet session resume`). A
+ queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
+ stays readable. A stop also ends every reopen that waits for the end of the last run or for
