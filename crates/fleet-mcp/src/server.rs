@@ -331,7 +331,7 @@ struct ResumedView {
     state: &'static str,
     /// Sessions reopened by this call (empty: nothing was stopped).
     resumed: Vec<String>,
-    /// Stopped descendants that could not be reopened, with the reason.
+    /// Stopped descendants that could not be reopened, and failed ones, with the reason.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     refused: Vec<RefusedView>,
     #[serde(skip_serializing_if = "Option::is_none")]

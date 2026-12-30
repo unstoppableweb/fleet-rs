@@ -434,16 +434,21 @@ pub(super) async fn check_target(
     id: SessionId,
     live: Option<&Live>,
 ) -> ServiceResult<()> {
+    let refused = |error: ServiceError| error.unsent(UnsentCause::CallerRefused);
     let Some(live) = live else {
-        let row = env.load(id).await?;
-        return Reach::check_target_mode(auth, id, row.permission_mode);
+        let row = env.load(id).await.map_err(|mut error| {
+            let text = format!("Fleet could not compare the permissions of session {id}");
+            error.message = format!("{text}, so it went no further: {}", error.message);
+            refused(error)
+        })?;
+        return Reach::check_target_mode(auth, id, row.permission_mode).map_err(refused);
     };
     let ceiling = {
         let settings = live.settings.lock();
         let turn = *live.turn_mode.lock();
         super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
     };
-    Reach::check_target_mode(auth, live.id, ceiling)
+    Reach::check_target_mode(auth, live.id, ceiling).map_err(refused)
 }
 
 impl Env {

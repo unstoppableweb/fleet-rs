@@ -1047,6 +1047,16 @@ async fn cold_retry(fixture: &Fixture, io: &mut Socket, refused: bool) {
     };
     let told = tokio::time::timeout(WAIT, told).await;
     told.expect("the sender reads that the message did not go");
+    if refused {
+        // With the tree, the delegate stops also when the agent refuses the close again.
+        let error = call(io, stop_tree(id)).await.unwrap_err();
+        let left = format!("{id}), the others had ended when this was read: ");
+        assert!(error.message.contains(&left), "{}", error.message);
+        assert_eq!(fixture.probe.retries.swap(0, SeqCst), 1);
+        assert_eq!(sessions.get(id).await.unwrap().state, ended);
+        let below = sessions.get(sender).await.unwrap().state;
+        assert_eq!(below, SessionState::Stopped);
+    }
     fixture.probe.reject_close.store(false, SeqCst);
     fixture.probe.journal.store(false, SeqCst);
 }
@@ -1533,6 +1543,8 @@ async fn a_tree_stop_leaves_a_delegate_that_became_higher() {
     let root = fixture.rig.session(PermissionMode::FullAccess).await.id;
     let raised = fixture.rig.child(root, PermissionMode::Ask).await.id;
     let other = fixture.rig.child(root, PermissionMode::Ask).await.id;
+    let named = sessions.update(raised, Some("Raised one".into()), None, None);
+    named.await.unwrap();
     set_mode(&fixture, raised, PermissionMode::FullAccess).await;
     set_mode(&fixture, root, PermissionMode::Ask).await;
     let (closed, go) = sessions.close_pauses().close_accepted.arm(root);
@@ -1542,12 +1554,56 @@ async fn a_tree_stop_leaves_a_delegate_that_became_higher() {
     go.send(()).unwrap();
     let refused = result(&mut agent.io).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::Unauthorized);
-    let left = format!("1 of the tree did not stop ({raised}), the others are stopped: ");
+    let left = format!("1 of the tree did not stop (see \"Raised one\" {raised}), the");
     assert!(refused.message.starts_with(&left), "{}", refused.message);
     let state = async |id| sessions.get(id).await.unwrap().state;
     assert_eq!(state(raised).await, SessionState::Parked);
     assert_eq!(state(other).await, SessionState::Stopped);
     fixture.finish().await;
+}
+
+/// The row of the delegate cannot be read, so the answer has only its ID.
+#[tokio::test]
+async fn a_tree_stop_gives_the_id_of_a_delegate_that_it_cannot_read() {
+    let fixture = Fixture::new().await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let root = fixture.rig.session(PermissionMode::Ask).await.id;
+    let child = fixture.rig.child(root, PermissionMode::Ask).await.id;
+    sessions.park(child).await.unwrap();
+    break_row(&fixture, child).await;
+    let stopped = sessions.stop_scoped(root, StopScope::Tree).await;
+    let error = stopped.unwrap_err().message;
+    let left = format!("1 of the tree did not stop ({child}), the others had ended");
+    assert!(error.starts_with(&left), "{error}");
+    fixture.finish().await;
+}
+
+/// The row of the named session cannot be read when the stop compares it again.
+#[tokio::test]
+async fn a_tree_stop_ends_when_it_cannot_compare_the_named_session() {
+    let fixture = Fixture::new().await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let owner = fixture.rig.session(PermissionMode::Ask).await;
+    let mut agent = fixture.agent(&owner).await;
+    let root = fixture.rig.session(PermissionMode::Ask).await.id;
+    let child = fixture.rig.child(root, PermissionMode::Ask).await.id;
+    sessions.park(root).await.unwrap();
+    let (reached, go) = sessions.close_pauses().observed.arm(root);
+    send(&mut agent.io, stop_tree(root)).await;
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    break_row(&fixture, root).await;
+    go.send(()).unwrap();
+    let error = result(&mut agent.io).await.unwrap_err().message;
+    assert!(error.starts_with("Fleet could not compare"), "{error}");
+    assert!(sessions.is_live(child));
+    fixture.finish().await;
+}
+
+async fn break_row(fixture: &Fixture, id: SessionId) {
+    fixture.rig.kernel.deps.store.flush().await.unwrap();
+    let db = rusqlite::Connection::open(Paths::new(fixture.rig.home.path()).db).unwrap();
+    let broken = "UPDATE sessions SET data = '{}' WHERE id = ?1";
+    assert_eq!(db.execute(broken, [id.as_uuid()]).unwrap(), 1);
 }
 
 /// The agent reported a higher mode than Fleet set. A reopen uses the lower one, a stop compares
@@ -1570,26 +1626,40 @@ async fn a_parked_session_counts_with_the_mode_that_its_row_shows() {
     fixture.finish().await;
 }
 
-/// Its mode rises after the stop found it, for a tree also after the tree was compared.
+/// Its mode rises after the stop found it, for a tree also after the tree was compared. For the
+/// live one, the mode of the caller falls.
 #[tokio::test]
-async fn a_parked_session_that_became_higher_is_not_stopped() {
+async fn a_session_that_became_higher_is_not_stopped() {
+    type Ask = fn(SessionId) -> RequestBody;
+
     let fixture = Fixture::new().await;
     let sessions = &fixture.rig.kernel.sessions;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
     let mut agent = fixture.agent(&owner).await;
-    for action in [stop as fn(SessionId) -> RequestBody, stop_tree] {
+    let cases: [(Ask, bool); 3] = [(stop, false), (stop_tree, false), (stop_tree, true)];
+    for (action, live) in cases {
         let root = fixture.rig.session(PermissionMode::Ask).await.id;
         let child = fixture.rig.child(root, PermissionMode::Ask).await.id;
-        sessions.park(root).await.unwrap();
+        if !live {
+            sessions.park(root).await.unwrap();
+        }
+        let before = sessions.get(root).await.unwrap().state;
         let (reached, go) = sessions.close_pauses().observed.arm(root);
         send(&mut agent.io, action(root)).await;
         tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
-        set_mode(&fixture, root, PermissionMode::FullAccess).await;
+        let (floor, ceiling) = if live {
+            let credentials = &fixture.rig.kernel.deps.credentials;
+            credentials.lower_floor(agent.identity, PermissionMode::Plan);
+            ("plan", "ask")
+        } else {
+            set_mode(&fixture, root, PermissionMode::FullAccess).await;
+            ("ask", "full_access")
+        };
         go.send(()).unwrap();
         let refused = result(&mut agent.io).await.unwrap_err();
-        assert_refusal(refused, root, "ask", "full_access");
+        assert_refusal(refused, root, floor, ceiling);
         let state = async |id| sessions.get(id).await.unwrap().state;
-        assert_eq!(state(root).await, SessionState::Parked);
+        assert_eq!(state(root).await, before);
         assert_eq!(state(child).await, SessionState::Idle);
     }
     fixture.finish().await;

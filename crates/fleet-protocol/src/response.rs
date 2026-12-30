@@ -1365,7 +1365,8 @@ pub struct ResumeOutcome {
     /// Newly reopened descendants with saved choices to reaffirm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_reaffirm: Vec<ResumeReaffirmation>,
-    /// Stopped descendants (tree scope only) that could not be reopened.
+    /// Stopped descendants that could not be reopened, and failed ones, which
+    /// only the person resumes, one by one (tree scope only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<ResumeRefusal>,
 }
