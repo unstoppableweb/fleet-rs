@@ -26254,3 +26254,46 @@ async fn the_sender_of_a_lost_held_message_is_told_once() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_daemon_starts_and_keeps_an_unreadable_fork_or_job_row() {
+    let child = SessionId::new();
+    let id = child.as_uuid().simple();
+    let job = format!("agent-job:{child}:1");
+    for (name, insert, count) in [
+        (
+            "fork",
+            format!(
+                "INSERT INTO session_forks (child, source, source_data) VALUES (x'{id}', x'{id}', '{{\"stored\":1}}')"
+            ),
+            format!(
+                "SELECT count(*) FROM session_forks WHERE child = x'{id}' AND source_data = '{{\"stored\":1}}'"
+            ),
+        ),
+        (
+            "job",
+            format!("INSERT INTO kv (key, value) VALUES ('{job}', CAST('{{stored' AS BLOB))"),
+            format!(
+                "SELECT count(*) FROM kv WHERE key = '{job}' AND value = CAST('{{stored' AS BLOB)"
+            ),
+        ),
+    ] {
+        let rig = rig(limits(4, 4), FakeConfig::default()).await;
+        rig.kernel.shutdown().await;
+        let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+        db.execute_batch(&insert).unwrap();
+        let (paths, config) = (Paths::new(rig.home.path()), DaemonConfig::default());
+        let drivers = fake(FakeConfig::default());
+        let opened =
+            fleet_daemon::test_support::open(paths, config, drivers, Supervisor::new()).await;
+        let kernel = opened.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let read = |conn: &_| fleet_store::kv::job_warnings(conn, "agent-job:*");
+        let warnings = kernel.deps.store.read(read).await.unwrap();
+        let line = format!("Job {job} may still run. Its record is unreadable.");
+        let expected = if name == "job" { vec![line] } else { vec![] };
+        assert_eq!(warnings, expected, "{name}");
+        kernel.shutdown().await;
+        let kept: i64 = db.query_row(&count, [], |row| row.get(0)).unwrap();
+        assert_eq!(kept, 1, "{name}: the row stays as it was");
+    }
+}
