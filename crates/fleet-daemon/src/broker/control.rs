@@ -1,7 +1,7 @@
 //! Controlling delegates and messaging peers: `fleet_delegate_message`,
 //! `fleet_delegate_stop`, `fleet_send_message`.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -10,6 +10,7 @@ use fleet_core::model::{
     Delegation, DelegationPhase, DelegationStatus, DelegationWait, PermissionMode, Session,
     SessionState,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
@@ -29,8 +30,9 @@ use super::error::ToolError;
 use super::notice::mail_input;
 use super::settle::Outcome;
 use super::spawn::launch_ctx;
-use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
+use super::state::{Caps, Job, Mail, ResumeJob, Run, State, StopIntent};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
+use crate::sessions::Activity;
 
 #[cfg(test)]
 pub(super) static FAIL_DISCARD_HELD: std::sync::LazyLock<crate::test_gate::FailOnce> =
@@ -75,6 +77,29 @@ impl State {
             return Err(ServiceError::conflict(super::error::DELEGATE_RETRY_WAIT).not_sent());
         }
         Ok(())
+    }
+}
+
+/// A call of `fleet_delegate_stop` that holds its note. A caller can leave while the stop runs.
+struct StopCall<'a>(&'a Arc<Inner>, SessionId, Arc<()>);
+
+impl<'a> StopCall<'a> {
+    fn new(inner: &'a Arc<Inner>, child: SessionId, silent: bool) -> Self {
+        let mut st = inner.state.lock();
+        let calls = (st.intents.get(&child)).and_then(|note| note.calls.clone());
+        let calls = calls.unwrap_or_default();
+        st.note_intent(child, "stopped_by_parent", silent);
+        if let Some(note) = st.intents.get_mut(&child) {
+            note.calls = Some(Arc::clone(&calls));
+        }
+        Self(inner, child, calls)
+    }
+}
+
+impl Drop for StopCall<'_> {
+    fn drop(&mut self) {
+        self.2 = Arc::default(); // Before the question: this call holds the note no more.
+        self.0.stop_over(self.1);
     }
 }
 
@@ -235,7 +260,7 @@ impl Inner {
             Some(crate::reach::QueuedAuthority {
                 floor,
                 processes: processes.clone(),
-                senders: vec![caller],
+                senders: vec![(caller, text[..cut_end(&text, 80)].to_owned())],
                 followups: Vec::new(),
             })
         } else {
@@ -605,15 +630,40 @@ impl Inner {
     /// A stop of `child` takes the messages that wait behind its run and in
     /// the queue of its tree, so that nothing starts a run with them later,
     /// and tells the senders. Whether one waited in the queue.
-    pub(super) fn drop_waiting_messages(&self, st: &mut State, child: SessionId) -> bool {
+    pub(super) fn drop_waiting_messages(
+        self: &Arc<Self>,
+        st: &mut State,
+        child: SessionId,
+    ) -> bool {
         if let Some((_, _, Some(authority))) = st.take_followup(child) {
             self.report_unsent(st, child, &authority.followups);
+            self.tell_lost(st, child, &authority.senders);
         }
         let queued = st.take_queued_message(child);
         if let Some(job) = &queued {
             self.report_unsent(st, child, job.followups());
+            self.tell_lost(st, child, job.senders());
         }
         queued.is_some()
+    }
+
+    /// The agent of each sender reads that `child` did not get its text. No harness has the text.
+    /// An agent whose stop runs has it in the answer of that call.
+    pub(super) fn tell_lost(
+        self: &Arc<Self>,
+        st: &State,
+        child: SessionId,
+        senders: &[(SessionId, String)],
+    ) {
+        let stops = (st.stop_answers.get(&child)).filter(|(answer, _)| answer.strong_count() > 0);
+        for (sender, words) in senders {
+            if stops.is_none_or(|(_, callers)| !callers.contains(sender)) {
+                let (inner, sender) = (Arc::clone(self), *sender);
+                let (open, close) = [(" (", ")"), ("", "")][usize::from(words.is_empty())];
+                let line = format!("Follow-up to {child}{open}{words}{close} was not sent.");
+                tokio::spawn(async move { inner.told(sender, line, true) });
+            }
+        }
     }
 
     /// Tells the senders of `followups` that `child` does not get them, and
@@ -622,7 +672,7 @@ impl Inner {
         if followups.is_empty() {
             return;
         }
-        if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
+        if let Some(answer) = (st.stop_answers.get(&child)).and_then(|a| a.0.upgrade()) {
             answer.lock().extend(followups);
         }
         tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
@@ -662,7 +712,7 @@ impl Inner {
             return;
         }
         // Before the write: a stop that reads the store after it finds none.
-        let answer = (self.state.lock().stop_answers.get(&child)).and_then(Weak::upgrade);
+        let answer = (self.state.lock().stop_answers.get(&child)).and_then(|a| a.0.upgrade());
         if let Some(answer) = answer {
             answer.lock().extend(&held);
         }
@@ -803,18 +853,20 @@ impl Inner {
             let inner = Arc::clone(&inner);
             let authority = authority.clone();
             Box::pin(async move {
-                let floor = inner.reach.queued_sender_floor(from, &authority).await;
+                let checked = inner.reach.queued_sender_floor(from, &authority).await;
                 let row = inner.sessions.get(to).await?;
                 let ceiling = inner.sessions.autonomy(to, row.permission_mode).ceiling;
-                if ceiling.within(floor) {
+                if ceiling.within(checked.unwrap_or(PermissionMode::Plan)) {
                     return Ok(());
                 }
-                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?floor, ?ceiling, "refused queued message outside sender reach");
+                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?checked, ?ceiling, "refused queued message outside sender reach");
+                let why = checked.map_or_else(
+                    || "was refused: Fleet could not check the sender or its process".to_owned(),
+                    |floor| format!("exceeds sender authority ({floor:?} < {ceiling:?})"),
+                );
                 Err(ServiceError::new(
                     ErrorCode::Unauthorized,
-                    format!(
-                        "queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"
-                    ),
+                    format!("queued message to {to} {why}"),
                 ))
             })
         })
@@ -965,6 +1017,23 @@ impl Inner {
 
     // ---- fleet_delegate_stop ---------------------------------------------------
 
+    /// Takes the note of a `fleet_delegate_stop` away when no call holds it and the session goes
+    /// on, and asks for what the note held back.
+    pub(super) fn stop_over(self: &Arc<Self>, child: SessionId) {
+        let mut st = self.state.lock();
+        let left = |note: &StopIntent| note.calls.as_ref().map(Arc::strong_count) == Some(1);
+        // The end of the session still reads the note.
+        let ends =
+            st.ends.contains_key(&child) || self.sessions.activity(child) == Activity::Settling;
+        if ends || !st.intents.get(&child).is_some_and(left) {
+            return;
+        }
+        st.intents.remove(&child);
+        self.reconcile_parent_wait_locked(&mut st, child);
+        drop(st);
+        self.resume_held(child);
+    }
+
     pub(super) async fn tool_stop(
         self: &Arc<Self>,
         caller: SessionId,
@@ -988,10 +1057,11 @@ impl Inner {
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
             st.stop_answers
-                .retain(|_, answer| answer.strong_count() > 0);
-            let answer = st.stop_answers.entry(child).or_default();
+                .retain(|_, (answer, _)| answer.strong_count() > 0);
+            let (answer, callers) = st.stop_answers.entry(child).or_default();
             unsent = answer.upgrade().unwrap_or_default();
             *answer = Arc::downgrade(&unsent);
+            callers.push(me.id);
             let queued = st
                 .runs
                 .get(&child)
@@ -999,6 +1069,7 @@ impl Inner {
             let job = queued.then(|| st.take_queued(rec.root, child)).flatten();
             if let Some(job) = &job {
                 self.report_unsent(st, child, job.followups());
+                self.tell_lost(st, child, job.senders());
             }
             let taken = job.is_some();
             let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());
@@ -1059,13 +1130,11 @@ impl Inner {
         {
             // One that already ended reports nothing more, so a reason
             // recorded for it would never be used.
-            if !matches!(
+            let ended = matches!(
                 row.state,
                 SessionState::Stopped | SessionState::Failed { .. }
-            ) {
-                let mut st = self.state.lock();
-                st.note_intent(child, "stopped_by_parent", silent);
-            }
+            );
+            let _call = (!ended).then(|| StopCall::new(self, child, silent));
             let stop_scope = match scope {
                 ScopeArg::Session => StopScope::Session,
                 ScopeArg::Tree => StopScope::Tree,
@@ -1073,9 +1142,6 @@ impl Inner {
             if let Err(e) = self.sessions.stop_scoped(child, stop_scope).await {
                 #[cfg(test)]
                 self.gates.stop_refused.pause(child).await;
-                self.state.lock().intents.remove(&child);
-                // With the intent, the line refused the person who held it back.
-                self.resume_held(child);
                 return Err(e.into());
             }
         } else if !was_queued && !rec.status.is_terminal() {
@@ -1192,7 +1258,7 @@ impl Inner {
         let authority = crate::reach::QueuedAuthority {
             floor: mine,
             processes: processes.clone(),
-            senders: vec![caller],
+            senders: vec![(caller, String::new())],
             followups: Vec::new(),
         };
         let guard = self.peer_guard(caller, processes, to);

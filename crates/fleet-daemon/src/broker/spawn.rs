@@ -298,7 +298,7 @@ impl Inner {
                 .floor
                 .unwrap_or(PermissionMode::Plan),
             processes,
-            senders: vec![parent.id],
+            senders: vec![(parent.id, String::new())],
             followups: Vec::new(),
         };
         self.ensure_tree(parent.root).await?;
@@ -1112,30 +1112,33 @@ impl Inner {
     /// Whether `parent` may still start a delegate at the planned mode: its
     /// authority recomputed now from the processes captured when it asked,
     /// never above what it had then.
-    async fn spawn_reach(
+    pub(super) async fn spawn_reach(
         &self,
         parent: SessionId,
         mode: PermissionMode,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<(), ToolError> {
-        let floor = self.reach.queued_sender_floor(parent, authority).await;
-        if mode.within(floor) {
+        let checked = self.reach.queued_sender_floor(parent, authority).await;
+        if mode.within(checked.unwrap_or(PermissionMode::Plan)) {
             return Ok(());
         }
         tracing::warn!(
             target: "fleet::audit",
             parent = %parent,
             planned = ?mode,
-            ?floor,
+            ?checked,
             "refused queued delegate launch outside its parent's reach"
         );
-        Err(ToolError::new(
+        let why = checked.map_or_else(
+            || "but Fleet could not check the parent or its process, so it was not started; start it again".to_owned(),
+            |floor| format!("more than you have now ({floor:?}), so it was not started; ask the person, or start one at your own level"),
+        );
+        let mut error = ToolError::new(
             "policy_blocked",
-            format!(
-                "the delegate was to start with permission_mode {mode:?}, more than you have now ({floor:?}), so it was not started; \
-                 ask the person, or start one at your own level",
-            ),
-        ))
+            format!("the delegate was to start with permission_mode {mode:?}, {why}"),
+        );
+        error.retryable = checked.is_none();
+        Err(error)
     }
 
     fn abandon_spawn(

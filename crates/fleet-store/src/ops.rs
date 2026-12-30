@@ -3175,13 +3175,14 @@ impl Op {
                 .execute(params![before])?,
             Self::DiscardPendingCopies => conn.execute(
                 "UPDATE plugin_selections SET data=json_set(data,
-                    '$.generation', (data->>'generation')+1,
+                    '$.generation', coalesce(data->>'generation',0)+1,
                     '$.selection.extensions', json((
                         SELECT json_group_array(json(item.value) ORDER BY item.key)
                         FROM json_each(plugin_selections.data,'$.selection.extensions') item
                         WHERE item.value->>'pending_from' IS NULL)))
                  WHERE scope='session' AND instr(data,'pending_from') AND EXISTS (
-                    SELECT 1 FROM json_each(data,'$.selection.extensions') item
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(data) AND selection_decodes(data) THEN data END,
+                        '$.selection.extensions') item
                     WHERE item.value->>'pending_from' IS NOT NULL)", [])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
                 .prepare_cached(
@@ -3205,6 +3206,7 @@ impl Op {
             }
             Self::UpdatePluginSelection { scope, data, updated_at, required, affected } => {
                 if let SelectionScope::Project(project) = scope {
+                    crate::plugins::selection(conn, *scope)?;
                     let sessions = crate::plugins::revoke_pending(conn, *project, data)?;
                     if let Some(affected) = affected {
                         *affected.lock() = sessions;

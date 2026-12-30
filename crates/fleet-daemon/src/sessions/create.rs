@@ -685,7 +685,9 @@ impl Env {
                 "fork_origin_unknown",
                 "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
                  Its sessions cannot read live GitHub pull requests through Fleet. \
-                 To avoid the mark, start a new local session instead of a fork.",
+                 To avoid the mark, start a new local session instead of a fork. \
+                 Until Fleet can read the record, new local sessions cannot read live GitHub pull requests \
+                 through Fleet either.",
             ));
         }
         Ok(marked)

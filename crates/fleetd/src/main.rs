@@ -184,9 +184,12 @@ async fn run(args: Args) -> anyhow::Result<InstanceHold> {
     let orphans = OrphanRegistry::in_run_dir(&paths.run_dir).context("open orphan registry")?;
     lock.children = Some(orphans.clone());
     let sweeper = orphans.clone();
-    let report = tokio::task::spawn_blocking(move || sweeper.sweep())
-        .await
-        .context("orphan sweep panicked")?;
+    let report = tokio::task::spawn_blocking(move || {
+        sweeper.in_boot(fleet_daemon::boot_id());
+        sweeper.sweep()
+    })
+    .await
+    .context("orphan sweep panicked")?;
     if report.may_be_alive() || report.stale > 0 {
         tracing::info!(
             survivors = report.survivors.len(),
