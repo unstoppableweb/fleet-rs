@@ -3224,8 +3224,9 @@ impl Kernel {
                     .await;
                 Ok(S::Plugin(entry))
             }
-            R::RemovePlugin { name } => {
-                let change = self.deps.plugins.remove(&name).await?;
+            R::RemovePlugin { name, delete_lists } => {
+                let plugins = &self.deps.plugins;
+                let change = plugins.remove_with_lists(&name, delete_lists).await?;
                 self.sessions
                     .plugins_catalog_changed(change.affected_sessions)
                     .await;

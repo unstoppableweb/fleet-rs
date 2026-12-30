@@ -238,6 +238,26 @@ async fn person_can_call_help_with_escaped_stdin() {
 }
 
 #[tokio::test]
+async fn checklist_notice_says_that_saving_is_not_available() {
+    let action = json!({"kind":"call","extension":"checklist","tool":"add","arguments":{}});
+    let answer = json!({"kind":"result","text":"saved","is_error":false,"temporary":false});
+    let output = run_scripted_cli(
+        &["--json", "run", "ext", "checklist", "add", "{}"],
+        [(request(&action), reply(&answer))],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["temporary"],
+        false
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+        json!({"code":0,"message":"This version of Fleet cannot run the checklist or save a list."})
+    );
+}
+
+#[tokio::test]
 async fn typed_failures_have_fixed_diagnostics() {
     for (kind, code, message) in [
         ("invalid_input", 2, INVALID),
@@ -263,6 +283,21 @@ async fn typed_failures_have_fixed_diagnostics() {
         ("missing_session", 4, "A person must specify --session."),
         ("session_override", 4, "An agent cannot specify --session."),
         ("unknown", 5, UNKNOWN),
+        (
+            "state_unreadable",
+            3,
+            "Fleet cannot read the saved list. The tool did not run.",
+        ),
+        (
+            "state_not_saved",
+            1,
+            "Fleet did not save the change. Try again.",
+        ),
+        (
+            "state_too_large",
+            1,
+            "The list exceeds 1 MiB or a part exceeds 128 KiB. Fleet kept the previous list. Shorten the edit and try again.",
+        ),
         (
             "not_released",
             5,

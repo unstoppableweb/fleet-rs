@@ -371,7 +371,7 @@ The local socket offers `run_extension` with `ext-host` on Linux and macOS.
 Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
-Extension data is temporary. A store can reopen empty.
+Only the probe is available now. Its data is temporary. A store can reopen empty.
 
 - `fleet run ext` lists approved extension IDs. An empty list is a success.
 - `fleet run ext probe` lists tool names, descriptions and input schemas.
@@ -384,7 +384,10 @@ Extension data is temporary. A store can reopen empty.
   process, Fleet tools and approval for the extension.
 
 Read results on stdout. With `--json`, the object contains `extensions`,
-`tools`, or `text` and `is_error`. Each object also has `temporary: true`.
+`tools`, or `text` and `is_error`. The probe has `temporary: true`.
+For a saved list, `temporary: false` means Fleet saves changes before success.
+An unreadable list stops the call (exit `3`). A failed save keeps the previous
+list (exit `1`). The limits are 1 MiB per list and 128 KiB per part.
 Read the warning and diagnostics on stderr, one `{code,message}` object per
 line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
 input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`

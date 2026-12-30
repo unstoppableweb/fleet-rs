@@ -1133,6 +1133,8 @@ pub enum RequestBody {
     RemovePlugin {
         /// Plugin name.
         name: CompactString,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_lists: bool,
     },
     /// Ingests every plugin of a marketplace repository (agent-plugins
     /// `plugins/*`, or a Claude/Codex marketplace's plugin directories), or

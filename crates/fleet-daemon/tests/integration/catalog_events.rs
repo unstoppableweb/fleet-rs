@@ -548,6 +548,7 @@ async fn consent_events() {
     assert_eq!(changes.len(), 2);
     assert!(changes.contains(&mine) && changes.contains(&Catalog::Plugins));
     rig.handle(R::RemovePlugin {
+        delete_lists: false,
         name: "notes".into(),
     })
     .await;
@@ -656,6 +657,7 @@ async fn plugin_catalog_and_project_default_changes_are_announced_once_each() {
     // Removing a plugin the project's defaults enable changes both.
     rig.expect(
         R::RemovePlugin {
+            delete_lists: false,
             name: "ud-perf".into(),
         },
         &[mine, Catalog::Plugins],
@@ -664,6 +666,7 @@ async fn plugin_catalog_and_project_default_changes_are_announced_once_each() {
     // One no project uses changes the catalog only.
     rig.expect(
         R::RemovePlugin {
+            delete_lists: false,
             name: "ud-internal-mcps".into(),
         },
         &[Catalog::Plugins],
