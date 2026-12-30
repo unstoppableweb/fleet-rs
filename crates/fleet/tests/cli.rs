@@ -1416,11 +1416,18 @@ fn status_json_starts_the_daemon_and_reports_it() {
     std::fs::write(&record_path, &record).unwrap();
     let marker_path = run.join("shared-session.unknown");
     std::fs::write(&marker_path, "unknown leader\n").unwrap();
+    // The children of another boot of the computer limit nobody, also when
+    // their ids name a running program.
+    let children = serde_json::json!({"version": 1, "boot": "a0000000-0000-4000-8000-000000000000", "children": [
+        {"pid": sid, "pgid": sid, "start_time": start, "label": "old", "spawned_at": 0}
+    ]});
+    std::fs::write(run.join("children.json"), children.to_string()).unwrap();
     // This daemon refuses a stop request, so the test owns it.
     let _selected_daemon = own_daemon(Command::new(fleetd_bin()), selected.home.path());
     let status = fleet.json(&args);
     assert_eq!(status["shared_sessions"]["recorded"], 1);
     assert_eq!(status["shared_sessions"]["unknown"], true);
+    assert!(status.get("outside_callers_limited").is_none(), "{status}");
     let text = fleet.ok(&args);
     let record_line = format!("record is at {}.", record_path.display());
     let marker_line = format!("marker at {}.", marker_path.display());
