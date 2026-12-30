@@ -3114,6 +3114,29 @@ async fn refused_marker_proof_starts_no_retry() {
     assert_eq!((closed.is_ok(), matched, proven), (false, 1, false));
 }
 
+#[tokio::test]
+async fn refused_explicit_steer_drops_input_copies_before_reply() {
+    use fleet_core::attachment::paths::PreparedAttachment as Copy;
+    let (rig, mut input) = (Rig::new().await, TurnInput::text("steer"));
+    let id = rig.live_session().await;
+    let home = rig.home.path().canonicalize().unwrap();
+    let dir = home.join("attachments").join(id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("note.txt");
+    std::fs::write(&path, b"hi").unwrap();
+    let file = Arc::new(std::fs::File::open(&path).unwrap());
+    let (hold, weak) = (Arc::clone(&file), Arc::downgrade(&file));
+    input
+        .meta
+        .add_copy(Copy::bind(&home, id, &path, file).unwrap());
+    drop(hold);
+    assert!(weak.upgrade().is_some());
+    let sess = &rig.kernel.sessions;
+    let res = sess.steer_explicit_guarded(id, input, Provenance::Human, None);
+    let err = res.await.unwrap_err();
+    assert!(err.code == ErrorCode::Conflict && err.not_sent && weak.upgrade().is_none());
+}
+
 // A parked session with an unproven turnless row of process `pid`.
 async fn marker_proof_rig(pid: u32) -> (Rig, SessionId, HistoryMarkerOwner) {
     let rig = Rig::new().await;
