@@ -9,11 +9,70 @@ use fleet_core::source::clean_label_with_limit;
 use fleet_core::{ProjectId, SessionId};
 use rusqlite::Connection;
 use rusqlite::types::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::repo::{blob, fixed_json_col, query_opt, query_rows};
 use crate::types::SelectionScope;
+
+pub const MAX_EXTENSION_STATE: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct ExtensionState {
+    pub revision: i64,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ExtensionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionState(<redacted>)")
+    }
+}
+
+pub fn extension_state(
+    conn: &Connection,
+    session: SessionId,
+    plugin: &str,
+) -> Result<Option<ExtensionState>> {
+    query_opt(
+        conn,
+        "SELECT revision, CASE WHEN version=1 AND typeof(data)='blob' AND length(data)<=?3
+         AND length(digest)=32 THEN data END, CASE WHEN length(digest)=32 THEN digest END
+         FROM extension_state WHERE session=?1 AND plugin=?2",
+        vec![
+            blob(session.as_bytes()),
+            Value::Text(plugin.to_owned()),
+            Value::Integer(i64::try_from(MAX_EXTENSION_STATE).unwrap_or_default()),
+        ],
+        |row| {
+            let revision = row.get(0)?;
+            let data: Option<Vec<u8>> = row.get(1)?;
+            if let Some(data) = data
+                && revision > 0
+                && Sha256::digest(&data)[..] == row.get::<_, [u8; 32]>(2)?
+            {
+                return Ok(ExtensionState { revision, data });
+            }
+            Err(StoreError::Corrupt("invalid extension state".into()))
+        },
+    )
+}
+
+pub fn check_plugin_removal(conn: &Connection, plugin: &str) -> Result<()> {
+    let count = conn.query_row(
+        "SELECT count(*) FROM extension_state WHERE plugin=?1",
+        [plugin],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if count > 0 {
+        return Err(StoreError::SavedLists {
+            plugin: plugin.to_owned(),
+            count,
+        });
+    }
+    Ok(())
+}
 
 const CATALOG_DECODE_MESSAGE: &str = "cannot decode the plugin catalog entry (internal)";
 

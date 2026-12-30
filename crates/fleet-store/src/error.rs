@@ -13,6 +13,8 @@ pub enum StoreError {
     Constraint(String),
     #[error("plugin selection no longer exists")]
     SelectionMissing,
+    #[error("Removing {plugin} deletes {count} saved list{suffix}. Nothing was removed. To delete all lists, run `fleet plugin rm {plugin} --delete-lists`.", suffix = if *count == 1 { "" } else { "s" })]
+    SavedLists { plugin: String, count: i64 },
     /// A JSON or `MessagePack` payload could not be encoded or decoded.
     #[error("serialization error: {0}")]
     Serde(String),

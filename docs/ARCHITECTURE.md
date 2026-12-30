@@ -12304,6 +12304,14 @@ harness projections. A valid member appears as `inventory.extension` with its ID
 and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
+**Saved extension state.** Fleet keeps one versioned BLOB of at most 1 MiB
+per session UUID and catalog name in its private database. A read checks the
+length before copying and verifies the digest. Only a missing row means first
+use. A save compares the revision in the writer transaction. It never creates
+a missing parent. Session and plugin deletion cascade. Disable, update and
+close keep the row. A fork gets a new key. Database backups include the lists.
+This keeps removal atomic and avoids a second set of files to recover.
+
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
 It does not start with Fleet. Discovery does not start it either.
 The default build and install do not include it. The worker has no
