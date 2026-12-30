@@ -13780,6 +13780,8 @@ The host verifies the signed handshake and presents its six-digit code to the da
 The person compares that code in `fleet remote pair` and approves the request.
 Pending requests expire after three minutes and remain in memory only.
 Approval saves the device pin before the host sends its approval answer.
+Pairing the same device again replaces its pin even if the key is unchanged.
+Existing sessions lose access, so the controller must reconnect after approval.
 A later control session must match the pinned device, public key and kind.
 Removal epochs stop an in-flight approval from restoring a removed device.
 Remove ends the device's sessions with `session.ended{revoked}`.
