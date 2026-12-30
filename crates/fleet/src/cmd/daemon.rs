@@ -746,11 +746,13 @@ fn leftover_lines(
         lines.push(format!("warning: {way} Then repeat what was refused."));
     }
     if let Some(problem) = &status.codex_threads_problem {
+        let limit = status.earlier_registry_problem.as_ref();
+        let first = limit.map_or("", |_| "First finish the steps above. ");
         let way = match home {
             None => fleet_protocol::response::LEFTOVER_ASK.to_owned(),
             Some(home) => format!(
-                "Two steps end this: (1) Move {}/run/codex-quarantine.json to the Trash or to \
-                 another folder. Fleet still refuses until step 2 is done. (2) Restart the \
+                "{first}Two steps end this: (1) Move {}/run/codex-quarantine.json to the Trash or \
+                 to another folder. Fleet still refuses until step 2 is done. (2) Restart the \
                  computer at once. This ends running work. Keep the file (do not empty the Trash) \
                  and tell the developers of Fleet: they want to see it.",
                 safe(home.trim_end_matches('/'))
@@ -947,6 +949,11 @@ mod tests {
         assert!(last(&good, home).contains("this ends when it confirms that all ended."));
         assert!(last(&good, home).contains("only if `ps -o lstart=,command= -p <pid>` shows"));
         assert!(!last(&good, home).contains("children.json"));
+        // A caller of the kind "person" reads the same steps during the limit.
+        let mut person = limited_status();
+        person.caller.as_mut().unwrap().kind = CallerKind::Person;
+        assert_eq!(last(&person, home), last(&limited_status(), home));
+        assert!(last(&person, home).contains("(1) Restart the computer."));
         // No terminal, or an agent session in one: whom to ask, and no way.
         let mut agent = limited_status();
         agent.caller.as_mut().unwrap().kind = CallerKind::Session;
@@ -989,6 +996,7 @@ mod tests {
             let lines = leftover_lines(&status, home, &utc);
             assert_eq!(lines.len(), 1, "{lines:#?}");
             assert!(lines[0].contains("is damaged (EOF at line 1): Fleet refuses each resume"));
+            assert!(!lines[0].contains("steps above"), "{}", lines[0]);
             lines[0].clone()
         };
         let in_order = |text: &str, steps: &[&str]| {
@@ -1032,6 +1040,7 @@ mod tests {
             &[
                 "(2) Move /srv/fleet-b/run/children.json",
                 "(3) Restart the computer again at once.",
+                "First finish the steps above.",
                 "(1) Move /srv/fleet-b/run/codex-quarantine.json",
                 "(2) Restart the computer at once.",
             ],

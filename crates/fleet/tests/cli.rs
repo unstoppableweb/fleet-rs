@@ -1463,7 +1463,9 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         .create(&run)
         .unwrap();
     std::fs::write(run.join("children.json"), b"{not json").unwrap();
-    std::fs::write(run.join("codex-quarantine.json"), b"{not json").unwrap();
+    // The parser repeats a wrong value: the status must cut it.
+    let long = format!(r#"{{"threads":"{}"}}"#, "x".repeat(4096));
+    std::fs::write(run.join("codex-quarantine.json"), long).unwrap();
     // This daemon refuses a stop request, so the test owns it.
     let _daemon = own_daemon(Command::new(fleetd_bin()), fleet.home.path());
 
@@ -1473,7 +1475,8 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         .as_str()
         .expect("a problem");
     assert!(problem.contains("parsed"), "{problem}");
-    assert!(status["codex_threads_problem"].is_string(), "{status}");
+    let codex = status["codex_threads_problem"].as_str().expect("a problem");
+    assert!(codex.len() <= fleet_protocol::EARLIER_CHILD_TEXT_BYTES);
     assert_eq!(status["caller"]["kind"], "unverified");
 
     // Without the variables of an agent, so that only the pipe hides the way.
