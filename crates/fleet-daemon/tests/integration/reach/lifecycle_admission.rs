@@ -102,6 +102,10 @@ impl HarnessDriver for Driver {
             .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
             .await?;
         self.probe.retries.fetch_add(1, SeqCst);
+        if self.probe.gate_acp.load(SeqCst) {
+            self.probe.close_gate.entered.notify_one();
+            self.probe.close_gate.release.notified().await;
+        }
         let refused = self.probe.reject_close.load(SeqCst);
         let (reason, settled) = ("refused again".into(), true);
         let failure = refused.then_some(AcpFailure { reason, settled });
@@ -1048,14 +1052,25 @@ async fn cold_retry(fixture: &Fixture, io: &mut Socket, refused: bool) {
     let told = tokio::time::timeout(WAIT, told).await;
     told.expect("the sender reads that the message did not go");
     if refused {
-        // With the tree, the delegate stops also when the agent refuses the close again.
-        let error = call(io, stop_tree(id)).await.unwrap_err();
+        // With the tree, the delegate stops while the agent is asked again, which then refuses.
+        fixture.probe.gate_acp.store(true, SeqCst);
+        send(io, stop_tree(id)).await;
+        let gate = &fixture.probe.close_gate;
+        let below = async {
+            gate.entered.notified().await;
+            while sessions.get(sender).await.unwrap().state != SessionState::Stopped {
+                tokio::task::yield_now().await;
+            }
+        };
+        let below = tokio::time::timeout(WAIT, below).await;
+        below.expect("the delegate does not wait for the agent");
+        fixture.probe.gate_acp.store(false, SeqCst);
+        gate.release.notify_one();
+        let error = result(io).await.unwrap_err();
         let left = format!("{id}), the others had ended when this was read: ");
         assert!(error.message.contains(&left), "{}", error.message);
         assert_eq!(fixture.probe.retries.swap(0, SeqCst), 1);
         assert_eq!(sessions.get(id).await.unwrap().state, ended);
-        let below = sessions.get(sender).await.unwrap().state;
-        assert_eq!(below, SessionState::Stopped);
     }
     fixture.probe.reject_close.store(false, SeqCst);
     fixture.probe.journal.store(false, SeqCst);
@@ -1454,7 +1469,7 @@ async fn a_tree_stop_ends_a_first_delegate_that_starts_before_the_root_closes() 
     let pauses = fixture.rig.kernel.sessions.close_pauses();
     let root = fixture.rig.session(PermissionMode::Ask).await;
     let mut agent = fixture.agent(&root).await;
-    let (closed, go) = pauses.close_accepted.arm(root.id);
+    let (closed, go) = pauses.tree_stop.arm(root.id);
     let (reached, close) = pauses.observed.arm(root.id);
     send(&mut agent.io, stop_tree(root.id)).await;
     tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
@@ -1547,7 +1562,7 @@ async fn a_tree_stop_leaves_a_delegate_that_became_higher() {
     named.await.unwrap();
     set_mode(&fixture, raised, PermissionMode::FullAccess).await;
     set_mode(&fixture, root, PermissionMode::Ask).await;
-    let (closed, go) = sessions.close_pauses().close_accepted.arm(root);
+    let (closed, go) = sessions.close_pauses().tree_stop.arm(root);
     send(&mut agent.io, stop_tree(root)).await;
     tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
     sessions.park(raised).await.unwrap();

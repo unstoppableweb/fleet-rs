@@ -111,7 +111,7 @@ pub type Grant = (PermissionMode, HarnessProcesses);
 pub(crate) type CommitCheck = fleet_harness::spi::CommitGate;
 
 /// Shared authority checks for socket requests and scheduled delivery.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Reach {
     credentials: Arc<Credentials>,
     sessions: Arc<SessionManager>,

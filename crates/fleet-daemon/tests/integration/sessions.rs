@@ -21825,42 +21825,99 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
     }
 }
 
-/// Nobody stops the rest of the tree when the time runs out, so the caller
-/// must not read that the stop goes on.
+/// The close of the named session has no end. Its delegates close beside it, all at once, and one
+/// that starts in that time ends after it. The caller has no more time, or it joins a plain stop
+/// and leaves.
 #[tokio::test]
-async fn tree_stop_that_runs_out_of_time_is_an_error() {
-    let gate = Arc::new(Gate::new());
-    let probe = Arc::new(Probe {
-        accepted_close_gate: Some(gate.clone()),
-        acp: true,
-        ..Probe::default()
-    });
-    let rig = rig_with(limits(8, 4), probe_registry(&probe, true)).await;
-    let sessions = &rig.kernel.sessions;
-    let mut req = rig.req(Some("synthetic"), None);
-    req.harness.kind = HarnessKind::Acp;
-    let id = sessions.create(&hold_person(), req).await.unwrap().id;
-    let client = hold_client(&rig, false).await;
-    let client = client.with_timeout(Some(Duration::from_secs(30)));
-    let mut meta = hold_person().meta;
-    meta.deadline_ms = Some(25_000);
+async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
+    for leaves in [false, true] {
+        let (gate, below) = (Arc::new(Gate::new()), Arc::new(Gate::new()));
+        let driver = |gate: &Arc<Gate>, kind| ProbeDriver {
+            probe: Arc::new(Probe {
+                accepted_close_gate: Some(gate.clone()),
+                acp: kind == HarnessKind::Acp,
+                ..Probe::default()
+            }),
+            resume: true,
+            kind,
+        };
+        let drivers = DriverRegistry::new().with(Arc::new(driver(&gate, HarnessKind::Acp)));
+        let drivers = drivers.with(Arc::new(driver(&below, HarnessKind::Fake)));
+        let rig = rig_with(limits(20, 20), drivers).await;
+        let (sessions, mut ctx) = (&rig.kernel.sessions, hold_person());
+        let mut req = rig.req(Some("synthetic"), None);
+        req.harness.kind = HarnessKind::Acp;
+        let id = sessions.create(&ctx, req).await.unwrap().id;
+        let start = async || {
+            let child = sessions
+                .create_child(&hold_person(), id, rig.req(None, None))
+                .await;
+            child.unwrap().id
+        };
+        let stopped = |state: &SessionState| *state == SessionState::Stopped;
+        let mut first = id;
+        for _ in 0..17 {
+            first = start().await;
+        }
+        let (kernel, other) = (rig.kernel.clone(), rig.kernel.clone());
+        if leaves {
+            tokio::spawn(async move { other.sessions.stop(id).await });
+            gate.wait().await;
+        } else {
+            ctx.meta.deadline_ms = Some(25_000);
+        }
+        let scope = StopScope::Tree;
+        let body = RequestBody::StopSession { id, scope };
+        let start_at = tokio::time::Instant::now();
+        let stop = tokio::spawn(async move { kernel.handle(&ctx, body).await });
+        let all = tokio::time::timeout(WAIT, below.entered.acquire_many(17)).await;
+        all.expect("each close begins").unwrap().forget();
+        below.release.add_permits(18);
+        rig.wait_state(first, "stopped", stopped).await;
+        let late = start().await;
+        if leaves {
+            stop.abort();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(24).saturating_sub(start_at.elapsed())).await;
+            tokio::time::resume();
+            // Before the time of the caller ends, which is after 25 s.
+            let reply = tokio::time::timeout_at(start_at + Duration::from_millis(24_900), stop);
+            let reply = reply.await.unwrap().unwrap();
+            let error = fleet_protocol::ProtoError::from(reply.unwrap_err());
+            assert_eq!(error.code, ErrorCode::Timeout);
+            assert!(error.message.starts_with("Fleet still stops the tree. "));
+            let answer = fleet_mcp::FleetMcp::test_error_reply(error);
+            assert_eq!(answer.is_error, Some(true));
+        }
+        assert_eq!(rig.state(late).await, SessionState::Idle);
+        gate.release.add_permits(1);
+        rig.wait_state(late, "stopped", stopped).await;
+        rig.wait_state(id, "stopped", stopped).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The CLI and the app set no time limit. They wait for the result, however long the stop takes.
+#[tokio::test]
+async fn a_tree_stop_without_a_time_limit_is_answered_at_its_end() {
+    let rig = rig_with(limits(8, 4), probe_registry(&Arc::default(), true)).await;
+    let (id, ctx) = (rig.create(None, None).await.id, hold_person());
+    let (held, go) = rig.kernel.sessions.close_pauses().tree_stop.arm(id);
     let scope = StopScope::Tree;
     let body = RequestBody::StopSession { id, scope };
-    let stop = tokio::spawn(async move { client.request_with(meta, body).await });
-    gate.wait().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(25)).await;
-    tokio::time::resume();
-    let reply = tokio::time::timeout(WAIT, stop).await.unwrap().unwrap();
-    let Err(fleet_client::ClientError::Daemon(error)) = reply else {
-        panic!("the time ran out")
+    let stop = Box::pin(rig.kernel.handle(&ctx, body));
+    let later = async {
+        held.await.unwrap();
+        // Its own close has a time limit, so it ends first.
+        rig.wait_state(id, "stopped", |s| *s == SessionState::Stopped)
+            .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(45)).await;
+        tokio::time::resume();
+        go.send(()).unwrap();
     };
-    assert!(!error.stop_accepted);
-    let answer = fleet_mcp::FleetMcp::test_error_reply(error);
-    assert_eq!(answer.is_error, Some(true));
-    gate.release.add_permits(1);
-    sessions.stop(id).await.unwrap();
-    assert_eq!(rig.state(id).await, SessionState::Stopped);
+    tokio::join!(stop, later).0.unwrap();
     rig.kernel.shutdown().await;
 }
 

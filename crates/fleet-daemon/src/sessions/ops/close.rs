@@ -81,6 +81,7 @@ impl Env {
                                 .is_some_and(|current| Arc::ptr_eq(&current, &live))
                         {
                             stopping.announce(self);
+                            stopping.accepted.cancel();
                         }
                         Some((close.mode, close.result.subscribe()))
                     };
@@ -247,6 +248,10 @@ impl Env {
                         ServiceError::unavailable("ACP close recovery check timed out")
                     })??
             {
+                // This asks the agent again, which can take long.
+                if let Some(stopping) = tree_stop {
+                    stopping.accepted.cancel();
+                }
                 let closed = self.retry_cold_acp_close(session, key, record).await;
                 // Also a close that fails can store the end of the session.
                 let told = self.load(id).await.map(|row| self.cold_end(row, ancestor));

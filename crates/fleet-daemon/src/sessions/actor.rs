@@ -8023,6 +8023,9 @@ impl Actor {
                 result: tokio::sync::watch::Sender::new(None),
             });
         }
+        if let Some(stopping) = tree_stop {
+            stopping.accepted.cancel();
+        }
         #[cfg(test)]
         self.env.close_started_gate.pause(self.id).await;
         #[cfg(feature = "test-support")]
