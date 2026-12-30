@@ -1281,11 +1281,12 @@ impl Inner {
     async fn ready(&self) -> ServiceResult<()> {
         let mut rx = self.ready.subscribe();
         tokio::select! {
-            r = rx.wait_for(|ready| *ready) => {
-                r.map(|_| ()).map_err(|_| ServiceError::unavailable("worktree service stopped"))
-            }
+            biased;
             () = self.deps.shutdown.cancelled() => {
                 Err(ServiceError::unavailable("daemon is shutting down"))
+            }
+            r = rx.wait_for(|ready| *ready) => {
+                r.map(|_| ()).map_err(|_| ServiceError::unavailable("worktree service stopped"))
             }
         }
     }
@@ -1449,6 +1450,26 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_takes_priority_over_a_ready_worktree_index() {
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let kernel = crate::test_support::open(
+            crate::Paths::new(home.path()),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        kernel.worktrees.wait_ready().await.unwrap();
+        kernel.deps.shutdown.cancel();
+        for _ in 0..32 {
+            let error = kernel.worktrees.wait_ready().await.unwrap_err();
+            assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
+        }
+        kernel.shutdown().await;
+    }
 
     #[test]
     fn a_quote_in_a_path_leaves_the_command_out() {
