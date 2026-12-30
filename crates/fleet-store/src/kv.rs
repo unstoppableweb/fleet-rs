@@ -31,6 +31,12 @@ pub(crate) static BOOT: std::sync::LazyLock<Option<uuid::Uuid>> = std::sync::Laz
         .filter(|id| !id.is_nil())
 });
 
+/// The present boot of the computer. `None` on Windows and when it cannot be
+/// read. Blocking the first time.
+pub fn boot_id() -> Option<String> {
+    BOOT.map(|id| id.to_string())
+}
+
 pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
     let boot = *BOOT;
     let mut warnings = Vec::new();

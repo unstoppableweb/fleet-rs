@@ -133,7 +133,7 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    if let Some(told) = &e.told {
+    if let Some((told, _)) = &e.told {
         return told.clone();
     }
     let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
@@ -420,6 +420,7 @@ impl Inner {
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
+        let limit = limit.unwrap_or(fleet_core::model::PermissionMode::Plan);
         #[cfg(test)]
         self.gates.peer_sending.pause(parent).await;
         let mut st = self.state.lock();
@@ -923,9 +924,14 @@ impl Inner {
             {
                 return Delivery::Later;
             }
+            let run = st.runs.contains_key(&parent);
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
+            // Here, before it takes a slot.
+            if run && !batch.holds_run() {
+                return Delivery::Held;
+            }
             if fallback_only
                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
                 && now < batch.deadline(limits.notice_quiet, limits.notice_cap)
@@ -2656,7 +2662,7 @@ mod tests {
             "{text}"
         );
         let mut own = entry("", DelegationStatus::Failed, 1);
-        own.told = Some("a line of Fleet.".into());
+        own.told = Some(("a line of Fleet.".into(), false));
         let text = notice_text(&[cut, own]);
         assert!(text.starts_with("2 updates from Fleet:\n- "), "{text}");
         assert!(

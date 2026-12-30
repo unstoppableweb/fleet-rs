@@ -865,6 +865,9 @@ impl PluginService {
                 path,
                 root: Some(root),
             } => {
+                #[cfg(windows)]
+                fleet_core::check_local_path(path, true, true)
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 local_source(root).await.map_err(ServiceError::invalid)?;
                 let rel = path.strip_prefix(&*root).map_err(|_| {
                     ServiceError::invalid(format!(
@@ -905,7 +908,10 @@ impl PluginService {
                 Ok((canonical, None))
             }
             PluginSource::Git { url, rev, subdir } => {
-                if url.trim().is_empty() || url.starts_with('-') {
+                if url.trim().is_empty()
+                    || url.starts_with('-')
+                    || (cfg!(windows) && url.chars().any(char::is_control))
+                {
                     return Err(ServiceError::invalid("invalid git URL"));
                 }
                 if let Some(rev) = rev
@@ -918,8 +924,14 @@ impl PluginService {
                     .base()
                     .join("tmp")
                     .join(format!("clone-{}", uuid::Uuid::now_v7()));
-                let git_url = fleet_git::git_clone_source_arg(url.as_str())
-                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
+                let git_url = fleet_git::git_clone_source_arg(url.as_str()).map_err(|e| {
+                    let s = e.to_string();
+                    #[cfg(windows)]
+                    let s = s.strip_prefix("invalid argument: ").unwrap_or(&s);
+                    #[cfg(windows)]
+                    let s = s.split_once(": ").map_or(s, |(h, _)| h);
+                    ServiceError::invalid(s)
+                })?;
                 let git_clone = fleet_git::git_path_arg(&clone)
                     .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 let mut call = GitCall::new(["clone", "--quiet", "--depth=1"])
@@ -3020,6 +3032,7 @@ fn fingerprint<'a>(
 /// folder the person names must itself be a real folder. The folders above
 /// it are the person's own (macOS `/tmp` and `/var` are symlinks).
 async fn local_source(path: &Path) -> Result<(), String> {
+    fleet_core::check_local_path(path, cfg!(windows), true).map_err(|e| e.to_string())?;
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
@@ -4820,12 +4833,23 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_plugin_add_rejects_userinfo_file_url_without_echoing_token() {
+        use fleet_protocol::response::AttachOutcome::Failed;
         let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
         let (p, cfg) = (
             Paths::new(tmp.path().join("f")),
             crate::DaemonConfig::default(),
         );
-        let drv = crate::DriverRegistry::new();
+        std::fs::create_dir_all(&p.home).unwrap();
+        let pid = ProjectId::new();
+        let pj = format!(
+            r#"{{"id":"{pid}","slug":"d","name":"d","source":{{"kind":"remote","url":"https://e.invalid/r.git"}},"mirror_path":"C:\\m","default_branch":"main","state":{{"state":"ready"}},"created_at":0}}"#
+        );
+        let st = fleet_store::Store::open(&p.db, fleet_store::StoreConfig::default()).unwrap();
+        let pr: fleet_core::model::Project = serde_json::from_str(&pj).unwrap();
+        st.write(WriteCmd::UpsertProject(pr)).await.unwrap();
+        drop(st);
+        let drv =
+            crate::DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::default()));
         let k = crate::test_support::open(p, cfg, drv, sup).await.unwrap();
         let (url, rev, subdir) = ("file://token@host/share/repo".into(), None, None);
         let src = PluginSource::Git { url, rev, subdir };
@@ -4833,6 +4857,96 @@ mod tests {
         let bad = "token|plain path|local drive path";
         assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
         assert!(bad.split('|').all(|b| !err.message.contains(b)), "{err}");
+        let (inv, ctx) = (
+            fleet_protocol::ErrorCode::InvalidRequest,
+            crate::ctx::RequestCtx::internal(),
+        );
+        let urls = concat!(
+            "https://sec.invalid/r\u{0007}|",
+            r"\\192.0.2.1\sec\r|file:///C:/sec:tok/r"
+        );
+        for u in urls.split('|') {
+            let (url, rev, subdir) = (u.into(), None, None);
+            let s = PluginSource::Git { url, rev, subdir };
+            let e = k.deps.plugins.add(s).await.unwrap_err();
+            assert!(e.code == inv && !e.message.contains("sec"), "{u} -> {e}");
+            assert!(!e.message.starts_with("invalid arg"), "{u} -> {e}");
+        }
+        for raw in [r"\\192.0.2.1\s\r", "https://user:pass@h/r", r"C:\w\repo."] {
+            let pb = PathBuf::from(raw);
+            assert!(local_source(&pb).await.is_err());
+            let (path, root) = (pb.clone(), None);
+            let ps = PluginSource::Path { path, root };
+            let (path, root) = (pb.clone(), Some(tmp.path().into()));
+            let rp = PluginSource::Path { path, root };
+            let args = serde_json::json!({"harness":{"kind":"fake"}, "cwd": raw});
+            let req = serde_json::from_value(args).unwrap();
+            let e_att = k.worktrees.attach(&ctx, pid, pb.clone(), None).await;
+            let e_upd = k.projects.update(pid, Some(pb.clone())).await;
+            for e in [
+                k.deps.plugins.add(ps).await.unwrap_err(),
+                k.deps.plugins.add(rp).await.unwrap_err(),
+                k.sessions.create(&ctx, req).await.unwrap_err(),
+                e_att.unwrap_err(),
+                e_upd.unwrap_err(),
+                k.imports.detect(None, vec![pb]).await.unwrap_err(),
+            ] {
+                assert!(e.code == inv && !e.message.contains(raw), "{raw} -> {e}");
+            }
+        }
+        let pts = [r"\\192.0.2.1\sec\r", "https://u:sec@h/r"].map(PathBuf::from);
+        let res = k.worktrees.attach_many(&ctx, pid, pts.into()).await;
+        for r in res.unwrap() {
+            assert!(r.path.as_os_str().is_empty());
+            assert!(matches!(r.outcome, Failed(f) if f.code == inv && !f.message.contains("sec")));
+        }
         k.deps.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn daemon_local_path_doors_and_inventory() {
+        const PATH_DOORS: &str = concat!(
+            "add_project update_project attach_worktree attach_worktrees create_session ",
+            "create_session_with_turn create_session_with_turn_and_subscribe send_turn steer ",
+            "schedule_send add_plugin add_marketplace preview_marketplace detect_imports ",
+            "scan_import apply_import background_command"
+        );
+        let ms = fleet_protocol::RequestBody::METHODS;
+        assert_eq!((ms.len(), PATH_DOORS.split_whitespace().count()), (152, 17));
+        assert!(PATH_DOORS.split_whitespace().all(|m| ms.contains(&m)));
+        #[cfg(not(windows))]
+        {
+            let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
+            let p = Paths::new(tmp.path().join("f"));
+            let cfg = crate::DaemonConfig::default();
+            let drv = crate::DriverRegistry::new();
+            let drv = drv.with(Arc::new(fleet_harness::fake::FakeDriver::default()));
+            let k = crate::test_support::open(p, cfg, drv, sup).await.unwrap();
+            let d = tmp.path().join("a@b:1.");
+            let ctx = crate::ctx::RequestCtx::internal();
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("plugin.json"), r#"{"name":"demo"}"#).unwrap();
+            std::fs::write(d.join("projects.json"), "{}").unwrap();
+            let (path, root) = (d.clone(), None);
+            let ps = PluginSource::Path { path, root };
+            k.deps.plugins.add(ps).await.unwrap();
+            let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+            for args in ci.split('|') {
+                let c = GitCall::new(args.split(' ')).cwd(&d);
+                k.deps.git.run(c).await.unwrap();
+            }
+            let req = serde_json::json!({"harness":{"kind":"fake"}, "cwd": d});
+            let req = serde_json::from_value(req).unwrap();
+            k.sessions.create(&ctx, req).await.unwrap();
+            let src = fleet_core::model::ProjectSource::Local { path: d.clone() };
+            let pr = k.projects.add(&ctx, Some("demo".into()), src, None).await;
+            let pid = pr.unwrap().id;
+            k.projects.update(pid, Some(d.clone())).await.unwrap();
+            assert!(k.worktrees.attach(&ctx, pid, d.clone(), None).await.is_ok());
+            k.imports.detect(None, vec![d.clone()]).await.unwrap();
+            let kind = fleet_core::import::ImportSourceKind::Canopy;
+            k.imports.scan(kind, &d).await.unwrap();
+            k.shutdown().await;
+        }
     }
 }

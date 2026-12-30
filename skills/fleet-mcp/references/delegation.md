@@ -352,6 +352,7 @@ the notice. Do not wait for an answer: look at the state of the other agent with
 A line about a delegate that did not start comes as a completion notice does.
 
 With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
+In an open run of a delegate, a line about a lost message starts no turn.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
