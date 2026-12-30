@@ -1417,7 +1417,11 @@ impl Broker {
     ) -> ServiceResult<Page<fleet_protocol::DelegationRow>> {
         let page = self.list(parent, page).await?;
         let overdue = self.inner.overdue_receivers(&page.items).await;
+        let silent = self.inner.silent_delegates(&page.items);
         Ok(page.map_items(|delegation| fleet_protocol::DelegationRow {
+            no_sign_of_work: silent
+                .contains(&delegation.child)
+                .then(|| read::NO_SIGN_OF_WORK.to_owned()),
             notice_overdue: overdue
                 .contains(&delegation.child)
                 .then(|| read::NOTICE_OVERDUE.to_owned()),
