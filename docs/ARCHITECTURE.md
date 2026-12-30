@@ -13819,8 +13819,9 @@ import before it accepts a Slack message or checks a session's root mark for a l
 read. The active thread map comes from the imported data.
 
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
-If the daemon stops while a hosted send waits for the worktree index, Fleet answers `Unconfirmed`.
+If a hosted send times out after ten seconds waiting for the worktree index or the daemon stops during the wait, Fleet answers `Unconfirmed`.
 When the index is ready, Fleet checks sender admission again.
+An `Unauthorized` reply to a retry does not prove that the earlier attempt was not sent.
 If the worktree index is incomplete and lacks the requested worktree, Fleet answers `Unconfirmed` for any chat ID from an admitted sender.
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.

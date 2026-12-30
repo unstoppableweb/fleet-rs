@@ -128,7 +128,10 @@ impl crate::Kernel {
         };
         let (tree, project) = (request.worktree, request.project);
         let index = self.worktrees.clone();
-        index.wait_ready().await.map_err(|_| Unconfirmed)?;
+        tokio::time::timeout(Duration::from_secs(10), index.wait_ready())
+            .await
+            .map_err(|_| Unconfirmed)?
+            .map_err(|_| Unconfirmed)?;
         let unavailable = index.index_incomplete_for(tree);
         {
             let inner = remote.inner.lock();
