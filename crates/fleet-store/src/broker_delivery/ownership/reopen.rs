@@ -109,6 +109,8 @@ struct ProviderObservation {
     life: i64,
     turn: TurnId,
     transport: Option<DispatchTransport>,
+    /// Missing in rows written before this field existed.
+    boot: Option<Uuid>,
 }
 
 pub(in crate::broker_delivery) fn provider_transport(
@@ -134,6 +136,7 @@ pub(in crate::broker_delivery) fn provider_transport(
     };
     let observed: ProviderObservation = serde_json::from_str(&outcome)?;
     Ok(observed.transport.and_then(|transport| {
+        let transport = transport.of_boot(observed.boot, *crate::kv::BOOT);
         (Some(observed.life) == owner.key.life && observed.turn.as_uuid() == turn)
             .then_some((operation, transport))
     }))
@@ -216,6 +219,7 @@ pub(in crate::broker_delivery) fn provider_fence(
                 life,
                 turn,
                 transport,
+                boot: *crate::kv::BOOT,
             })?;
             &observation
         }

@@ -35,6 +35,20 @@ pub struct TransportProcess {
 pub enum DispatchTransport {
     InProcess,
     Process(TransportProcess),
+    /// Only read, never stored: a process of another boot of the computer. It is gone.
+    #[serde(skip)]
+    Ended,
+}
+
+impl DispatchTransport {
+    /// No process outlives its boot, but its group ID can name another program after it. When
+    /// one of the two boots is not known, the process itself decides.
+    pub(in crate::broker_delivery) fn of_boot(self, then: Option<Uuid>, now: Option<Uuid>) -> Self {
+        match (self, then.zip(now)) {
+            (Self::Process(_), Some((then, now))) if then != now => Self::Ended,
+            _ => self,
+        }
+    }
 }
 
 /// Claim transport permission, or record its outcome.
@@ -50,6 +64,8 @@ struct Submission {
     turn: TurnStamp,
     attempt: i64,
     transport: DispatchTransport,
+    /// Missing in rows written before this field existed.
+    boot: Option<Uuid>,
 }
 
 pub(in crate::broker_delivery) fn submission_transport(
@@ -77,9 +93,10 @@ pub(in crate::broker_delivery) fn submission_transport(
         return Ok(None);
     };
     let submission: Submission = serde_json::from_str(&outcome)?;
+    let transport = (submission.transport).of_boot(submission.boot, *crate::kv::BOOT);
     Ok(
         (Some(submission.turn) == owner.turn && Some(submission.attempt) == owner.dispatch_attempt)
-            .then_some(submission.transport),
+            .then_some(transport),
     )
 }
 
@@ -220,6 +237,7 @@ pub(in crate::broker_delivery) fn apply(conn: &Connection, change: DispatchOwner
             turn,
             attempt: number,
             transport,
+            boot: *crate::kv::BOOT,
         })?;
         &submission
     } else {
