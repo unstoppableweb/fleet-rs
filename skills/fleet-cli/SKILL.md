@@ -131,6 +131,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Under Fleet's worktree root or in an attached checkout, use a session
   bound to that worktree. Other directories need no checkout.
+  A start waits up to five seconds for Fleet to load the worktrees, and it starts no job if they
+  still load (try again later) or if the load failed (restart Fleet, then try again).
   Only the local person or that session's verified full-access agent can do this. The agent
   must be a top-level session without input from outside this computer.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
@@ -1150,6 +1152,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  An agent cannot force `wt rm`, `wt recycle`, `wt new --reuse` or `wt detach` when a session of that
+  worktree has a higher permission mode than its own, also a parked, stopped or closed one. The answer
+  names the session. Nothing changes, unless the answer says that the worktree stays and gives a
+  number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. Ask the person. Your own delegates do not count. When the
+  answer says that a session is starting there, try again. The person is not compared.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
@@ -1307,7 +1314,8 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
   changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
   no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
-  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
+  a worktree that another person or agent used, without their word. `--force` needs a named worktree,
+  also from the person, and also through MCP, where the answer names the folder that it would have taken. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped

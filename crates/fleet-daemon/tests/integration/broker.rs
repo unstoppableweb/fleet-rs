@@ -515,7 +515,7 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn init_repo(dir: &Path) {
+pub(crate) fn init_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
     std::fs::write(dir.join("README"), "hello\n").unwrap();

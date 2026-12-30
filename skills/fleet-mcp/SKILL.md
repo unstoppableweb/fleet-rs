@@ -615,6 +615,11 @@ Destructive (confirm with the user first):
 - `fleet_worktree_remove` - delete a worktree and its checkout. If a session has a peer message
   waiting, open it and start a turn to receive the message before removing. `force` discards
   waiting peer messages and uncommitted work.
+  With `force`, a session of that worktree with a higher permission mode than yours refuses the
+  call, also a parked, stopped or closed one. Nothing changes, unless the answer says that the worktree
+  stays and gives a number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. The same holds for
+  `fleet_worktree_recycle` and `fleet_worktree_reuse`. The answer names the session: ask the person.
+  Your own delegates do not count. When a session is starting there, try again.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
   folders, and the project's kept paths, are deleted without a question.
   A program that Fleet started before its last restart and that still works in the folder refuses, too.
@@ -648,7 +653,8 @@ Destructive (confirm with the user first):
   reports each PID and executable image name, and returns conflict without terminating
   processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
   may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
-  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  `worktree` it takes the most recently recycled one. `force` without `worktree` is refused for everybody,
+  also for the person: the answer names the folder that it would have taken. Requires the `worktree.reuse` daemon
   feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).
