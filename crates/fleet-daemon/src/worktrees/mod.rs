@@ -829,7 +829,9 @@ impl WorktreeService {
 
     #[cfg(feature = "test-support")]
     pub async fn catch_up_project(&self, project: ProjectId) {
-        self.inner.catch_up(resume::Scope::Project(project)).await;
+        let scope = resume::Scope::Project(project);
+        self.inner.catch_up(scope.clone()).await;
+        self.inner.catching_up.wait_idle(&scope).await;
     }
 
     #[cfg(feature = "test-support")]
@@ -1454,6 +1456,29 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn project_catch_up_waits_for_the_requested_pass() {
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let kernel = crate::test_support::open(
+            crate::Paths::new(home.path()),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        let service = &kernel.worktrees;
+        let project = ProjectId::new();
+        let scope = resume::Scope::Project(project);
+        let mut run = service.inner.catching_up.enter(scope).unwrap();
+        let mut request = std::pin::pin!(service.catch_up_project(project));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(run.again());
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(!run.again());
+        assert!(futures::poll!(&mut request).is_ready());
+    }
 
     #[test]
     fn a_quote_in_a_path_leaves_the_command_out() {
