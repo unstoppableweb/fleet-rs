@@ -1080,7 +1080,8 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        cmd.env("FLEET_WINDOWS_DAEMON_PREVIEW", "1")
+            .creation_flags(0x0800_0000);
         let mut child = cmd.spawn().unwrap();
         let paths = fleet_client::Paths::new(temp.path());
         let options =

@@ -66,7 +66,8 @@ async fn run_role(sup: &Supervisor, role: &str, home: &Path) {
     let e = EnvPolicy::inherit()
         .set("FJ_ROLE", role)
         .set("FJ_HOME", home)
-        .set("FJ_RES", &res);
+        .set("FJ_RES", &res)
+        .set(super::WIN_PREVIEW.0, super::WIN_PREVIEW.1);
     let e = e.remove(SESSION_CREDENTIAL_ENV).remove(SESSION_HOME_ENV);
     let ch = sup.spawn(spec(e, StdioMode::Piped)).unwrap();
     let ex = tokio::time::timeout(Duration::from_secs(30), ch.wait()).await;
@@ -208,7 +209,7 @@ async fn windows_cross_daemon_inner_job_orphan_is_isolated() {
     );
     std::fs::write(t1.path().join("config.toml"), cfg).unwrap();
     let spawn_fd = |h: &Path| {
-        let (mut c, n) = (Command::new(FD_BIN), Stdio::null);
+        let (mut c, n) = (super::preview_fleetd(FD_BIN), Stdio::null);
         c.args(["--home"]).arg(h).arg("--detach");
         c.env("FLEET_VAULT_KEYS", "ephemeral")
             .stdin(n())
