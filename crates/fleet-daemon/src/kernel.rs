@@ -2102,6 +2102,7 @@ impl Kernel {
             earlier_children_total: leftovers.total,
             outside_callers_limited: leftovers.may_be_alive,
             earlier_registry_problem: leftovers.registry_problem,
+            codex_threads_problem: self.drivers.iter().find_map(|d| d.thread_problem()),
             agent_build_error: match &self.deps.config.agent_build {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,

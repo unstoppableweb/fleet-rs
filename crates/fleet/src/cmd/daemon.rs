@@ -650,18 +650,20 @@ fn for_person<T>(terminal: bool, agent: bool, var: fn(&'static str) -> Option<T>
 }
 
 /// The `fleet daemon status` lines about an earlier fleetd run's leftovers:
-/// the limit, each listed process with its reason, the rows not shown, and a
-/// damaged registry. Names come from the earlier run's registry file: no
+/// the limit, each listed process with its reason, the rows not shown, a
+/// damaged registry, and a damaged list of Codex threads. Names come from the earlier run's registry file: no
 /// control character reaches the terminal. Start times are shown in `tz` as
-/// `ps -o lstart=` shows them. Empty when nothing is left. What ends the limit
-/// needs `home` and an unverified caller; every other reader can be an agent.
+/// `ps -o lstart=` shows them. Empty when nothing is left. What to do
+/// needs `home` and a caller that is no known agent; every other reader can be
+/// one. The Codex steps stand last: until its restart the damaged list still
+/// refuses each load, so the steps before it never leave both guards away.
 fn leftover_lines(
     status: &DaemonStatus,
     home: Option<&str>,
     tz: &jiff::tz::TimeZone,
 ) -> Vec<String> {
     let kind = status.caller.as_ref().map(|caller| caller.kind);
-    let home = home.filter(|_| kind == Some(CallerKind::Unverified));
+    let home = home.filter(|_| matches!(kind, Some(CallerKind::Person | CallerKind::Unverified)));
     let safe = |text: &str| crate::render::terminal_safe(text).into_owned();
     let mut lines = Vec::new();
     if status.outside_callers_limited {
@@ -742,6 +744,23 @@ fn leftover_lines(
             ),
         };
         lines.push(format!("warning: {way} Then repeat what was refused."));
+    }
+    if let Some(problem) = &status.codex_threads_problem {
+        let way = match home {
+            None => fleet_protocol::response::LEFTOVER_ASK.to_owned(),
+            Some(home) => format!(
+                "Two steps end this: (1) Move {}/run/codex-quarantine.json to the Trash or to \
+                 another folder. Fleet still refuses until step 2 is done. (2) Restart the \
+                 computer at once. This ends running work. Keep the file (do not empty the Trash) \
+                 and tell the developers of Fleet: they want to see it.",
+                safe(home.trim_end_matches('/'))
+            ),
+        };
+        lines.push(format!(
+            "warning: the list of the Codex threads that an earlier run may still hold is damaged \
+             ({}): Fleet refuses each resume and fork of a Codex thread. {way}",
+            safe(problem)
+        ));
     }
     lines
 }
@@ -951,6 +970,72 @@ mod tests {
         clear.earlier_children_total = 0;
         clear.earlier_registry_problem = None;
         assert_eq!(leftover_lines(&clear, home, &utc), Vec::<String>::new());
+    }
+
+    /// A damaged list of Codex threads, with and without the limit: who gets
+    /// the two steps, and in which order they and the two texts stand.
+    #[test]
+    fn a_damaged_codex_list_gives_two_steps_to_the_person_only() {
+        let utc = jiff::tz::TimeZone::UTC;
+        let mut status = limited_status();
+        status.outside_callers_limited = false;
+        status.earlier_children.clear();
+        status.earlier_children_total = 0;
+        status.earlier_registry_problem = None;
+        status.codex_threads_problem = Some("EOF at line 1".into());
+        let home = Some("/srv/fleet-b/");
+        let mut shown = |kind, home| {
+            status.caller.as_mut().unwrap().kind = kind;
+            let lines = leftover_lines(&status, home, &utc);
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            assert!(lines[0].contains("is damaged (EOF at line 1): Fleet refuses each resume"));
+            lines[0].clone()
+        };
+        let in_order = |text: &str, steps: &[&str]| {
+            let mut at = 0;
+            for step in steps {
+                let found = text[at..].find(step);
+                at += found.unwrap_or_else(|| panic!("{step} (in order): {text}")) + step.len();
+            }
+        };
+        for kind in [CallerKind::Person, CallerKind::Unverified] {
+            in_order(
+                &shown(kind, home),
+                &[
+                    "(1) Move /srv/fleet-b/run/codex-quarantine.json to the Trash",
+                    "Fleet still refuses until step 2 is done.",
+                    "(2) Restart the computer at once. This ends running work.",
+                    "do not empty the Trash",
+                ],
+            );
+        }
+        // An agent that Fleet knows, also in a terminal; no terminal at all.
+        for text in [
+            shown(CallerKind::Session, home),
+            shown(CallerKind::Unknown, home),
+            shown(CallerKind::Person, None),
+            shown(CallerKind::Unverified, None),
+        ] {
+            assert!(
+                text.contains(fleet_protocol::response::LEFTOVER_ASK),
+                "{text}"
+            );
+            for way in ["codex-quarantine", "(1)", "Restart"] {
+                assert!(!text.contains(way), "{way}: {text}");
+            }
+        }
+        // Both lists damaged: the steps of the limit first, then these.
+        let mut both = limited_status();
+        both.codex_threads_problem = Some("EOF at line 1".into());
+        in_order(
+            &leftover_lines(&both, home, &utc).concat(),
+            &[
+                "(2) Move /srv/fleet-b/run/children.json",
+                "(3) Restart the computer again at once.",
+                "(1) Move /srv/fleet-b/run/codex-quarantine.json",
+                "(2) Restart the computer at once.",
+            ],
+        );
     }
 
     /// `fleet daemon status --json` prints the status as the daemon sent it:

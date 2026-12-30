@@ -645,6 +645,11 @@ pub struct DaemonStatus {
     /// read or parsed, so what it left is unknown. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_registry_problem: Option<String>,
+    /// The list of the Codex threads that an earlier run may still hold could
+    /// not be read or parsed: each resume and fork of a Codex thread is
+    /// refused, also without the limit. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_threads_problem: Option<String>,
     /// Why the agent build environment could not be prepared at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_error: Option<String>,
@@ -656,9 +661,10 @@ pub struct DaemonStatus {
     pub in_job: bool,
 }
 
-/// How each reader learns what ends the limit. It can be an agent, so the way
-/// itself stands only in `fleet daemon status`, in a terminal of the person.
-pub const LEFTOVER_ASK: &str = "An agent asks the person at this computer and stops nothing. The \
+/// How each reader learns what to do about an earlier run's leftovers or a
+/// damaged list of them. It can be an agent, so the way itself stands only in
+/// `fleet daemon status`, in a terminal of the person.
+pub const LEFTOVER_ASK: &str = "An agent asks the person at this computer and changes nothing. The \
      person runs `fleet daemon status` in a terminal (same `--home`, if used): it says what to do.";
 
 /// Why an [`EarlierChild`] is listed.

@@ -1450,7 +1450,8 @@ fn status_json_starts_the_daemon_and_reports_it() {
 /// no caller outside fleetd's own processes is the person until it is gone.
 /// The status says so (JSON and text), a person-only action is refused with
 /// the cause and whom to ask, and the file is left as it is. No earlier
-/// process exists here: the damaged file alone is the evidence.
+/// process exists here: the damaged file alone is the evidence. The damaged
+/// list of Codex threads beside it is in the status, too.
 #[test]
 fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
     use std::os::unix::fs::DirBuilderExt as _;
@@ -1462,6 +1463,7 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         .create(&run)
         .unwrap();
     std::fs::write(run.join("children.json"), b"{not json").unwrap();
+    std::fs::write(run.join("codex-quarantine.json"), b"{not json").unwrap();
     // This daemon refuses a stop request, so the test owns it.
     let _daemon = own_daemon(Command::new(fleetd_bin()), fleet.home.path());
 
@@ -1471,6 +1473,7 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         .as_str()
         .expect("a problem");
     assert!(problem.contains("parsed"), "{problem}");
+    assert!(status["codex_threads_problem"].is_string(), "{status}");
     assert_eq!(status["caller"]["kind"], "unverified");
 
     // Without the variables of an agent, so that only the pipe hides the way.
@@ -1483,6 +1486,7 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         "{text}"
     );
     assert!(text.contains("child registry is damaged"), "{text}");
+    assert!(text.contains("the list of the Codex threads"), "{text}");
     let refused = fleet.fail(&["harnesses", "set", "claude", "--setting-sources", "default"]);
     // An agent can read both (this output is no terminal): neither names the way.
     for shown in [&text, &refused] {
@@ -1491,6 +1495,7 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
             "{shown}"
         );
         assert!(!shown.contains("children.json"), "{shown}");
+        assert!(!shown.contains("codex-quarantine"), "{shown}");
     }
     // The only evidence of what the earlier run left is never written over.
     assert_eq!(

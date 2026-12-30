@@ -1126,7 +1126,11 @@ async fn an_unreadable_log_refuses_every_thread_and_is_not_overwritten() {
         let text = refused.to_string();
         // The MCP bridge looks for these words (fleet-mcp, `client_message`).
         assert!(text.contains("An agent asks the person"), "{text}");
+        assert!(text.contains("The person runs `fleet daemon status` in a terminal"));
         assert!(!text.contains("codex-quarantine"), "{text}");
+        // The status shows the same reason.
+        let problem = pool.log_problem().expect("a reason for the status");
+        assert!(text.contains(&format!("is damaged ({problem})")), "{text}");
         let lease = pool.acquire(&profile("a")).await.unwrap();
         assert!(
             lease
