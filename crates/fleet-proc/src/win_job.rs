@@ -1113,7 +1113,7 @@ pub(crate) struct WindowsLeader {
     drain_job: Option<Arc<JobHandle>>,
     signal: Arc<ExitSignal>,
     status: Option<io::Result<ExitStatus>>,
-    cleanup_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    cleanup_rx: Option<(tokio::sync::oneshot::Receiver<()>, tokio::time::Instant)>,
 }
 
 impl WindowsLeader {
@@ -1169,12 +1169,15 @@ impl WindowsLeader {
             {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 if finish_pending(p, Some(done_tx)) {
-                    self.cleanup_rx = Some(done_rx);
+                    let wait = std::time::Duration::from_millis(u64::from(FALLBACK_WAIT_MS));
+                    self.cleanup_rx = Some((done_rx, tokio::time::Instant::now() + wait));
                 }
             }
         }
-        if let Some(rx) = self.cleanup_rx.as_mut() {
-            let _ = rx.await;
+        if let Some((rx, dl)) = self.cleanup_rx.as_mut() {
+            if tokio::time::timeout_at(*dl, rx).await.is_err() {
+                tracing::warn!(timeout_ms = FALLBACK_WAIT_MS, "wait cleanup timed out");
+            }
             self.cleanup_rx = None;
         }
         self.status
@@ -2007,32 +2010,41 @@ mod tests {
         fn req<W>(wait: W, done: Option<tokio::sync::oneshot::Sender<()>>) -> WaitCleanupReq<W> {
             WaitCleanupReq { wait, done }
         }
+        struct TestWait(ProcessWait);
+        impl Drop for TestWait {
+            fn drop(&mut self) {
+                self.0.wait_handle.0 = ptr::null_mut();
+            }
+        }
         let mk = || manual_event().unwrap();
         let set = |h: HANDLE| {
             // SAFETY: Test owns `h` via `OwnedHandle` across `SetEvent` (no callback).
             assert_ne!(unsafe { wt::SetEvent(h) }, 0);
         };
-        let mk_pw = |sig: &Arc<ExitSignal>| ProcessWait {
-            wait_handle: WaitHandle(ptr::dangling_mut()),
-            signal: Arc::clone(sig),
-            process: Arc::new(mk()),
+        let mk_pw = |sig: &Arc<ExitSignal>| {
+            TestWait(ProcessWait {
+                wait_handle: WaitHandle(ptr::dangling_mut()),
+                signal: Arc::clone(sig),
+                process: Arc::new(mk()),
+            })
         };
+        let ns = || Arc::new(ExitSignal::new());
         let mk_p = |e, s: &Arc<ExitSignal>| PendingWait::new(e, Arc::clone(s), Arc::new(mk()));
         let (sig, calls) = (Arc::new(ExitSignal::new()), std::cell::Cell::new(0usize));
         let mut pw = mk_pw(&sig);
         let io_p = wf::ERROR_IO_PENDING.cast_signed();
-        let pend = pw.unregister_with(|_, _| {
+        let pend = pw.0.unregister_with(|_, _| {
             calls.set(calls.get() + 1);
             Err(io::Error::from_raw_os_error(io_p))
         });
-        assert!(pend.is_some() && pw.wait_handle.0.is_null());
+        assert!(pend.is_some() && pw.0.wait_handle.0.is_null());
         drop((pw, pend));
         assert!(calls.get() == 1 && Arc::strong_count(&sig) >= 2);
         let (s_un, s_ok) = (Arc::new(ExitSignal::new()), Arc::new(ExitSignal::new()));
         let (mut pw_un, mut pw_ok) = (mk_pw(&s_un), mk_pw(&s_ok));
-        let p_un = pw_un.unregister_with(|_, _| Ok(()));
+        let p_un = pw_un.0.unregister_with(|_, _| Ok(()));
         assert!(p_un.is_some() && (drop((pw_un, p_un)), Arc::strong_count(&s_un) >= 2).1);
-        let p_ok = pw_ok.unregister_with(|_, ev| (set(ev), Ok(())).1);
+        let p_ok = pw_ok.0.unregister_with(|_, ev| (set(ev), Ok(())).1);
         assert!(p_ok.is_none() && (drop(pw_ok), Arc::strong_count(&s_ok) == 1).1);
         let s_ns = Arc::new(ExitSignal::new());
         mk_p(mk(), &s_ns).free_after_signal();
@@ -2125,6 +2137,24 @@ mod tests {
         assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
         assert_eq!(get_or_spawn_cleanup(&slot, || Ok(42)), Some(42));
         assert_eq!(get_or_spawn_cleanup(&slot, fail), Some(42));
+        rt.block_on(async {
+            tokio::time::pause();
+            let ((_tx, rx), sig, t0) = (one(), ns(), tokio::time::Instant::now());
+            sig.done.store(true, Ordering::Release);
+            let lim = std::time::Duration::from_millis(FALLBACK_WAIT_MS.into());
+            let mut l = WindowsLeader {
+                wait: None,
+                process: None,
+                gate: Arc::new(Gate::with_job(0, Arc::new(JobHandle::create().unwrap()))),
+                drain_job: None,
+                signal: sig,
+                status: Some(Ok(ExitStatus::from_raw(0))),
+                cleanup_rx: Some((rx, t0 + lim)),
+            };
+            assert!(tokio::time::timeout(t5 / 50, l.wait()).await.is_err());
+            assert!(l.wait().await.unwrap().code() == Some(0) && l.cleanup_rx.is_none());
+            assert!(t0.elapsed() >= lim && t0.elapsed() < lim + t5 / 50);
+        });
     }
 
     #[test]
