@@ -1148,6 +1148,8 @@ impl Inner {
             || Self::open_work(st, parent, None).1
             || st.intents.contains_key(&parent)
             || st.away.contains_key(&parent)
+            // It opens or closes. Its own end settles the run, and each other way out asks again.
+            || self.sessions.activity(parent) == Activity::Settling
         {
             return;
         }

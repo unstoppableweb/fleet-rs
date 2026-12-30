@@ -1971,7 +1971,13 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id, None).await,
+            // In a task of its own: a harness can drop the call of its tool.
+            StopScope::Tree => {
+                let env = Arc::clone(&self.env);
+                let stop = tokio::spawn(async move { env.stop_tree(id, None).await });
+                let stopped = stop.await;
+                stopped.map_err(|_| ServiceError::internal("tree stop task failed"))?
+            }
         }
     }
 
@@ -1983,6 +1989,10 @@ impl SessionManager {
         mode: fleet_harness::CloseMode,
         admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
+        if scope == StopScope::Tree {
+            // No time limit here: `run_request` answers at the limit, and its work goes on.
+            return self.env.stop_tree(id, admission).await;
+        }
         let start = tokio::time::Instant::now();
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
@@ -2006,10 +2016,7 @@ impl SessionManager {
                     )
                     .await
                     .map(drop),
-                fleet_harness::CloseMode::Stop => match scope {
-                    StopScope::Session => self.env.stop_with_admission(id, admission).await,
-                    StopScope::Tree => self.env.stop_tree(id, admission).await,
-                },
+                fleet_harness::CloseMode::Stop => self.env.stop_with_admission(id, admission).await,
             }
         };
         let acp = match self.env.index.live(id) {
