@@ -4852,6 +4852,8 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   owners stop, preserving or removing the old database’s WAL/SHM before replacing
   the main file. SQLite cannot reliably identify an unrelated leftover WAL as a
   restore error. A hardlinked snapshot must first be copied to a single-link file.
+- A session, turn, delegation, broker-delivery or ACP-operation row that the start reads
+  and cannot decode stops the start. The error names only the table; the row stays.
 - An older daemon refuses to open a store with a newer schema. The store does
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.

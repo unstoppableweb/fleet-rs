@@ -135,7 +135,7 @@ pub(in crate::broker_delivery) fn provider_transport(
     let Some((operation, outcome)) = latest.filter(|(_, outcome)| outcome.starts_with('{')) else {
         return Ok(None);
     };
-    let observed: ProviderObservation = serde_json::from_str(&outcome)?;
+    let observed: ProviderObservation = super::operation_outcome(&outcome)?;
     Ok(observed.transport.and_then(|transport| {
         let transport = transport.of_boot(observed.boot, *crate::kv::BOOT);
         (Some(observed.life) == owner.key.life && observed.turn.as_uuid() == turn)
@@ -245,7 +245,7 @@ pub(in crate::broker_delivery) fn provider_fence(
 }
 
 pub fn owner_snapshot(conn: &Connection, session: SessionId) -> Result<Option<OwnerSnapshot>> {
-    Ok(conn
+    let owner = conn
         .prepare_cached(
             "SELECT session_incarnation, parent_id, parent_incarnation, reservation_id, generation,
                 revision, life_id, turn_id, turn_life_id, turn_revision, wait_id, phase,
@@ -282,7 +282,8 @@ pub fn owner_snapshot(conn: &Connection, session: SessionId) -> Result<Option<Ow
                 provider_fence: row.get(15)?,
             })
         })
-        .optional()?)
+        .optional();
+    owner.map_err(|e| crate::StoreError::from(e).in_table("broker_delivery_turn_owners"))
 }
 
 pub(in crate::broker_delivery) fn apply(conn: &Connection, change: ReopenOwner) -> Result<()> {
