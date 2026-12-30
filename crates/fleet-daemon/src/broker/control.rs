@@ -1114,9 +1114,6 @@ impl Inner {
             if let Err(e) = self.sessions.stop_scoped(child, stop_scope).await {
                 #[cfg(test)]
                 self.gates.stop_refused.pause(child).await;
-                self.state.lock().intents.remove(&child);
-                // With the intent, the line refused the person who held it back.
-                self.resume_held(child);
                 return Err(e.into());
             }
         } else if !was_queued && !rec.status.is_terminal() {

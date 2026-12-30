@@ -32049,6 +32049,11 @@ async fn a_stop_whose_caller_leaves_ends_the_run_after_its_last_delegate() {
 }
 
 #[tokio::test]
+async fn a_refused_stop_ends_the_run_after_its_last_delegate() {
+    Box::pin(stop_without_its_caller("stays")).await;
+}
+
+#[tokio::test]
 async fn a_stop_whose_caller_leaves_keeps_no_note_after_a_refusal() {
     Box::pin(stop_without_its_caller("refused")).await;
 }
@@ -32102,6 +32107,23 @@ async fn stop_without_its_caller(case: &str) {
             wait_for("the last end", async || ended().then_some(())).await;
             assert!(noted());
             leave(call).await;
+            want = (DelegationStatus::Completed, None);
+        }
+        "stays" => {
+            // The caller stays, and the last delegate ends before the tool gives its error.
+            let (refused, go) = inner.gates.stop_refused.arm(child);
+            *refusal.lock() = Some(child);
+            close.send(()).unwrap();
+            let call = stop();
+            mail_step("the refused stop", refused).await.unwrap();
+            *refusal.lock() = Some(child);
+            let above = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+            above.await.unwrap_err();
+            let ended = || inner.state.lock().kids_of(child) == 0;
+            wait_for("the last end", async || ended().then_some(())).await;
+            assert!(noted());
+            go.send(()).unwrap();
+            assert!(call.await.unwrap().is_error);
             want = (DelegationStatus::Completed, None);
         }
         "refused" => {
