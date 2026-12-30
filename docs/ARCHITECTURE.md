@@ -3609,12 +3609,14 @@ that harness is gone or at its usage limit and costs no model call.
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
   - *Extension requests.* The protocol catalog includes `run_extension`.
-    The daemon omits it from every `Welcome`, even with `ext-host`.
+    On Linux and macOS, a daemon with `ext-host` offers the method on the
+    local socket to GUI and CLI clients classified as a person or session.
     Clients must check the manifest on their connection before use.
     If a valid `run_extension` request reaches kernel dispatch while the
     daemon accepts work, the kernel returns `Unauthorized`.
     It does not consult consent, reserve a place or start a worker.
-    No client can call an extension through the daemon.
+    The socket checks policy before dispatch to the extension service.
+    The manifest grants no permission to run code.
 
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
@@ -4314,8 +4316,11 @@ that harness is gone or at its usage limit and costs no model call.
     when every recorded identity is proven gone (a pid that now names
     another process is gone for its record). A damaged registry lifts only
     when the person removes `run/children.json` by hand and fleetd restarts.
-    A connection is placed once, when it connects: one made during the limit
-    stays unverified until it reconnects (each CLI command does).
+    A connection is placed once, when it connects, and never changes its
+    place. When the limit lifts, fleetd ends (`Goodbye{Reconnect}`) each
+    connection that only the limit held back: a caller outside with no
+    session proof. Its client connects again and is placed anew. Every other
+    connection made during the limit keeps its place until it reconnects.
   - What the person sees: `fleet daemon status` (and `--json`:
     `outside_callers_limited`, `earlier_children` with `reason` `survivor`
     or `unknown` and `why`, `earlier_children_total`,
@@ -12277,7 +12282,7 @@ and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
-It does not start with Fleet. No client can dispatch a call in this phase.
+It does not start with Fleet. Discovery does not start it either.
 The default build and install do not include it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
@@ -12290,9 +12295,9 @@ worker from an earlier install or enable its use.
 
 **Extension CLI.** `fleet run ext` uses one connection to a running daemon
 in the selected home. It requires `run_extension` in that connection's
-manifest, even if the manifest is empty. The socket does not yet advertise
-the method. Valid commands therefore exit 3 with this daemon. The CLI never
-starts a daemon, tries another home, uses MCP or repeats a request.
+manifest, even if the manifest is empty. Without the method, a valid command
+exits 3. The CLI never starts a daemon, tries another home, uses MCP or
+repeats a request.
 
 With no arguments, list approved extensions. With one extension ID, list
 its tools and their object schemas. A call also needs a tool name and one
@@ -12310,8 +12315,8 @@ after submission, discovery exits 3. A call exits 5 because the tool may
 have run. Never use error text to decide whether a call ran.
 
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
-service for discovery and tool calls. The socket does not advertise or accept
-`run_extension`. Direct kernel requests also remain closed. The service binds
+service for discovery and tool calls. Only the local socket can use it.
+Direct kernel requests remain closed. The service binds
 one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
@@ -13821,8 +13826,9 @@ import before it accepts a Slack message or checks a session's root mark for a l
 read. The active thread map comes from the imported data.
 
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
-If the daemon stops while a hosted send waits for the worktree index, Fleet answers `Unconfirmed`.
+If a hosted send times out after ten seconds waiting for the worktree index or the daemon stops during the wait, Fleet answers `Unconfirmed`.
 When the index is ready, Fleet checks sender admission again.
+An `Unauthorized` reply to a retry does not prove that the earlier attempt was not sent.
 If the worktree index is incomplete and lacks the requested worktree, Fleet answers `Unconfirmed` for any chat ID from an admitted sender.
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
