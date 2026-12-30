@@ -397,7 +397,7 @@ stderr and keeps the tool's exit code. Do not repeat the call in this case.
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
-The call needs the session credential in the environment of the process that runs it. Claude and Codex sessions get it. ACP agent sessions do not, so `fleet run tool` fails there. Fleet prints `Unauthorized: run tool requires a live local session with a matching credential and process tree` to stderr and returns exit `1`, also with `--json`. If the agent lists the Fleet MCP tools, use those tools instead.
+The call needs the session credential in the environment of the process that runs it. Claude and Codex sessions get it. ACP agent sessions do not, so `fleet run tool` fails there. Fleet prints `Unauthorized: run tool requires a live local session with a matching credential and process tree` to stderr and returns exit `1`. With `--json`, this text is the `message` of the error object. If the agent lists the Fleet MCP tools, use those tools instead.
 Pass one JSON object, or pass `-` to read the object from stdin.
 If you omit the arguments, Fleet uses `{}`.
 The read tools are `fleet_sessions`, `fleet_delegates`, `fleet_delegate_output`,
@@ -703,14 +703,21 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   an active turn (`details.feature` says which; see "Conditional sends and steering").
   Unrelated `Unsupported` errors, including a stopped session that cannot resume or
   unsupported attachments, retain exit 1 even with `--if-state`/`--steer`.
-- Most errors use one line on stderr, `fleet: <context>: <daemon message>`, even with
-  `--json`. For a refused conditional send or steer (exit 4 or 5) under `--json`, stderr
-  then carries a JSON error object with `code` `state_mismatch` or `unsupported_feature`,
-  and stdout stays empty. So does a `project rm` refused for local work. Others keep their text. Busy sends remain
-  `Conflict`, exit 1, with commands to steer or wait.
+- Without `--json`, an error is text on stderr: `fleet: <context>: <daemon message>`.
+  With `--json`, it is one JSON object on one line on stderr, with at least `code` and `message`:
+  `{"code":"conflict","message":"send turn: Conflict: session ses_... is already running a turn; ..."}`.
+  The exit code is the same in both forms. Read the last line of stderr: progress and warnings can come before it.
+  - `code` is the daemon's word, such as `not_found`, `invalid_request`, `unauthorized`, `conflict`, `unavailable`,
+    `resource_exhausted`, `unsupported`, `internal` and `timeout`. A busy session is `conflict`, and its `message` names the commands to steer or wait.
+  - `timeout`: the result is unknown. Check it before you retry.
+  - `unknown`: no daemon answer gives a code, for example when the CLI refuses its input or cannot connect. Read `message`.
+  - `state_mismatch`, `unsupported_feature`, `daemon_not_running` and some `conflict` errors have their own exit code or more fields; their sections tell you.
+  - These errors do not use this object: invalid syntax (exit `2`, text), `fleet run gh` (text), `fleet run ext` (`code` is a number),
+    and commands that put the error in their JSON on stdout (such as `fleet remote`, `fleet pin`, `fleet canopy login`, `fleet mcp-server login`).
+    A `--wait` turn that fails has its `result` line on stdout and text on stderr.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
   With `--no-start` and no fleetd, `fleet run tool`, `fleet run mcp` and `fleet run background-cmd` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
-  Request errors, including `Unauthorized`, use stderr even with `--json`.
+  Request errors, including `unauthorized`, use the error object on stderr with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around

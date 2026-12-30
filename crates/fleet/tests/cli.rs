@@ -1792,7 +1792,8 @@ fn projects_and_worktrees_round_trip() {
     let error = loop {
         let refused = fleet.output(&["project", "rm", "demo", "--json"]);
         assert_eq!(refused.status.code(), Some(1));
-        if let Ok(error) = serde_json::from_slice::<Value>(&refused.stderr) {
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        if error["local_work"].is_array() {
             break error;
         }
         assert!(Instant::now() < deadline, "the local work is not listed");
@@ -2683,8 +2684,12 @@ fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
             args.extend(["--cwd", cwd, "--prompt", prompt, option]);
             let out = fleet.output(&args);
             let stdout = String::from_utf8(out.stdout).unwrap();
-            let stderr = String::from_utf8(out.stderr).unwrap();
+            let mut stderr = String::from_utf8(out.stderr).unwrap();
             assert_eq!(out.status.code(), Some(1), "{option}: {stdout}\n{stderr}");
+            if option == "--json" {
+                let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                stderr = format!("{}\n", error["message"].as_str().unwrap());
+            }
             let id = stderr.split("Session ").nth(1).expect(&stderr);
             let id = id.split(' ').next().unwrap();
             let next = format!(
@@ -9954,6 +9959,26 @@ fn refused_steer_with_json_is_one_unsupported_feature_error() {
         );
         assert!(error.get("actual_state").is_none(), "{error}");
     }
+    // The other refusals of a send to a busy session are JSON too, with exit 1.
+    for (extra, code, words) in [
+        (&[][..], "conflict", "is already running a turn"),
+        (
+            &["--if-state", "running"],
+            "invalid_request",
+            "requires steer=true",
+        ),
+    ] {
+        let send = ["--json", "session", "send", id, "guidance"];
+        let out = f.output(&[&send[..], extra].concat());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["code"], code, "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(words),
+            "{error}"
+        );
+    }
     // Without --json the same refusal is the usual one-line text.
     let text = f.output_with_stdin(&["session", "steer", id, "-"], b"guidance");
     assert_eq!(text.status.code(), Some(5));
@@ -10005,13 +10030,12 @@ fn raw_compact_preflight_precedes_steer_capability_on_the_cli_send_route() {
 
     assert_eq!(compact.status.code(), Some(1));
     assert!(compact.stdout.is_empty(), "{compact:?}");
-    let compact = String::from_utf8_lossy(&compact.stderr);
+    let compact: Value = serde_json::from_slice(&compact.stderr).unwrap();
     assert!(
-        compact.contains("use compaction instead of sending /compact"),
-        "{compact}"
-    );
-    assert!(
-        serde_json::from_str::<Value>(compact.trim()).is_err(),
+        compact["message"]
+            .as_str()
+            .unwrap()
+            .contains("use compaction instead of sending /compact"),
         "{compact}"
     );
     assert_eq!(guidance.status.code(), Some(5));
@@ -10134,7 +10158,9 @@ fn send_steer_resolves_missing_attachment_before_compacting_conflict() {
 
     assert!(!refused.status.success(), "{refused:?}");
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let error = String::from_utf8_lossy(&refused.stderr);
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["code"], "invalid_request", "{error}");
+    let error = error["message"].as_str().unwrap();
     assert!(error.contains("cannot attach"), "{error}");
     assert!(error.contains(missing.to_str().unwrap()), "{error}");
     assert!(stopped_session.status.success());
