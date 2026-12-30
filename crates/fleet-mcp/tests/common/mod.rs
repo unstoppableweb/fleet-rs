@@ -18,7 +18,7 @@ pub(crate) mod daemon_guard;
 
 use self::test_tempdir as tempfile;
 
-use daemon_guard::HomeGuard;
+use daemon_guard::{HomeGuard, TEST_CONFIG};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -62,11 +62,7 @@ impl Env {
         let dir = Arc::new(tempfile::Builder::new().prefix("fm").tempdir().unwrap());
         let paths = Paths::new(dir.path().join("home"));
         std::fs::create_dir(&paths.home).unwrap();
-        std::fs::write(
-            paths.home.join("config.toml"),
-            "[agents.build]\nenabled = false\n",
-        )
-        .unwrap();
+        std::fs::write(paths.home.join("config.toml"), TEST_CONFIG).unwrap();
         Self {
             _daemon: HomeGuard::new(&paths.home, dir.clone()),
             dir,

@@ -477,7 +477,7 @@ impl Inner {
             return;
         };
         let mut skipped = None;
-        let listing = worktree::discover_admin_dirs(&project.mirror_path, &mut skipped);
+        let listing = worktree::discover_admin_dirs(&project.mirror_path, &mut skipped, false);
         let Ok(Ok(list)) = tokio::time::timeout(CHECK_DEADLINE, listing).await else {
             return;
         };
