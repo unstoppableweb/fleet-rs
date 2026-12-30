@@ -649,6 +649,9 @@ impl Inner {
         let published = {
             let mut st = self.state.write();
             st.set_row(row.clone());
+            if admin.is_none() {
+                tokio::spawn(self.clone().retry_admins(vec![row.id]));
+            }
             st.set_admin(row.id, admin);
             st.get(row.id)
                 .map_or_else(|| row.clone(), |entry| entry.row.clone())

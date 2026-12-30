@@ -3745,6 +3745,42 @@ async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listin
 }
 
 #[tokio::test]
+async fn boot_retries_unreadable_owned_registrations() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let first = env.create_wt(project.id).await?.worktree;
+    let second = env.create_wt(project.id).await?.worktree;
+    let hide = |row: &Worktree| -> TestResult<PathBuf> {
+        let admin = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        std::fs::rename(admin.join("gitdir"), admin.join("saved"))?;
+        Ok(admin)
+    };
+    let admins = [hide(&first)?, hide(&second)?];
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    tokio::time::pause();
+    let service = &kernel.worktrees;
+    let started = Instant::now();
+    while service.status(first.id).is_none() || service.status(second.id).is_none() {
+        assert!(started.elapsed() < WAIT, "initial scans");
+        tokio::task::yield_now().await;
+    }
+    for (admin, row, seconds) in [(&admins[0], first, 6), (&admins[1], second, 25)] {
+        assert!(!service.observe_checkout(row.id, || {}).await);
+        std::fs::rename(admin.join("saved"), admin.join("gitdir"))?;
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        let started = Instant::now();
+        while !service.observe_checkout(row.id, || {}).await {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "retry {seconds}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 4)?).await?;
