@@ -25257,7 +25257,11 @@ fn person_request(
     }
     let mut input = TurnInput::text(text);
     if text == "two files" {
-        input.attachments = ["secret-a", "secret-b"]
+        #[cfg(not(windows))]
+        let paths = ["secret-a", "secret-b"];
+        #[cfg(windows)]
+        let paths = [rig.home.join("secret-a"), rig.home.join("secret-b")];
+        input.attachments = paths
             .map(fleet_core::attachment::AttachmentRequest::new)
             .into();
     }
