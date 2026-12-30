@@ -989,13 +989,19 @@ impl Inner {
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        self.tell(to, text, lost, false);
+    }
+
+    /// As `told`. The end of a `job` is no answer, but it starts a turn, also after a reopen.
+    pub(super) fn tell(self: &Arc<Self>, to: SessionId, text: String, lost: bool, job: bool) {
         let mut st = self.state.lock();
         // In a run, a turn for a lost message would take the place of the delegate's answer.
         let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
         if skip || self.delivery.get().is_none() {
             return;
         }
-        let news = if lost { Hold::Lost } else { Hold::No };
+        let news = if lost && !job { Hold::Lost } else { Hold::No };
+        let held = [Hold::ForPerson, Hold::UntilOpen][usize::from(job)];
         st.told += 1;
         let entry = NoticeEntry {
             unconfirmed_children: Vec::new(),
@@ -1007,7 +1013,7 @@ impl Inner {
             reason: None,
             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
-            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+            hold: [news, held][usize::from(st.away.contains_key(&to))],
             told: Some((text, lost)),
         };
         let now = tokio::time::Instant::now().into_std();
