@@ -787,6 +787,9 @@ pub(super) struct Index {
     slot_changed: Notify,
 }
 
+#[cfg(test)]
+tokio::task_local! { static JOB_CHECK: Arc<Live>; }
+
 impl Index {
     pub(super) fn with_jobs(jobs: super::jobs::Pool) -> Self {
         Self {
@@ -796,6 +799,11 @@ impl Index {
     }
 
     fn blocking_job(&self, id: SessionId) -> Option<String> {
+        #[cfg(test)]
+        let _ = JOB_CHECK.try_with(|live| {
+            live.last_active.store(2, Ordering::Relaxed);
+            live.delegates.store(1, Ordering::Relaxed);
+        });
         self.jobs.as_ref()?.blocking_job(id)
     }
 
@@ -1036,8 +1044,8 @@ impl Index {
                     .filter(|l| {
                         l.phase() == Phase::Idle
                             && !l.evicting.load(Ordering::Relaxed)
-                            && l.parkable_now()
                             && self.blocking_job(l.id).is_none()
+                            && l.parkable_now()
                     })
                     .min_by_key(|l| l.last_active.load(Ordering::Relaxed))
                     .map(Arc::clone)
@@ -1059,7 +1067,7 @@ impl Index {
     /// least recently opened by a client (never, first), then the least
     /// recently active. A session with a turn in flight or background work
     /// is never one (and the actor re-checks). O(live).
-    pub(super) fn pick_pinned_victim(&self) -> Option<EvictionClaim> {
+    pub(super) fn pick_pinned_victim(&self, activity: i64) -> Option<EvictionClaim> {
         for _ in 0..4 {
             let best = {
                 let map = self.map.read();
@@ -1074,6 +1082,7 @@ impl Index {
                             && l.delegates.load(Ordering::Relaxed) > 0
                             && l.parkable_unpinned()
                             && self.blocking_job(l.id).is_none()
+                            && l.last_active.load(Ordering::Relaxed) <= activity
                     })
                     .min_by_key(|l| {
                         (
@@ -1179,8 +1188,8 @@ impl Index {
             .filter(move |l| {
                 l.phase() == Phase::Idle
                     && l.last_active.load(Ordering::Relaxed) <= cutoff_ms
-                    && l.parkable_now()
                     && self.blocking_job(l.id).is_none()
+                    && l.parkable_now()
             })
             .filter_map(|l| EvictionClaim::take(&l))
     }
@@ -1457,6 +1466,23 @@ mod tests {
         assert_eq!(agent(), Some((1, None)));
         let _busy = live.process_bindings.state.lock();
         assert_eq!(agent(), None);
+    }
+
+    #[test]
+    fn job_line_keeps_the_session_open_during_a_park_scan() {
+        let (dir, index) = (tempfile::tempdir().unwrap(), Index::default());
+        let live = idle_live(&index, dir.path());
+        for (scan, pins) in [("room", 0), ("idle", 0), ("last resort", 1)] {
+            live.delegates.store(pins, Ordering::Relaxed);
+            live.last_active.store(1, Ordering::Relaxed);
+            let victim = JOB_CHECK.sync_scope(Arc::clone(&live), || match scan {
+                "room" => index.pick_victim(),
+                "idle" => index.idle_candidates(1).next(),
+                _ => index.pick_pinned_victim(1),
+            });
+            assert!(victim.is_none(), "scan {scan}");
+            assert_eq!(live.last_active.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[test]

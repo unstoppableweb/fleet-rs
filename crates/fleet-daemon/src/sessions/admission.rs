@@ -530,6 +530,29 @@ struct Stuck {
     activity: i64,
 }
 
+#[cfg(test)]
+impl super::SessionManager {
+    pub(crate) fn check_room_after_job(&self, id: SessionId, tell: impl FnOnce()) {
+        let pool = LivePool::new(1);
+        let _held = pool.enter(Lane::Queued).unwrap();
+        let _waiting = pool.enter(Lane::Queued).unwrap_err();
+        let live = self.env.index.live(id).unwrap();
+        live.last_active.store(1, Ordering::Relaxed);
+        tokio::time::pause();
+        let now = tokio::time::Instant::now();
+        let room = |activity, ms| {
+            let since = now - Duration::from_millis(ms);
+            make_room(&self.env, &pool, Some(Stuck { since, activity })).1
+        };
+        tell();
+        let activity = room(1, 1000).expect("the job starts a new wait");
+        assert_eq!(room(activity, 999), Some(activity));
+        assert_eq!(room(activity, 1000), None);
+        assert_eq!(pool.in_flight(), 1);
+        tokio::time::resume();
+    }
+}
+
 /// Starts the reclaimer: while the pool wants room it evicts the least
 /// recently active idle sessions, at most [`MAX_EVICTIONS_IN_FLIGHT`] at
 /// once. Holds the state weakly and ends at shutdown.
@@ -605,12 +628,12 @@ fn make_room(
                 None
             };
             // Unbroken for `RECHECK`: the same latest activity all along.
-            let long_enough = stuck.is_some_and(|activity| {
-                stuck_since.is_some_and(|s| s.activity == activity && s.since.elapsed() >= RECHECK)
-            });
-            let pinned = long_enough
-                .then(|| env.index.pick_pinned_victim())
-                .flatten();
+            let pinned = stuck
+                .filter(|&activity| {
+                    stuck_since
+                        .is_some_and(|s| s.activity == activity && s.since.elapsed() >= RECHECK)
+                })
+                .and_then(|activity| env.index.pick_pinned_victim(activity));
             let Some(victim) = pinned else { break };
             tracing::info!(
                 session = %victim.live().id,

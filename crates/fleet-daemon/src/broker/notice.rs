@@ -2481,6 +2481,8 @@ impl TurnClaim for Claim {
             let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let lost = self.lost;
             let own = self.sender_releases;
+            let line = self.entries.iter().any(|e| e.told.is_some());
+            let line_life = self.life.filter(|_| own && line);
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
@@ -2498,9 +2500,14 @@ impl TurnClaim for Claim {
                         && (!own || !inner.sessions.limited(parent))
                         && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
-                        && match &mail {
-                            Some(mail) => mail.writer_admitted(operation, fence),
-                            None => fence.claim(),
+                        && match (&mail, line_life) {
+                            (Some(mail), _) => mail.writer_admitted(operation, fence),
+                            (None, Some(life)) => inner
+                                .state
+                                .lock()
+                                .notices_in(parent, life)
+                                .is_some_and(|_| fence.claim()),
+                            (None, None) => fence.claim(),
                         }
                 },
                 self.inner.deps.shutdown.cancelled(),
@@ -2513,7 +2520,6 @@ impl TurnClaim for Claim {
                 ));
             }
             let refused = matches!(verdict, InputCommit::Rejected | InputCommit::Refused(_));
-            let line = self.entries.iter().any(|e| e.told.is_some());
             if self.sender_releases && line && !refused {
                 self.inner.state.lock().told_turns.insert(parent, turn);
             }

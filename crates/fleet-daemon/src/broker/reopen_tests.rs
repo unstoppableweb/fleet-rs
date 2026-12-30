@@ -14800,6 +14800,38 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+#[tokio::test]
+async fn job_line_stays_in_the_open_that_received_it() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (tab, inner) = (rig.root().await, Arc::clone(rig.inner()));
+    let hooks = super::Hooks(Arc::downgrade(&inner));
+    super::SessionHooks::told(&hooks, tab, "first job".into(), false);
+    let (checked, go) = inner.gates.send_checked.arm(tab);
+    let first = tokio::spawn(async move { inner.deliver_now(tab).await });
+    checked.await.unwrap();
+    rig.kernel.sessions.stop(tab).await.unwrap();
+    Box::pin(rig.resume(tab)).await;
+    super::SessionHooks::told(&hooks, tab, "next job".into(), false);
+    go.send(()).unwrap();
+    assert_ne!(first.await.unwrap(), Some(Delivery::Delivered));
+    Box::pin(rig.inner().deliver_now(tab)).await;
+    assert_eq!(texts_of_turns(&rig, tab, 1).await, ["next job"]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn job_line_gives_the_session_another_second() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let tab = rig.root().await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    rig.kernel.sessions.check_room_after_job(tab, || {
+        super::SessionHooks::told(&hooks, tab, "job ended".into(), false);
+    });
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// 33 jobs end and a delegate does not start while the person opens the session again. A turn
 /// starts, also in plan mode, and the answer goes before the jobs. A later end starts a turn, too.
 #[tokio::test]
