@@ -906,7 +906,8 @@ pub(crate) mod tests {
         for file in faults {
             fs::remove_file(file).unwrap();
         }
-        env.skill_conflict(&ids, &[path, "remove", "rescan"]).await;
+        env.skill_conflict(&ids, &[path, "move it aside", "only copy"])
+            .await;
         fs::remove_dir_all(env.home.join(path)).unwrap();
         let retry = env.apply(&ids, false).await;
         assert_eq!(retry.results[0].outcome, ImportOutcome::Imported);
