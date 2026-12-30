@@ -85,6 +85,8 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
+/// After this many looks with no sign of work (`last_active_at`), 4 hours, the row has the mark.
+const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
@@ -1114,11 +1116,15 @@ impl Inner {
         });
     }
 
+    fn own_work(row: Option<&Session>) -> bool {
+        row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0)
+    }
+
     /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
     /// look after an own turn asks for both, and for `waking_mail`. A normal end and
     /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
-        let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
+        let own = Self::own_work(row);
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
         let others = st.fresh_scans.contains_key(&parent)
             || st
@@ -1784,6 +1790,7 @@ impl Inner {
     pub(super) async fn look_at_runs(self: &Arc<Self>) {
         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
         for child in runs {
+            self.look_for_silence(child);
             if let Some(seen) = self.look(child) {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
@@ -1805,6 +1812,42 @@ impl Inner {
         // Without a proof it is tried again later.
         run.stuck = (seen, looks % STUCK_LOOKS);
         seen.filter(|_| looks == STUCK_LOOKS)
+    }
+
+    /// Counts the looks that see no new sign of work. Tells nobody and ends nothing.
+    fn look_for_silence(&self, child: SessionId) {
+        let mut st = self.state.lock();
+        let row = self.sessions.live_row(child);
+        let own = Self::own_work(row.as_ref());
+        let Some(run) = st.runs.get(&child) else {
+            return;
+        };
+        let waits = run.retry_wait.is_some() || run.rec.waiting_on.is_some();
+        // A report behind a turn is no reason for the turn. A run that did not start has none.
+        let reason = match row.as_ref().map(|row| &row.state) {
+            _ if own || run.rec.status == DelegationStatus::Queued => true,
+            Some(SessionState::AwaitingApproval { .. }) => true,
+            Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
+            _ => waits || Self::open_work(&st, child, None).1,
+        };
+        let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+        if let Some(run) = st.runs.get_mut(&child) {
+            let same = seen.is_some() && run.silence.0 == seen;
+            let looks = run.silence.1.saturating_add(1);
+            run.silence = (seen, if same { looks } else { 0 });
+        }
+    }
+
+    /// The delegates in `rows` whose run still shows no sign of work.
+    pub(super) fn silent_delegates(&self, rows: &[Delegation]) -> HashSet<SessionId> {
+        let st = self.state.lock();
+        let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+        let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+        let silent = runs.filter(|run| {
+            run.silence.1 >= SILENT_LOOKS
+                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
+        });
+        silent.map(|run| run.rec.child).collect()
     }
 
     /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes

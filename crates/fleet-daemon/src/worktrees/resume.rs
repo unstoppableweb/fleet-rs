@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fleet_core::model::{Project, WorktreeState, WorktreeStatus};
+use fleet_core::model::{Project, Worktree, WorktreeState, WorktreeStatus};
 use fleet_core::{ProjectId, Timestamp, WorktreeId};
 use fleet_git::attach::{self, CheckoutLink, Probe};
 use fleet_git::{GitError, Priority, worktree};
@@ -472,6 +472,45 @@ impl Inner {
         self.resolve_rows(found.moved).await;
     }
 
+    async fn restore_admins(&self, id: ProjectId, rows: Vec<Worktree>) {
+        let Ok(project) = self.ready_project(id).await else {
+            return;
+        };
+        let listing = worktree::list_admin_dirs(&project.mirror_path);
+        let Ok(Ok(list)) = tokio::time::timeout(CHECK_DEADLINE, listing).await else {
+            return;
+        };
+        let mut admins: HashMap<_, _> = list.into_iter().map(|(name, path)| (path, name)).collect();
+        let mut checks = Vec::new();
+        let project = &project;
+        for row in rows {
+            let Some(name) = admins.remove(&row.path) else {
+                continue;
+            };
+            checks.push(async move {
+                let proof = self.owned_admin(project, &row);
+                let expected = worktree::admin_dir(&self.deps.paths.mirror(id), &name);
+                let result = tokio::time::timeout(CHECK_DEADLINE, proof).await;
+                if !matches!(result, Ok(Some(dir)) if dir == expected) {
+                    return;
+                }
+                let mut st = self.state.write();
+                if st.by_admin(id, &name).is_none()
+                    && st.owned_at_path(&row.path) == Some(row.id)
+                    && let Some(entry) = st.get(row.id)
+                    && entry.row == row
+                    && entry.admin.is_none()
+                    && !entry.busy
+                    && !entry.draining
+                {
+                    st.set_admin(row.id, Some(name));
+                }
+            });
+        }
+        let stream = futures::stream::iter(checks).buffer_unordered(CHECK_CONCURRENCY);
+        stream.collect::<()>().await;
+    }
+
     /// Once every watcher is up: reads the fingerprint of every worktree
     /// whose status was adopted (or scanned) before that point, and queues a
     /// scan for each one that moved. Together with the watchers this leaves no
@@ -484,6 +523,7 @@ impl Inner {
     ) {
         // (admin dir, checkout, the fingerprint that was adopted)
         type Adopted = (PathBuf, PathBuf, Fingerprint);
+        let mut missing = HashMap::<ProjectId, Vec<Worktree>>::new();
         let targets: Vec<((WorktreeId, PathBuf), Adopted)> = {
             let st = self.state.read();
             st.iter()
@@ -495,8 +535,13 @@ impl Inner {
                         let a = e.attachment.as_ref()?;
                         attach::admin_dir(&a.common, &a.admin)
                     } else {
+                        let Some(name) = &e.admin else {
+                            let row = &e.row;
+                            missing.entry(row.project_id).or_default().push(row.clone());
+                            return None;
+                        };
                         let mirror = self.deps.paths.mirror(e.row.project_id);
-                        worktree::admin_dir(&mirror, e.admin.as_ref()?)
+                        worktree::admin_dir(&mirror, name)
                     };
                     Some((
                         (e.row.id, e.row.path.clone()),
@@ -510,6 +555,9 @@ impl Inner {
             .into_iter()
             .filter(|(_, moved)| *moved == Some(true));
         self.mark_group("moved", 0, moved.map(|(target, _)| target).collect());
+        for (id, rows) in missing {
+            self.restore_admins(id, rows).await;
+        }
     }
 
     /// Catches up a watcher that became live after its batch stopped waiting.

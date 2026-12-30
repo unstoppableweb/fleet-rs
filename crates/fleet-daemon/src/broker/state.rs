@@ -436,6 +436,9 @@ pub(crate) struct Run {
     pub(super) works: Guard,
     /// What the last looks saw while nothing worked on the run, and how many saw the same.
     pub(super) stuck: (Option<Seen>, u8),
+    /// The generation and the last sign of work while Fleet knows no reason for a silence, and how
+    /// many looks saw the same.
+    pub(super) silence: (Option<(u32, Option<Timestamp>)>, u8),
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
 }
@@ -585,6 +588,7 @@ impl Run {
             background_epoch: 0,
             works: Guard::default(),
             stuck: (None, 0),
+            silence: (None, 0),
             dropped_reports: HashMap::new(),
         }
     }

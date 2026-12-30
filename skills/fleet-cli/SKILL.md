@@ -2197,6 +2197,9 @@ This view does not accept reports or change their wakes. A separate
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. The diagnostic does not change the run or queue place.
+A line `No sign of work for 4 hours` (optional `no_sign_of_work` in `--json`) names a delegate
+for which Fleet sees no reason. A sign is a turn that starts or ends, an approval, or output in
+a turn. It can still work. The line goes away with the next sign. Fleet tells nobody about it.
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
@@ -2687,6 +2690,8 @@ A browser code request shows `Approve <name> (browser) showing <code>? [y/N]`.
 The person must compare the code with the controller before approval.
 Only `y` or `yes`, without case sensitivity, approves the request.
 Every other answer declines it.
+Pairing the same device again replaces its pin even if the key is unchanged.
+The controller must reconnect after approval.
 EOF or Ctrl-C ends the loop.
 Pair closes the link window on EOF, Ctrl-C or an error.
 A code request that is not answered stays pending until it expires after 3 minutes.

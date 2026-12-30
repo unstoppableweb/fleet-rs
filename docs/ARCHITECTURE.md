@@ -6352,7 +6352,12 @@ Implementation notes:
   same scope that arrive while one runs are folded into one more run, and a
   run whose future is dropped (a client disconnected, the last worktree of a
   repository was detached) frees its scope, so the scope can catch up again.
-  The slow starts of a batch are logged as one summary line.
+  The slow starts of a batch are logged as one summary line. Each catch-up also
+  tries to restore the registration name of a managed worktree that has none. It
+  reads files only, starts no git process, and takes a name only after it has
+  checked both Git links, the project and that the name is free. This runs at
+  the start, at a late catch-up and with the sweep below. With a watcher that
+  delivers there is no further try until `fleetd` starts again.
 
   **A stream not known to deliver is swept.** A user repository cannot be
   probed per root (nothing may be written into it) and its control directory
@@ -6363,7 +6368,8 @@ Implementation notes:
   if a linked worktree is attached and the common directory if the main
   checkout is: a commit in the main checkout says nothing about `worktrees/`),
   the daemon re-reads those worktrees' fingerprints (stats only, no git
-  process; a scan only for those that moved): once about 5 s and once about 30 s
+  process; a scan only for those that moved; a managed worktree without a
+  registration name also gets the restore step above): once about 5 s and once about 30 s
   after the stream is up, then about every 60 s (with jitter), and on an
   explicit refresh of one of the repository's worktrees. The cost is about four
   `stat`s per covered worktree per minute while unproven. A mirror whose probe
@@ -10988,6 +10994,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     again by itself. The session stays as it is, so its chat takes messages again. Each
     act, and each try without a proof, writes one log line `stuck run` with the session,
     the state, the count of looks and the proof, and with no text.
+  - *A run that shows no sign of work.* The same looks count for each run how often they
+    saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
+    starts or ends, an approval, or output in a turn. A notice of the agent program outside a
+    turn is none. At 48 equal looks, 4 hours, the row of the delegate has the mark
+    `no_sign_of_work`, until a sign comes. Fleet tells nobody and ends nothing: a turn for
+    such a line could take the place of the answer of a parent that waits, or end its run as
+    failed. A run with a reason that Fleet knows has no mark: open work (`open_work`), an
+    approval, a retry, a place in line, or a run that did not start yet. In a turn, only an
+    approval, a listed job, a question and an active delegate are a reason: a report waits
+    behind the turn. Fleet does not know a long command, an own timer, a scheduled send, or
+    that a person parked the session, so the mark names what can be the reason. After a
+    restart of Fleet the count starts again.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
@@ -13815,6 +13833,8 @@ The host verifies the signed handshake and presents its six-digit code to the da
 The person compares that code in `fleet remote pair` and approves the request.
 Pending requests expire after three minutes and remain in memory only.
 Approval saves the device pin before the host sends its approval answer.
+Pairing the same device again replaces its pin even if the key is unchanged.
+Existing sessions lose access, so the controller must reconnect after approval.
 A later control session must match the pinned device, public key and kind.
 Removal epochs stop an in-flight approval from restoring a removed device.
 Remove ends the device's sessions with `session.ended{revoked}`.
