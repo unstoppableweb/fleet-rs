@@ -14817,6 +14817,19 @@ async fn job_line_stays_in_the_open_that_received_it() {
     assert_ne!(first.await.unwrap(), Some(Delivery::Delivered));
     Box::pin(rig.inner().deliver_now(tab)).await;
     assert_eq!(texts_of_turns(&rig, tab, 1).await, ["next job"]);
+
+    super::SessionHooks::told(&hooks, tab, "parked job".into(), false);
+    let inner = Arc::clone(rig.inner());
+    let (checked, go) = inner.gates.send_checked.arm(tab);
+    let parked = tokio::spawn(async move { inner.deliver_now(tab).await });
+    checked.await.unwrap();
+    Box::pin(rig.kernel.sessions.park(tab)).await.unwrap();
+    Box::pin(rig.resume(tab)).await;
+    go.send(()).unwrap();
+    assert_ne!(parked.await.unwrap(), Some(Delivery::Delivered));
+    Box::pin(rig.person_writes(tab, "continue")).await;
+    let texts = texts_of_turns(&rig, tab, 2).await;
+    assert_eq!(texts[1], "[delegate update]\nparked job\n\ncontinue");
     Box::pin(rig.kernel.shutdown()).await;
 }
 

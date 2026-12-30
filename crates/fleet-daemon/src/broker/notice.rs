@@ -705,6 +705,7 @@ impl Inner {
             let mut redo = false;
             if let Some(n) = st.notices_in(parent, life) {
                 n.delivering = false;
+                n.park_lines.clear();
                 redo = std::mem::take(&mut n.redo);
                 n.waiting_for_busy_steer = outcome == Delivery::BusyCodex;
                 redo |= matches!(outcome, Delivery::BusyCodex | Delivery::BeforeWindow);
@@ -1029,6 +1030,8 @@ impl Inner {
                         n.hold_all();
                     }
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                    n.park_lines
+                        .extend(entries.iter().filter(|e| e.told.is_some()).cloned());
                     // A second steer could end without an echo, too: a repeat waits for a turn.
                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
                     n.restore(entries.extract_if(.., repeat).collect());
@@ -2326,6 +2329,7 @@ impl Claim {
                 let mut redo = false;
                 match (st.notices.get_mut(&self.session), current, delivered) {
                     (Some(n), true, true) => {
+                        n.park_lines.clear();
                         if !self.sender_releases {
                             n.delivering = false;
                             redo = std::mem::take(&mut n.redo);
