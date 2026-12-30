@@ -71,9 +71,9 @@ use super::status::{WatchTarget, WatchUrgency};
 /// How long the filesystem checks of one checkout may take. A checkout on a
 /// dead mount (or anywhere else a `stat` can block) costs its own slot, not
 /// the batch.
-const CHECK_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const CHECK_DEADLINE: Duration = Duration::from_secs(5);
 /// Checkouts checked at once.
-const CHECK_CONCURRENCY: usize = 16;
+pub(super) const CHECK_CONCURRENCY: usize = 16;
 /// Worktrees resolved (`rev-parse`) at once; the git runner's own budget
 /// bounds the processes.
 const RESOLVE_CONCURRENCY: usize = 16;

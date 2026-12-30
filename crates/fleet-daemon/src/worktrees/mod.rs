@@ -823,6 +823,14 @@ impl WorktreeService {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn indexed_admin(&self, id: WorktreeId) -> ServiceResult<Option<CompactString>> {
+        self.inner.ready().await?;
+        let state = self.inner.state.read();
+        let entry = state.get(id).ok_or_else(|| ServiceError::not_found(id))?;
+        Ok(entry.admin.clone())
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn change_admin(&self, id: WorktreeId, name: Option<&str>) {
         self.inner.state.write().set_admin(id, name.map(Into::into));
     }

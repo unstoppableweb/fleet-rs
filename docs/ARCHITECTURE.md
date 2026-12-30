@@ -5535,10 +5535,14 @@ updates instead:
   lock says that the add never ended (`initializing`, and no index). It never deletes a
   folder: without the link nothing proves that Fleet made it. The row becomes
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
-  At startup, an unreadable registration does not prevent recovery of an
-  interrupted creation if the checkout and a readable registration point to
-  each other. Otherwise the listing error fails the row. A keyed retry still
-  fails the row on a lookup error.
+  On startup or a keyed retry, recovery uses the registration named by the
+  checkout only if it belongs to the project mirror and points back to the
+  checkout. A second registration for the same path does not choose the name.
+  If the startup listing is partial, recovery keeps the listing error when
+  it cannot verify the links. A keyed retry still fails on a lookup error.
+  With a partial listing, Fleet also checks both links before using a name
+  for an owned `Ready` row or adopting its saved status. An unverified row
+  stays `Ready` without a name so a later catch-up can check it again.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
