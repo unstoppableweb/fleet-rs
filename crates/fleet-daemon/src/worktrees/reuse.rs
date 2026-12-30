@@ -66,7 +66,7 @@ pub(super) fn kept_roots(project: &Project) -> Vec<CompactString> {
 fn reset_failed(path: &Path, error: GitError) -> ServiceError {
     let mut error = match error {
         GitError::RemovalRefused(why) => {
-            ServiceError::conflict(format!("{why}. Look into it first: force deletes it all"))
+            ServiceError::conflict(format!("{why}. Save the files, or let the person decide"))
         }
         error => map_git(error),
     };
@@ -269,16 +269,16 @@ impl Inner {
                 if row.recyclable_since.is_none() {
                     let path = row.path.display();
                     return Err(ServiceError::conflict(format!(
-                        "{path} did not fail in a reuse: {reason}. Look into it first: \
-                         force deletes the files in it"
+                        "{path} did not fail in a reuse: {reason}. Take another \
+                         worktree, or look into this one and let the person decide"
                     )));
                 }
                 return Ok(Some((claim, row)));
             }
             if row.recyclable_since.is_none() {
                 return Err(ServiceError::conflict(format!(
-                    "worktree {} was never recycled: recycle it first (its task is finished) or \
-                     pass force to reset it, stopping its processes and deleting its ignored files",
+                    "worktree {} was never recycled. Take another one, or recycle it first when \
+                     its task is finished: a reuse stops its processes and deletes its ignored files",
                     row.slug
                 )));
             }
@@ -288,7 +288,7 @@ impl Inner {
                 Ok(()) => return Ok(Some((claim, row))),
                 Err(GitError::RemovalRefused(why)) => format!(
                     "worktree {} changed since it was recycled; checkout kept at {}: {why}. \
-                     Look into it first: force deletes it all",
+                     Save what is needed, or let the person decide",
                     row.slug,
                     row.path.display()
                 ),
@@ -366,7 +366,8 @@ impl Inner {
         }
         if entry.leases > 0 {
             return Err(ServiceError::conflict(format!(
-                "worktree {} is in use by {} session{}; stop them or use force",
+                "worktree {} is in use by {} session{}; end them when their work is finished, \
+                 or let the person decide",
                 entry.row.slug,
                 entry.leases,
                 if entry.leases == 1 { "" } else { "s" }

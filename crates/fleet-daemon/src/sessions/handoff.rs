@@ -132,9 +132,9 @@ pub(super) fn background_conflict(
         );
     } else {
         message.push_str(
-            ". To stop them, queue the handoff with force and name the token of \
-             every running task you confirm (CLI: --stop <token>; MCP: \
-             stop_tasks), or cancel the handoff",
+            ". Wait until they end, or cancel the handoff. Only the person can stop \
+             them: with force and the token of every running task (CLI: --stop \
+             <token>; MCP: stop_tasks)",
         );
     }
     ServiceError::conflict(message)

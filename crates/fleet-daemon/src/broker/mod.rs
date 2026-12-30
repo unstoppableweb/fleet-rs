@@ -1182,7 +1182,7 @@ impl Broker {
                 self.inner.close_mail(&mut state, id, true);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(
-                    "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or remove the worktree with --force"
+                    "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or let the person decide"
                 )));
             }
         }

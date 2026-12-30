@@ -1735,7 +1735,7 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
         .expect_err("cannot resolve root");
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("could not check its directory"));
-    assert!(err.message.contains("--force"));
+    assert!(err.message.contains("or let the person decide"));
     assert!(wt.path.join("README").is_file());
     svc.remove(wt.id, true).await?;
     assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
@@ -2079,7 +2079,7 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
         .expect_err("ownership is unproved");
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("not the checkout that fleet made"));
-    assert!(err.message.contains("--force"));
+    assert!(err.message.contains("or let the person decide"));
     assert!(held.join("README").is_file());
     assert_eq!(
         kernel.worktrees.get(wt.id).await?.state,
@@ -2105,7 +2105,7 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
     let dirty = svc.remove(wt.id, false).await.expect_err("ignored edit");
     assert!(dirty.message.contains("uncommitted changes"));
-    assert!(dirty.message.contains("--force"));
+    assert!(dirty.message.contains("or let the person decide"));
 
     git(&child, &["commit", "-qam", "local"])?;
     let head = git(&child, &["rev-parse", "HEAD"])?;
@@ -2113,7 +2113,7 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     let modules = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "modules"])?);
     let kept = svc.remove(wt.id, false).await.expect_err("local commit");
     assert!(kept.message.contains("submodule"));
-    assert!(kept.message.contains("--force"));
+    assert!(kept.message.contains("or let the person decide"));
     assert_eq!(git(&modules.join("child"), &["rev-parse", "HEAD"])?, head);
     std::fs::rename(modules, env.root.join("saved"))?;
     svc.remove(wt.id, false).await?;
@@ -2166,7 +2166,7 @@ async fn removal_requires_force_for_files_in_an_unfilled_submodule() -> TestResu
             let folder = if case == "link" { "modules" } else { "child" };
             let text = format!("/{folder}. Move its files out");
             assert!(kept.contains(&text), "{case}: {kept}");
-            assert!(kept.contains("--force"), "{case}: {kept}");
+            assert!(kept.contains("or let the person decide"), "{case}: {kept}");
             assert_eq!(child.join("note").exists(), case == "file");
             svc.remove(wt.id, true).await?;
         } else {
@@ -2417,6 +2417,7 @@ async fn a_removal_sees_the_programs_in_its_checkout() -> TestResult {
     let refused = svc.remove(first.id, false).await.expect_err("a job works");
     assert_eq!(refused.code, ErrorCode::Conflict);
     says(&refused.message, &format!("(pid {}). Wait", job.pid));
+    says(&refused.message, "end, or let the person decide");
     assert!(first.path.join("README").exists());
     assert_eq!(svc.get(first.id).await?.state, WorktreeState::Ready);
     let forced = svc.remove(first.id, true).await?.unwrap_or_default();
@@ -2800,7 +2801,7 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
     })
     .await?;
     // Creating with a dir that Git did not link -> Failed, the dir stays.
-    let kept = |path: &Path| format!("files kept at {}", path.display());
+    let kept = |path: &Path| format!("files kept at {}. Check that no Git", path.display());
     eventually("partial failed", || async {
         matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { reason }) if reason.contains(&kept(&partial.path)))
     })
@@ -3154,6 +3155,7 @@ async fn a_held_lease_refuses_a_plain_removal_and_draining_refuses_leases() -> T
     let err = svc.remove(wt.id, false).await.expect_err("in use");
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("2 sessions"), "{}", err.message);
+    assert!(err.message.ends_with("or let the person decide"), "{err}");
     assert!(wt.path.exists());
     assert_eq!(svc.get(wt.id).await?.state, WorktreeState::Ready);
     drop(second);
@@ -4201,7 +4203,7 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
         let removed = kernel.worktrees.remove(failed.id, false).await;
         let err = removed.expect_err("the path is occupied");
         assert_eq!(err.code, ErrorCode::Conflict);
-        assert!(err.message.contains("--force"));
+        assert!(err.message.contains("or let the person decide"));
         assert!(std::fs::symlink_metadata(&failed.path).is_ok());
     };
     std::os::unix::fs::symlink("nowhere", &failed.path)?;

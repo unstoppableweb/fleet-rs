@@ -6191,7 +6191,7 @@ async fn worktree_removal_refuses_held_peer_mail() {
         recipient.to_string().as_str(),
         row.title.as_str(),
         "Open the session",
-        "--force",
+        "or let the person decide",
     ] {
         assert!(error.message.contains(text), "{error}");
     }

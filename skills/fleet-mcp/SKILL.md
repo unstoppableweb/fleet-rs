@@ -375,7 +375,7 @@ Create and change things:
   worktree slug or label (a name matching both a group and a worktree is refused: use an id).
 - `fleet_worktree_recycle` - mark a finished owned worktree recyclable (`undo: true` clears the
   mark). Refused while sessions are live, changes are uncommitted or a file that Git ignores lies
-  directly in the main folder, unless `force`, which stops the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
+  directly in the main folder, unless `force`, which stops the sessions (only with the word of the person). Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
   Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
   block native subagents, or `false` to leave the harness's tools alone. Omit
@@ -650,7 +650,7 @@ Destructive (confirm with the user first):
   A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
   An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
   command that ends it. End only your own operation, never one of somebody else.
-  Local submodule data requires `force: true`, even after deinitialization. Any file in the folder of a
+  Local submodule data blocks the removal, too, even after deinitialization. Any file in the folder of a
   submodule counts, also when it was never filled: `git status` does not show it. The message names the
   folder. Move its files out, and push or save its commits.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
