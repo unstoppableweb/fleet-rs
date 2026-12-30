@@ -1093,6 +1093,9 @@ impl Env {
         if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
+            if self.deps.shutdown.is_cancelled() {
+                return Err(refuse(ServiceError::shutting_down()));
+            }
             return Err(refuse(error));
         }
         // Held until the turn has started (or the start failed).
