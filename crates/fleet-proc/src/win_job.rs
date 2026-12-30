@@ -2072,8 +2072,8 @@ mod tests {
         let (w1, w2) = (&mut pw_ev.0, &mut pw_er.0);
         let p_ev = w1.unregister_with(|| Err(io::Error::other("e")), |_, _| panic!());
         let p_er = w2.unregister_with(me, |_, _| Err(io::Error::other("e")));
-        assert!(p_ev.is_none() && w1.wait_handle.0.is_null() && Arc::strong_count(&s_ev) >= 2);
-        assert!(p_er.is_none() && w2.wait_handle.0.is_null() && Arc::strong_count(&s_er) >= 2);
+        assert!(p_ev.is_none() && w1.wait_handle.0.is_null() && Arc::strong_count(&s_ev) >= 3);
+        assert!(p_er.is_none() && w2.wait_handle.0.is_null() && Arc::strong_count(&s_er) >= 3);
         let s_ns = Arc::new(ExitSignal::new());
         mk_p(mk(), &s_ns).free_after_signal();
         assert!(Arc::strong_count(&s_ns) >= 2);
