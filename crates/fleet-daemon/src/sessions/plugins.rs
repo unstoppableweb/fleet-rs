@@ -434,10 +434,14 @@ impl Env {
         let selection = service.selection_for_open(session.id).await;
         let loaded = selection.is_ok();
         let managed_env_names = (!claude || loaded).then(Vec::new);
+        let mut notices = Vec::new();
         let record = match selection {
             Ok(record) => record.unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(session = %session.id, error = %e.message, "reading the plugin selection failed");
+                let text =
+                    "the plugin selection could not be read; this session runs WITHOUT its plugins";
+                notices.push(notice(Severity::Warning, "plugins_failed", text));
                 SelectionRecord::default()
             }
         };
@@ -464,7 +468,7 @@ impl Env {
                 command_selection: None,
                 lease: PluginLease::new(service, session.id),
             },
-            notices: Vec::new(),
+            notices,
         };
         if record.selection.enabled.is_empty() && record.selection.mcp_servers.is_empty() {
             return out;

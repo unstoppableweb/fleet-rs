@@ -1360,6 +1360,94 @@ async fn a_selection_made_at_create_is_persisted_reported_and_survives_a_restart
     assert_eq!(kernel.deps.plugins.list().await.unwrap().len(), 2);
 }
 
+/// The start keeps an unreadable plugin row and selection, and says what is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daemon_starts_with_unreadable_plugin_rows() {
+    use fleet_protocol::{request::RequestBody as R, response::ResponseBody as S};
+    const BAD: &str = r#"{"name":"stored-marker","root":false}"#;
+    let mut rig = rig().await;
+    rig.add("claude").await;
+    let digest = install_notes(&rig.kernel, &rig.cwd.join("notes")).await;
+    let approved = rig.create(Some(vec!["notes", CODEWORD]), &[]).await.id;
+    rig.patch(approved, notes_patch(&digest, "declared")).await;
+    let unselected = rig.create(Some(vec![CODEWORD]), &[]).await.id;
+    let ctx = RequestCtx::internal();
+    let db = Paths::new(&rig.home).db;
+    for build in ["first", "second"] {
+        rig.kernel.shutdown().await;
+        if build == "first" {
+            let sql = rusqlite::Connection::open(&db).unwrap();
+            let names = "UPDATE plugins SET data = ?1 WHERE name IN ('notes', 'fleet-tools')";
+            assert_eq!(sql.execute(names, [BAD]).unwrap(), 2);
+            let selection =
+                "UPDATE plugin_selections SET data = '{pending_from' WHERE scope_id = ?1";
+            assert_eq!(sql.execute(selection, [unselected.as_bytes()]).unwrap(), 1);
+        }
+        rig.config.build_id = build.into();
+        rig.kernel = fleet_daemon::test_support::open(
+            Paths::new(&rig.home),
+            rig.config.clone(),
+            registry(&rig.log, &Options::default()),
+            Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let S::Plugins(shown) = rig.kernel.handle(&ctx, R::ListPlugins).await.unwrap() else {
+            panic!("plugins expected");
+        };
+        let versions: Vec<_> = shown
+            .iter()
+            .map(|p| (&*p.name, p.version.as_deref()))
+            .collect();
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[2], ("notes", Some("unreadable")));
+        assert!(versions[1].1.unwrap().ends_with(build), "{versions:?}");
+        assert!(!format!("{shown:?}").contains("stored-marker"));
+    }
+    let plugins = &rig.kernel.deps.plugins;
+    let source = path_source(&rig.cwd.join("notes"));
+    let request = rig.req("fake", Some(vec!["notes"]), &[]);
+    let created = rig.kernel.sessions.create(&ctx, request).await;
+    for (error, text) in [
+        (plugins.get("notes").await.unwrap_err(), "cannot decode"),
+        (plugins.remove("notes").await.unwrap_err(), "cannot decode"),
+        (plugins.update("notes").await.unwrap_err(), "cannot decode"),
+        (
+            plugins.add(source).await.unwrap_err(),
+            "`notes` is unreadable",
+        ),
+        (created.unwrap_err(), "`notes` is unreadable"),
+    ] {
+        assert_ne!(error.code, ErrorCode::NotFound);
+        assert!(error.message.contains(text), "{}", error.message);
+        assert!(!error.message.contains("stored-marker"));
+    }
+    for (session, text, loaded) in [
+        (
+            approved,
+            "`notes` is unreadable; this session runs WITHOUT it",
+            4,
+        ),
+        (unselected, "this session runs WITHOUT its plugins", 0),
+    ] {
+        let mut sub = rig.subscribe();
+        rig.turn(session).await;
+        let open = rig.log.opens().pop().unwrap();
+        assert_eq!(open.view.len(), loaded);
+        let report = opens_report(&[open], &mut sub);
+        assert!(report.contains(text), "{report}");
+    }
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let kept = "SELECT (SELECT data FROM plugins WHERE name = 'notes'), data FROM plugin_selections
+        WHERE scope_id = ?1";
+    let kept: (String, String) = sql
+        .query_row(kept, [unselected.as_bytes()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(kept, (BAD.into(), "{pending_from".into()));
+}
+
 pub(super) async fn install_notes(kernel: &Kernel, dir: &Path) -> String {
     std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
     std::fs::write(

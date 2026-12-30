@@ -3148,7 +3148,8 @@ impl Op {
                         FROM json_each(plugin_selections.data,'$.selection.extensions') item
                         WHERE item.value->>'pending_from' IS NULL)))
                  WHERE scope='session' AND instr(data,'pending_from') AND EXISTS (
-                    SELECT 1 FROM json_each(data,'$.selection.extensions') item
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(data) THEN data END,
+                        '$.selection.extensions') item
                     WHERE item.value->>'pending_from' IS NOT NULL)", [])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
                 .prepare_cached(

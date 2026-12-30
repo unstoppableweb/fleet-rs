@@ -56,7 +56,7 @@ use fleet_plugins::{
     read_catalog_dir, strip_extension_files, stub_root, validate_extension,
 };
 use fleet_protocol::event::Catalog;
-use fleet_store::plugins::{session_approval_counts, summary};
+use fleet_store::plugins::{catalog, readable, session_approval_counts, summary};
 use fleet_store::{SelectionScope, Store, WriteCmd};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -358,10 +358,8 @@ impl PluginService {
         // Refresh before restoring sessions; record bumps enabled selections
         // when the embedded content changed across builds.
         let embedded = service.ingest_builtin().await?;
-        let previous = service
-            .db
-            .read(|conn| fleet_store::plugins::get(conn, builtin::NAME))
-            .await?;
+        let get = |conn: &_| fleet_store::plugins::get(conn, builtin::NAME);
+        let previous = readable(service.db.read(get).await)?.flatten();
         if previous.as_ref().is_none_or(|entry| {
             entry.root != embedded.root || !entry.builtin || entry.source != embedded.source
         }) {
@@ -369,7 +367,11 @@ impl PluginService {
                 .record_entry(&embedded, CatalogNotice::InitialSnapshot)
                 .await?;
         }
-        for entry in service.list().await? {
+        let (entries, unreadable) = service.db.read(catalog).await?;
+        for plugin in unreadable {
+            tracing::warn!(%plugin, "unreadable catalog entry");
+        }
+        for entry in entries {
             match plugin_ref(&entry) {
                 Ok(plugin) => {
                     if let Err(e) = service.store.pin(&plugin, &catalog_owner(&entry.name)) {
@@ -493,9 +495,33 @@ impl PluginService {
 
     // ---- catalog -----------------------------------------------------------
 
-    /// Every catalog plugin, ordered by name.
+    /// Every readable catalog plugin, ordered by name.
     pub async fn list(&self) -> ServiceResult<Vec<PluginEntry>> {
         Ok(self.db.read(fleet_store::plugins::list).await?)
+    }
+
+    /// [`Self::list`] and a stand-in without a root for each unreadable
+    /// plugin: for display only.
+    pub(crate) async fn list_shown(&self) -> ServiceResult<Vec<PluginEntry>> {
+        let (mut entries, unreadable) = self.db.read(catalog).await?;
+        entries.extend(unreadable.into_iter().map(|name| PluginEntry {
+            builtin: false,
+            name: name.into(),
+            version: Some("unreadable".into()),
+            description: None,
+            source: PluginSource::Path {
+                path: "-".into(),
+                root: None,
+            },
+            root: String::new(),
+            layouts: Vec::new(),
+            agy_layout: false,
+            inventory: PluginInventory::default(),
+            warnings: vec!["the catalog entry is unreadable; sessions run without it".into()],
+            added_at: Timestamp(0),
+        }));
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
     }
 
     /// One catalog plugin.
@@ -719,9 +745,13 @@ impl PluginService {
     }
 
     async fn ensure_catalog_names_available(&self, entries: &[PluginEntry]) -> ServiceResult<()> {
-        let catalog = self.list().await?;
+        let (catalog, unreadable) = self.db.read(catalog).await?;
         for entry in entries {
             ensure_replaceable(entry)?;
+            let same = |name: &&String| entry.name.eq_ignore_ascii_case(name);
+            if let Some(name) = unreadable.iter().find(same) {
+                return Err(unreadable_entry(name));
+            }
             ensure_catalog_name_available(entry, catalog.iter().map(|old| old.name.as_str()))?;
         }
         Ok(())
@@ -741,7 +771,13 @@ impl PluginService {
         let previous = self
             .db
             .read(move |conn| fleet_store::plugins::get(conn, &name))
-            .await?;
+            .await;
+        // Only the build makes the built-in row, so an unreadable one is replaced.
+        let previous = if entry.builtin {
+            readable(previous)?.flatten()
+        } else {
+            previous?
+        };
         // Pin the new root before it can be the only thing referencing it.
         let new_root = plugin_ref(entry)?;
         let store = self.store.clone();
@@ -786,7 +822,12 @@ impl PluginService {
             self.db.write(write).await?;
             return Ok(change);
         }
-        let rows = self.db.read(fleet_store::plugins::selections).await?;
+        let mut rows = self.db.read(fleet_store::plugins::selection_rows).await?;
+        // The built-in entry changes only at the start, which goes on.
+        if replacement.is_some_and(|entry| entry.builtin) {
+            rows.retain(Result::is_ok);
+        }
+        let rows = rows.into_iter().collect::<Result<Vec<_>, _>>()?;
         let mut writes = vec![write];
         let mut projects = Vec::new();
         for (scope, id, mut record) in rows {
@@ -1405,7 +1446,9 @@ impl PluginService {
                     {
                         continue;
                     }
-                    if let Some(entry) = fleet_store::plugins::get(conn, &approval.id)?
+                    // The approval of an unreadable plugin stays stored and gives no right.
+                    let entry = readable(fleet_store::plugins::get(conn, &approval.id))?;
+                    if let Some(entry) = entry.flatten()
                         && approval.matches(&entry)
                     {
                         selection.extensions.push(approval);
@@ -1898,13 +1941,13 @@ impl PluginService {
             return Ok(HashMap::new());
         }
         let catalog = if !selection.enabled.is_empty() || !selection.disabled_skills.is_empty() {
-            let catalog: HashMap<CompactString, PluginEntry> = self
-                .list()
-                .await?
-                .into_iter()
-                .map(|e| (e.name.clone(), e))
-                .collect();
+            let (entries, unreadable) = self.db.read(catalog).await?;
+            let catalog: HashMap<CompactString, PluginEntry> =
+                entries.into_iter().map(|e| (e.name.clone(), e)).collect();
             for name in &selection.enabled {
+                if unreadable.contains(name.as_str()) {
+                    return Err(unreadable_entry(name));
+                }
                 if !catalog.contains_key(name) {
                     return Err(ServiceError::invalid(format!(
                         "unknown plugin `{name}`; add it to the catalog first"
@@ -1912,6 +1955,9 @@ impl PluginService {
                 }
             }
             for skill in &selection.disabled_skills {
+                if unreadable.contains(skill.plugin.as_str()) {
+                    continue;
+                }
                 let entry = catalog.get(&skill.plugin).ok_or_else(|| {
                     ServiceError::invalid(format!("unknown plugin `{}`", skill.plugin))
                 })?;
@@ -1983,17 +2029,14 @@ impl PluginService {
         target: Target,
         selection: &PluginSelection,
     ) -> ServiceResult<Materialized> {
-        let catalog: HashMap<CompactString, PluginEntry> = self
-            .list()
-            .await?
-            .into_iter()
-            .map(|e| (e.name.clone(), e))
-            .collect();
+        let (entries, unreadable) = self.db.read(catalog).await?;
+        let catalog: HashMap<CompactString, PluginEntry> =
+            entries.into_iter().map(|e| (e.name.clone(), e)).collect();
         let service = Arc::clone(self);
         let lease = Arc::clone(lease);
         let selection = selection.clone();
         tokio::task::spawn_blocking(move || {
-            service.materialize_blocking(&lease, target, &selection, &catalog)
+            service.materialize_blocking(&lease, target, &selection, &catalog, &unreadable)
         })
         .await
         .map_err(|e| ServiceError::internal(format!("plugin materialization task failed: {e}")))?
@@ -2005,11 +2048,18 @@ impl PluginService {
         target: Target,
         selection: &PluginSelection,
         catalog: &HashMap<CompactString, PluginEntry>,
+        unreadable: &BTreeSet<String>,
     ) -> ServiceResult<Materialized> {
         let mut warnings = Vec::new();
         let mut built: Vec<(&CompactString, Arc<EffectivePlugin>, PathBuf)> = Vec::new();
         let mut names = HashSet::new();
         for name in &selection.enabled {
+            if unreadable.contains(name.as_str()) {
+                // First: the chat shows only some of the warnings.
+                let text = format!("plugin `{name}` is unreadable; this session runs WITHOUT it");
+                warnings.insert(0, text);
+                continue;
+            }
             let Some(entry) = catalog.get(name) else {
                 warnings.push(format!(
                     "plugin `{name}` is not in the catalog any more and was skipped"
@@ -2782,6 +2832,13 @@ fn ensure_replaceable(entry: &PluginEntry) -> ServiceResult<()> {
         ));
     }
     Ok(())
+}
+
+fn unreadable_entry(name: &str) -> ServiceError {
+    ServiceError::invalid(format!(
+        "the catalog entry of plugin `{name}` is unreadable, and Fleet does not replace it; \
+         switch the plugin off for the project or the session"
+    ))
 }
 
 fn ensure_catalog_name_available<'a>(
