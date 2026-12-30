@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -223,7 +223,8 @@
+             // The next read needs the end of the root: then it can start nothing more.
+             let root_end = async { root_end?.await.err().map(|error| (root, error)) };
+             let (root_end, below) = tokio::join!(root_end, below);
+-            failures.extend(root_end.into_iter().chain(below.into_iter().flatten()));
++            let _ = root_end;
++            failures.extend(below.into_iter().flatten());
+         }
+         let ids = failures.iter().take(20).map(|(id, _)| id.to_string());
+         let ids = ids.collect::<Vec<_>>().join(", ");

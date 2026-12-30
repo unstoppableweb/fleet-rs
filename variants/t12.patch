@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -2008,7 +2008,7 @@
+             if ctx.meta.deadline_ms.is_none() {
+                 return close.await;
+             }
+-            let answer = tokio::time::timeout_at(start + limit - reply_margin, close).await;
++            let answer = tokio::time::timeout_at(start + limit, close).await;
+             let text = "Fleet still stops the tree. Stop it again to read the result.";
+             let late = |_| ServiceError::new(fleet_protocol::ErrorCode::Timeout, text);
+             return answer.map_err(late)?;

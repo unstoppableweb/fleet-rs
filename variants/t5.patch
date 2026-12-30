@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -218,7 +218,7 @@
+                         stopped.err().map(|error| (id, error))
+                     }
+                 })
+-                .buffer_unordered(SHUTDOWN_PARALLELISM)
++                .buffer_unordered(SHUTDOWN_PARALLELISM.min(TREE_CONCURRENCY))
+                 .collect::<Vec<Option<(SessionId, ServiceError)>>>();
+             // The next read needs the end of the root: then it can start nothing more.
+             let root_end = async { root_end?.await.err().map(|error| (root, error)) };

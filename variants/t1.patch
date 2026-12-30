@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -145,8 +145,7 @@
+         let env = Arc::clone(self);
+         let admission = admission.map(|(reach, caller)| (reach.clone(), caller.clone()));
+         let stop = async move { env.stop_whole_tree(root, admission).await };
+-        let stopped = tokio::spawn(stop).await;
+-        stopped.map_err(|_| ServiceError::internal("tree stop task failed"))?
++        stop.await
+     }
+ 
+     async fn stop_whole_tree(

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1048,7 +1048,7 @@
+     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
+         if let Some(inner) = self.0.upgrade() {
+             inner.release_idle_grant(session, life);
+-            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
++            inner.ask_hour(&mut inner.state.lock(), session);
+         }
+     }
+ 

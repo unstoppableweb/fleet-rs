@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/ops/close.rs
++++ b/crates/fleet-daemon/src/sessions/ops/close.rs
+@@ -81,7 +81,6 @@
+                                 .is_some_and(|current| Arc::ptr_eq(&current, &live))
+                         {
+                             stopping.announce(self);
+-                            stopping.accepted.cancel();
+                         }
+                         Some((close.mode, close.result.subscribe()))
+                     };

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -203,7 +203,7 @@
+                 .map(|n| n.id)
+                 .collect();
+             let root_end = closing.take();
+-            if root_end.is_none() && (victims.is_empty() || round == MAX_ROUNDS) {
++            if victims.is_empty() || round == MAX_ROUNDS {
+                 let late = || ServiceError::unavailable("new sessions still start in it");
+                 end = unread.or_else(|| (!victims.is_empty()).then(late));
+                 break;

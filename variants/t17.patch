@@ -1,0 +1,15 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -192,11 +192,11 @@
+             // In this order a start that is too early to be ended here has a row below.
+             let mut found = TreeStop::new(tree, root, &nodes);
+             found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
+-            found.announce(self);
+             #[cfg(feature = "test-support")]
+             self.close_pauses.tree_stop.pause(root).await;
+             // After a failed read the last list counts, and the next round reads again.
+             let unread = self.subtree(root).await.map(|read| nodes = read).err();
++            found.announce(self);
+             let victims: Vec<SessionId> = nodes
+                 .iter()
+                 .filter(|n| attempted.insert(n.id))

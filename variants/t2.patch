@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -173,7 +173,7 @@
+         let refused = tokio::select! {
+             biased;
+             ended = &mut closed => Some(ended.err()),
+-            () = stopping.accepted.cancelled() => None,
++            () = std::future::pending::<()>() => None,
+         };
+         let mut closing = refused.is_none().then_some(closed);
+         let mut attempted: HashSet<SessionId> = HashSet::new();

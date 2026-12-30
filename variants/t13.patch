@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -2003,7 +2003,7 @@
+                 },
+             }
+         };
+-        if mode == fleet_harness::CloseMode::Stop && scope == StopScope::Tree {
++        if false && scope == StopScope::Tree {
+             // The stop goes on by itself. A caller that sets no limit waits for the result.
+             if ctx.meta.deadline_ms.is_none() {
+                 return close.await;

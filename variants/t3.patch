@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8023,9 +8023,6 @@
+                 result: tokio::sync::watch::Sender::new(None),
+             });
+         }
+-        if let Some(stopping) = tree_stop {
+-            stopping.accepted.cancel();
+-        }
+         #[cfg(test)]
+         self.env.close_started_gate.pause(self.id).await;
+         #[cfg(feature = "test-support")]

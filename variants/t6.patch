@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/tree.rs
++++ b/crates/fleet-daemon/src/sessions/tree.rs
+@@ -222,7 +222,7 @@
+                 .collect::<Vec<Option<(SessionId, ServiceError)>>>();
+             // The next read needs the end of the root: then it can start nothing more.
+             let root_end = async { root_end?.await.err().map(|error| (root, error)) };
+-            let (root_end, below) = tokio::join!(root_end, below);
++            let (root_end, below) = (futures::FutureExt::now_or_never(root_end).flatten(), below.await);
+             failures.extend(root_end.into_iter().chain(below.into_iter().flatten()));
+         }
+         let ids = failures.iter().take(20).map(|(id, _)| id.to_string());

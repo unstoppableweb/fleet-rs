@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1143,7 +1143,7 @@
+             || st.intents.contains_key(&parent)
+             || st.away.contains_key(&parent)
+             // Its own end settles the run. A refused close and the end of a park come here again.
+-            || self.sessions.is_closing(parent)
++            || (false && self.sessions.is_closing(parent))
+         {
+             return;
+         }
