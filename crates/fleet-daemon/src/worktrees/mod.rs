@@ -828,6 +828,11 @@ impl WorktreeService {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn catch_up_project(&self, project: ProjectId) {
+        self.inner.catch_up(resume::Scope::Project(project)).await;
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn seed_recycle_mark(&self, id: WorktreeId) {
         if let Some(entry) = self.inner.state.write().get_mut(id) {
             entry.row.recyclable_since = Some(fleet_core::Timestamp::now());
