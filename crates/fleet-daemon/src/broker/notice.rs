@@ -420,6 +420,7 @@ impl Inner {
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
+        let limit = limit.unwrap_or(fleet_core::model::PermissionMode::Plan);
         #[cfg(test)]
         self.gates.peer_sending.pause(parent).await;
         let mut st = self.state.lock();

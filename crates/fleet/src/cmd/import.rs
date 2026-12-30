@@ -92,6 +92,7 @@ async fn canopy(ctx: &Ctx, args: ImportCanopyArgs) -> Result<ExitCode> {
     };
     let json_mode = ctx.json;
     let report = client
+        .with_timeout(Some(Ctx::LONG_REQUEST))
         .apply_import_stepwise(SOURCE, &install.root, &picked, options, |step| {
             if !json_mode {
                 for result in step {
@@ -107,6 +108,14 @@ async fn canopy(ctx: &Ctx, args: ImportCanopyArgs) -> Result<ExitCode> {
         line(&summary(&report))?;
     }
     Ok(if report.has_failures() {
+        let timeout = fleet_client::ClientError::Timeout {
+            method: "apply_import",
+            after: Ctx::LONG_REQUEST,
+        };
+        let message = Some(timeout.to_string());
+        if report.results.iter().any(|row| row.message == message) {
+            crate::out::note(crate::UNKNOWN_RESULT);
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

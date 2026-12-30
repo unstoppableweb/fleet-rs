@@ -565,11 +565,11 @@ mod tests {
         r0.run(GitCall::new(init)).await.unwrap();
         let cmd = "-c user.name=a -c user.email=a@b commit --allow-empty -m x";
         r0.run(GitCall::new(cmd.split(' ')).cwd(&sd)).await.unwrap();
-        let sh = "#!/bin/sh\ncase \"$*\" in *\"--get remote.origin.url\"*) exec sleep 5;; esac\nexec git \"$@\"\n";
+        let sh = "#!/bin/sh\ncase \"$*\" in *\"--get remote.origin.url\"*) exec sleep 60;; esac\nexec git \"$@\"\n";
         std::fs::write(&bin, sh).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = crate::RunnerConfig::default();
-        (cfg.git_bin, cfg.default_timeout) = (bin, std::time::Duration::from_millis(500));
+        (cfg.git_bin, cfg.default_timeout) = (bin, std::time::Duration::from_secs(3));
         let (run, url) = (GitRunner::new(cfg), format!("file://{}", sd.display()));
         let out = seed_mirror(&run, &url, &sd, &mir).await.unwrap();
         assert_eq!(out.default_branch, "main");

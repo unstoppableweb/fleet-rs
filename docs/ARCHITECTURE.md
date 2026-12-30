@@ -3766,7 +3766,8 @@ that harness is gone or at its usage limit and costs no model call.
     any reopen side effect. Editing a scheduled send folds the editor's floor
     into its recorded creator floor. "Own" sessions, for approvals, are every
     session the caller's harness process has served; a process that is not
-    confirmed current approves nothing it may have served. A socket send or
+    confirmed current, or whose floor is below `full_access` when its history
+    is read, approves nothing. A socket send or
     steer takes its provenance from the caller's class
     (`Caller::provenance`): `Human` for the person (and the daemon acting for
     the person), `Agent { from }` for an attributed agent, `System`
@@ -4287,8 +4288,11 @@ that harness is gone or at its usage limit and costs no model call.
     scans a copy, so writers keep the last complete set, and writes the file
     only when the set changed. The Codex quarantine waits for the survivors'
     running processes (it treats a zombie as gone) and refuses thread loads
-    while an app-server record is unknown or the registry is damaged. A child
-    of a crashed daemon gets the EOF of the stdin its daemon held, and every
+    while an app-server record is unknown or the registry is damaged. The
+    file names the boot of the computer in which it was written (macOS and
+    Linux). After another boot every record is proven gone without a look at
+    the process table, because a group id can name another program then. A
+    file without a boot is checked record by record. A child of a crashed daemon gets the EOF of the stdin its daemon held, and every
     agent fleet runs exits on it.
 - Callers while an earlier run's processes may be alive (the owner's design
   B, "limit outside callers until leftovers are gone").
@@ -5661,8 +5665,9 @@ updates instead:
   a removal, a recycle and a detach get `unavailable` without a time to try
   again: `not_found` would clear the record of a cut turn before a message
   fails. Draining also fences new broker
-  mail. Without force, held mail refuses removal. With force, the kernel
-  discards held mail and releases its queue charge before stopping sessions.
+  mail. Without force, held mail refuses removal. With force, it waits until the
+  row is gone, so a refused or failed removal leaves it. The stop of a live
+  session ends its own mail, as each stop does.
   When a removal, a reuse or a detach has taken the row of a worktree out of the
   index, Fleet ends the mail that still waits for its sessions and tells each
   sender (`end_mail`). Three cases are not covered: a removal whose row could not
@@ -5724,6 +5729,20 @@ updates instead:
   returns — waits for the leases to clear, and only then removes; if it fails
   the draining mark is cleared. `RemoveProject` is refused while sessions are
   live in the project.
+  A forced removal, recycle, reuse or detach that an agent asks for first compares
+  the agent with each session of the worktree, in any state, found by its worktree ID
+  or by its stored checkout (`check_worktree`). An early record has neither. Then its
+  folder counts, in a worktree of fleet that is not newer than the session. Compared is
+  the mode that a live harness runs,
+  else with the mode of the row. The agent's own delegates are free, as with
+  `fleet_delegate_stop`. The compare runs before the drain and again after it, when no
+  session can come in. Each compare reads the rights of the agent one time. A refusal
+  there changes nothing. A lease without a row
+  is a session that starts: the agent is told to try again. No lock holds the mode of a
+  live session, so all are compared once more before each round of closes, and each one
+  in its actor directly before it closes. If that refuses, the worktree stays. Queued
+  starts and jobs in it can have ended by then, and the answer counts the sessions that closed. The person and
+  fleetd are not compared. Without force no session is stopped, and no compare runs.
   `CreateWorktree` with the name of an existing branch that has no checkout
   reattaches it (`worktree add <path> <branch>`).
 - **Worktree reuse** (`worktree.reuse`; why: syspolicyd scans every newly
@@ -5745,7 +5764,8 @@ updates instead:
      Concurrent reusers never get the same row. Without `force` the checkout
      must be recycled and unchanged since (`git status`): a named worktree that
      was never recycled is refused, so its processes and ignored files are not
-     destroyed on nobody's say-so. One edited after recycling, or with an ignored
+     destroyed on nobody's say-so. `force` needs a named worktree, also from the
+     person: the refusal names the folder that it would have taken. One edited after recycling, or with an ignored
      file directly in it, is refused (the automatic pick skips it and takes the next).
   3. Ownership proof: the path is canonical, `.git` leads to this row's admin
      dir in the project mirror, and that admin dir leads back. Then a
@@ -6927,6 +6947,8 @@ one registry per logical owner (session ID, random epoch), allocated on
 demand and retired when empty. Each job leases the live admission's checkout.
 Fleet checks the resolved job directory against that admission. Only a plain
 directory outside the worktree root and attached checkouts needs no lease.
+Before this check, a start waits up to five seconds for the worktree index and
+refuses with `Unavailable` if the index still loads or if its load failed.
 The job does not hold a harness permit: idle parking and eviction release the harness
 without revoking jobs. Stop (including cold stop), handoff, permission
 withdrawal, forced checkout removal and shutdown cancel work. Completion

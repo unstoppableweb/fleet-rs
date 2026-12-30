@@ -131,6 +131,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Under Fleet's worktree root or in an attached checkout, use a session
   bound to that worktree. Other directories need no checkout.
+  A start waits up to five seconds for Fleet to load the worktrees, and it starts no job if they
+  still load (try again later) or if the load failed (restart Fleet, then try again).
   Only the local person or that session's verified full-access agent can do this. The agent
   must be a top-level session without input from outside this computer.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
@@ -331,7 +333,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
-If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
 Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
@@ -677,6 +679,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
+- Most requests to Fleet have a 10-minute limit. Long Git and batch requests have a 3-hour limit.
+  These limits do not stop event streams or sign-in waits. A timeout does not cancel the work.
+  The result is unknown. Check it before you retry.
 - Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
@@ -1149,6 +1154,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  An agent cannot force `wt rm`, `wt recycle`, `wt new --reuse` or `wt detach` when a session of that
+  worktree has a higher permission mode than its own, also a parked, stopped or closed one. The answer
+  names the session. Nothing changes, unless the answer says that the worktree stays and gives a
+  number of stopped sessions: then queued starts and background jobs there can have ended, too. Messages for the others still wait. Ask the person. Your own delegates do not count. When the
+  answer says that a session is starting there, try again. The person is not compared.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
@@ -1306,7 +1316,8 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
   changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
   no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
-  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
+  a worktree that another person or agent used, without their word. `--force` needs a named worktree,
+  also from the person, and also through MCP, where the answer names the folder that it would have taken. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped

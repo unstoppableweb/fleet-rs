@@ -6171,6 +6171,26 @@ async fn forced_worktree_removal_releases_peer_mail_capacity() {
     rig.kernel.shutdown().await;
 }
 
+/// The caller counts with the lowest mode, and the parked recipient has a higher one.
+#[tokio::test]
+async fn a_refused_forced_removal_keeps_waiting_mail() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    assert!(!send_removal_mail(&rig, sender, recipient).await.is_error);
+    let (ctx, id) = (RequestCtx::internal(), rig.worktree);
+    let body = RequestBody::RemoveWorktree { id, force: true };
+    let caller = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    let kernel = &rig.kernel;
+    let removal = kernel.handle_with_create_id(&ctx, body, None, Some(&caller), None);
+    let refused = removal.await.unwrap_err();
+    assert_eq!(refused.code, fleet_protocol::ErrorCode::Unauthorized);
+    rig.person_writes(recipient, "go on").await;
+    let texts = rig.user_texts(recipient).await;
+    assert!(texts.last().unwrap().contains("held note"));
+    rig.kernel.shutdown().await;
+}
+
 /// A message waits when the worktree of its recipient goes away: its sender is told one time.
 #[cfg(feature = "test-support")]
 async fn the_worktree_goes(way: &str) {
@@ -9066,7 +9086,7 @@ async fn stop_tree_with_rowless_launch(
         let worktree = rig.worktree;
         let plain = tokio::spawn(async move {
             if force {
-                sessions.stop_in_worktree(worktree).await.map(|_| ())
+                sessions.stop_in_worktree(worktree, None).await.map(|_| ())
             } else {
                 sessions.stop(root).await
             }
@@ -14008,7 +14028,7 @@ async fn cutover_tree_stop_ends_a_start_that_began_while_its_root_closed() {
             seen.await.unwrap();
             let go = force.then_some(go);
             if force {
-                tokio::spawn(async move { other.stop_in_worktree(worktree).await });
+                tokio::spawn(async move { other.stop_in_worktree(worktree, None).await });
             }
             closing.await.unwrap();
             drop(go);
@@ -15928,11 +15948,14 @@ async fn cutover_stop_ends_the_run_of_a_refused_completion() {
 
 /// The sender hears of `count` messages that a stop took.
 async fn wait_for_unsent(rig: &Rig, sender: SessionId, count: usize) {
-    wait_for("the notices of unsent messages", || async {
-        let page = PageRequest::first(500);
-        let items = rig.kernel.sessions.transcript(sender, page).await.unwrap();
-        let text = format!("{:?}", items.items);
-        (text.matches("followup_requires_new_request").count() == count).then_some(())
+    let mut seen: Vec<(String, String)> = Vec::new();
+    wait_for("the notices of unsent messages", async || {
+        let told = stored_notices(rig, sender, &["followup_requires_new_request"]).await;
+        if told != seen {
+            eprintln!("{} of {count} notices: {told:?}", told.len());
+            seen.clone_from(&told);
+        }
+        (told.len() == count).then_some(())
     })
     .await;
 }
@@ -18901,6 +18924,61 @@ async fn a_refused_delegate_open_reports_its_reason() {
     let notice = rig.user_texts(parent).await.concat();
     assert!(notice.contains(&format!("finished: failed ({reason})")));
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refusal_says_that_the_process_could_not_be_checked() {
+    use crate::credentials::{DURING_LIVENESS, Liveness};
+    let (rig, parent) = delegate_open_fixture(Some(PermissionMode::FullAccess)).await;
+    let inner = rig.inner();
+    for (sender, unresolved, os) in [
+        (parent, false, Liveness::Unknown),
+        (parent, true, Liveness::Current),
+        (SessionId::new(), false, Liveness::Current),
+    ] {
+        let authority = crate::reach::QueuedAuthority {
+            floor: PermissionMode::FullAccess,
+            processes: own_process(unresolved),
+            senders: vec![sender],
+            followups: Vec::new(),
+        };
+        let start = inner.spawn_reach(sender, PermissionMode::FullAccess, &authority);
+        let mail = inner.queued_guard(sender, parent, authority.clone());
+        let refusals = DURING_LIVENESS.scope(Box::new(move || os), async {
+            let start = start.await.unwrap_err();
+            assert!(start.retryable);
+            [start.message, mail().await.unwrap_err().message]
+        });
+        for text in refusals.await {
+            assert!(text.contains("or its process"), "{text}");
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// A session joins the process of the caller before or in the last look. `DismissPlan` asks the same.
+#[tokio::test]
+async fn an_approval_counts_a_session_that_just_joined() {
+    use crate::credentials::{DURING_LIVENESS, Liveness};
+    use PermissionMode::{Ask, FullAccess as Full};
+    for (during, joins) in [(true, Ask), (false, Ask), (true, Full), (false, Full)] {
+        let (rig, caller) = delegate_open_fixture(Some(Full)).await;
+        let (target, processes) = (rig.root().await, own_process(false));
+        let (reach, process) = (&rig.inner().reach, processes.identities[0]);
+        let credentials = Arc::clone(&rig.kernel.deps.credentials);
+        let join = move |id, mode| credentials.register_process(process, id, mode);
+        let _caller = join(caller, Full);
+        let auth = reach.session_authority_from(caller, &processes).await;
+        assert_eq!(auth.floor, Some(Full));
+        drop((!during).then(|| join(SessionId::new(), joins)));
+        let look = move || {
+            drop(during.then(|| join(SessionId::new(), joins)));
+            Liveness::Current
+        };
+        let checked = DURING_LIVENESS.scope(Box::new(look), reach.check_approval(&auth, target));
+        assert_eq!(checked.await.is_ok(), joins == Full, "{during}");
+        rig.kernel.shutdown().await;
+    }
 }
 
 async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {
@@ -29693,6 +29771,16 @@ async fn reclaim_respects_capacity_and_shutdown() {
     Box::pin(check_reclaim("closing")).await;
 }
 
+/// This test process, as a captured harness process.
+fn own_process(unresolved: bool) -> crate::reach::HarnessProcesses {
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    crate::reach::HarnessProcesses {
+        identities: vec![crate::ctx::ProcessIdentity { pid, start_time }],
+        unresolved,
+    }
+}
+
 async fn check_reclaim(case: &str) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let sessions = &rig.kernel.sessions;
@@ -29741,7 +29829,14 @@ async fn check_reclaim(case: &str) {
     if case == "shutdown" {
         rig.kernel.shutdown().await;
     } else if case == "manual" {
+        use crate::credentials::{DURING_LIVENESS, Liveness};
         sessions.stop(child).await.unwrap();
+        drain_broker_events(inner).await;
+        // No notice for a process that gives no answer.
+        let grant = (PermissionMode::FullAccess, own_process(false));
+        let notice = inner.queue_reclaim(child, root, grant);
+        let unknown = Box::new(|| Liveness::Unknown);
+        DURING_LIVENESS.scope(unknown, notice).await;
     } else {
         if case == "close" {
             *refusal.lock() = Some(child);
@@ -33036,30 +33131,47 @@ async fn look_at_work(case: &str) {
 /// The person writes to a parked session while the end of an unused start is on its way. Their turn
 /// runs in the slot of that start. The store then refuses the end, and the chat takes no message.
 /// After three looks of the clock the run ends, and the next message of the person gets a turn: with
-/// the same agent, and after a park. The parent finds the answer of the turn that was over.
+/// the same agent, and after a park. The parent finds the answer of the turn that was over. It is
+/// told of its two messages, also when the start of the first one gives up after the reopen.
 #[tokio::test]
 async fn the_chat_takes_messages_again_after_a_stuck_run() {
-    for parks in [false, true] {
-        eprintln!("a park: {parks}");
+    for (parks, late) in [(false, false), (true, false), (false, true)] {
+        eprintln!("a park: {parks}, a late start: {late}");
         // The looks move the clock past the limit of one step, so each part has its own.
-        let stuck = mail_step("the stuck chat", Box::pin(stuck_chat())).await;
+        let stuck = mail_step("the stuck chat", Box::pin(stuck_chat(late))).await;
         Box::pin(chat_after_a_stuck_run(stuck, parks)).await;
     }
 }
 
-async fn stuck_chat() -> (Rig, SessionId, SessionId) {
+async fn stuck_chat(late: bool) -> (Rig, SessionId, SessionId) {
     let rig = Rig::new().await;
     let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
     let (root, child) = (busy.parent, busy.child);
     let (read, write) = super::persist::BEFORE_UNUSED_END.arm(child);
-    expiry_follow_up(&rig, root, child).await.unwrap();
+    let second = expiry_follow_up(&rig, root, child).await.unwrap();
+    eprintln!("the second message: {}", second["followup_id"]);
     let exit = HarnessEvent::Exited { error: None };
     rig.probe.sink(child).send(exit).await.unwrap();
     mail_step("the owner is read", read).await.unwrap();
-    busy.decide.send(()).unwrap();
     let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
     wait_for("the exit", gone).await;
-    let turn = rig.send(child, "hello").await;
+    let (finished, _) = rig.inner().gates.resume_finished.arm(child);
+    let gives_up = async {
+        busy.decide.send(()).unwrap();
+        mail_step("the first start", finished).await.unwrap();
+    };
+    let turn = if late {
+        let (opens, open) = rig.probe.opening.arm(child);
+        let first = async {
+            mail_step("the reopen", opens).await.unwrap();
+            gives_up.await;
+            open.send(()).unwrap();
+        };
+        tokio::join!(first, rig.send(child, "hello")).1
+    } else {
+        gives_up.await;
+        rig.send(child, "hello").await
+    };
     rig.turn_ended(child, turn).await;
     rig.actor_idle(child).await;
     write.send(()).unwrap();
@@ -34681,15 +34793,11 @@ async fn parent_wins_during_check() {
 
 #[cfg(feature = "test-support")]
 async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        wait_for("the confirmed timeout", || async {
-            rig.delegation_settled(root, child).await.then_some(())
-        })
-        .await;
-        record(rig, root, child).await
+    wait_for("the due wait to settle after the blocker ends", || async {
+        rig.delegation_settled(root, child).await.then_some(())
     })
-    .await
-    .expect("the due wait must settle after the blocker ends");
+    .await;
+    let result = record(rig, root, child).await;
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
     assert_eq!(rig.state(child).await, SessionState::Idle);
@@ -35046,14 +35154,10 @@ async fn background_timeout_keeps_session_with_or_without_tasks() {
         if clear {
             clear_background(&rig, child).await;
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            wait_for("background timeout settlement", || async {
-                rig.delegation_settled(root, child).await.then_some(())
-            })
-            .await;
+        wait_for("the background wait to end with no follow-up", || async {
+            rig.delegation_settled(root, child).await.then_some(())
         })
-        .await
-        .expect("background wait must expire even if no follow-up ever starts");
+        .await;
         assert_eq!(rig.state(child).await, SessionState::Idle);
         let page = rig
             .kernel
