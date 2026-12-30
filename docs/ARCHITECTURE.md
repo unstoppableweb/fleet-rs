@@ -5537,9 +5537,12 @@ updates instead:
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
   On startup or a keyed retry, recovery uses the registration named by the
   checkout only if it belongs to the project mirror and points back to the
-  checkout. A second registration for the same path does not choose the name.
-  If the startup listing is partial, recovery keeps the listing error when
-  it cannot verify the links. A keyed retry still fails on a lookup error.
+  checkout's `.git` file. A second registration for the same path does not
+  choose the name. If the startup listing is partial and the folder remains,
+  recovery reports the listing error for unverified links. An error checking
+  `.git` itself is reported directly. If the folder is missing but the listing
+  names its registration, recovery reports `registration kept for <path>`.
+  A keyed retry still fails on a lookup error.
   With a partial listing, Fleet also checks both links before using a name
   for an owned `Ready` row or adopting its saved status. An unverified row
   stays `Ready` without a name so a later catch-up can check it again.

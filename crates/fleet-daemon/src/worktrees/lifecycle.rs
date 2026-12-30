@@ -1392,7 +1392,6 @@ impl Inner {
                         Ok(link.map(|(_, name)| name))
                     }
                     Ok(_) => admin,
-                    Err(_) if listing_error.is_some() => admin.map(|_| None),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
                     Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
                 };

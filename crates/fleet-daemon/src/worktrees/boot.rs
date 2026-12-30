@@ -63,8 +63,12 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
     if dir != expected && tokio::fs::canonicalize(expected).await.ok()? != dir {
         return None;
     }
-    let back = worktree::path_for_admin(mirror, name).await.ok()??;
-    let same = back == row.path || tokio::fs::canonicalize(back).await.ok()? == row.path;
+    let raw = tokio::fs::read_to_string(dir.join("gitdir")).await.ok()?;
+    let back = dir.join(raw.trim_end_matches(['\r', '\n']));
+    if !back.ends_with(".git") {
+        return None;
+    }
+    let same = tokio::fs::canonicalize(back).await.ok()? == row.path.join(".git");
     same.then(|| (row.path.clone(), name.into()))
 }
 

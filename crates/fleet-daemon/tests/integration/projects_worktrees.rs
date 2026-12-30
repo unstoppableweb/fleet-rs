@@ -2620,6 +2620,11 @@ async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> Tes
     let wt = interrupted("creating").await?;
     let unlinked = interrupted("missing-link").await?;
     let missing = interrupted("missing-folder").await?;
+    let wrong_file = interrupted("wrong-file").await?;
+    let dir = git(&wrong_file.path, &["rev-parse", "--absolute-git-dir"])?;
+    let target = wrong_file.path.join("README");
+    let backlink = Path::new(&dir).join("gitdir");
+    std::fs::write(backlink, format!("{}\n", target.display()))?;
     std::fs::rename(&missing.path, env.root.join("offline"))?;
     std::fs::rename(unlinked.path.join(".git"), env.root.join("link"))?;
     let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
@@ -2629,7 +2634,7 @@ async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> Tes
     std::fs::create_dir(admin.join("gitdir"))?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
-    for row in [wt, unlinked] {
+    for row in [wt, unlinked, wrong_file] {
         settled(&kernel, row.id).await?;
         let state = kernel.worktrees.get(row.id).await?.state;
         let WorktreeState::Failed { reason } = state else {
