@@ -2680,6 +2680,8 @@ A browser code request shows `Approve <name> (browser) showing <code>? [y/N]`.
 The person must compare the code with the controller before approval.
 Only `y` or `yes`, without case sensitivity, approves the request.
 Every other answer declines it.
+Pairing the same device again replaces its pin even if the key is unchanged.
+The controller must reconnect after approval.
 EOF or Ctrl-C ends the loop.
 Pair closes the link window on EOF, Ctrl-C or an error.
 A code request that is not answered stays pending until it expires after 3 minutes.
