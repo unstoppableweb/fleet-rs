@@ -60,6 +60,12 @@ pub(super) fn operation_matches(
         .optional()?)
 }
 
+/// Decodes the outcome of a stored owner operation.
+fn operation_outcome<T: serde::de::DeserializeOwned>(outcome: &str) -> Result<T> {
+    serde_json::from_str(outcome)
+        .map_err(|e| StoreError::from(e).in_table("broker_delivery_owner_operations"))
+}
+
 pub(super) fn fingerprint(request: impl serde::Serialize) -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(&request)?).into())
 }

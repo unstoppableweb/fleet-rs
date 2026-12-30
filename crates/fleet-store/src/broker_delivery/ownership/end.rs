@@ -734,7 +734,7 @@ pub(in crate::broker_delivery) fn wait_expiry(
     let Some(receipt) = receipt else {
         return Ok(None);
     };
-    let receipt: WaitExpiry = serde_json::from_str(&receipt)?;
+    let receipt: WaitExpiry = super::operation_outcome(&receipt)?;
     Ok(Some(receipt).filter(|receipt| {
         receipt.owner == owner.key
             && Some(receipt.turn) == owner.turn

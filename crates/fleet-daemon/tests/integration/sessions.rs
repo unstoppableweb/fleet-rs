@@ -26565,6 +26565,50 @@ async fn the_sender_of_a_lost_held_message_is_told_once() {
     }
 }
 
+/// Each start stops, so the row is still there for the second one.
+#[tokio::test]
+async fn a_start_that_stops_on_an_unreadable_row_names_only_its_table() {
+    let id = SessionId::new().as_uuid().simple().to_string();
+    let job = SessionId::from_uuid(id.parse().unwrap());
+    let row = "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at) VALUES (x'ID', x'ID', 'fake'";
+    let bad = format!("{row}, 'idle', '\"stored\"', 1, 1)");
+    let stopped = format!("{row}, 'stopped', '\"stored\"', 1, 1)");
+    let owner = format!("{stopped}; UPDATE broker_delivery_turn_owners SET");
+    for (table, damage) in [
+        ("sessions", bad),
+        ("sessions", format!("{stopped}; INSERT INTO kv (key, value) VALUES ('agent-job:{job}:1', x'0500000000000000')")),
+        ("turns", "INSERT INTO turns (session_id, turn_id, started_at, ended_at, outcome) SELECT id, id, 1, 2, '\"stored\"' FROM sessions; UPDATE sessions SET state = 'idle'".into()),
+        ("broker_delivery_generations", "INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state, data) VALUES (x'ID', x'ID', 1, 'active', '\"stored\"')".into()),
+        ("broker_delivery_steers", format!("{stopped}; INSERT INTO broker_delivery_steers VALUES (x'ID', x'ID', NULL, '\"stored\"', 1, x'ID', 1, x'ID', 'native_wait', 'reserved')")),
+        ("broker_delivery_turn_owners", format!("{owner} reopening = 1, wait_id = 'stored'")),
+        ("broker_delivery_owner_operations", format!("{owner} provider_fence_id = x'ID'; INSERT INTO broker_delivery_owner_operations (operation_id, session_id, session_incarnation, kind, outcome) SELECT x'ID', session_id, session_incarnation, 'provider_fence', '{{\"life\":\"stored\"}}' FROM broker_delivery_turn_owners WHERE session_id = x'ID'")),
+        ("delegations", "INSERT INTO delegations (child_id, parent_id, root_id, status, data, updated_at) VALUES (x'ID', x'ID', x'ID', 'queued', 'stored', 1)".into()),
+        ("acp_session_operations", "INSERT INTO acp_session_operations (namespace, native_id, session_id, generation, attempt_id, kind, status) VALUES ('[\"a\",\"stored\"]', 'n', x'ID', x'ID', x'ID', 'detach', 'pending')".into()),
+    ] {
+        let rig = rig(limits(4, 4), FakeConfig::default()).await;
+        rig.create(None, None).await;
+        rig.kernel.shutdown().await;
+        let paths = Paths::new(rig.home.path());
+        let db = rusqlite::Connection::open(&paths.db).unwrap();
+        db.execute_batch(&damage.replace("ID", &id)).unwrap();
+        let lock = fleet_daemon::server::InstanceLock::acquire(&paths).await.unwrap();
+        for _ in 0..2 {
+            let config = DaemonConfig { vault_keys: fleet_daemon::secrets::sealed::VaultKeys::Ephemeral, ..DaemonConfig::default() };
+            let opened = Kernel::open_after_sweep(
+                Paths::new(rig.home.path()),
+                config,
+                fake(FakeConfig::default()),
+                Supervisor::new(),
+                fleet_daemon::endpoints::RoutingConfig::default(),
+                &fleet_proc::SweepReport::default(),
+                &lock,
+            ).await;
+            let error = opened.unwrap_err().message;
+            assert_eq!(error, format!("corrupt row: a row in the table `{table}` is unreadable"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_daemon_starts_and_keeps_an_unreadable_fork_or_job_row() {
     let child = SessionId::new();

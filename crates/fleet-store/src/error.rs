@@ -127,7 +127,42 @@ impl StoreError {
     pub const fn is_disk_full(&self) -> bool {
         matches!(self, Self::DiskFull(_))
     }
+
+    /// Names the table of a row that does not decode. Drops the first text: it can quote
+    /// the stored value. A busy, full or broken database stays the error that it is.
+    pub(crate) fn in_table(self, table: &str) -> Self {
+        use rusqlite::Error as Sql;
+        match self {
+            Self::Sqlite(Sql::SqliteFailure(_, Some(ref text))) if text != "malformed JSON" => self,
+            Self::Serde(_)
+            | Self::Corrupt(_)
+            | Self::Sqlite(
+                Sql::SqliteFailure(_, Some(_))
+                | Sql::FromSqlConversionFailure(..)
+                | Sql::IntegralValueOutOfRange(..)
+                | Sql::InvalidColumnType(..)
+                | Sql::Utf8Error(..),
+            ) => Self::Corrupt(format!("a row in the table `{table}` is unreadable")),
+            other => other,
+        }
+    }
 }
 
 /// Convenience alias.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+#[test]
+fn a_database_failure_is_not_an_unreadable_row() {
+    use ErrorCode::{DatabaseBusy, DiskFull, SystemIoFailure};
+    for code in [DatabaseBusy, SystemIoFailure, DiskFull] {
+        let extended_code = 0;
+        let failure = rusqlite::ffi::Error {
+            code,
+            extended_code,
+        };
+        let failure = rusqlite::Error::SqliteFailure(failure, Some("failure".into()));
+        let error = StoreError::from(failure);
+        let before = error.to_string();
+        assert_eq!(error.in_table("turns").to_string(), before);
+    }
+}
