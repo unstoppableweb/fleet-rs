@@ -460,6 +460,14 @@ impl Live {
         Ok(state.identities.keys().next().copied())
     }
 
+    /// Its harness processes, and this session if they serve no other one. `None`
+    /// while the binding is busy: that is no answer.
+    pub(super) fn agent(&self) -> Option<(Vec<crate::ctx::ProcessIdentity>, Option<SessionId>)> {
+        let state = self.process_bindings.state.try_lock()?;
+        let agent = (!state.pooled).then_some(self.id);
+        Some((state.identities.keys().copied().collect(), agent))
+    }
+
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
         let bindings = self.process_bindings.state.lock();
         let mut matching = bindings
@@ -1428,6 +1436,20 @@ mod tests {
         live.set_phase(Phase::Idle);
         assert!(index.promote(id, Arc::clone(&live)));
         live
+    }
+
+    /// A pooled process has no agent, also with one session.
+    #[test]
+    fn only_a_dedicated_process_has_an_agent() {
+        let (dir, index) = (tempfile::tempdir().unwrap(), Index::default());
+        let live = idle_live(&index, dir.path());
+        live.process_bindings.bind(std::process::id());
+        let agent = || live.agent().map(|(found, agent)| (found.len(), agent));
+        assert_eq!(agent(), Some((1, Some(live.id))));
+        live.process_bindings.state.lock().pooled = true;
+        assert_eq!(agent(), Some((1, None)));
+        let _busy = live.process_bindings.state.lock();
+        assert_eq!(agent(), None);
     }
 
     #[test]

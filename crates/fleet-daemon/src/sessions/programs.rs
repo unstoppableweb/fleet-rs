@@ -1,32 +1,39 @@
-//! Warns an agent when one of its commands has very many programs (macOS). It
-//! signals nothing. A command gets each of the two warnings at most one time,
-//! and again only after a look that finds it below [`FORGET_BELOW`] programs.
+//! Warns a Claude agent when one of its commands has very many programs (macOS).
+//! It signals nothing. A command gets each of the two warnings at most one time,
+//! as long as its Unix session has a program.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_core::SessionId;
 use fleet_core::event::{Provenance, TurnInput};
-use fleet_proc::commands::{LargeCommand, available_memory_percent, large_commands};
+use fleet_proc::commands::{AgentCommand, Commands, Harnesses, available_memory_percent, look};
 
 use super::SessionManager;
 
 const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// So that one slow session does not hold the next look for the others.
+const SEND_LIMIT: Duration = Duration::from_secs(5);
 const MANY: usize = 200;
 /// Above what usual commands have: a full computer alone warns nobody.
 const URGENT_FROM: usize = 50;
 const LOW_MEMORY_PERCENT: u32 = 15;
-const FORGET_BELOW: usize = 25;
 
-/// The large commands with their session, and the available memory.
-type Look = fleet_proc::Result<(Vec<(Option<SessionId>, LargeCommand)>, Option<u32>)>;
+/// What the watch knows of a command.
+#[derive(Clone, Default)]
+struct Note {
+    /// `None` if the harness process can serve more than one session.
+    agent: Option<SessionId>,
+    /// The agent got a warning, and whether it was the urgent one.
+    told: Option<bool>,
+    /// The log has the line that no agent got a warning.
+    logged: bool,
+}
 
 #[derive(Default)]
-struct Memory {
-    /// The commands that got a warning, and whether it was the urgent one.
-    told: HashMap<(u32, fleet_proc::StartTime), bool>,
+struct Watch {
+    commands: Commands<Note>,
     /// The last look failed: the log has its line until a look succeeds.
     failed: bool,
 }
@@ -38,25 +45,14 @@ fn urgency(programs: usize, available: Option<u32>) -> Option<bool> {
     (urgent || programs >= MANY).then_some(urgent)
 }
 
-/// The session of each harness process. `None` for a process with more than
-/// one: nothing says whose command it is.
-fn owners(bound: impl Iterator<Item = (u32, SessionId)>) -> HashMap<u32, Option<SessionId>> {
-    let mut owners = HashMap::new();
-    for (pid, session) in bound {
-        let owner = owners.entry(pid).or_insert(Some(session));
-        *owner = owner.filter(|id| *id == session);
-    }
-    owners
-}
-
 impl SessionManager {
     pub(crate) fn start_program_watch(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let shutdown = self.env.deps.shutdown.clone();
         let watch = async move {
-            let mut memory = Memory::default();
+            let mut watch = Watch::default();
             while let Some(sessions) = weak.upgrade() {
-                sessions.look_at_programs(&mut memory).await;
+                sessions.look_at_programs(&mut watch).await;
                 drop(sessions);
                 tokio::time::sleep(LOOK_EVERY).await;
             }
@@ -66,44 +62,61 @@ impl SessionManager {
         }
     }
 
-    async fn look_at_programs(&self, memory: &mut Memory) {
-        let live = self.env.index.live_snapshot().into_iter();
-        let owners = owners(live.flat_map(|live| {
-            let (id, processes) = (live.id, live.harness_identities().identities);
-            processes.into_iter().map(move |process| (process.pid, id))
-        }));
-        if owners.is_empty() {
-            return memory.told.clear();
+    async fn look_at_programs(&self, watch: &mut Watch) {
+        let mut harnesses = Harnesses::new();
+        for live in self.env.index.live_snapshot() {
+            let (processes, agent) = live.agent().unwrap_or_default();
+            for process in processes {
+                let note = Note {
+                    agent,
+                    ..Note::default()
+                };
+                harnesses.insert(process.pid, (process.start_time, note));
+            }
         }
-        let look = tokio::task::spawn_blocking(move || {
-            let parents: Vec<u32> = owners.keys().copied().collect();
-            let found = large_commands(&parents, FORGET_BELOW)?.into_iter();
-            let found = found.map(|command| (owners[&command.parent], command));
-            Look::Ok((found.collect(), available_memory_percent()))
+        if harnesses.is_empty() && watch.commands.is_empty() {
+            return;
+        }
+        let mut commands = std::mem::take(&mut watch.commands);
+        let looked = tokio::task::spawn_blocking(move || {
+            let looked = look(&harnesses, &mut commands, URGENT_FROM);
+            (looked.map(|()| available_memory_percent()), commands)
         });
-        let look = look.await.unwrap_or_else(|error| {
+        let looked = looked.await.unwrap_or_else(|error| {
             let (context, source) = ("counting programs", error.into());
-            Err(fleet_proc::ProcError::Io { context, source })
+            (
+                Err(fleet_proc::ProcError::Io { context, source }),
+                Commands::new(),
+            )
         });
-        self.warn_of_programs(memory, look).await;
+        watch.commands = looked.1;
+        self.warn_of_programs(watch, looked.0).await;
     }
 
-    async fn warn_of_programs(&self, Memory { told, failed }: &mut Memory, look: Look) {
-        let failed_before = std::mem::replace(failed, look.is_err());
-        let (found, available) = match look {
-            Ok(look) => look,
+    /// Takes the result of a look: the available memory, if it can be read.
+    async fn warn_of_programs(&self, watch: &mut Watch, looked: fleet_proc::Result<Option<u32>>) {
+        let failed_before = std::mem::replace(&mut watch.failed, looked.is_err());
+        let available = match looked {
+            Ok(available) => available,
             Err(_) if failed_before => return,
             Err(error) => return tracing::warn!(%error, "cannot count the programs of commands"),
         };
-        told.retain(|leader, _| found.iter().any(|(_, command)| command.leader == *leader));
-        let sends = found.into_iter().filter_map(|(owner, command)| {
-            let (leader, programs, name) = (command.leader, command.programs, command.name);
-            // Without an owner only the log gets a line, from the plain number.
-            let available = available.filter(|_| owner.is_some());
-            let urgent = urgency(programs, available)?;
-            if told.get(&leader) >= Some(&urgent) {
-                return None;
-            }
+        let commands = watch.commands.values_mut();
+        futures::future::join_all(commands.map(|command| self.warn_of(command, available))).await;
+    }
+
+    async fn warn_of(&self, command: &mut AgentCommand<Note>, available: Option<u32>) {
+        let (programs, name, note) = (command.programs, &command.name, &mut command.note);
+        // Without an agent only the log gets a line, from the plain number.
+        let available = available.filter(|_| note.agent.is_some());
+        let Some(urgent) = urgency(programs, available) else {
+            return;
+        };
+        if note.told >= Some(urgent) {
+            return;
+        }
+        let mut sent = false;
+        if let Some(agent) = note.agent {
             let mut text = format!(
                 "One of your commands has {programs} programs now, most often `{name}`. \
                  Stop this command now if you did not expect it."
@@ -111,25 +124,23 @@ impl SessionManager {
             if let Some(percent) = available.filter(|_| urgent) {
                 let _ = write!(text, "\nURGENT: {percent} % of the memory is available.");
             }
-            Some(async move {
-                let Some(session) = owner else {
-                    tracing::warn!(%programs, "very many programs below a shared harness process");
-                    return Some((leader, urgent));
-                };
-                let input = TurnInput::text(text);
-                let steer = self.steer_guarded(session, input, Provenance::System, None);
-                // Not sent, for example because no turn runs: the next look tries again.
-                (!steer.await.is_err_and(|error| error.not_sent)).then_some((leader, urgent))
-            })
-        });
-        let sent = futures::future::join_all(sends).await;
-        told.extend(sent.into_iter().flatten());
+            let steer = self.steer_guarded(agent, TurnInput::text(text), Provenance::System, None);
+            let steer = tokio::time::timeout(SEND_LIMIT, steer).await;
+            // Without an answer it counts as sent: it can still arrive.
+            sent = !matches!(steer, Ok(Err(error)) if error.not_sent);
+        }
+        if sent {
+            note.told = Some(urgent);
+        } else if !std::mem::replace(&mut note.logged, true) {
+            // No turn runs, or no agent is known. A later look tries again.
+            tracing::warn!(session = ?note.agent, %programs, name, "very many programs, no agent told");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use fleet_core::model::{PermissionMode, SessionState};
+    use fleet_core::model::PermissionMode;
     use fleet_protocol::page::PageRequest;
 
     use super::super::authority_tests::Rig;
@@ -137,91 +148,106 @@ mod tests {
     use crate::ctx::RequestCtx;
 
     #[test]
-    fn the_numbers_and_the_owner_of_a_process() {
-        for (programs, available, expected) in [
-            (199, Some(15), None),
-            (200, Some(15), Some(false)),
-            (200, None, Some(false)),
-            (49, Some(0), None),
-            (50, Some(14), Some(true)),
-        ] {
-            assert_eq!(urgency(programs, available), expected, "{programs}");
-        }
-        let (one, two) = (SessionId::new(), SessionId::new());
-        let owners = owners([(1, one), (2, one), (2, two)].into_iter());
-        assert_eq!((owners[&1], owners[&2]), (Some(one), None));
+    fn the_numbers_for_a_warning() {
+        let looks = [(199, Some(15)), (200, None), (49, Some(0)), (50, Some(14))];
+        let found = looks.map(|(programs, available)| urgency(programs, available));
+        assert_eq!(found, [None, Some(false), None, Some(true)]);
     }
 
-    /// One look: the programs of one command (0: none is large), the memory.
-    #[allow(clippy::unnecessary_wraps, reason = "a look can fail")]
-    fn look(owner: Option<SessionId>, (programs, memory): (usize, u32)) -> Look {
-        let (parent, leader, name) = (1, (42, 7), "node".to_owned());
-        #[rustfmt::skip]
-        let command = LargeCommand { parent, leader, programs, name };
-        let found = (programs > 0).then_some((owner, command));
-        Ok((Vec::from_iter(found), Some(memory)))
+    /// A look that finds one command with these programs, and this memory.
+    async fn finds(rig: &Rig, watch: &mut Watch, agent: Option<SessionId>, look: (usize, u32)) {
+        let command = watch.commands.entry(42).or_default();
+        (command.programs, command.name) = (look.0, "node".into());
+        command.note.agent = agent;
+        let looked = Ok(Some(look.1));
+        Box::pin(rig.kernel.sessions.warn_of_programs(watch, looked)).await;
     }
 
-    /// Runs a turn that ends at its first steer. Gives every steer it got.
-    async fn steers(rig: &Rig, id: SessionId, memory: &mut Memory, looks: Vec<Look>) -> String {
-        let sessions = &rig.kernel.sessions;
-        let ctx = RequestCtx::internal();
-        let turn = sessions.send_turn(&ctx, id, TurnInput::text("!wait"));
-        let turn = turn.await.unwrap();
-        for look in looks {
-            Box::pin(sessions.warn_of_programs(memory, look)).await;
-        }
-        loop {
-            let idle = sessions.get(id).await.unwrap().state == SessionState::Idle;
-            let page = sessions.transcript(id, PageRequest::first(100)).await;
-            let mut items = page.unwrap().items;
-            items.retain(|item| item.turn == Some(turn));
-            let text = format!("{items:?}");
-            if idle && text.contains("[steered ->") {
-                return text;
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-
-    /// A right run with many programs is told one time over several looks. A
-    /// second plain steer would end its turn before the urgent one.
+    /// Also after the number fell. Each turn takes only its first steer.
     #[tokio::test]
     async fn each_warning_reaches_a_running_turn_one_time() {
-        let (rig, mut memory) = (Rig::new().await, Memory::default());
+        let (rig, mut watch) = (Rig::new().await, Watch::default());
         let id = rig.session("fake:steer=1", PermissionMode::Ask).await.id;
-        // No turn runs: nothing is sent, and it does not count as told.
-        let sessions = &rig.kernel.sessions;
-        let idle = sessions.warn_of_programs(&mut memory, look(Some(id), (240, 90)));
-        Box::pin(idle).await;
-        assert_eq!(memory.told.len(), 0);
-        for (looks, sent, not_sent) in [
-            (&[(241, 90)][..], "has 241 programs", "URGENT"),
-            (&[(300, 90), (729, 90), (60, 9)], "URGENT: 9 %", "has 7"),
-            // Nothing after the urgent one, until the number fell.
-            (&[(270, 9), (0, 9), (230, 90)], "has 230 ", "has 270 "),
+        let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+        for looks in [
+            &[(241, 90)][..],
+            &[(300, 90), (9, 90), (729, 90), (60, 9)],
+            &[(270, 9), (9, 9), (230, 90), (0, 0)],
         ] {
-            let looks = looks.iter().map(|one| look(Some(id), *one)).collect();
-            let steers = steers(&rig, id, &mut memory, looks);
-            let text = tokio::time::timeout(Duration::from_secs(30), steers).await;
-            let text = text.expect("the turn gets a steer");
-            assert!(text.contains(sent) && !text.contains(not_sent), "{text}");
+            let turn = sessions.send_turn(&ctx, id, TurnInput::text("!wait"));
+            let turn = turn.await.unwrap();
+            for look in looks {
+                finds(&rig, &mut watch, Some(id), *look).await;
+            }
+            if looks.contains(&(0, 0)) {
+                sessions.steer(id, TurnInput::text("done!")).await.unwrap();
+            }
+            let last = async || sessions.get(id).await.unwrap().last_turn;
+            let end = async {
+                while last().await.is_none_or(|last| last.turn != turn) {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let end = tokio::time::timeout(Duration::from_secs(30), end).await;
+            end.expect("a steer ends the turn");
         }
-        rig.stop().await;
+        let page = sessions.transcript(id, PageRequest::first(100)).await;
+        let text = format!("{:?}", page.unwrap().items);
+        let sent = |part: &str| text.contains(part);
+        assert!(sent("has 241 programs now, most often `node`"), "{text}");
+        assert!(sent("has 60 programs") && sent("URGENT: 9 %"), "{text}");
+        let more = ["has 3", "has 7", "has 27", "has 23"].into_iter().any(sent);
+        assert!(sent("done!") && !more, "{text}");
+        rig.kernel.shutdown().await;
     }
 
-    /// 100 failed looks give one log line. Later looks work, with one line, too.
+    /// One for 100 failed looks, a pooled process, and an agent without a turn.
     #[tokio::test]
-    async fn failed_looks_and_a_shared_process_give_one_log_line() {
-        let (rig, mut memory) = (Rig::new().await, Memory::default());
+    async fn the_log_gets_one_line_when_no_agent_is_told() {
+        let (rig, mut watch) = (Rig::new().await, Watch::default());
         let logs = crate::secrets::log_capture::logs();
-        let failed = |_| Err(fleet_proc::ProcError::Unsupported("failed-look"));
-        let shared = [(0, 90), (8231, 9), (8231, 9)].map(|one| look(None, one));
-        for look in (0..100).map(failed).chain(shared) {
-            Box::pin(rig.kernel.sessions.warn_of_programs(&mut memory, look)).await;
+        for _ in 0..100 {
+            let failed = Err(fleet_proc::ProcError::Unsupported("failed-look"));
+            Box::pin(rig.kernel.sessions.warn_of_programs(&mut watch, failed)).await;
+        }
+        let id = rig.session("fake:steer=1", PermissionMode::Ask).await.id;
+        for (agent, memory) in [(None, 9), (Some(id), 90)] {
+            let mut watch = Watch::default();
+            for programs in [199, 8231, 8231] {
+                finds(&rig, &mut watch, agent, (programs, memory)).await;
+            }
         }
         let count = |text: &str| logs.text().matches(text).count();
-        assert_eq!((count("failed-look"), count("programs=8231")), (1, 1));
-        rig.stop().await;
+        assert_eq!((count("failed-look"), count("no agent told")), (1, 2));
+        rig.kernel.shutdown().await;
+    }
+
+    /// Another steer holds the session. A warning without an answer counts as told.
+    #[tokio::test]
+    async fn a_send_that_hangs_does_not_hold_the_next_look() {
+        static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        let (rig, mut watch) = (Rig::new().await, Watch::default());
+        let id = rig.session("fake:steer=1", PermissionMode::Ask).await.id;
+        let (sessions, ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+        let turn = sessions.send_turn(&ctx, id, TurnInput::text("!wait"));
+        turn.await.unwrap();
+        let guard: crate::reach::SendGuard = Arc::new(|| {
+            Box::pin(async {
+                drop(GATE.acquire().await);
+                Ok(())
+            })
+        });
+        let held = TurnInput::text("held");
+        let held = sessions.steer_guarded(id, held, Provenance::System, Some(guard));
+        let mut held = std::pin::pin!(held);
+        assert!(futures::poll!(held.as_mut()).is_pending());
+        tokio::time::pause();
+        let look = finds(&rig, &mut watch, Some(id), (240, 90));
+        let look = tokio::time::timeout(LOOK_EVERY, look).await;
+        look.expect("the look ends before the next one");
+        tokio::time::resume();
+        assert_eq!(watch.commands[&42].note.told, Some(false));
+        GATE.add_permits(9);
+        rig.kernel.shutdown().await;
     }
 }

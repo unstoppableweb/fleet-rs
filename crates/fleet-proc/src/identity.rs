@@ -207,7 +207,7 @@ pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use imp::short_name;
+pub(crate) use imp::parent_and_name;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use imp::group_members_in;
@@ -636,12 +636,12 @@ mod imp {
         Ok(unsafe { info.assume_init() })
     }
 
-    /// The first characters of the name of its program, never an argument.
-    pub(crate) fn short_name(pid: u32) -> Option<String> {
-        let name = short_info(pid).ok()?.pbsi_comm;
-        let name = name.map(libc::c_char::cast_unsigned);
-        let name = name.split(|byte| *byte == 0).next()?;
-        Some(String::from_utf8_lossy(name).escape_debug().to_string())
+    /// Its parent and the first characters of its program name, never an argument.
+    pub(crate) fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+        let info = short_info(pid).ok()?;
+        let name = info.pbsi_comm.map(libc::c_char::cast_unsigned);
+        let name = String::from_utf8_lossy(name.split(|byte| *byte == 0).next()?);
+        Some((info.pbsi_ppid, name.escape_debug().to_string()))
     }
 
     pub(super) fn exists(pid: u32) -> Option<bool> {

@@ -116,7 +116,7 @@ impl Rig {
         })
     }
 
-    pub(super) async fn stop(self) {
+    async fn stop(self) {
         self.kernel.shutdown().await;
     }
 }

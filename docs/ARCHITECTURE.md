@@ -4205,17 +4205,17 @@ that harness is gone or at its usage limit and costs no model call.
   A client `shutdown` request and idle-exit start the same graceful shutdown,
   which parks every resumable session, running ones included (§3 "Session
   lifecycle").
-- Commands with many programs (macOS, `sessions::programs`). Every 10 seconds
-  one pass over the process list counts the programs of each Unix session.
-  A command is a session whose leader is a direct child of a harness process.
-  From 200 programs, its agent gets one steer with the number and the most
-  frequent program name. From 50 programs, and with less than 15 % of the
-  memory available, the steer is urgent. A command gets each one at most one
-  time until it falls below 25 programs. A warning that no running turn can
-  take waits for a later look. If the process serves more than one Fleet
-  session, only the log gets one line, from 200 programs. Failed looks give one
-  log line until a look succeeds. It reads no argument and no environment, and
-  it signals nothing.
+- Commands with many programs (macOS, `sessions::programs`). Only a Claude agent
+  gets a message, because only its process never serves a second session.
+  For Codex and ACP agents there is one log line. Every 10 seconds one pass over
+  the process list counts the programs of each Unix session. A command is a
+  session whose leader a look saw as a direct child of a harness process. It
+  lives until the session has no program, also after its leader ended.
+  From 200 programs the agent gets one steer. From 50, with less than 15 % of
+  the memory available, the steer is urgent. Each comes at most one time for a
+  command. If no turn runs, Fleet starts none: the log gets one line, and a
+  later look can still warn. Failed looks give one log line until a look
+  succeeds. It reads no argument and no environment, and it signals nothing.
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
   - Both stop paths close spawn admission before taking the child snapshot.
     `kill_all_now` waits up to 50 ms for admitted launches. `shutdown_all`
