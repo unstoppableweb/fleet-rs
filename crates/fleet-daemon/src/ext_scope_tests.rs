@@ -188,7 +188,10 @@ impl Fixture {
     }
 
     async fn install(kernel: &Kernel, dir: &std::path::Path, name: &str) -> PluginEntry {
-        let path = dir.join(name);
+        Self::install_at(kernel, dir.join(name), name).await
+    }
+
+    async fn install_at(kernel: &Kernel, path: std::path::PathBuf, name: &str) -> PluginEntry {
         fs::create_dir_all(path.join(".claude-plugin")).unwrap();
         fs::write(
             path.join(".claude-plugin/plugin.json"),
@@ -1145,6 +1148,73 @@ async fn saved_lists_ignore_an_unchanged_edit_and_refuse_overflow() {
 }
 
 #[tokio::test]
+async fn saved_lists_refuse_migration_before_retiring_a_live_scope() {
+    use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
+
+    let rig = Fixture::with_config(
+        HarnessKind::Claude,
+        DaemonConfig {
+            canopy_roots: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
+        .await;
+    let source = rig.dir.path().join("canopy");
+    crate::import::tests::write_sample_canopy(&source, &[("search-tool", "Search")]);
+    let name = "canopy-mcp-search";
+    let wrapper = rig.kernel.deps.paths.home.join("imports/canopy").join(name);
+    let tree = wrapper.join("plugin");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        wrapper.join("import.json"),
+        r#"{"version":1,"source":"canopy","items":["mcp:search-tool/default"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        tree.join(".mcp.json"),
+        r#"{"mcpServers":{"search":{"command":"npx","args":["-y","sample-mcp"]}}}"#,
+    )
+    .unwrap();
+    let entry = Fixture::install_at(&rig.kernel, tree, name).await;
+    rig.enable(&entry).await;
+    let scope = rig
+        .kernel
+        .admit_fixture(&rig.ctx(), name, "add", &json!({}))
+        .await
+        .unwrap()
+        .scope;
+    rig.kernel
+        .deps
+        .store
+        .write(WriteCmd::SaveExtensionState(
+            rig.id,
+            name.into(),
+            fleet_store::plugins::ExtensionState::default(),
+        ))
+        .await
+        .unwrap();
+    let report = rig
+        .kernel
+        .imports
+        .apply(
+            &RequestCtx::internal(),
+            ImportSourceKind::Canopy,
+            &source,
+            vec!["mcp_migration:canopy-mcp-search".into()],
+            ImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    let result = &report.results[0];
+    assert_eq!(result.outcome, ImportOutcome::Failed, "{result:?}");
+    assert!(result.message.as_ref().unwrap().contains("1 saved list"));
+    assert!(!scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn saved_lists_refuse_removal_and_replacement_before_retiring_a_scope() {
     let rig = approved().await;
     let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
@@ -1253,6 +1323,30 @@ async fn saved_lists_require_current_rights_after_snapshot_and_at_the_writer() {
         assert_eq!((row.revision, row.data), (1, vec![b'1']));
         rig.kernel.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn saved_lists_refuse_expiry_at_the_writer_after_the_caller_check() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    let result = pause_saved_edit(&rig, &calls, &BEFORE_WRITE, async || {
+        tokio::time::sleep_until(Instant::now() + fleet_protocol::extension::EXCHANGE_LIMIT).await;
+    })
+    .await;
+    assert_eq!(result, Err(WorkerError::StateNotSaved));
+    let id = rig.id;
+    assert!(
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

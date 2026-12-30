@@ -12694,8 +12694,9 @@ argument, an empty environment, `/` as its directory and no stderr.
 - **Time.** A start has 10 seconds, with the upload and the compile. The daemon
   checks cancellation and the deadline before each spawn attempt, including
   retries when the executable is busy. Each `open`, `restore`, `invoke`,
-  `snapshot` and `close` has at most 3 seconds. A saved edit shares one
-  3-second limit across all five operations. The two-second limit of the worker must
+  `snapshot` and `close` has at most 3 seconds. A saved edit has 3 seconds
+  to reach the writer. A sent frame and cleanup can finish after that deadline.
+  The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
@@ -12862,6 +12863,7 @@ approval inactive. The earlier approval stays valid, so an agent can switch
 on an approved extension. Catalog removal clears it. A changed root or grant set, or
 loss of the executable member, marks it stale until the person approves again.
 This includes changes outside the extension files and a return to old content.
+A change of source makes the approval stale even if the content is identical.
 Fleet publishes the catalog and affected selections in one store batch under
 the selection lock. Each changed selection advances one generation. Sessions
 publish `session_plugins`. Projects publish `catalog_changed` for `project_plugins`.
