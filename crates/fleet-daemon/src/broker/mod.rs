@@ -748,7 +748,8 @@ impl SessionHooks for Hooks {
             if person {
                 run.retries = 0;
                 run.capacity_progress = None;
-                run.retry_sender = None;
+                // An end that is on its way still tells the sender of a start that did not go.
+                run.retry_sender.take_if(|_| !run.settling);
             }
             run.submit_turn(turn, None);
             if run.owned_wait.take().is_some() || pending {
@@ -811,6 +812,7 @@ impl SessionHooks for Hooks {
             // A look can have met the close that failed.
             inner.ask_hour(&mut inner.state.lock(), session);
             inner.after_idle(session);
+            inner.stop_over(session);
         }
     }
 

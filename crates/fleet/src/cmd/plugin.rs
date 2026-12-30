@@ -146,6 +146,7 @@ async fn add_marketplace(ctx: &Ctx, client: &Client, args: MarketplaceArgs) -> R
     }
     let only: Vec<CompactString> = args.only.iter().map(CompactString::from).collect();
     let entries = client
+        .with_timeout(Some(Ctx::LONG_REQUEST))
         .add_marketplace_only(source, only)
         .await
         .context("add marketplace")?;
@@ -199,7 +200,12 @@ async fn update(ctx: &Ctx, client: &Client, args: PluginUpdateArgs) -> Result<Ex
                 name,
                 status: "failed",
                 plugin: None,
-                error: Some(error.to_string()),
+                error: Some(match error {
+                    fleet_client::ClientError::Timeout { .. } => {
+                        format!("{error}. {}", crate::UNKNOWN_RESULT)
+                    }
+                    _ => error.to_string(),
+                }),
             },
         });
     }

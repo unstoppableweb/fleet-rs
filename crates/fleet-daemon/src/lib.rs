@@ -61,6 +61,7 @@ pub mod worktrees;
 
 pub use config::{DaemonConfig, Paths};
 pub use error::{ServiceError, ServiceResult};
+pub use fleet_store::kv::boot_id;
 pub use kernel::{Deps, DriverRegistry, Kernel};
 
 #[cfg(test)]

@@ -219,6 +219,7 @@ pub(crate) struct ResumeJob {
 }
 
 pub(super) type RetrySender = (SessionId, QueuedAuthority);
+type StopAnswer = Weak<Mutex<Vec<Uuid>>>;
 
 #[derive(Clone)]
 pub(crate) struct CapacitySettings {
@@ -293,6 +294,14 @@ impl Job {
         authority.map_or(&[], |authority| &authority.followups)
     }
 
+    /// The senders of a follow-up, each with its own words.
+    pub(super) fn senders(&self) -> &[(SessionId, String)] {
+        match self {
+            Self::Resume(j) => j.authority.as_ref().map_or(&[], |auth| &auth.senders),
+            _ => &[],
+        }
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -345,6 +354,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
         self.cancel.cancel();
@@ -792,7 +802,8 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.turn = None;
+        // The store can still refuse the end of a wait. The run then waits again for this turn.
+        self.turn.take_if(|_| self.settlement_retry.is_none());
         self.submitting = None;
         self.pending_retry = None;
         if keep_wait {
@@ -865,8 +876,9 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
-    /// A line of Fleet's own, not a report: the store does not have it.
-    pub(super) told: Option<String>,
+    /// A line of Fleet's own, not a report: the store does not have it. True: it is about a lost
+    /// message.
+    pub(super) told: Option<(String, bool)>,
 }
 
 /// Read-only timing for a report, independent of delivery ownership.
@@ -1114,6 +1126,13 @@ impl Notices {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Whether an open run must hear something of this. A turn for a line about a lost message would
+    /// take the place of the answer of the run.
+    pub(super) fn holds_run(&self) -> bool {
+        let lost = |e: &NoticeEntry| matches!(e.told, Some((_, true)));
+        !self.steered.is_empty() || !self.entries.iter().all(lost)
     }
 
     pub(super) fn has_reports(&self) -> bool {
@@ -1475,6 +1494,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// For a note of `fleet_delegate_stop`: shared with each call that still holds it.
+    pub(super) calls: Option<std::sync::Arc<()>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -1542,8 +1563,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
-    /// The messages that a running `fleet_delegate_stop` took, for its answer.
-    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer, and its callers.
+    pub(super) stop_answers: HashMap<SessionId, (StopAnswer, Vec<SessionId>)>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -2626,6 +2647,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
     }

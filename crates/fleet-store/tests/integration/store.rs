@@ -4,8 +4,8 @@ use crate::common;
 
 use common::*;
 use fleet_core::event::{Item, ToolStatus, TurnOutcome};
-use fleet_core::model::{DelegationStatus, SessionState, WorktreeState};
-use fleet_core::{OperationId, SessionId, Timestamp, TurnId};
+use fleet_core::model::{DelegationStatus, SessionState, WorktreeOrigin, WorktreeState};
+use fleet_core::{OperationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_store::{
     Cursor, HistoryMarkerOwner, HistoryProcess, HistoryWriteFailure, ItemRow, Operation,
     OperationState, Page, SessionFilter, SessionStateTag, Store, StoreConfig, StoreError,
@@ -978,6 +978,41 @@ async fn worktrees_page_by_project_with_cursor_continuity() {
         seen, expected,
         "creation order, no gaps, no dupes, only project a"
     );
+}
+
+/// Early rows have no checkout ID. The files of an attached worktree stay, so there they are free.
+#[tokio::test]
+async fn a_worktree_finds_the_sessions_of_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let p = project("alpha");
+    let mut w = worktree(p.id);
+    let mut write = vec![WriteCmd::UpsertProject(p)];
+    let mut want = Vec::new();
+    for (cwd, age, checkout, found) in [
+        ("/else", -1, Some(w.id), true),
+        ("/tmp/wt", 0, None, true),
+        ("/tmp/wt/sub", 1, None, true),
+        ("/tmp/wt-2", 1, None, false),
+        ("/tmp/wt", -1, None, false),
+        ("/tmp/wt", 1, Some(WorktreeId::new()), false),
+    ] {
+        let mut row = session();
+        (row.cwd, row.checkout) = (cwd.into(), checkout);
+        row.created_at = Timestamp(w.created_at.0 + age);
+        want.extend(found.then_some(row.id));
+        write.push(WriteCmd::UpsertSession(row));
+    }
+    let id = w.id;
+    for want in [&want[..], &want[..1]] {
+        write.push(WriteCmd::UpsertWorktree(w.clone()));
+        let batch = WriteCmd::Batch(std::mem::take(&mut write));
+        store.write(batch).await.unwrap();
+        let read = store.read(move |conn| sessions::in_worktree(conn, id));
+        let found: std::collections::HashSet<_> = read.await.unwrap().into_iter().collect();
+        assert_eq!(found, want.iter().copied().collect());
+        w.origin = WorktreeOrigin::Attached;
+    }
 }
 
 #[tokio::test]
