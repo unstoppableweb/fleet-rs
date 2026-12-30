@@ -439,8 +439,7 @@ impl Env {
             Ok(record) => record.unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(session = %session.id, error = %e.message, "reading the plugin selection failed");
-                let text =
-                    "the plugin selection could not be read; this session runs WITHOUT its plugins";
+                let text = "unreadable plugin selection; this session runs WITHOUT its plugins";
                 notices.push(notice(Severity::Warning, "plugins_failed", text));
                 SelectionRecord::default()
             }

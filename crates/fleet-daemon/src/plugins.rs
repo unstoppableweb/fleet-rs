@@ -500,8 +500,7 @@ impl PluginService {
         Ok(self.db.read(fleet_store::plugins::list).await?)
     }
 
-    /// [`Self::list`] and a stand-in without a root for each unreadable
-    /// plugin: for display only.
+    /// [`Self::list`] and a stand-in for each unreadable plugin, for display only.
     pub(crate) async fn list_shown(&self) -> ServiceResult<Vec<PluginEntry>> {
         let (mut entries, unreadable) = self.db.read(catalog).await?;
         entries.extend(unreadable.into_iter().map(|name| PluginEntry {
@@ -822,12 +821,10 @@ impl PluginService {
             self.db.write(write).await?;
             return Ok(change);
         }
-        let mut rows = self.db.read(fleet_store::plugins::selection_rows).await?;
-        // The built-in entry changes only at the start, which goes on.
-        if replacement.is_some_and(|entry| entry.builtin) {
-            rows.retain(Result::is_ok);
-        }
-        let rows = rows.into_iter().collect::<Result<Vec<_>, _>>()?;
+        // The built-in entry changes only at the start.
+        let start = replacement.is_some_and(|entry| entry.builtin);
+        let read = move |conn: &_| fleet_store::plugins::selections_for(conn, start);
+        let rows = self.db.read(read).await?;
         let mut writes = vec![write];
         let mut projects = Vec::new();
         for (scope, id, mut record) in rows {

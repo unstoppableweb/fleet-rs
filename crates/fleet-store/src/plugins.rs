@@ -295,16 +295,16 @@ pub fn selection(conn: &Connection, scope: SelectionScope) -> Result<Option<Sele
     )
 }
 
+type SelectionRow = (String, [u8; 16], SelectionRecord);
+
 /// Every stored selection of the given kind with the plugins it enables
 /// (used to scrub a removed plugin out of all selections).
 pub fn selections(conn: &Connection) -> Result<Vec<(String, [u8; 16], SelectionRecord)>> {
-    selection_rows(conn)?.into_iter().collect()
+    selections_for(conn, false)
 }
 
-/// [`selections`] with one result for each row.
-pub fn selection_rows(
-    conn: &Connection,
-) -> Result<Vec<Result<(String, [u8; 16], SelectionRecord)>>> {
+/// [`selections`]; the daemon `start` skips and logs each unreadable one.
+pub fn selections_for(conn: &Connection, start: bool) -> Result<Vec<SelectionRow>> {
     query_rows(
         conn,
         "SELECT scope, scope_id, data FROM plugin_selections",
@@ -317,7 +317,13 @@ pub fn selection_rows(
                     "plugin_selections.scope_id is not 16 bytes".into(),
                 )
             })?;
-            Ok(selection_col(row, 2).map(|record| (scope, id, record)))
+            let record = selection_col(row, 2);
+            if start && record.is_err() {
+                tracing::warn!(%scope, id = %Uuid::from_bytes(id), "unreadable plugin selection");
+                return Ok(None);
+            }
+            Ok(Some((scope, id, record?)))
         },
     )
+    .map(|rows| rows.into_iter().flatten().collect())
 }
