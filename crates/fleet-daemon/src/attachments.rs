@@ -3315,7 +3315,7 @@ fn main() {
         };
         let s1 = k.sessions.create(&ctx, r.clone()).await.unwrap().id;
         let up = got(k.handle(&ctx, stg(s1, "up.txt")).await.unwrap());
-        let rq = snd(s1, vec![att(&up.path), att(&local)]);
+        let rq = snd(s1, vec![att(&up.path), att(&local), att(&out)]);
         k.handle(&ctx, rq).await.unwrap();
         while k.sessions.stats().turns_ended < 1 || k.sessions.stats().counters.running > 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3323,6 +3323,7 @@ fn main() {
         let dir = |s: SessionId| home.join("attachments").join(s.to_string());
         let has = |p: &Path, n| p.join(n).is_file();
         assert!(!up.path.exists() && has(&dir(s1), "up.txt") && has(&dir(s1), "note.txt"));
+        assert!(has(&dir(s1), "out.txt"));
         let pg = fleet_protocol::page::PageRequest::default();
         let pg = k.sessions.transcript(s1, pg).await.unwrap();
         let mut names = Vec::new();
@@ -3333,19 +3334,19 @@ fn main() {
                 }
             }
         }
-        assert_eq!(names, ["up.txt", "note.txt"]);
+        assert_eq!(names, ["up.txt", "note.txt", "out.txt"]);
         for (raw, tok) in [
             (r"\\192.0.2.1\s\a.txt".into(), Some("192.0.2.1")),
             (r"\\?\UNC\192.0.2.1\s\a.txt".into(), Some("192.0.2.1")),
-            (r"\\.\NUL".into(), Some("NUL")),
-            ("CON".into(), Some("CON")),
-            (ju.join("a.txt").to_string_lossy().into_owned(), None),
-            (je.join("out.txt").to_string_lossy().into_owned(), None),
+            (work.join("NUL.txt"), Some("NUL")),
+            (work.join("CON"), Some("CON")),
+            (ju.join("a.txt"), None),
+            (je.join("out.txt"), None),
         ] {
-            let rq = snd(s1, vec![att(&local), att(Path::new(&raw))]);
+            let rq = snd(s1, vec![att(&local), att(&raw)]);
             let e = k.handle(&ctx, rq).await.unwrap_err();
-            assert_eq!((e.code, e.not_sent), (EC::InvalidRequest, true), "{raw}");
-            assert!(tok.is_none_or(|t| !e.message.contains(t)), "{raw}: {e}");
+            assert_eq!((e.code, e.not_sent), (EC::InvalidRequest, true), "{raw:?}");
+            assert!(tok.is_none_or(|t| !e.message.contains(t)), "{raw:?}: {e}");
         }
         let sc = RB::ScheduleSend {
             session: s1,
