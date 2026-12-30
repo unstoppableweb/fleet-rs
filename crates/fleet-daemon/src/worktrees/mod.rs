@@ -1282,9 +1282,7 @@ impl Inner {
         let mut rx = self.ready.subscribe();
         tokio::select! {
             biased;
-            () = self.deps.shutdown.cancelled() => {
-                Err(ServiceError::unavailable("daemon is shutting down"))
-            }
+            () = self.deps.shutdown.cancelled() => Err(ServiceError::shutting_down()),
             r = rx.wait_for(|ready| *ready) => {
                 r.map(|_| ()).map_err(|_| ServiceError::unavailable("worktree service stopped"))
             }
@@ -1450,11 +1448,33 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_core::event::TurnInput;
 
     #[tokio::test]
     async fn scheduled_cold_open_stays_pending_on_shutdown_during_the_cwd_lease() {
+        check_scheduled_shutdown(TurnInput::text("later"), None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_cold_open_with_attachment_stays_pending_on_shutdown() {
+        let files = crate::test_tempdir::tempdir().unwrap();
+        let note = files.path().canonicalize().unwrap().join("note.txt");
+        std::fs::write(&note, b"note").unwrap();
+        let input = TurnInput::text("later")
+            .with_attachments([fleet_core::attachment::AttachmentRequest::new(note)]);
+        check_scheduled_shutdown(input, None).await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_cold_open_with_guard_stays_pending_on_shutdown_at_the_second_lease() {
+        let guard: crate::reach::SendGuard = Arc::new(|| Box::pin(async { Ok(()) }));
+        check_scheduled_shutdown(TurnInput::text("later"), Some(guard)).await;
+    }
+
+    async fn check_scheduled_shutdown(input: TurnInput, guard: Option<crate::reach::SendGuard>) {
         use crate::error::UnsentCause;
-        use fleet_core::event::{Provenance, TurnInput};
+        use fleet_core::event::Provenance;
         use fleet_core::scheduled::ScheduledState;
         use fleet_core::{Timestamp, TurnId};
         use fleet_harness::fake::{FakeConfig, FakeDriver};
@@ -1484,7 +1504,7 @@ mod tests {
             .schedule(
                 &ctx,
                 session.id,
-                TurnInput::text("later"),
+                input,
                 fleet_protocol::request::SendOptions::default(),
                 Timestamp(Timestamp::now().0 + 60_000),
                 None,
@@ -1503,18 +1523,23 @@ mod tests {
                 &send.options,
                 Provenance::Human,
                 turn,
-                None,
+                guard.clone(),
             )
         };
         let error = deliver(TurnId::new()).await.unwrap_err();
-        assert_eq!(error.code, ErrorCode::Unavailable);
+        let expected = if guard.is_some() {
+            ErrorCode::Conflict
+        } else {
+            ErrorCode::Unavailable
+        };
+        assert_eq!(error.code, expected);
         assert!(error.not_sent && error.unsent_cause.is_none());
 
         index.ready.send_replace(false);
         let turn = TurnId::new();
         let error = {
             let mut delivery = Box::pin(deliver(turn));
-            let stop_at_lease = std::future::poll_fn(|cx| {
+            let stop_at_index = std::future::poll_fn(|cx| {
                 let before = index.ready.receiver_count();
                 let result = delivery.as_mut().poll(cx);
                 if index.ready.receiver_count() > before {
@@ -1522,9 +1547,9 @@ mod tests {
                 }
                 result
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), stop_at_lease)
+            tokio::time::timeout(std::time::Duration::from_secs(10), stop_at_index)
                 .await
-                .expect("scheduled send reached the worktree lease")
+                .expect("scheduled send reached the worktree index")
                 .unwrap_err()
         };
         assert_eq!(error.unsent_cause, Some(UnsentCause::Shutdown));

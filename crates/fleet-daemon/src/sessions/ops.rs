@@ -1547,7 +1547,7 @@ impl Env {
                 .hold_for_cwd_preflight(&session.cwd, applying_handoff)
                 .await
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.unsent_cause == Some(UnsentCause::Shutdown) {
                         e
                     } else {
                         ServiceError::conflict(format!(
