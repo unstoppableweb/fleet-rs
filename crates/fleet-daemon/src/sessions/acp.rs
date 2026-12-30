@@ -291,7 +291,7 @@ impl Journal {
                         OperationState::Failed {
                             reason,
                             settled: true,
-                        } => format!("{reason}. Stop this session, then send the message again."),
+                        } => format!("{reason}. Stop this session, then resume it."),
                         OperationState::Failed { reason, .. } => reason,
                     };
                     return Err(StoreError::Refused(message));
@@ -843,12 +843,15 @@ impl AcpJournal for Journal {
         let outcome = result.map_err(failure);
         let success = outcome.is_ok();
         let command = if let Some(mut row) = self.draft.clone() {
-            row.state = match &outcome {
-                Ok(()) => SessionState::Stopped,
-                Err(error) => SessionState::Failed {
-                    reason: error.reason.clone(),
-                },
-            };
+            // A second Stop keeps the first failure and its reason.
+            if !matches!(row.state, SessionState::Failed { .. }) {
+                row.state = match &outcome {
+                    Ok(()) => SessionState::Stopped,
+                    Err(error) => SessionState::Failed {
+                        reason: error.reason.clone(),
+                    },
+                };
+            }
             row.last_active_at = Timestamp::now();
             WriteCmd::FinishAcpClose {
                 key: key.clone(),

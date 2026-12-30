@@ -491,14 +491,21 @@ async fn live_foreign_socket_without_lock_is_refused() {
 // -- handshake ---------------------------------------------------------------
 
 #[tokio::test]
-async fn raw_run_extension_is_hidden_and_cannot_start_a_worker() {
+async fn raw_run_extension_without_a_live_target_cannot_start_a_worker() {
     use serde_json::json;
 
     let daemon = start().await;
     let before = daemon.kernel.deps.supervisor.spawned_total();
     for codec in [Codec::MessagePack, Codec::Json] {
         let mut client = Client::connect(&daemon.paths, codec).await;
-        assert!(!client.welcome.manifest.serves_method("run_extension"));
+        let enabled = cfg!(all(
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ));
+        assert_eq!(
+            client.welcome.manifest.serves_method("run_extension"),
+            enabled
+        );
         for action in [
             json!({"kind":"list"}),
             json!({"kind":"tools","extension":"notes"}),
@@ -508,10 +515,17 @@ async fn raw_run_extension_is_hidden_and_cannot_start_a_worker() {
                 "session":SessionId::new(),"action":action
             }}))
             .unwrap();
-            assert_eq!(
-                client.call(body).await.unwrap_err().code,
-                ErrorCode::Unauthorized
-            );
+            let result = client.call(body).await;
+            if enabled {
+                assert_eq!(
+                    result.unwrap(),
+                    ResponseBody::ExtensionOutcome(
+                        fleet_protocol::response::ExtensionOutcome::Refused
+                    )
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+            }
         }
         assert_eq!(
             client.call(RequestBody::Ping).await.unwrap(),
@@ -1843,7 +1857,13 @@ async fn shutdown_request_replies_then_says_goodbye_and_cleans_up() {
     assert_endpoint_closed(&d.paths, &endpoint).await;
     assert!(!d.paths.discovery.exists(), "discovery removed");
     assert!(d.kernel.is_shutting_down());
+    #[cfg(unix)]
     assert!(ipc::connect_once(&endpoint).await.is_err());
+    #[cfg(windows)]
+    assert_eq!(
+        ipc::connect_once(&endpoint).await.unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 #[tokio::test]

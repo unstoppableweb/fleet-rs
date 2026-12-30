@@ -1194,7 +1194,16 @@ pub async fn admin_for_path(mirror: &Path, path: &Path) -> io::Result<Option<Com
 /// Every `(admin name, checkout path)` registered in the mirror, read
 /// straight from `<mirror>/worktrees/*/gitdir` without spawning git.
 pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, PathBuf)>> {
-    read_admin_dirs(mirror, false).await
+    read_admin_dirs(mirror, false, None).await
+}
+
+/// For indexing only: keep readable registrations and record the first read error.
+pub async fn discover_admin_dirs(
+    mirror: &Path,
+    skipped: &mut Option<String>,
+    warn: bool,
+) -> io::Result<Vec<(CompactString, PathBuf)>> {
+    read_admin_dirs(mirror, false, Some((skipped, warn))).await
 }
 
 /// [`list_admin_dirs`]; `strict` fails on a registration that names no
@@ -1202,6 +1211,7 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
 pub(crate) async fn read_admin_dirs(
     mirror: &Path,
     strict: bool,
+    mut skipped: Option<(&mut Option<String>, bool)>,
 ) -> io::Result<Vec<(CompactString, PathBuf)>> {
     let mut dir = match tokio::fs::read_dir(mirror.join("worktrees")).await {
         Ok(d) => d,
@@ -1211,7 +1221,17 @@ pub(crate) async fn read_admin_dirs(
     let mut out = Vec::new();
     while let Some(entry) = dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(path) = path_for_admin(mirror, &name).await? {
+        let path = path_for_admin(mirror, &name).await;
+        if !strict && let (Err(error), Some((first, warn))) = (&path, skipped.as_mut()) {
+            if *warn {
+                tracing::warn!(?mirror, ?name, ?error, "skipping unreadable registration");
+            } else {
+                tracing::debug!(?mirror, ?name, ?error, "skipping unreadable registration");
+            }
+            first.get_or_insert_with(|| format!("cannot list worktree admin directories: {error}"));
+            continue;
+        }
+        if let Some(path) = path? {
             out.push((CompactString::from(name), path));
         } else if strict && entry.file_type().await?.is_dir() {
             let why = format!("registration {name} has no readable gitdir");
@@ -1225,6 +1245,36 @@ pub(crate) async fn read_admin_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn partial_registration_discovery_is_only_for_indexing() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = crate::strip_verbatim_path(&root);
+        let mirror = root.join("mirror");
+        let checkout = root.join("good");
+        let admin = admin_dir(&mirror, "good");
+        std::fs::create_dir_all(&admin)?;
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}/.git\n", checkout.display()),
+        )?;
+        std::fs::write(admin.join("locked"), "initializing")?;
+        let missing = || Registration::find_missing(&mirror, &checkout, &checkout);
+        assert!(missing().await.is_some());
+
+        std::fs::create_dir_all(admin_dir(&mirror, "other").join("gitdir"))?;
+        let mut skipped = None;
+        let entries = discover_admin_dirs(&mirror, &mut skipped, true).await?;
+        assert_eq!(entries, [(CompactString::from("good"), checkout.clone())]);
+        assert!(skipped.is_some_and(|reason| reason.contains("other")));
+        assert!(admin_for_path(&mirror, &root.join("other")).await.is_err());
+        assert!(list_admin_dirs(&mirror).await.is_err());
+        assert!(read_admin_dirs(&mirror, true, None).await.is_err());
+        assert!(missing().await.is_none());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

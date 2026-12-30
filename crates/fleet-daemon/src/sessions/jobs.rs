@@ -10,9 +10,7 @@ use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
 use fleet_core::session_credential::{cut_start, redact};
 use fleet_core::{SessionId, WorktreeId};
-use fleet_proc::{
-    Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
-};
+use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::request::BackgroundAction;
 pub use fleet_protocol::request::BackgroundCommand;
 use fleet_protocol::response::{BackgroundJob, JobStatus, JobSummary, ResponseBody};
@@ -82,6 +80,7 @@ impl fmt::Debug for Output {
 #[derive(Clone, Copy)]
 pub(super) enum Lookup<'a> {
     Running,
+    Unproven,
     Complete(&'a Output),
 }
 
@@ -136,6 +135,7 @@ impl Pool {
     pub(super) fn open(&self, owner: Owner, revoked: &CancellationToken) -> Registry {
         Registry {
             store: None,
+            hooks: None,
             changed: Arc::default(),
             pool: self.clone(),
             owner,
@@ -319,6 +319,13 @@ impl Pool {
         if let Some(tx) = tx {
             tx.closed().await;
         }
+    }
+
+    /// The jobs of the sessions in `worktree`. Each one holds a lease, also without exit proof.
+    pub(super) fn count_in(&self, worktree: WorktreeId) -> usize {
+        let owners = self.owners.lock();
+        let here = owners.values().filter(|s| s.worktree == Some(worktree));
+        here.map(|seat| seat.jobs.len()).sum()
     }
 
     pub(super) async fn stop_in_worktree(&self, worktree: WorktreeId) {
@@ -505,7 +512,8 @@ impl SessionManager {
         action: Action,
     ) -> ServiceResult<ResponseBody> {
         let caller = &ctx.caller;
-        let (access, seen, live) = self.job_access(reach, ctx, session, agent, &action).await?;
+        let (mut access, mut seen, live) =
+            self.job_access(reach, ctx, session, agent, &action).await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let mut receipt = None;
@@ -556,16 +564,43 @@ impl SessionManager {
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
                     *launch
                 } else {
-                    let cwd = tokio::fs::canonicalize(cwd).await.map_err(|_| failed())?;
+                    #[cfg(feature = "test-support")]
+                    self.env.close_pauses.job_index.pause(session).await;
+                    let index = self.env.worktrees.wait_for_reference_index();
+                    let index = timeout(Duration::from_secs(5), index).await;
+                    self.env.check_open()?;
+                    index
+                        .map_err(|_| ServiceError::unavailable(
+                            "Fleet still loads the worktrees. No job started. Try again later.",
+                        ))?
+                        .map_err(|_| ServiceError::unavailable(
+                            "Fleet could not load the worktrees. No job started. Restart Fleet and try again.",
+                        ))?;
+                    // Permissions can change during the wait, so check them again.
+                    let check = || authorize(reach, caller, session, agent);
+                    seen = reach.settled_check(check).await?;
+                    if live.autonomy().floor != PermissionMode::FullAccess {
+                        return Err(access_changed());
+                    }
+                    if let JobAccess::Session { epoch, .. } = &mut access {
+                        *epoch = seen;
+                    }
+                    let shown = cwd;
+                    let cwd = tokio::fs::canonicalize(&shown)
+                        .await
+                        .map_err(|_| failed())?;
                     let dir = tokio::fs::metadata(&cwd).await.map_err(|_| failed())?;
                     if !dir.is_dir() {
                         return Err(failed());
                     }
                     if !self.env.worktrees.job_directory_matches(&cwd, checkout) {
-                        return Err(ServiceError::invalid(
-                            "Fleet cannot match the job directory to the session's worktree. \
-                             Start a session in the target worktree.",
-                        ));
+                        return access.checked(access_changed, || {
+                            Err(ServiceError::invalid(format!(
+                                "Fleet cannot match {} to the session's worktree. \
+                                 Start a session in a worktree or outside Fleet's worktree root and all attached checkouts.",
+                                shown.display()
+                            )))
+                        });
                     }
                     Launch::legacy(cwd)
                 };
@@ -643,7 +678,9 @@ impl SessionManager {
             } else {
                 return Err(ServiceError::not_found("background job"));
             };
-            seat.tx.try_send(command).map_err(|_| full())?;
+            seat.tx.try_send(command).map_err(|_| {
+                ServiceError::unavailable("Fleet did not take this job request. Try again.")
+            })?;
         }
         let answer = result.await.unwrap_or_else(|_| Err(stopped()));
         let (Err(error), Some(started)) = (&answer, receipt) else {
@@ -680,6 +717,7 @@ struct Slot {
 
 pub(super) struct Registry {
     store: Option<fleet_store::Store>,
+    hooks: Option<super::SharedHooks>,
     changed: Arc<tokio::sync::Notify>,
     pool: Pool,
     owner: Owner,
@@ -761,10 +799,18 @@ impl Registry {
     async fn serve(mut self, sessions: Arc<SessionManager>, mut rx: mpsc::Receiver<Command>) {
         let session = self.owner.0;
         self.store = Some(sessions.env.store().clone());
+        self.hooks = sessions.env.hooks().cloned();
         let changed = Arc::clone(&self.changed);
         let mut replies = HashMap::<String, Reply>::new();
         loop {
             self.expire();
+            // An exit proof can come after the result of a `fleet bg` job. Tell it one time.
+            for (key, output) in self.results.iter_mut().filter(|(_, output)| !output.agent) {
+                let late = output.pending.as_deref().and_then(Record::confirmed);
+                let Some(status) = late else { continue };
+                (output.status, output.pending) = (status, None);
+                tokio::spawn(sessions.clone().job_finished(key.clone(), status.into()));
+            }
             let cutoff = {
                 let mut owners = self.pool.owners.lock();
                 let jobs = &owners[&session].jobs;
@@ -843,8 +889,11 @@ impl Registry {
                             let job = match kind {
                                 Inspection::List => {
                                     let rows = self.legacy_jobs(Some(OPEN_LIMIT + RESULT_LIMIT))
-                                        .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) });
-                                    return Ok(ResponseBody::BackgroundJobs(rows.collect()));
+                                        .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) })
+                                        .collect();
+                                    // Cancellation can race the owner filter.
+                                    return (!self.closed()).then_some(ResponseBody::BackgroundJobs(rows))
+                                        .ok_or_else(|| ServiceError::unavailable("Cannot list background jobs now. Try again."));
                                 }
                                 Inspection::Legacy(id) => self.legacy_snapshot(&key(id)),
                                 Inspection::Get(id) => self.agent_snapshot(&key(id), false),
@@ -939,6 +988,7 @@ impl Registry {
                 key: key.clone(),
                 program: program_name(&argv),
                 store: store.clone(),
+                hooks: self.hooks.clone(),
                 pool: pool.clone(),
                 changed: Arc::clone(&self.changed),
             })
@@ -1026,12 +1076,15 @@ impl Registry {
                     }
                     if let Ok(exit) = start.reaped.await {
                         let _ = record.proof.set(exit.into());
-                        record.end();
-                        drop(permit);
                         if !agent {
+                            record.end();
+                            drop(permit);
                             return;
                         }
+                        // The session is told first. Else Fleet can park it before its turn.
                         let fallback = outcome.await.unwrap_or("error");
+                        record.end();
+                        drop(permit);
                         let cause = record.cause.get().map_or(fallback, |pair| pair.0);
                         let exit = JobStatus::from(Status::Exit(exit.into()));
                         let end = json!({
@@ -1096,6 +1149,7 @@ impl Registry {
             let pipe = child.take_stdout().ok_or_else(failed)?;
             let deadline = deadline.unwrap_or_else(|| Instant::now() + limit);
             let _ = notify.send(agent);
+            let told = record.clone().filter(|_| agent);
             let job = RunningJob {
                 revoked: stop,
                 owner_stop,
@@ -1104,6 +1158,9 @@ impl Registry {
                 delayed,
             };
             let result = collect(child, pipe, deadline, job, pool, agent).await;
+            if let (Some(record), Ok(output)) = (told, &result) {
+                record.tell(output.status);
+            }
             let _ = done.send("exit");
             result
         });
@@ -1122,6 +1179,21 @@ impl Registry {
         while self.results.front().is_some_and(|row| row.1.expires <= now) {
             self.results.pop_front();
         }
+    }
+
+    /// The answer without a result here. The exit of a job from before a stop can lack its proof.
+    fn unlisted(&self, key: &Key, agent: bool) -> ServiceResult<BackgroundJob> {
+        if key.owner != self.owner {
+            return Err(ServiceError::not_found("background job"));
+        }
+        let pending = |(old, job): (&Key, &Claim)| {
+            old.id == key.id && job.agent == agent && (old.owner != key.owner || self.closed())
+        };
+        let open = |seat: &Seat| seat.jobs.iter().any(pending);
+        if self.pool.owners.lock().get(&key.owner.0).is_some_and(open) {
+            return Ok(snapshot(key.id.clone(), Lookup::Unproven));
+        }
+        Err(self.setup_error(key, ServiceError::not_found("background job"), Some(agent)))
     }
 
     fn legacy_jobs(&mut self, limit: Option<usize>) -> impl Iterator<Item = (&Key, Lookup<'_>)> {
@@ -1151,15 +1223,16 @@ impl Registry {
             .legacy_jobs(None)
             .find(|(candidate, _)| *candidate == key)
             .map(|(_, found)| snapshot(key.id.clone(), found));
-        job.ok_or_else(|| {
-            self.setup_error(key, ServiceError::not_found("background job"), Some(false))
-        })
+        job.map_or_else(|| self.unlisted(key, false), Ok)
     }
 
     fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
         let missing = || ServiceError::not_found("background job");
-        if self.closed() || key.owner != self.owner {
+        if key.owner != self.owner {
             return Err(missing());
+        }
+        if self.closed() {
+            return self.unlisted(key, true);
         }
         if let Some(slot) = self.active.iter().find(|slot| slot.key == *key) {
             if slot.agent != Some(true) {
@@ -1174,7 +1247,7 @@ impl Registry {
             Some(Lookup::Complete(output)) if output.agent => {
                 Ok(snapshot(key.id.clone(), Lookup::Complete(output)))
             }
-            _ => Err(self.setup_error(key, missing(), Some(true))),
+            _ => self.unlisted(key, true),
         }
     }
 
@@ -1317,11 +1390,34 @@ struct Record {
     key: Key,
     program: Option<String>,
     store: fleet_store::Store,
+    hooks: Option<super::SharedHooks>,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,
 }
 
 impl Record {
+    /// Tells the session how its job ended, but not after a stop that it asked for.
+    /// The output is not in the text: a paired reader on the web gets the messages of a chat.
+    fn tell(&self, status: Status) {
+        let end = match status {
+            Status::Exit(ExitKind::Success) => "exit code 0".to_owned(),
+            Status::Exit(ExitKind::Code(code)) => format!("exit code {code}"),
+            Status::Exit(ExitKind::Signal(signal)) => format!("signal {signal}"),
+            Status::Exit(ExitKind::Unknown) => "exit code not known".to_owned(),
+            Status::TimedOut => "Fleet stopped it at its time limit".to_owned(),
+            Status::Stopped | Status::ReapUnconfirmed => return,
+        };
+        let (session, id) = (self.key.owner.0, &self.key.id);
+        let program = self.program.as_deref().unwrap_or("program unknown");
+        let text = format!(
+            "A background command ({program}, job {id}) ended: {end}. For at most 15 minutes, \
+             `fleet run background-cmd --get {id}` can show more."
+        );
+        if let Some(hooks) = &self.hooks {
+            hooks.told(session, text, false);
+        }
+    }
+
     fn confirmed(&self) -> Option<Status> {
         let exit = *self.proof.get()?;
         let cause = self.cause.get().and_then(|pair| pair.1);
@@ -1348,8 +1444,8 @@ impl Record {
 
     async fn persist(&self, data: serde_json::Value) {
         let command = self.apply(data);
-        let deadline = Instant::now() + Duration::from_secs(5);
         let mut result = self.store.write(command.clone()).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
         let retry = async {
             while let Err(error) = result {
                 tracing::warn!(%error, job = %self.key.id, "could not save background job state");
@@ -1480,24 +1576,23 @@ async fn shutdown_for(
             None => "closed",
         },
     });
-    let result = child.shutdown(ShutdownLadder::default()).await;
-    let prior_exit = match &result {
-        Ok(outcome) if outcome.stage == ShutdownStage::AlreadyExited => {
+    let mut stopped_running = false;
+    let stop = || {
+        stopped_running = true;
+        if let Some((record, reason)) = record.zip(reason) {
+            let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
+        }
+    };
+    let result = child.shutdown_with(ShutdownLadder::default(), stop).await;
+    if let Ok(outcome) = result {
+        if !stopped_running {
             return Ok(Status::Exit(outcome.kind()));
         }
-        Err(fleet_proc::ProcError::ReapTimeout { stage, .. }) => {
-            *stage == ShutdownStage::AlreadyExited
-        }
-        _ => false,
-    };
-    if !prior_exit && let Some((record, reason)) = record.zip(reason) {
-        let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
-    }
-    if result.is_err() {
+    } else {
         let Ok(Ok(exit)) = timeout(Duration::from_millis(250), child.wait()).await else {
             return Ok(Status::ReapUnconfirmed);
         };
-        if prior_exit {
+        if !stopped_running {
             return Ok(Status::Exit(exit.into()));
         }
     }
@@ -1568,6 +1663,7 @@ impl From<Status> for JobStatus {
 fn job_status(found: Lookup<'_>) -> JobStatus {
     match found {
         Lookup::Running => JobStatus::Running,
+        Lookup::Unproven => JobStatus::ReapUnconfirmed,
         Lookup::Complete(out) => out
             .pending
             .as_deref()
@@ -1581,7 +1677,7 @@ fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
     let status = job_status(found);
     let output = match found {
         Lookup::Complete(output) => Some(output),
-        Lookup::Running => None,
+        Lookup::Running | Lookup::Unproven => None,
     };
     let output = output.filter(|_| status != JobStatus::ReapUnconfirmed);
     BackgroundJob {

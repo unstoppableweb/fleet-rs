@@ -8,6 +8,7 @@ use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
+use fleet_protocol::extension::IDLE_LIMIT;
 use fleet_protocol::response::ExtensionOutcome;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use crate::{Kernel, ServiceError, ServiceResult};
 
 mod queue;
 mod run;
+mod state;
 pub(crate) use queue::Queue;
 pub(crate) use run::Audit;
 
@@ -639,6 +641,7 @@ impl Drop for CallerGone {
 
 #[derive(Debug)]
 struct Running {
+    backoff: Arc<queue::Backoff>,
     last: Instant,
     attempt: Arc<Attempt>,
     worker: Worker,
@@ -690,17 +693,46 @@ impl Dispatch {
                 cause,
                 may_have_run: false,
             });
+            if cause != End::Stopped {
+                running.backoff.failed(&running.attempt);
+            }
             *slot = None;
         }
     }
 
-    fn watch_end(&self, worker: &Worker) {
+    fn watch_end(&self, worker: &Worker, mut last: Instant) {
         let slot = Arc::downgrade(&self.0);
         let notice = worker.end_notice();
         tokio::spawn(async move {
-            notice.await;
-            if let Some(slot) = slot.upgrade() {
-                Self::remove_ended(&mut *slot.lock().await);
+            tokio::pin!(notice);
+            let idle = loop {
+                let ended = tokio::select! {
+                    biased;
+                    () = &mut notice => true,
+                    () = tokio::time::sleep_until(last + IDLE_LIMIT) => false,
+                };
+                let Some(slot) = slot.upgrade() else { return };
+                let mut slot = slot.lock().await;
+                // A job can replace this worker while the watcher waits for the lock.
+                if ended || futures::FutureExt::now_or_never(notice.as_mut()).is_some() {
+                    Self::remove_ended(&mut slot);
+                    return;
+                }
+                let Some(running) = slot.as_ref() else { return };
+                last = running.last;
+                if last.elapsed() >= IDLE_LIMIT {
+                    if running.worker.end_cause().is_some()
+                        || running.worker.plan_stop() != End::Stopped
+                    {
+                        Self::remove_ended(&mut slot);
+                        return;
+                    }
+                    break slot.take();
+                }
+            };
+            if let Some(idle) = idle {
+                drop(idle.stores);
+                idle.worker.stop().await;
             }
         });
     }
@@ -811,6 +843,10 @@ impl Dispatch {
         if let Some(reason) = attempt.failure.get() {
             return Err(reason.clone());
         }
+        let backoff = &job.kernel.queue().backoff;
+        if backoff.blocked(&attempt) {
+            return Err(WorkerError::Busy);
+        }
         let approval = &call.scope.approval;
         if let Some(old) = slot
             .take_if(|old| old.attempt.id != approval.id || old.attempt.digest != approval.digest)
@@ -838,16 +874,36 @@ impl Dispatch {
                     if !matches!(reason, WorkerError::Busy | WorkerError::Denied { .. }) {
                         let _ = attempt.failure.set(reason.clone());
                     }
+                    let failed = match reason {
+                        WorkerError::Start | WorkerError::Refused(_) => true,
+                        WorkerError::Ended { cause, .. } => *cause != End::Stopped,
+                        _ => false,
+                    };
+                    if failed && !job.kernel.deps.shutdown.is_cancelled() {
+                        backoff.failed(&attempt);
+                    }
                 })?;
-            self.watch_end(&worker);
+            let last = Instant::now();
+            self.watch_end(&worker, last);
             slot.insert(Running {
-                last: Instant::now(),
+                backoff: Arc::clone(backoff),
+                last,
                 attempt,
                 worker,
                 stores: Vec::new(),
             })
         };
-        let result = self.exchange(running, caller, key, &request).await;
+        let result = if cfg!(test) && approval.id == state::CHECKLIST {
+            state::edit(&mut running.worker, &caller, &key, &request).await
+        } else {
+            self.exchange(running, caller, key, &request).await
+        };
+        if result
+            .as_ref()
+            .is_ok_and(|reply| reply["error"] != "protocol")
+        {
+            backoff.clear(&running.attempt);
+        }
         running.last = Instant::now();
         Self::remove_ended(&mut slot);
         result

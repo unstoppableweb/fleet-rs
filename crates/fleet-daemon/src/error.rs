@@ -22,6 +22,10 @@ pub(crate) enum UnsentCause {
     /// A stop of the session ended its reopen.
     ReopenStopped,
     HeldSenderRefused,
+    /// The caller may not act on this session, or Fleet could not compare them.
+    CallerRefused,
+    /// Reports that another turn has left the queue: the same message can go now.
+    ReportsLeft,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
     /// A reopen found an earlier turn that is not settled.
@@ -221,9 +225,9 @@ impl From<fleet_store::StoreError> for ServiceError {
                 5_000,
             ),
             fleet_store::StoreError::Closed => Self::unavailable(e.to_string()),
-            fleet_store::StoreError::Constraint(_) | fleet_store::StoreError::SelectionMissing => {
-                Self::conflict(e.to_string())
-            }
+            fleet_store::StoreError::Constraint(_)
+            | fleet_store::StoreError::SavedLists { .. }
+            | fleet_store::StoreError::SelectionMissing => Self::conflict(e.to_string()),
             other => Self::internal(other.to_string()),
         }
     }

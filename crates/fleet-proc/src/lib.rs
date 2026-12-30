@@ -45,7 +45,8 @@
 //! `libc::proc_listpids` to list a process group's members (see
 //! [`identity`]), libproc's process listing and path queries for checkout
 //! holders (see [`holders`]), `libc::proc_pid_rusage` to read a running child's
-//! memory use, and the single `rustix` `kevent` call of the kqueue reaper. Linux reads `/proc` and uses `unsafe` to register a leader's
+//! memory use, `libc::sysctlbyname` for the available memory ([`commands`]), and
+//! the single `rustix` `kevent` call of the kqueue reaper. Linux reads `/proc` and uses `unsafe` to register a leader's
 //! `pidfd` with tokio (`AsyncFd::register`). Every block has a local safety
 //! comment.
 
@@ -66,6 +67,7 @@
 
 mod capture;
 mod child;
+pub mod commands;
 mod error;
 mod exit;
 mod gate;
@@ -133,8 +135,8 @@ pub use identity::{
     session_id, start_time_unix_secs,
 };
 pub use orphan::{
-    Incomplete, OrphanRecord, OrphanRegistry, ProcessLook, RegistrationToken, RunningProcess,
-    SweepReport, look_at_process,
+    Incomplete, OrphanRecord, OrphanRegistry, ProcessLook, RunningProcess, SweepReport,
+    look_at_process,
 };
 pub use reaper::{ReaperKind, Started};
 pub use spec::{

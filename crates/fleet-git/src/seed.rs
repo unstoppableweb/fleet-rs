@@ -267,11 +267,7 @@ async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream,
     // commit the URL's HEAD is at (a fork or a mirror of the same history).
     let origin = match origin_url(runner, seed, Priority::Interactive).await {
         Ok(origin) => origin,
-        Err(e @ (GitError::Timeout { .. } | GitError::Io { .. }))
-            if crate::WINDOWS_SEED_REFUSAL_IS_FINAL =>
-        {
-            return Err(e.into());
-        }
+        Err(e) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL => return Err(e.into()),
         Err(_) => None,
     };
     let matches = origin
@@ -297,7 +293,7 @@ async fn holds_remote_head(runner: &GitRunner, url: &str, seed: &Path) -> Result
             GitCall::new(["ls-remote", url, "HEAD"])
                 .priority(Priority::Interactive)
                 .timeout(runner.config().default_timeout)
-                .check(false),
+                .check(crate::WINDOWS_SEED_REFUSAL_IS_FINAL),
         )
         .await
     {
@@ -318,6 +314,13 @@ async fn holds_remote_head(runner: &GitRunner, url: &str, seed: &Path) -> Result
         .run(in_seed(["rev-parse", "--verify", "--quiet", &commit], seed))
         .await
     {
+        Ok(o) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL && o.code != 0 && o.code != 1 => {
+            Err(GitError::Failed {
+                argv: "git rev-parse --verify --quiet".into(),
+                code: Some(o.code),
+                stderr: crate::error::redact(&String::from_utf8_lossy(&o.stderr)),
+            })
+        }
         Ok(o) => Ok(o.code == 0),
         Err(e) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL => Err(e),
         Err(_) => Ok(false),
@@ -562,11 +565,11 @@ mod tests {
         r0.run(GitCall::new(init)).await.unwrap();
         let cmd = "-c user.name=a -c user.email=a@b commit --allow-empty -m x";
         r0.run(GitCall::new(cmd.split(' ')).cwd(&sd)).await.unwrap();
-        let sh = "#!/bin/sh\ncase \"$*\" in *\"--get remote.origin.url\"*) exec sleep 5;; esac\nexec git \"$@\"\n";
+        let sh = "#!/bin/sh\ncase \"$*\" in *\"--get remote.origin.url\"*) exec sleep 60;; esac\nexec git \"$@\"\n";
         std::fs::write(&bin, sh).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = crate::RunnerConfig::default();
-        (cfg.git_bin, cfg.default_timeout) = (bin, std::time::Duration::from_millis(500));
+        (cfg.git_bin, cfg.default_timeout) = (bin, std::time::Duration::from_secs(3));
         let (run, url) = (GitRunner::new(cfg), format!("file://{}", sd.display()));
         let out = seed_mirror(&run, &url, &sd, &mir).await.unwrap();
         assert_eq!(out.default_branch, "main");
@@ -623,5 +626,35 @@ mod tests {
     async fn unix_remote_head_timeout_remains_unusable() {
         let err = inspect_with_stalled_remote_head().await;
         assert!(matches!(err, SeedError::Unusable(_)), "{err}");
+    }
+
+    async fn inspect_with_missing_remote_head() -> SeedError {
+        let (tmp, cfg) = (tempfile::tempdir().unwrap(), crate::RunnerConfig::default());
+        let (sd, run) = (tmp.path().join("sd"), GitRunner::new(cfg));
+        std::fs::create_dir(&sd).unwrap();
+        let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        for a in ci.split('|') {
+            run.run(GitCall::new(a.split(' ')).cwd(&sd)).await.unwrap();
+        }
+        let m = tmp.path().join("m.git");
+        let raw = m.to_string_lossy().replace('\\', "/");
+        let pre = if raw.starts_with('/') { "" } else { "/" };
+        inspect(&run, &format!("file://{pre}{raw}"), &sd)
+            .await
+            .unwrap_err()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_remote_head_nonzero_exit_propagates_failed() {
+        let e = inspect_with_missing_remote_head().await;
+        assert!(matches!(e, SeedError::Git(GitError::Failed { .. })), "{e}");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_remote_head_nonzero_exit_remains_unusable() {
+        let e = inspect_with_missing_remote_head().await;
+        assert!(matches!(e, SeedError::Unusable(_)), "{e}");
     }
 }

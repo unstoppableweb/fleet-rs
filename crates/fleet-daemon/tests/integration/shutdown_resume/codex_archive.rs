@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fleet_core::event::{ContentBlock, ItemBody, Role};
-use fleet_harness_codex::connection::{Connection, ConnectionConfig};
+use fleet_harness_codex::connection::{Connection, ConnectionConfig, ExitProbe};
 use fleet_harness_codex::process::{Connector, Process, ProcessControl, SpawnProfile};
 use fleet_harness_codex::{CodexConfig, CodexDriver, CodexError};
 use serde_json::{Value, json};
@@ -53,6 +53,7 @@ const GOAL_NOW: &str = "goal now";
 const GOAL_LATER: &str = "goal later";
 /// Later than the session's whole teardown (2 s step plus the archive's 2 s).
 const LATE_GOAL: Duration = Duration::from_secs(6);
+const OLD_PROGRAM: &str = "The old Codex program may still run. Try again later. ";
 
 struct ServerFactory {
     rollouts: TempDir,
@@ -69,7 +70,23 @@ struct ServerFactory {
     starts: AtomicUsize,
     threads: AtomicUsize,
     stops: Arc<AtomicUsize>,
+    /// The process that the first connection names as its app-server.
+    program: Option<u32>,
 }
+
+struct Program(u32);
+
+#[async_trait]
+impl ExitProbe for Program {
+    fn pid(&self) -> Option<u32> {
+        Some(self.0)
+    }
+
+    async fn describe(&self) -> String {
+        "test program".to_owned()
+    }
+}
+
 #[derive(Debug)]
 struct StopGate {
     hold: AtomicBool,
@@ -144,8 +161,10 @@ impl Connector for ServerFactory {
         let (client, server) = tokio::io::duplex(256 * 1024);
         let task = tokio::spawn(serve(server, fake, first_thread));
         let (read, write) = tokio::io::split(client);
+        let probe = self.program.filter(|_| process == 0);
+        let probe = probe.map(|pid| Arc::new(Program(pid)) as Arc<dyn ExitProbe>);
         let connection =
-            Connection::connect(read, write, ConnectionConfig::default(), None).await?;
+            Connection::connect(read, write, ConnectionConfig::default(), probe).await?;
         self.connections.lock().unwrap().push(connection.clone());
         Ok(Process {
             connection,
@@ -440,6 +459,7 @@ fn factory(archive: Archive) -> Arc<ServerFactory> {
         starts: AtomicUsize::new(0),
         threads: AtomicUsize::new(0),
         stops: Arc::new(AtomicUsize::new(0)),
+        program: None,
     })
 }
 
@@ -1466,7 +1486,8 @@ async fn shutdown_retirement_keeps_siblings_beyond_the_close_batch_interrupted()
         "hang turn | The fleet daemon restarted and interrupted your last turn. \
          Continue where you left off. If all of that work was already complete, do not do it again: \
          give its result once more. If you are not sure, check the state first \
-         (files, branch, tasks) and then go on. | after restart",
+         (files, branch, tasks) and then go on. A message that you sent and that still waited at the \
+         restart can be gone: look into the chat of its receiver before you send it again. | after restart",
     )
     .await;
     rig.kernel.shutdown().await;
@@ -1505,7 +1526,7 @@ async fn unconfirmed_process_stop_keeps_quarantined_threads_refused() {
     for (id, native) in natives {
         let row = rig.kernel.sessions.get(id).await.unwrap();
         assert_eq!(row.native.id, native);
-        assert!(rig.resume(id, StopScope::Session).await.is_err());
+        assert!(person_resumes(&rig.kernel, id).await.is_err());
         assert!(
             rig.kernel
                 .sessions
@@ -1523,7 +1544,17 @@ async fn unconfirmed_process_stop_keeps_quarantined_threads_refused() {
 async fn closed_connection_park_waits_for_process_stop_result() {
     for stop_error in [false, true] {
         let mut factory = factory(Archive::Hang);
+        // It reads its input until it is killed, or until this test ends.
+        let (name, arg) = if cfg!(windows) {
+            ("findstr", "^")
+        } else {
+            ("cat", "-")
+        };
+        let mut program = std::process::Command::new(name);
+        let input = std::process::Stdio::piped();
+        let mut program = program.arg(arg).stdin(input).spawn().unwrap();
         let config = Arc::get_mut(&mut factory).unwrap();
+        config.program = Some(program.id());
         config.stop_error = stop_error;
         config.close_connection_on_close = true;
         factory.stop_gate.hold.store(true, Ordering::SeqCst);
@@ -1550,20 +1581,64 @@ async fn closed_connection_park_waits_for_process_stop_result() {
         if stop_error {
             assert!(result.is_err());
             assert!(matches!(row.state, SessionState::Failed { .. }));
-            assert!(rig.resume(session.id, StopScope::Session).await.is_err());
+            let text = person_resumes(&rig.kernel, session.id).await.unwrap_err();
+            assert!(text.message.starts_with(OLD_PROGRAM), "{text:?}");
         } else {
             result.unwrap();
             assert_eq!(row.state, SessionState::Parked);
-            factory.stop_gate.hold.store(false, Ordering::SeqCst);
-            rig.resume(session.id, StopScope::Session).await.unwrap();
-            say(&rig, session.id, "resume after the stop").await;
-            assert_remembers(
-                &rig,
-                session.id,
-                "history before the closed connection | resume after the stop",
-            )
-            .await;
         }
+        // An unconfirmed stop holds the thread only while that process exists.
+        program.kill().unwrap();
+        program.wait().unwrap();
+        factory.stop_gate.hold.store(false, Ordering::SeqCst);
+        person_resumes(&rig.kernel, session.id).await.unwrap();
+        say(&rig, session.id, "resume after the stop").await;
+        assert_remembers(
+            &rig,
+            session.id,
+            "history before the closed connection | resume after the stop",
+        )
+        .await;
         rig.kernel.shutdown().await;
     }
+}
+
+async fn wait_failed(rig: &Rig, id: SessionId) {
+    crate::wait::wait_for("the actor has left", || async {
+        (!rig.kernel.sessions.is_live(id)).then_some(())
+    })
+    .await;
+    assert!(matches!(rig.state(id).await, SessionState::Failed { .. }));
+}
+
+#[tokio::test]
+async fn a_lost_route_keeps_the_thread_refused_while_its_process_serves_a_sibling() {
+    let factory = factory(Archive::Hang);
+    let (registry, _) = drivers_with(&factory, 64, Duration::from_secs(2));
+    let rig = Rig::new(registry).await;
+    let (lost, busy) = (create(&rig).await.id, create(&rig).await.id);
+    say(&rig, lost, "lost history").await;
+    start_running(&rig, busy, GATED_TURN).await;
+    let thread = rig.kernel.sessions.get(lost).await.unwrap().native.id;
+    factory.connections.lock().unwrap()[0].drop_route(&thread.unwrap());
+    wait_failed(&rig, lost).await;
+    let text = person_resumes(&rig.kernel, lost).await.unwrap_err();
+    assert!(text.message.starts_with(OLD_PROGRAM), "{text:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// The connection broke, but Fleet saw the program end: nothing holds the thread.
+#[tokio::test]
+async fn a_failed_session_whose_program_ended_opens_at_once() {
+    let factory = factory(Archive::Hang);
+    let (registry, driver) = drivers_with(&factory, 64, Duration::from_secs(2));
+    let rig = Rig::new(registry).await;
+    let id = create(&rig).await.id;
+    say(&rig, id, "history").await;
+    factory.connections.lock().unwrap()[0].close("synthetic crash");
+    wait_failed(&rig, id).await;
+    assert_eq!(driver.pool().stats().quarantined, 0);
+    person_resumes(&rig.kernel, id).await.unwrap();
+    say(&rig, id, "go on").await;
+    assert_remembers(&rig, id, "history | go on").await;
 }

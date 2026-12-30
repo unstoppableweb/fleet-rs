@@ -258,6 +258,8 @@ pub(crate) struct Inner {
     /// Queued texts of the person that have no saved notice yet. `None`: in its start, or a task
     /// has the line.
     unsent: Mutex<BTreeMap<(SessionId, TurnId), Option<String>>>,
+    /// Lost messages of agents while Fleet stops: the lines for each sender and code.
+    left_mail: Mutex<BTreeMap<(SessionId, &'static str), Vec<String>>>,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -306,8 +308,13 @@ pub(crate) struct Gates {
     pub(crate) late_lookup: crate::test_gate::FailOnce,
     pub(crate) late_read: crate::test_gate::Gate,
     pub(crate) late_snapshot: crate::test_gate::Gate,
+    /// A notice delivery, before it asks for a slot, and again before it takes its entries.
+    pub(crate) slot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
+    /// The same, after its last look at the life of the batch.
+    pub(crate) send_checked: crate::test_gate::Gate,
+    pub(crate) accepted_read: crate::test_gate::FailOnce,
     /// A report steer has its answer; its reports are not back in the batch yet.
     pub(crate) steer_answered: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
@@ -332,6 +339,7 @@ pub(crate) struct Gates {
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
     pub(crate) own_turn_asks: crate::test_gate::Gate<Option<tokio::time::Instant>>,
+    pub(crate) own_turn_acts: crate::test_gate::Gate,
     pub(crate) own_turn_checked: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
@@ -538,9 +546,14 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
-    fn told(&self, session: SessionId, text: String) {
+    fn told(&self, session: SessionId, text: String, lost: bool) {
         if let Some(inner) = self.0.upgrade() {
-            inner.told(session, text, true);
+            inner.tell(session, text, true, !lost);
+            // Keeps the idle session open for its turn. A lost message can wait for the person.
+            if !lost {
+                inner.sessions.touch(session);
+                inner.repin(session);
+            }
         }
     }
 
@@ -742,7 +755,8 @@ impl SessionHooks for Hooks {
             if person {
                 run.retries = 0;
                 run.capacity_progress = None;
-                run.retry_sender = None;
+                // An end that is on its way still tells the sender of a start that did not go.
+                run.retry_sender.take_if(|_| !run.settling);
             }
             run.submit_turn(turn, None);
             if run.owned_wait.take().is_some() || pending {
@@ -776,9 +790,11 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             inner.resume_held(session);
-            let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
-                run.answer = answer;
-                inner.own_turn_ended(session, answer);
+            let mut st = inner.state.lock();
+            let _ = st.runs.get_mut(&session).and_then(|run| {
+                // A run that is queued and had no turn does not take the answer of another one.
+                run.answer = answer.filter(|_| run.turn.is_some());
+                run.owed = run.answer.map(|item| (item, false));
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
@@ -791,21 +807,19 @@ impl SessionHooks for Hooks {
                 if same_life && open {
                     wait.proof = Some(proof);
                 }
-                if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
-                    return None;
-                }
-                wait.notify_expiry()
+                Some(())
             });
-            if let Some((proof, epoch)) = check {
-                inner.spawn_due(session, epoch, Some(proof));
-            }
+            inner.ask_hour(&mut st, session);
         }
     }
 
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
             inner.resume_held(session);
+            // A look, the last delegate or a stop of the last message can have met the close.
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
             inner.after_idle(session);
+            inner.stop_over(session);
         }
     }
 
@@ -1039,7 +1053,22 @@ impl SessionHooks for Hooks {
     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
         if let Some(inner) = self.0.upgrade() {
             inner.release_idle_grant(session, life);
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
         }
+    }
+
+    fn claim_released(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
+        }
+    }
+
+    fn check_begins_again(&self, session: SessionId) -> bool {
+        self.0.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock();
+            let wait = (state.runs.get(&session)).and_then(|run| run.background_wait.as_ref());
+            wait.is_some_and(|wait| wait.phase == state::ExpiryPhase::CheckingAgain)
+        })
     }
 
     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {
@@ -1086,9 +1115,10 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
+    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId], stays: Option<SessionId>) {
         if let Some(inner) = self.0.upgrade() {
-            inner.tree_stopping(tree, sessions);
+            let ends = sessions.iter().map(|id| (*id, Some(*id) != stays));
+            inner.tree_stopping(tree, &ends.collect());
         }
     }
 }
@@ -1137,8 +1167,10 @@ impl Broker {
         let mut state = self.inner.state.lock();
         for (id, title) in recipients {
             if force {
-                for mail in state.mail.get(&id).into_iter().flatten() {
+                for (mail, may_have) in state.take_mail(id) {
                     tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail: its worktree goes away");
+                    self.inner
+                        .tell_senders(id, vec![(mail, may_have)], "Its worktree is gone.");
                 }
                 self.inner.close_mail(&mut state, id, true);
             } else if state.mail.contains_key(&id) {
@@ -1201,6 +1233,7 @@ impl Broker {
             state: Mutex::new(State::starting()),
             send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             unsent: Mutex::default(),
+            left_mail: Mutex::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
@@ -1390,7 +1423,11 @@ impl Broker {
     ) -> ServiceResult<Page<fleet_protocol::DelegationRow>> {
         let page = self.list(parent, page).await?;
         let overdue = self.inner.overdue_receivers(&page.items).await;
+        let silent = self.inner.silent_delegates(&page.items);
         Ok(page.map_items(|delegation| fleet_protocol::DelegationRow {
+            no_sign_of_work: silent
+                .contains(&delegation.child)
+                .then(|| read::NO_SIGN_OF_WORK.to_owned()),
             notice_overdue: overdue
                 .contains(&delegation.child)
                 .then(|| read::NOTICE_OVERDUE.to_owned()),
@@ -1485,7 +1522,9 @@ impl Broker {
     /// record changes before the writer closes. Call after session shutdown.
     pub async fn shutdown(&self) {
         self.end_queued_texts();
+        let until = tokio::time::Instant::now() + UNSENT_LIMIT / 2;
         self.save_unsent(true).await;
+        self.inner.tell_left_mail(until).await;
         let (ack, drained) = oneshot::channel();
         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
             let _ = drained.await;

@@ -800,6 +800,7 @@ fn publish_token_if_active_with_hooks(
         return Ok(None);
     }
 
+    super::check_cli_path(path)?;
     reject_invalid_token_leaf(path)?;
     let abs = std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?;
     let dir = abs
@@ -1681,6 +1682,7 @@ mod tests {
                 .downcast_ref::<std::io::Error>()
                 .expect("expected io::Error cause");
             assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!err.to_string().contains("tok"), "{err}");
             assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep-me");
         }
     }

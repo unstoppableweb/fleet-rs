@@ -43,8 +43,14 @@ const UNTRUSTED_WRITE_MASK: u32 = wfs::WRITE_DAC
     | wfs::FILE_DELETE_CHILD
     | wfs::FILE_WRITE_ATTRIBUTES;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct PolicyMismatch(&'static str);
+pub(crate) fn is_policy_mismatch(err: &io::Error) -> bool {
+    matches!(err.get_ref(), Some(e) if e.is::<PolicyMismatch>())
+}
 fn denied(msg: &'static str) -> io::Error {
-    io::Error::new(ErrorKind::PermissionDenied, msg)
+    io::Error::new(ErrorKind::PermissionDenied, PolicyMismatch(msg))
 }
 
 fn os_err(code: u32) -> io::Error {
@@ -314,8 +320,11 @@ fn read_allowed_ace(
     let mut ace: *mut c_void = null_mut();
     // SAFETY: `index < AceCount`, `dacl` is valid, and every ACE begins with `ACE_HEADER`.
     let h = unsafe {
-        if ws::GetAce(dacl, index, &raw mut ace) == 0 || ace.is_null() {
-            return Err(denied("unreadable ACE"));
+        if ws::GetAce(dacl, index, &raw mut ace) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ace.is_null() {
+            return Err(io::Error::other("null ACE pointer"));
         }
         *ace.cast::<ws::ACE_HEADER>()
     };
@@ -491,7 +500,7 @@ pub fn verify_private_handle(file: &File, is_dir: bool, strict: bool) -> io::Res
             n == 1
         })
     {
-        return Err(io::Error::other("injected verify_private_handle error"));
+        return Err(io::Error::from(ErrorKind::PermissionDenied));
     }
     let id = file_identity(file)?;
     if id.is_reparse_point() || id.is_dir() != is_dir {
@@ -6611,6 +6620,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(sd_snapshot(&moved_h), nc_before);
+    }
+
+    #[test]
+    fn unreadable_ace_is_not_policy_mismatch() {
+        let root = tempfile::tempdir().unwrap();
+        let ph = create_private_dir(&root.path().join("p")).unwrap();
+        let (_sd, _owner, dacl, _g) = query_security(&ph).unwrap();
+        let err = read_allowed_ace(dacl, acl_ace_count(dacl).unwrap(), false).unwrap_err();
+        assert!(!is_policy_mismatch(&err));
     }
 
     pub(crate) fn create_raw_ntfs_junction(

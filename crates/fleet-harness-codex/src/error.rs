@@ -54,12 +54,12 @@ pub enum CodexError {
     ShuttingDown,
     /// An earlier app-server has not confirmed that it released the thread,
     /// and the wait for it ran out. Retry later.
-    #[error("codex thread `{0}` is still being released by an earlier app-server; retry shortly")]
+    #[error("The old Codex program may still run. Try again later. codex thread `{0}`")]
     Quarantined(String),
     /// The quarantine log could not be read, so which threads an earlier
     /// app-server may still hold is not known.
     #[error(
-        "the codex quarantine log could not be read ({0}); resumes and forks of codex threads stay refused until the earlier app-servers have exited and the log (`codex-quarantine.json` in fleet's run directory) is repaired or removed"
+        "Fleet refuses each resume and fork of a Codex thread: its list of the threads that an earlier run may still hold is damaged ({0}). To try again does not help. An agent asks the person at this computer and removes nothing. The log of fleetd can name the file"
     )]
     QuarantineLog(String),
 }

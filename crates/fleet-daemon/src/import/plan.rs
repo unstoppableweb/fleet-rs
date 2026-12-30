@@ -438,6 +438,17 @@ pub(super) fn judge<'a>(
             if let Some(reason) = &item.unavailable {
                 return Judged::settled(item, ImportState::Unavailable, reason.clone());
             }
+            let plugin = match &item.intent {
+                Intent::Plugin(p) => Some(&p.name),
+                Intent::Skill(s) => Some(&s.plugin),
+                Intent::McpMigration { plugin, .. } => Some(plugin),
+                _ => view.ledgers.get(item.id.as_str()),
+            };
+            let entry = plugin.and_then(|name| view.plugins.get(name));
+            if let Some(entry) = entry.filter(|entry| entry.root.is_empty()) {
+                let error = crate::plugins::unreadable_entry(&entry.name);
+                return Judged::settled(item, ImportState::Conflict, error.message);
+            }
             match &item.intent {
                 Intent::Project(intent) => judge_project(view, item, intent, probes.get(&index)),
                 Intent::Marketplace(m) => judge_marketplace(view, item, &m.url),

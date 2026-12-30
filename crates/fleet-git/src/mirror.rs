@@ -266,7 +266,7 @@ pub async fn local_work(runner: &GitRunner, mirror: &Path) -> Result<Vec<LocalWo
     let mut work = tokio::task::spawn_blocking(count)
         .await
         .map_err(|e| GitError::io("read local commits", std::io::Error::other(e)))??;
-    let registered = crate::worktree::read_admin_dirs(mirror, true).await;
+    let registered = crate::worktree::read_admin_dirs(mirror, true, None).await;
     if !registered
         .map_err(|e| GitError::io("list worktrees", e))?
         .is_empty()

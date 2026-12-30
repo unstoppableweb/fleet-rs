@@ -279,6 +279,33 @@ pub(in crate::broker_delivery) fn apply(
         && matches!(end.evidence, EndEvidence::Waiting(_))
         && current.phase == OwnerPhase::WaitExpiring
         && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
+    // The IDs of one process grow: a turn of the agent since this end began refuses it, also when
+    // that turn is over. An ID above a new one is of a process before the clock was set back.
+    // The newest mark of the session is enough: the marks of a session stand in their order.
+    if previous_wait.is_some()
+        && current.phase == OwnerPhase::Waiting
+        && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+            if record.status == DelegationStatus::Completed)
+        && conn
+            .prepare_cached(
+                "SELECT operation_id BETWEEN ?1 AND ?3 FROM broker_delivery_owner_operations
+                 WHERE session_id = ?2 AND session_incarnation = ?4 AND kind = 'provider_fence'
+                 ORDER BY sequence DESC LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    end.operation,
+                    end.session.as_uuid(),
+                    Uuid::now_v7(),
+                    owner.incarnation
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false)
+    {
+        return Err(refused("provider_turn_busy"));
+    }
     let revision = owner
         .revision
         .checked_add(1)

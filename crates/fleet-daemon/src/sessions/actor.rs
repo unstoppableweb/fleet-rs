@@ -130,6 +130,7 @@ use super::usage::UsageWatch;
 
 const DELIVERY_UNKNOWN: &str =
     "The previous turn's delivery is unknown. It will not be sent again automatically.";
+const HELD_UNKNOWN: &str = "This message may have arrived. Fleet does not send it again.";
 const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
@@ -437,6 +438,8 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    /// The store did not reserve the steer.
+    Refused,
     ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
@@ -1497,7 +1500,7 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
-    held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
+    held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     accepted_start: Option<(TurnId, bool)>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
@@ -1820,7 +1823,7 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
-            held_sent: std::collections::HashMap::new(),
+            held_text: std::collections::HashMap::new(),
             accepted_start: None,
             refused_input: None,
             prior_last_turn: None,
@@ -2414,7 +2417,7 @@ impl Actor {
             permission_mode: Some(mode),
             ..RowPatch::default()
         };
-        let follows = self.edit(&patch, None).await.is_ok() && new.history && read.is_ok();
+        let follows = self.edit(&patch, None, None).await.is_ok() && new.history && read.is_ok();
         (!follows).then_some((error, mode))
     }
 
@@ -2601,6 +2604,7 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Steer(c) => {
+                    drop(c.input);
                     let error = CallError::Gone.into_service(self.id).not_sent();
                     let _ = c.reply.send(Err(error.into()));
                 }
@@ -2726,16 +2730,21 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::Steer(c) => {
+                let refuse = |input, error| {
+                    drop(input);
+                    Err(error)
+                };
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
+                        drop(c.input);
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
                             Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
-                            Err(error) => Err(error),
+                            Err(error) => refuse(c.input, error),
                         },
-                        Err(error) => Err(error),
+                        Err(error) => refuse(c.input, error),
                     },
                     _ => self.steer(c.input, &c.provenance, c.guard).await,
                 };
@@ -2781,11 +2790,11 @@ impl Actor {
                         // right before the patch is applied.
                         Some(guard) => {
                             match self.env.deps.credentials.settled_check(|| guard()).await {
-                                Ok(_) => self.edit(&patch, mode_edit).await,
+                                Ok(_) => self.edit(&patch, mode_edit, Some(guard)).await,
                                 Err(e) => Err(CallError::Rejected(e)),
                             }
                         }
-                        None => self.edit(&patch, mode_edit).await,
+                        None => self.edit(&patch, mode_edit, None).await,
                     },
                     Err(e) => Err(CallError::Rejected(e)),
                 };
@@ -2920,7 +2929,7 @@ impl Actor {
                     self.closing_ancestor = true;
                     self.emit_ancestor_notice(
                         "ancestor_stopped",
-                        "an ancestor session was stopped",
+                        "a stop of an ancestor session was requested",
                     );
                 }
                 self.stop_accepted = accepted;
@@ -2932,7 +2941,10 @@ impl Actor {
                 }
             }
             Command::ReleaseWaitInstall(reply) => {
+                // An open wait holds the session for a newer turn: this release is late.
+                let life = self.live.writer_life;
                 if self.turn.is_none()
+                    && !(self.env.hooks()).is_some_and(|hook| hook.holds_followup(self.id, life))
                     && std::mem::take(&mut self.background_followup)
                     && self.background_grace.is_none()
                 {
@@ -3229,6 +3241,7 @@ impl Actor {
         &mut self,
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
+        guard: Option<crate::reach::SendGuard>,
     ) -> Result<Session, CallError> {
         {
             let row = self.live.row.lock();
@@ -3260,6 +3273,10 @@ impl Actor {
                 if model.is_some() || effort.is_some() {
                     adjusted = Some(Box::pin(self.choose_model(patch)).await?);
                 }
+            }
+            // This step can wait. Compared again before the edit has any effect.
+            if let Some(guard) = guard {
+                self.env.deps.credentials.settled_check(|| guard()).await?;
             }
         }
         let unadjusted = adjusted.is_none();
@@ -3676,6 +3693,7 @@ impl Actor {
         let mut ended_unsent = false;
         let mut known_unsent = true;
         let result = if let Err(error) = explicit_steer_preflight {
+            drop(input);
             Err(error)
         } else if steering {
             if let Some(active) = self
@@ -3692,11 +3710,13 @@ impl Actor {
                     })
                     .map(|()| active)
             } else {
+                drop(input);
                 Err(ServiceError::conflict("no turn is running to steer")
                     .not_sent()
                     .into())
             }
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
+            drop(input);
             let closed = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed));
             Err(if scheduled && closed {
                 self.scheduled_close_before_dispatch()
@@ -5299,7 +5319,7 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.flush_items().await;
                 self.held_start.take();
@@ -6507,9 +6527,7 @@ impl Actor {
                 not_submitted
             }
             Ok(Err(error)) if !matches!(error, fleet_store::StoreError::Closed) => {
-                let _ = reply.send(Ok(ReportSteerOutcome::Resolved(
-                    steer::Resolution::Released,
-                )));
+                let _ = reply.send(Ok(ReportSteerOutcome::Refused));
                 return;
             }
             _ => not_submitted,
@@ -8010,6 +8028,9 @@ impl Actor {
                 result: tokio::sync::watch::Sender::new(None),
             });
         }
+        if let Some(stopping) = tree_stop {
+            stopping.accepted.cancel();
+        }
         #[cfg(test)]
         self.env.close_started_gate.pause(self.id).await;
         #[cfg(feature = "test-support")]
@@ -8482,6 +8503,12 @@ impl Actor {
             }
             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {
                 Box::pin(self.on_turn_started(turn)).await;
+                // The start of a turn clears the notices in the app.
+                let text = self.live.plugins.lease.unreadable.lock().join("; ");
+                if !text.is_empty() {
+                    let notice = super::plugins::notice(Severity::Warning, "plugin_warning", text);
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
             }
             HarnessEvent::Event(EventKind::TurnEnded {
                 turn,
@@ -10399,11 +10426,11 @@ impl Actor {
     async fn settle_held_start(&mut self, turn: TurnId) {
         match self.live.handle.start_verdict(turn) {
             StartVerdict::Taken => {
-                self.held_sent.remove(&turn);
+                self.held_text.remove(&turn);
             }
             StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
             StartVerdict::Unknown => {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.finish_held_input(false, None).await;
             }
@@ -12576,22 +12603,27 @@ impl Actor {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
         let mut selection_guard = None;
-        let mut copies_read = false;
+        let mut settled_selection = None;
+        let mut read_error = None;
         if idle && self.pending_copies {
             let service = &self.env.deps.plugins;
             selection_guard = Some(service.selection_lock().lock_owned().await);
             let selection = match self.env.store().flush().await {
-                Ok(()) => service.session_selection(self.id).await.ok(),
-                Err(_) => None,
+                Ok(()) => service.session_selection(self.id).await,
+                Err(error) => Err(ServiceError::from(error)),
             };
-            copies_read = selection.is_some();
-            if let Some(mut record) = selection.flatten() {
+            if let Ok(Some(mut record)) = selection {
                 let desired = &self.live.plugins.desired;
                 desired.fetch_max(record.generation, Ordering::AcqRel);
+                let mut changed = false;
                 for copy in &mut record.selection.extensions {
                     if let Some(project) = copy.stamp.pending_from.take() {
                         copy.stamp.inherited_from = Some(project);
+                        changed = true;
                     }
+                }
+                if changed {
+                    settled_selection = Some(record.clone());
                 }
                 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
                 self.live.scopes.retain(&record.selection);
@@ -12601,6 +12633,8 @@ impl Actor {
                     required: true,
                 };
                 cmd = WriteCmd::Batch(vec![cmd, settle]);
+            } else {
+                read_error = selection.err();
             }
         }
         let mut holds = Some((history, dispatch, compact));
@@ -12637,16 +12671,17 @@ impl Actor {
         } else {
             write.await
         };
-        drop(selection_guard);
         let acknowledged = result.is_ok();
+        if acknowledged && let Some(record) = settled_selection {
+            self.env.bus().publish(EventBody::SessionPlugins(
+                self.env.plugins_info_of(&snapshot, record),
+            ));
+        }
+        drop(selection_guard);
         if idle && self.pending_copies {
-            self.pending_copies = !(copies_read && acknowledged);
+            self.pending_copies = read_error.is_some() || !acknowledged;
             if self.pending_copies {
-                tracing::warn!(
-                    session = %self.id,
-                    copies_read,
-                    "session approval copies stay pending until the next Idle"
-                );
+                warn_copy_retry(self.id, read_error.as_ref());
             }
         }
         if let Err(e) = result {
@@ -12844,6 +12879,9 @@ impl Actor {
                 ..
             }
         ) {
+            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
+                self.held_input_in_chat(turn);
+            }
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {
@@ -13448,9 +13486,33 @@ fn handoff_unreadable() -> ServiceError {
         .not_sent()
 }
 
+fn warn_copy_retry(session: SessionId, error: Option<&ServiceError>) {
+    let code = error.map(|error| tracing::field::debug(error.code));
+    tracing::warn!(%session, code, "session approval copies stay pending until the next Idle");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_retry_warning_logs_only_the_error_code() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&path).unwrap())
+            .with_ansi(false)
+            .finish();
+        crate::test_tempdir::keep_log_lines();
+        let error = ServiceError::internal("test approval detail");
+        tracing::subscriber::with_default(subscriber, || {
+            warn_copy_retry(SessionId::new(), Some(&error));
+        });
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.contains("session approval copies stay pending until the next Idle"));
+        assert!(log.contains("code=Internal"));
+        assert!(!log.contains(&error.message));
+    }
 
     #[test]
     fn not_dispatched_busy_remains_retryable_and_unsent() {

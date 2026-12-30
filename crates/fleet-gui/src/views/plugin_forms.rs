@@ -754,10 +754,16 @@ impl Render for ConfirmRemovePlugin {
                 .unwrap_or_default();
             (usage, names, titles, s.manager.is_busy())
         };
-        let mut dialog = Dialog::new(format!("Remove {name}?")).subtitle(
-            "It leaves the catalog and every selection that has it on. Its files are deleted \
-             once nothing runs with them.",
-        );
+        // Only an unreadable entry has no root.
+        let mut catalog = self.state.read(cx).plugins.catalog().into_iter().flatten();
+        let files = if catalog.any(|p| p.name == name && p.root.is_empty()) {
+            "Fleet cannot read its entry, so its files stay. They can be the only copy."
+        } else {
+            "Its files are deleted once nothing runs with them."
+        };
+        let mut dialog = Dialog::new(format!("Remove {name}?")).subtitle(format!(
+            "It leaves the catalog and every selection that has it on. {files}"
+        ));
         let mut label = "Remove plugin";
         let mut disabled = busy;
         if let Some(key) = &self.approval {

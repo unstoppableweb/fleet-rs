@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use fleet_core::event::ContentBlock;
+use fleet_core::session_credential::clean_blocks;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
@@ -477,14 +478,16 @@ impl Broker {
         } else {
             let store = inner.sessions.attachment_store();
             let files = Some(input.attachments.clone());
-            let uploads = store.staged_uploads(child, files).await;
+            let uploads = store
+                .staged_uploads_for(child, files, input.meta.is_stored_only())
+                .await;
             let (receipt, launched, position) = {
                 let mut state = inner.state.lock();
                 let (receipt, launched) =
                     if let Some(receipt) = state.person_receipts.get(&key).cloned() {
                         (receipt, Vec::new())
                     } else {
-                        let uploads = uploads?;
+                        let uploads = uploads.map_err(ServiceError::not_sent)?;
                         let Some(record) = waiting(&state, child) else {
                             return Err(ServiceError::conflict("reservation_stale").not_sent());
                         };
@@ -660,9 +663,11 @@ impl Broker {
     }
 }
 
-/// The whole text of a message, for a notice.
+/// The whole text of a message, for a notice: from its cleaned blocks, as the chat shows them.
+/// The notice is cleaned, too, when it is stored or sent.
 pub(crate) fn whole_text(input: &TurnInput) -> String {
-    let blocks = input.content.iter().filter_map(|block| match block {
+    let blocks = clean_blocks(&input.content);
+    let blocks = blocks.iter().filter_map(|block| match block {
         ContentBlock::Text { text } => Some(text.as_str()),
         _ => None,
     });
