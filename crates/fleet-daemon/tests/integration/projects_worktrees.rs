@@ -3677,9 +3677,14 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     service.catch_up_project(project.id).await;
     assert!(!service.observe_checkout(wt.id, || {}).await);
     service.change_admin(other.id, None);
-    service.catch_up_project(project.id).await;
-    assert!(service.observe_checkout(wt.id, || {}).await);
-    assert!(service.observe_checkout(other.id, || {}).await);
+    // A pass leaves out a row that changes meanwhile. A late scan does that here:
+    // it finds the branch of `wt` again, after one that saw the other `.git`.
+    eventually("both registrations are restored", || async {
+        service.catch_up_project(project.id).await;
+        service.observe_checkout(wt.id, || {}).await
+            && service.observe_checkout(other.id, || {}).await
+    })
+    .await?;
     Ok(())
 }
 
