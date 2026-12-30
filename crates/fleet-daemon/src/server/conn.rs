@@ -297,10 +297,7 @@ async fn serve_inner(
     // outside this daemon's own tree and session is the person.
     let (peer, limited_by_earlier_run) =
         super::peer::limit_for_earlier_run(peer, shared.kernel.leftovers_may_be_alive());
-    let earlier_run_hint: Option<Arc<str>> = limited_by_earlier_run.then(|| {
-        let home = shared.kernel.deps.paths.home.display().to_string();
-        Arc::from(earlier_run_limit_hint(me, &home))
-    });
+    let earlier_run_hint = limited_by_earlier_run.then(|| Arc::from(earlier_run_limit_hint()));
 
     let (r, w) = (&mut reader, &mut write_half);
     #[cfg(unix)]
@@ -1317,17 +1314,13 @@ async fn run_request(
 }
 
 /// What a refused caller is told when the earlier-run limit placed it: the
-/// cause, then the same recovery `fleet daemon status` prints
-/// ([`fleet_protocol::leftover_recovery`]), with this fleetd's pid and its
-/// resolved home.
-fn earlier_run_limit_hint(fleetd_pid: u32, home: &str) -> String {
+/// cause and whom to ask.
+fn earlier_run_limit_hint() -> String {
     format!(
-        "This caller was not treated as the person because processes left by an earlier \
-         fleetd run may still be running (it stopped without cleaning up); until every one is \
-         gone, no caller outside fleetd's own processes is the person. List them with `fleet \
-         daemon status`. {} After the limit lifts, the app connects again by itself. Then \
+        "Fleet does not treat this caller as the person now, because programs from an earlier run \
+         of Fleet may still run. {} After the limit ends, the app connects again by itself. Then \
          repeat what was refused.",
-        fleet_protocol::leftover_recovery(fleetd_pid, home)
+        fleet_protocol::response::LEFTOVER_ASK
     )
 }
 
@@ -1481,7 +1474,7 @@ async fn queued_reply(
                 out,
                 (permits()?, permits()?),
                 understands,
-                Some(Arc::from(earlier_run_limit_hint(4321, "fixture-home"))),
+                Some(Arc::from(earlier_run_limit_hint())),
                 None,
             ),
         ))
@@ -3169,12 +3162,12 @@ mod earlier_run_limit_tests {
 
     use super::{earlier_run_limit_hint, explain_earlier_run_limit};
 
-    /// A refused caller that the earlier-run limit placed is told the cause
-    /// and the recovery steps, in order, with this fleetd's pid and its
-    /// resolved home (so the restart uses it); no other reply changes.
+    /// A refused caller that the earlier-run limit placed is told the cause and
+    /// whom to ask. It can be an agent, so the text names no file and no way
+    /// to end the limit; no other reply changes.
     #[test]
-    fn a_limited_callers_refusal_names_the_cause_and_the_recovery() {
-        let hint = earlier_run_limit_hint(4321, "/srv/fleet-b");
+    fn a_limited_callers_refusal_names_the_cause_and_whom_to_ask() {
+        let hint = earlier_run_limit_hint();
         let refused = || {
             Err(ProtoError::new(
                 ErrorCode::Unauthorized,
@@ -3185,27 +3178,14 @@ mod earlier_run_limit_tests {
             panic!("still refused");
         };
         assert!(told.message.starts_with("only the person can do it. "));
-        let steps = [
-            "processes left by an earlier fleetd run",
-            "(1) for each `still running` row, check that `ps -o lstart=,command= -p",
-            "never stop a row that cannot be confirmed",
-            "(2) send SIGTERM once to fleetd's own pid: `kill -TERM 4321`",
-            "(3) wait until that fleetd process has exited (`ps -p 4321` lists nothing)",
-            "(4) only then remove /srv/fleet-b/run/children.json",
-            "does not prove that the leftovers are gone",
-            "(5) run `fleet --home /srv/fleet-b daemon start`",
-            "An agent reports the leftovers to its person or lead and stops nothing",
-            "fleet never signals a saved process id",
-            "the app connects again by itself. Then repeat what was refused",
-        ];
-        let mut at = 0;
-        for step in steps {
-            let found = told.message[at..]
-                .find(step)
-                .unwrap_or_else(|| panic!("{step} (in order): {}", told.message));
-            at += found + step.len();
+        assert!(hint.contains("programs from an earlier run of Fleet may still run."));
+        assert!(
+            hint.contains(fleet_protocol::response::LEFTOVER_ASK),
+            "{hint}"
+        );
+        for way in ["children.json", "/run/", "kill", "Move", "Restart"] {
+            assert!(!hint.contains(way), "{way}: {hint}");
         }
-        assert!(hint.len() < 2048);
         // Not limited, or not a refusal: unchanged.
         let plain = explain_earlier_run_limit(refused(), None).unwrap_err();
         assert_eq!(plain.message, "only the person can do it.");
