@@ -911,6 +911,9 @@ impl PluginService {
                 let canonical = tokio::fs::canonicalize(&*root)
                     .await
                     .map_err(|e| ServiceError::invalid(format!("{}: {e}", root.display())))?;
+                #[cfg(windows)]
+                fleet_core::check_local_path(&canonical, true, true)
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 if refreshing && canonical != *root {
                     return Err(ServiceError::invalid(
                         "the recorded local root is not canonical; re-add this plugin from a verified source",
@@ -928,6 +931,9 @@ impl PluginService {
                 let canonical = tokio::fs::canonicalize(&*path)
                     .await
                     .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+                #[cfg(windows)]
+                fleet_core::check_local_path(&canonical, true, true)
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 let meta = tokio::fs::metadata(&canonical)
                     .await
                     .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
@@ -4979,6 +4985,27 @@ mod tests {
             assert!(r.path.as_os_str().is_empty());
             assert!(matches!(r.outcome, Failed(f) if f.code == inv && !f.message.contains("sec")));
         }
+        let (base, link) = (tmp.path().canonicalize().unwrap(), tmp.path().join("link"));
+        let dot = PathBuf::from(format!(r"{}\dir.", base.display()));
+        let (sub, child) = (dot.join("sub"), link.join("sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        fleet_core::win_fs::create_ntfs_junction(&link, &dot).unwrap();
+        assert!(fleet_core::check_local_path(&child, true, true).is_ok());
+        assert_eq!(tokio::fs::canonicalize(&child).await.unwrap(), sub);
+        let req = serde_json::json!({"harness":{"kind":"fake"}, "cwd": &child});
+        let req = serde_json::from_value(req).unwrap();
+        let ps = |path, root| PluginSource::Path { path, root };
+        let (un, rt) = (ps(child.clone(), None), ps(child.join("p"), Some(child)));
+        for err in [
+            k.sessions.create(&ctx, req).await.unwrap_err(),
+            k.deps.plugins.add(un).await.unwrap_err(),
+            k.deps.plugins.add(rt).await.unwrap_err(),
+        ] {
+            let (msg, blk) = (&err.message, ["dir.", "link", "sub"]);
+            let ok = msg.contains("dot or space") && blk.iter().all(|s| !msg.contains(s));
+            assert!(err.code == inv && ok, "{err}");
+        }
+        let _ = (std::fs::remove_dir(&link), std::fs::remove_dir_all(&dot));
         k.deps.shutdown.cancel();
     }
 
@@ -4995,6 +5022,7 @@ mod tests {
         assert!(PATH_DOORS.split_whitespace().all(|m| ms.contains(&m)));
         #[cfg(not(windows))]
         {
+            use fleet_protocol::response::AttachOutcome::Failed;
             let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
             let p = Paths::new(tmp.path().join("f"));
             let cfg = crate::DaemonConfig::default();
@@ -5009,6 +5037,12 @@ mod tests {
             let (path, root) = (d.clone(), None);
             let ps = PluginSource::Path { path, root };
             k.deps.plugins.add(ps).await.unwrap();
+            std::fs::create_dir_all(d.join("m/.claude-plugin")).unwrap();
+            std::fs::write(d.join("m/.claude-plugin/plugin.json"), r#"{"name":"mp"}"#).unwrap();
+            let (pl, path, root) = (&k.deps.plugins, d.clone(), None);
+            let ps = PluginSource::Path { path, root };
+            pl.preview_marketplace(ps.clone()).await.unwrap();
+            pl.add_marketplace(ps, &[]).await.unwrap();
             let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
             for args in ci.split('|') {
                 let c = GitCall::new(args.split(' ')).cwd(&d);
@@ -5022,9 +5056,13 @@ mod tests {
             let pid = pr.unwrap().id;
             k.projects.update(pid, Some(d.clone())).await.unwrap();
             assert!(k.worktrees.attach(&ctx, pid, d.clone(), None).await.is_ok());
+            let many = k.worktrees.attach_many(&ctx, pid, vec![d.clone()]).await;
+            assert!(matches!(many.unwrap().as_slice(), [x0] if !matches!(x0.outcome, Failed(_))));
             k.imports.detect(None, vec![d.clone()]).await.unwrap();
             let kind = fleet_core::import::ImportSourceKind::Canopy;
             k.imports.scan(kind, &d).await.unwrap();
+            let opt = fleet_core::import::ImportOptions::default();
+            k.imports.apply(&ctx, kind, &d, vec![], opt).await.unwrap();
             k.shutdown().await;
         }
     }

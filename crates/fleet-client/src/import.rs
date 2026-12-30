@@ -31,6 +31,10 @@ impl Client {
         source: Option<ImportSourceKind>,
         extra_roots: Vec<PathBuf>,
     ) -> Result<Vec<ImportInstall>> {
+        #[cfg(windows)]
+        for p in &extra_roots {
+            crate::methods::check_client_path(p)?;
+        }
         let extra_roots = extra_roots.into_iter().map(absolute).collect();
         let body = RequestBody::DetectImports {
             source,
@@ -46,6 +50,8 @@ impl Client {
     /// Reads one data root into a plan: every item with what fleet already
     /// has for it. Changes nothing.
     pub async fn scan_import(&self, source: ImportSourceKind, root: PathBuf) -> Result<ImportPlan> {
+        #[cfg(windows)]
+        crate::methods::check_client_path(&root)?;
         let body = RequestBody::ScanImport {
             source,
             root: absolute(root),
@@ -68,6 +74,8 @@ impl Client {
         items: Vec<ImportItemId>,
         options: ImportOptions,
     ) -> Result<ImportReport> {
+        #[cfg(windows)]
+        crate::methods::check_client_path(&root)?;
         let body = RequestBody::ApplyImport {
             source,
             root: absolute(root),
