@@ -2204,11 +2204,12 @@ async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
     crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
     calls.count(&rig, "1").await;
     let (last, watcher) = calls.watch_idle_store().await;
-    let (attempt, released) = {
+    let (attempt, recorded, released) = {
         let slot = calls.dispatch.0.lock().await;
         let running = slot.as_ref().unwrap();
         (
             Arc::clone(&running.attempt),
+            crate::ext_worker::tests::recorded_end(&running.worker),
             crate::ext_worker::tests::released(&running.worker),
         )
     };
@@ -2217,6 +2218,8 @@ async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
     let alive_before_deadline = calls.dispatch.0.lock().await.is_some();
     advance(Duration::from_secs(1)).await;
     let closed = timeout(Duration::from_millis(100), watcher).await;
+    // The stop is recorded before the stores go, so before the process can end.
+    let planned = recorded();
     let blocked = rig.kernel.queue().backoff.blocked(&attempt);
     resume();
 
@@ -2233,6 +2236,7 @@ async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
         .expect("the idle worker kept its store after 60 s")
         .unwrap();
     assert!(removed, "the idle worker kept its dispatch place");
+    assert_eq!(planned, Some(End::Stopped), "the stop was not recorded");
     assert_eq!(cause, End::Stopped);
     assert!(attempt.failure.get().is_none());
     assert!(!blocked, "a planned idle stop delayed the next start");

@@ -83,6 +83,11 @@ pub(crate) fn released(worker: &Worker) -> impl Future<Output = End> + use<> {
     }
 }
 
+pub(crate) fn recorded_end(worker: &Worker) -> impl Fn() -> Option<End> + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move || shared.state.lock().ended
+}
+
 pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {
     let shared = Arc::clone(&worker.shared);
     move || shared.state.lock().deadline.is_some()
