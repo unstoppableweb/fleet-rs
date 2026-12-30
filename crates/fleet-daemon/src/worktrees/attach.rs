@@ -667,7 +667,8 @@ impl Inner {
             }
             if !force && entry.leases > 0 {
                 return Err(ServiceError::conflict(format!(
-                    "worktree {} is in use by {} session{}; stop them or use force",
+                    "worktree {} is in use by {} session{}; end them when their work is finished, \
+                     or let the person decide",
                     entry.row.slug,
                     entry.leases,
                     if entry.leases == 1 { "" } else { "s" }

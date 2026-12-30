@@ -989,6 +989,8 @@ is then out of reach, the send fails.
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
   soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones. An item with `error.code` `unreadable` stands in for a record that Fleet cannot read; `show`, `update` and `cancel` fail for it.
 - `fleet scheduled show <sch> [--json]` shows one send, with its text, options, turn and error.
+  List and show give `[redacted]` in place of a session credential, and Fleet refuses an update
+  that keeps this mark; it sends the whole text.
 - `fleet scheduled update <sch> [--at T | --in D] [--text <text|->]` moves a pending send
   and/or replaces its text. Attachments and options are kept.
 - `fleet scheduled cancel <sch>` cancels a pending send.
@@ -1127,7 +1129,7 @@ hold work: its disk is not connected, it has staged files, commits on no branch 
 an open Git operation. Then ask the person; never run Git in Fleet's own copy of
 the repository. If a `Failed` worktree still reserves the slug, retry
 with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
-to remove the failed worktree, with `--force` if files are left at the path. No manual edits under
+to remove the failed worktree. If files are left at the path, save what is needed and let the person decide. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
 
 To use checkouts you already have:
@@ -1335,7 +1337,7 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
 - `recycle` without `--force` is refused while sessions are live, changes are uncommitted or a file
   that Git ignores lies directly in the main folder. `--reuse` makes the same check.
   `recycle` and `--reuse` count commits of a detached `HEAD` that are on no branch as changes.
-  `--force` stops the sessions and marks it anyway. Recycling itself discards nothing.
+  `--force` stops the sessions and marks it anyway: only with the word of the person. Recycling itself discards nothing.
 - Bare `--reuse` takes the most recently recycled checkout of the project that is still clean;
   one changed since it was recycled is skipped. A named `--reuse <wt>` must be recycled and
   clean, or needs `--force`: a worktree that was never recycled, or was edited after recycling,

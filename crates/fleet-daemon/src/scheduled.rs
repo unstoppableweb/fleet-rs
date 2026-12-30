@@ -14,6 +14,7 @@
 
 pub(crate) mod outcome;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -33,6 +34,7 @@ use fleet_core::scheduled::{
     CreatorProcess, MAX_AHEAD_MS, ScheduledBy, ScheduledClient, ScheduledCreator, ScheduledError,
     ScheduledOccurrence, ScheduledSend, ScheduledState,
 };
+use fleet_core::session_credential::clean_blocks;
 use fleet_core::{EndpointId, ScheduledSendId, SessionId, Timestamp, TurnId};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::{ErrorCode, Page, PageRequest};
@@ -3399,6 +3401,14 @@ impl ScheduledSendService {
             send.due_at = due_at;
         }
         if let Some(text) = change.text {
+            // Readers get the mark in place of the value: it must not be sent.
+            if text.contains("[redacted]")
+                && matches!(clean_blocks(&send.input.content), Cow::Owned(_))
+            {
+                return Err(ServiceError::invalid(
+                    "This message holds a hidden value. Replace [redacted] before you save it.",
+                ));
+            }
             let before = weight(&send);
             send.set_text(text);
             // The person took the send over, so its failure is no longer the agent's.

@@ -375,7 +375,7 @@ Create and change things:
   worktree slug or label (a name matching both a group and a worktree is refused: use an id).
 - `fleet_worktree_recycle` - mark a finished owned worktree recyclable (`undo: true` clears the
   mark). Refused while sessions are live, changes are uncommitted or a file that Git ignores lies
-  directly in the main folder, unless `force`, which stops the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
+  directly in the main folder, unless `force`, which stops the sessions (only with the word of the person). Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
   Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
   block native subagents, or `false` to leave the harness's tools alone. Omit
@@ -650,7 +650,7 @@ Destructive (confirm with the user first):
   A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
   An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
   command that ends it. End only your own operation, never one of somebody else.
-  Local submodule data requires `force: true`, even after deinitialization. Any file in the folder of a
+  Local submodule data blocks the removal, too, even after deinitialization. Any file in the folder of a
   submodule counts, also when it was never filled: `git status` does not show it. The message names the
   folder. Move its files out, and push or save its commits.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
@@ -1188,7 +1188,8 @@ with `at` or `in_s`. For daily UTC, use a UTC `at` and `every_s: 86400`.
 A recurring send keeps one ID. Fleet combines missed intervals into one send.
 The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
 A refusal consumes an occurrence. List and show report `every_s`,
-the next `due_at`, and `last_occurrence` when available. Cancel while the send is pending.
+the next `due_at`, and `last_occurrence` when available. They give `[redacted]` in place of a session credential,
+and Fleet refuses an update that keeps this mark; it sends the whole text. Cancel while the send is pending.
 List pages reflect live data. Keep only the highest revision for each schedule ID across pages.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files

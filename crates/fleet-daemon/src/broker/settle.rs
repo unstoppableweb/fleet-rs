@@ -3456,6 +3456,10 @@ impl Inner {
                 // and a late turn end has nothing to hand back a second time.
                 n.unsteer(None);
                 n.discard_in_flight_watches();
+                let lines = std::mem::take(&mut n.park_lines);
+                if !reopen.was_stopped && !lines.is_empty() {
+                    n.restore(lines);
+                }
                 // A parked parent's queued news (a stopped one has none).
                 n.hold_all();
             }
