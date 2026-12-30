@@ -11259,20 +11259,26 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       more.
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
-      refused, and the lines stay.
+      refused, and the lines wait for the next turn. That is no try of the
+      delivery: it has no count, and no later report waits for it.
     - *Delegates.* A delegate with an open run does not hear of a lost message:
       only its transcript has the notice. A turn for it would replace the answer
       that the parent waits for. A line that waits already when a run begins does
       not keep the run open and starts no turn in it (`Notices::holds_run`), also
       after a reopen. It goes with the next turn that starts for another reason.
+      A run can begin during a delivery, so Fleet looks again (`State::run_hears`)
+      in the lock that takes a slot or a place in line, and in the lock that takes
+      the entries. A delivery whose batch ended with a stop or a reopen gets
+      nothing there.
       If no such turn comes, or a stop or a restart comes first, the agent never
       reads it: only its transcript has the notice.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a
       report does, also in plan mode and in an open run. A parked delegate with
       an open run is opened for it.
-    - The text lists reports first, then lines that may start a turn, then the
-      others: at most 32 entries with lines. A line that it does not list stays
-      in the batch. More than 32 reports are all accepted, and the text names
+    - The text lists reports first, then answers to a call
+      (`delegate_not_started`), then lines about lost messages, also after a
+      reopen: at most 32 entries with lines. So lines never push out the answer
+      that a run needs. A line that it does not list stays in the batch. More than 32 reports are all accepted, and the text names
       `fleet_delegates`.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
