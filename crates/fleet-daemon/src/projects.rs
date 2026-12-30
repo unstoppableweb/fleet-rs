@@ -3191,7 +3191,7 @@ async fn canonicalize_local_windows_async(
     .map_err(std::io::Error::other)?
 }
 
-async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
         canonicalize_local_windows_async(path, is_local_windows_drive).await

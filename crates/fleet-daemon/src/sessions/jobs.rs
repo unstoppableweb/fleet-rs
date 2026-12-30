@@ -542,7 +542,7 @@ impl SessionManager {
                         )
                     };
                     let root = hold.leased_path().ok_or_else(outside)?;
-                    let canonical = tokio::fs::canonicalize(&launch.cwd)
+                    let canonical = crate::projects::canonicalize_path(&launch.cwd)
                         .await
                         .map_err(|_| outside())?;
                     if !canonical.starts_with(root)
@@ -585,7 +585,7 @@ impl SessionManager {
                         *epoch = seen;
                     }
                     let shown = cwd;
-                    let cwd = tokio::fs::canonicalize(&shown)
+                    let cwd = crate::projects::canonicalize_path(&shown)
                         .await
                         .map_err(|_| failed())?;
                     let dir = tokio::fs::metadata(&cwd).await.map_err(|_| failed())?;

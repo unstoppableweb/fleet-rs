@@ -140,7 +140,7 @@ impl Inner {
                 tracing::warn!(project = %project.id, cap = MAX_CANDIDATES, "worktree discovery truncated");
                 break;
             }
-            let path = tokio::fs::canonicalize(&entry.path)
+            let path = crate::projects::canonicalize_path(&entry.path)
                 .await
                 .unwrap_or_else(|_| entry.path.clone());
             if inside_any(&path, &home) {

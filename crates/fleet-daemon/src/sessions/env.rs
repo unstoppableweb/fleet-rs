@@ -1013,7 +1013,8 @@ impl Env {
                 ServiceError::invalid(e.to_string())
             }
         })?;
-        let canonical = tokio::fs::canonicalize(cwd).await.map_err(check_error)?;
+        let res = crate::projects::canonicalize_path(cwd).await;
+        let canonical = res.map_err(check_error)?;
         #[cfg(windows)]
         fleet_core::check_local_path(&canonical, true, true).map_err(|e| {
             if handoff {

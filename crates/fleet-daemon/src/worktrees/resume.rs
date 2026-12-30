@@ -346,7 +346,7 @@ impl Inner {
         probe: &Probe,
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
-        let canonical = tokio::fs::canonicalize(path).await.ok();
+        let canonical = crate::projects::canonicalize_path(path).await.ok();
         if canonical.as_deref() != Some(path) {
             return Err(Refusal::NotCanonical(path.to_owned()));
         }
@@ -799,5 +799,42 @@ mod tests {
         std::fs::remove_file(checkout.join(".git")).unwrap();
         std::fs::create_dir_all(checkout.join(".git")).unwrap();
         assert_eq!(stale((checkout, record("feat"))), Some(Stale::Moved));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_vet_refuses_unc_junction_and_keeps_local_target() {
+        let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
+        let (tp, mk_l) = (tmp.path(), fleet_core::win_fs::create_ntfs_junction);
+        let (dir, uj, lj) = (tp.join("r"), tp.join("u"), tp.join("l"));
+        let _ = (std::fs::create_dir(&dir).unwrap(), mk_l(&lj, &dir).unwrap());
+        let rj = crate::win_fs::tests::create_raw_ntfs_junction;
+        rj(&uj, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
+        let canon = crate::projects::canonicalize_path(&lj).await.unwrap();
+        let paths = crate::config::Paths::new(tp.join("f"));
+        let (cfg, drv) = (crate::DaemonConfig::default(), crate::DriverRegistry::new());
+        let kn = crate::test_support::open(paths, cfg, drv, sup)
+            .await
+            .unwrap();
+        let js = serde_json::json!({"id":ProjectId::new(),"slug":"d","name":"d","source":{"kind":"local","path":&canon},"mirror_path":&canon,"default_branch":"main","created_at":0,"state":{"state":"ready"}});
+        let (project, git) = (serde_json::from_value(js).unwrap(), canon.join(".git"));
+        let vet = Vetter {
+            project,
+            local_common: None,
+            fleet_dirs: vec![],
+        };
+        let pr = Probe {
+            toplevel: canon.clone(),
+            git_dir: git.clone(),
+            common_dir: git.clone(),
+        };
+        let old = Attachment {
+            common: git,
+            admin: "m".into(),
+        };
+        let bad = kn.worktrees.inner.vet(&vet, &uj, &pr, Some(&old)).await;
+        let ok = kn.worktrees.inner.vet(&vet, &canon, &pr, Some(&old)).await;
+        assert!(matches!(bad, Err(Refusal::NotCanonical(_))) && ok.is_ok());
+        kn.shutdown().await;
     }
 }
