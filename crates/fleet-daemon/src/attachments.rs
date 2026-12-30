@@ -1093,11 +1093,17 @@ impl Attachments {
                 for file in files {
                     #[cfg(test)]
                     store.note_caller_path_probe();
-                    match resolve(&file.path)? {
+                    match resolve(&file.path).or_else(|e| {
+                        if !hide_details {
+                            return Err(e);
+                        }
+                        tracing::debug!(error = %e, "could not check staged upload");
+                        Ok(None)
+                    })? {
                         Some(path) if same_parent(&path, &staged) => {
                             uploads.push((file, Some(path)));
                         }
-                        None if !hide_details && same_parent(&file.path, &staged) => {
+                        None if same_parent(&file.path, &staged) => {
                             uploads.push((file, None));
                         }
                         _ => {}
@@ -3166,7 +3172,7 @@ fn main() {
                 let req = Some(vec![AttachmentRequest::new(p)]);
                 store.staged_uploads_local_for(sid, req, true, resolve_staged)
             };
-            assert!(stg(&miss).await.unwrap().is_none() && stg(&r1.path).await.unwrap().is_some());
+            assert!(stg(&miss).await.unwrap().is_some() && stg(&r1.path).await.unwrap().is_some());
         }
         assert!(n1.path.exists() && r1.path.exists());
         let r2 = st("report.pdf", b"fresh").await.unwrap();
@@ -3243,7 +3249,7 @@ fn main() {
         let gone = stg(&miss, false).await.unwrap_err();
         let want_gone = (inv, true, "staged upload gone: gone.txt".to_owned());
         assert_eq!(shape(gone), want_gone);
-        assert!(stg(&miss, true).await.unwrap().is_none());
+        assert!(stg(&miss, true).await.unwrap().is_some());
         let mut inp = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&miss)]);
         *inp.meta.stored_only() = true;
         #[cfg(unix)]
@@ -3257,13 +3263,37 @@ fn main() {
         {
             let f = Some(vec![AttachmentRequest::new(&miss)]);
             let pe = store.staged_uploads_for(sid, f, true).await;
-            assert!(pe.unwrap().is_none());
+            assert!(pe.unwrap().is_some());
         }
         let hd = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&miss)]);
         let hd = store.resolve_local(sid, hd, true, None).await;
         let msg = "an attachment could not be read; check its file and retry";
         assert_eq!(hd.unwrap_err().message, msg);
         assert!(stg(&live.path, true).await.unwrap().is_some());
+        let out = tmp.path().join("outside.txt");
+        let to = |p: &Path| {
+            let req = Some(vec![AttachmentRequest::new(p)]);
+            let res = |_: &Path| Err(io::Error::new(io::ErrorKind::TimedOut, "staged probe"));
+            store.staged_uploads_local_for(sid, req, true, res)
+        };
+        assert!(to(&live.path).await.unwrap().is_some() && to(&out).await.unwrap().is_none());
+        let root = store.cleanup_root().unwrap();
+        let sess = root.dir.existing(sid.to_string().as_ref()).unwrap();
+        let excl = sess.try_lock_staged_exclusive().unwrap();
+        let busy = (
+            fleet_protocol::ErrorCode::Conflict,
+            false,
+            "staged uploads are in use".to_owned(),
+        );
+        for err in [
+            stg(&miss, true).await.unwrap_err(),
+            stg(&live.path, true).await.unwrap_err(),
+            to(&live.path).await.unwrap_err(),
+        ] {
+            assert_eq!(shape(err), busy);
+        }
+        assert!(stg(&out, true).await.unwrap().is_none() && to(&out).await.unwrap().is_none());
+        drop(excl);
         let k = io::ErrorKind::TimedOut;
         for seq in [vec![Some(k)], vec![None, Some(k)]] {
             let q = std::sync::Mutex::new(std::collections::VecDeque::from(seq));
