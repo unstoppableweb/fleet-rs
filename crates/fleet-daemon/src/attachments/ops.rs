@@ -665,12 +665,18 @@ impl SweepCtx<'_> {
         if let Some(reason) = check_info(&info, is_dir, Some(expected)) {
             return Err((reason, sid));
         }
-        let is_priv = if verify_private_handle(&h, is_dir, true).is_ok() {
-            true
-        } else if verify_ow_locked_security(&h, w::FILE_GENERIC_READ).is_ok() {
-            false
-        } else {
-            return Err(("dacl_mismatch", sid));
+        let is_priv = match verify_private_handle(&h, is_dir, true) {
+            Ok(()) => true,
+            Err(e) if !crate::win_fs::is_policy_mismatch(&e) => {
+                return Err(("probe_failed", sid));
+            }
+            Err(_) => match verify_ow_locked_security(&h, w::FILE_GENERIC_READ) {
+                Ok(()) => false,
+                Err(e) if crate::win_fs::is_policy_mismatch(&e) => {
+                    return Err(("dacl_mismatch", sid));
+                }
+                Err(_) => return Err(("probe_failed", sid)),
+            },
         };
         Ok(Some((h, is_priv)))
     }
@@ -2545,5 +2551,14 @@ mod tests {
         assert_eq!(tally(s8, &d8), (0, 0, 0, 1, 1));
         assert!(t8.contains("probe_failed") && t8.contains("PermissionDenied"));
         assert_eq!(tally(env8.sweep(), &d8), (0, 0, 1, 0, 0));
+        let env9 = Env::new().await;
+        let ((d9, _, o9), stg9) = (env9.sess3(), new_stage_name());
+        plant_move(&d9, &stg9, b"ow", true);
+        let _ = sess_disp(&o9, id_f(&d9, &stg9), OpDir::Session, &stg9);
+        crate::win_fs::arm_verify_private_failure(1);
+        let (s9, t9) = sw(&env9);
+        assert_eq!(tally(s9, &d9), (0, 0, 0, 1, 1));
+        assert!(t9.contains("probe_failed") && ex(&d9, &stg9));
+        assert_eq!(tally(env9.sweep(), &d9), (1, 0, 1, 0, 0));
     }
 }

@@ -13022,6 +13022,29 @@ async fn cutover_cold_person_send_restores_wait_on_attachment_rollback_error() {
     cold_person_open_error(false, true).await;
 }
 
+#[tokio::test]
+async fn cutover_keyed_person_send_marks_staged_upload_error_not_sent() {
+    use fleet_protocol::ErrorCode;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let (root, dir) = (rig.root().await, rig.home.join("attachments"));
+    let receiver = rig.idle_waiting_delegate(root).await;
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(receiver.to_string()), b"x").unwrap();
+    let req = fleet_core::attachment::AttachmentRequest::new(rig.home.join("note.txt"));
+    let input = TurnInput::text("staged upload check").with_attachments([req]);
+    let fut = tokio::time::timeout(WAIT, retry_person_turn(&rig, receiver, input));
+    let err = fut.await.unwrap().unwrap().unwrap_err();
+    let want = if cfg!(unix) {
+        ErrorCode::Internal
+    } else {
+        ErrorCode::Unsupported
+    };
+    assert!(err.not_sent && err.code == want, "{err:?}");
+    rig.kernel.shutdown().await;
+}
+
 async fn cold_person_open_error(timeout: bool, rollback: bool) {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;

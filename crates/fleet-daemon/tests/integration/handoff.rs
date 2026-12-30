@@ -7441,6 +7441,52 @@ async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn run3_cold_handoff_staged_upload_hiding_matches_apply_and_read_errors() {
+    use fleet_core::attachment::AttachmentRequest;
+    use fleet_core::model::{SendOptions, SessionStateKind};
+    use fleet_protocol::ErrorCode;
+
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let paths = Paths::new(rig.home.path());
+    let store = fleet_daemon::attachments::Attachments::new(&paths);
+    let live = store.stage(id, "live.txt".into(), b"hi".to_vec());
+    let live = live.await.unwrap();
+    let (miss, ctx) = (live.path.with_file_name("gone.txt"), RequestCtx::internal());
+    let send = |opts| {
+        let inp = TurnInput::text("send").with_attachments([AttachmentRequest::new(&miss)]);
+        let s = &rig.kernel.sessions;
+        s.send_turn_with_options(&ctx, id, inp, opts, None)
+    };
+    let e1 = send(SendOptions::default()).await.unwrap_err();
+    let msg1 = "an attachment could not be read; check its file and retry";
+    assert!(e1.not_sent && e1.code == ErrorCode::InvalidRequest && e1.message == msg1);
+    let cond = SendOptions {
+        if_state: Some(vec![SessionStateKind::Parked]),
+        steer: false,
+    };
+    let e2 = send(cond).await.unwrap_err();
+    let msg2 = "staged upload gone: gone.txt";
+    assert!(e2.not_sent && e2.code == ErrorCode::InvalidRequest && e2.message == msg2);
+    let prior = rig.get(id).await;
+    {
+        let db = rusqlite::Connection::open(paths.db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        let sql = "UPDATE sessions SET data = json_set(data, '$.state.state', ?2) WHERE id = ?1";
+        let args = rusqlite::params![id.as_bytes(), "bad"];
+        assert_eq!(db.execute(sql, args).unwrap(), 1);
+    }
+    let e3 = send(SendOptions::default()).await.unwrap_err();
+    let cmd = fleet_store::WriteCmd::UpsertSession(prior);
+    rig.kernel.deps.store.write(cmd).await.unwrap();
+    let msg3 = "the session could not be read; retry";
+    assert!(e3.not_sent && e3.code == ErrorCode::Internal && e3.message == msg3);
+    rig.kernel.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn run3_cold_handoff_send_classifies_cwd_only_directory_errors() {
