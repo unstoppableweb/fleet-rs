@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use fleet_core::event::ContentBlock;
+use fleet_core::handoff::InputOrigin;
 use fleet_core::session_credential::clean_blocks;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
@@ -660,11 +661,15 @@ impl Broker {
     }
 }
 
-/// The whole text of a message, for a notice: not what Fleet put in front of it, and cleaned
+/// The whole text of a message, for a notice: not what Fleet put in front of it (also no mail of
+/// another session), and cleaned
 /// over the border of two blocks, as the chat does. The notice is cleaned, too, when it is stored or sent.
 pub(crate) fn whole_text(input: &TurnInput) -> String {
+    let (last, origins) = (input.content.len().saturating_sub(1), input.meta.origins());
+    let rides = |at: usize| at < last && origins.get(at) == Some(&InputOrigin::Mail);
     let blocks = input.content.iter().enumerate();
     let blocks = blocks.filter_map(|(at, block)| match block {
+        _ if rides(at) => None,
         ContentBlock::Text { text } => {
             let text = text.get(input.meta.authored_start(at)?..)?.to_owned();
             Some(ContentBlock::Text { text })

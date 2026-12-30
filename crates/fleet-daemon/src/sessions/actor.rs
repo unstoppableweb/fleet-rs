@@ -4169,6 +4169,11 @@ impl Actor {
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
         let waits = additions.send.is_some();
+        // The others read the end of their turn. A held one is kept already.
+        let kept = waits || additions.mail.is_some();
+        if kept {
+            self.keep_start(turn, &provenance, &input);
+        }
         let mut result = self
             .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
             .await;
@@ -4180,6 +4185,11 @@ impl Actor {
                 hooks.start_refused(turn);
             }
             result = Err(error.not_sent().into());
+        }
+        let accepted = self.accepted_start.is_some_and(|(id, _)| id == turn);
+        if kept && (result.is_err() || !accepted) {
+            // Its sender reads the answer, so no notice comes later.
+            self.held_text.remove(&turn);
         }
         if self.held_start.is_none()
             && self
@@ -5234,10 +5244,8 @@ impl Actor {
                     let held = self.held_start.take();
                     self.accepted_start = Some((turn, held.is_some()));
                     self.keep_charge(turn, held.map(|(charge, _)| charge));
-                    if (self.finished || !self.has_turn(turn))
-                        && let Some((_, true)) = self.accepted_start.take()
-                    {
-                        Box::pin(self.settle_held_start(turn)).await;
+                    if self.finished || !self.has_turn(turn) {
+                        self.settle_start(turn).await;
                         self.flush_items().await;
                     }
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
@@ -10853,9 +10861,7 @@ impl Actor {
         let limited = delegate && limited && matches!(outcome, TurnOutcome::Failed { .. });
         self.live.limited.store(limited, Ordering::Release);
         if known && !compacting {
-            if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
-                Box::pin(self.settle_held_start(turn)).await;
-            }
+            self.settle_start(turn).await;
             self.note_held_input_end(
                 turn,
                 native_end && matches!(outcome, TurnOutcome::Completed),
@@ -12100,8 +12106,8 @@ impl Actor {
         }
         let requested = self.closing.as_ref().map(|c| c.mode);
         self.merge_native(self.live.handle.native_ref());
-        if let Some((turn, true)) = self.accepted_start.take() {
-            Box::pin(self.settle_held_start(turn)).await;
+        if let Some((turn, _)) = self.accepted_start {
+            self.settle_start(turn).await;
         }
         // No word on them can come any more.
         self.lose_steers(true, None).await;
