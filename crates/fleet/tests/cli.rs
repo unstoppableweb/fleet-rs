@@ -6396,6 +6396,28 @@ fn names(value: &Value) -> Vec<&str> {
         .collect()
 }
 
+#[tokio::test]
+async fn plugin_removal_sends_consent_only_with_delete_lists() {
+    for confirmed in [false, true] {
+        let mut args = vec!["plugin", "rm", "notes"];
+        let mut params = serde_json::json!({"name":"notes"});
+        if confirmed {
+            args.push("--delete-lists");
+            params["delete_lists"] = Value::Bool(true);
+        }
+        let request = serde_json::json!({"method":"remove_plugin","params":params});
+        let expected = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::json!(expected), request);
+        let ok = serde_json::json!({"ok":{"type":"ok"}});
+        let list = (
+            fleet_protocol::RequestBody::ListPlugins,
+            serde_json::json!({"ok":{"type":"plugins","data":[]}}),
+        );
+        let output = run_scripted_cli(&args, [list, (expected, ok)]).await;
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
 #[test]
 fn plugins_are_added_listed_inspected_and_removed() {
     let fleet = Fleet::new();

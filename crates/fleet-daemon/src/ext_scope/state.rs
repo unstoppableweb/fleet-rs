@@ -6,6 +6,7 @@ use fleet_store::{
 };
 
 pub(super) const CHECKLIST: &str = "checklist";
+const INITIAL: &[u8] = b"0";
 const _: () = assert!(MAX_STATE == plugins::MAX_EXTENSION_STATE);
 
 pub(super) async fn edit(
@@ -63,13 +64,13 @@ pub(super) async fn edit(
     let Some(data) = data else {
         return Ok(reply);
     };
-    if old.as_ref().is_some_and(|row| row.data == data) {
+    if old.as_ref().map_or(INITIAL, |row| row.data.as_slice()) == data {
         return Ok(reply);
     }
     let mut state = old.unwrap_or_default();
     state.data = data;
     let command = WriteCmd::SaveExtensionState(target.id, CHECKLIST.to_owned(), state);
-    let _catalog = timeout_at(deadline, deps.plugins.lock_catalog())
+    let _lists = timeout_at(deadline, deps.plugins.list_lock.lock())
         .await
         .map_err(|_| WorkerError::StateNotSaved)?;
     let credentials = Arc::clone(&deps.credentials);

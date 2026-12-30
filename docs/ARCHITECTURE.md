@@ -12361,6 +12361,10 @@ use. Each row has a random 16-byte mark. The writer checks the mark and
 revision together. A new installation cannot reuse the old mark. A save
 never creates a missing parent. Session and plugin deletion cascade.
 Fleet refuses a change of catalog source while the plugin has saved lists.
+Fleet compares the stored sources exactly. It does not infer aliases for a
+Git URL, revision, subdirectory, local path or root. A marketplace checks
+all source changes before its first catalog write. Other write failures can
+still leave some entries installed.
 An update from the same source can change the content digest. Disable, update and
 close keep the row. A fork gets a new key. Database backups include the lists.
 This keeps removal atomic and avoids a second set of files to recover.
@@ -12399,8 +12403,11 @@ With no arguments, list approved extensions. With one extension ID, list
 its tools and their object schemas. A call also needs a tool name and one
 JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
 excess input. A person adds `--session <ID>` to each form. The daemon checks
-the caller and target. Warn on stderr before use that a store can reopen
-empty. Keep results on stdout. `--json` changes the format, not the status.
+the caller and target. Before use, warn on stderr that a probe can reopen
+empty or that Fleet saves a checklist in the database and backups.
+An unreadable list stops the tool before it runs (exit 3). A failed save
+keeps the previous list (exit 1). Give both size limits if a list or a piece
+is too large. Keep results on stdout. `--json` changes the format, not the status.
 Identify `run ext` from the arguments, not the program name or usage text.
 Report syntax errors with a fixed message. If stdout fails, report the
 write failure on stderr in the selected format. Keep the known exit status.
@@ -12445,15 +12452,20 @@ be on. The approval must be current, settled and valid for tools (§10, Extensio
 consent). A project default cannot substitute for a session approval.
 
 Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
-Only tests dispatch saved `checklist` edits. There is no production pin.
+Dispatch uses the saved path for `checklist`. Only tests admit it. The first
+checklist pin must specify and test the exact initial snapshot of that component.
 
 Under exclusive dispatch, read the committed list, then use a fresh guest
 for one edit. Close it even on failure. This avoids a second mutable copy
 after rollback or loss of a reply. One 3 s deadline covers open through
-writer admission. Equal bytes cause no write. Otherwise take the catalog lock
-before the final caller check and keep it through commit. Removal and import
-check for saved lists under this lock before they move a wrapper or retire
-a scope. Recheck retirement, cancellation, shutdown, authority and deadline
+writer admission. If no row exists, compare the snapshot to the initial bytes
+of the fresh guest. Otherwise compare it to the stored bytes, even for an empty
+row. Equal bytes cause no write. For a change, take the list lock before
+the final caller check and keep it through commit. An edit does not wait for
+a Git clone. Catalog changes take the catalog lock first and the list lock
+after ingestion, before the selection lock. Removal and import check for
+saved lists under both locks before they move a wrapper or retire a scope.
+Recheck retirement, cancellation, shutdown, authority and deadline
 at the writer. A change to the global authority number can refuse a save
 even if another session caused the change. Count the refusal without retry.
 Keep dispatch through commit. A later refusal to release the
@@ -12531,7 +12543,8 @@ and plugin switch stay active and unchanged. The daemon retires a scope before
 it writes a withdrawal.
 If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
-approval after withdrawal also gets a new, empty store.
+approval after withdrawal also gets a new, empty store. For saved lists,
+restore the last commit before running the next tool.
 The daemon checks the caller and the scope when it writes the first byte of
 `open`, `restore`, `invoke` or `snapshot` and again when it accepts the tool
 reply. For ordinary calls, start the three-second exchange clock after the
@@ -12541,7 +12554,8 @@ A lower permission mode blocks the reply but does not close the store. The
 daemon never repeats a sent call.
 
 Return tool text with a flag for a tool error. Use fixed text for a trap or
-an oversized reply. Mark data as temporary. After the first `invoke` byte,
+an oversized reply. Mark probe data as temporary and saved lists as persistent.
+After the first `invoke` byte,
 report an unknown result if the caller loses permission or the reply is
 missing or invalid. Distinguish a busy reply check from a busy admission.
 Send the response in a separate frame through the guarded writer. Before
@@ -12670,7 +12684,7 @@ code or plugin consent decisions. Its inputs are:
 4. For other requests the worker returns `ok: true`, an `output` with
    `invalidated`, or a fixed `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
    or the string `event`. A trap removes only the affected store. A closed
-   scope loses its state. End of input releases all stores and compiled code.
+   scope loses only its in-memory state. End of input releases all stores and compiled code.
 
 The module `fleet_protocol::extension` holds all limits of the worker. A record
 of an earlier extension worker does not delay the start of an ACP adapter.
@@ -12835,6 +12849,16 @@ manifest, so a client only calls what the daemon serves):
 
 Clone failures are reported as `cloning <url without credentials>: <git's own
 message>`; the scratch path and the command line never reach a client.
+
+**Plugin removal.** Without `delete_lists: true`, Fleet refuses removal if
+any saved list exists. The refusal gives the count and the command
+`fleet plugin rm NAME --delete-lists`. Desktop and older clients omit the
+flag. The writer checks again before deletion. Confirmation deletes all lists
+under the current name, even if the catalog entry is unreadable. It does not
+confirm a count or version. A save or reinstall between refusal and confirmation
+can therefore lose new lists. Adding or updating the same name from the same
+source keeps the lists. Import migration deletes only its own `canopy-mcp-*`
+wrapper keys. It never confirms deletion of saved lists.
 
 **Extension consent.** The default is off. `inventory.extension.grants` lists
 the sorted manifest grants. An empty list means none. For older catalog entries

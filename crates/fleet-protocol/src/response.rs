@@ -155,6 +155,9 @@ impl std::fmt::Debug for ExtensionTool {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExtensionOutcome {
+    StateUnreadable,
+    StateNotSaved,
+    StateTooLarge,
     Extensions {
         extensions: Vec<String>,
         temporary: bool,

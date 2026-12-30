@@ -105,14 +105,14 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
                     .print("no plugins (add one with `fleet plugin add <dir-or-git-url>`)")?;
             }
         }
-        PluginCommand::Rm { name } => {
+        PluginCommand::Rm { name, delete_lists } => {
             // Only an unreadable entry has no root.
             let unreadable = client.list_plugins().await.is_ok_and(|entries| {
                 let same = |e: &PluginEntry| e.name == name && e.root.is_empty();
                 entries.iter().any(same)
             });
             client
-                .remove_plugin(name.as_str())
+                .remove_plugin_with_lists(name.as_str().into(), delete_lists)
                 .await
                 .context("remove plugin")?;
             super::project::removed(ctx, "plugin", &name)?;
@@ -482,6 +482,11 @@ fn change_of(toggles: PluginToggles) -> Change {
     }
     if !only.is_empty() {
         return Change::Replace(PluginSelection::of(only));
+    }
+    if enable_extension.iter().any(|item| item.id == "checklist") {
+        crate::out::note(
+            "This version can read the saved checklist for each session that approves it.",
+        );
     }
     let patch = PluginPatch {
         extensions: enable_extension
