@@ -16489,6 +16489,13 @@ mod leases {
             Self::with(rig, provider).await
         }
 
+        async fn restart_before_worktrees(&mut self) -> Arc<tokio::sync::Notify> {
+            let (kernel, waiting) = Box::pin(reopen_before_worktrees(&self.rig.kernel)).await;
+            self.rig.kernel = kernel;
+            self.source = Self::connect(&self.rig.kernel).await;
+            waiting
+        }
+
         async fn with(rig: WtRig, provider: Provider) -> Self {
             let source = Self::connect(&rig.kernel).await;
             let ctx = RequestCtx::internal();
@@ -16556,6 +16563,29 @@ mod leases {
         web.rig.kernel.shutdown().await;
     }
 
+    async fn reopen_before_worktrees(kernel: &Kernel) -> (Arc<Kernel>, Arc<tokio::sync::Notify>) {
+        kernel.shutdown().await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let reopened = Box::pin(Kernel::open_with_deferred_worktrees(
+            (*kernel.deps.paths).clone(),
+            (*kernel.deps.config).clone(),
+            slack_read_drivers(),
+            Supervisor::new(),
+            waiting.clone(),
+        ))
+        .await
+        .unwrap();
+        (reopened, waiting)
+    }
+
+    fn incomplete_worktree_index(kernel: &Kernel) {
+        let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+        db.execute_batch(
+            "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'other', '', '{}', 0)",
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn hosted_retry_distinguishes_a_missing_checkout_from_an_incomplete_index() {
         let mut web = Web::open(slack_read_drivers()).await;
@@ -16583,22 +16613,8 @@ mod leases {
             assert_eq!(web.send().await, Err(Missing));
         }
         web.request.chat = original;
-        web.rig.kernel.shutdown().await;
-        web.rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
-            (*web.rig.kernel.deps.paths).clone(),
-            (*web.rig.kernel.deps.config).clone(),
-            slack_read_drivers(),
-            Supervisor::new(),
-            Arc::default(),
-        ))
-        .await
-        .unwrap();
-        web.source = Web::connect(&web.rig.kernel).await;
-        let db = rusqlite::Connection::open(&web.rig.kernel.deps.paths.db).unwrap();
-        db.execute_batch(
-            "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'other', '', '{}', 0)",
-        )
-        .unwrap();
+        web.restart_before_worktrees().await;
+        incomplete_worktree_index(&web.rig.kernel);
         web.rig.kernel.worktrees.start();
         assert_eq!(web.send().await, Err(Unconfirmed));
         for chat in chats {
@@ -16758,6 +16774,86 @@ mod leases {
         web.request.message.push('2');
         assert!(matches!(web.send().await, Ok(Started(other)) if other != turn));
         kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_send_waits_up_to_ten_seconds_for_worktrees() {
+        let mut web = Box::pin(Web::open(slack_read_drivers())).await;
+        let waiting = web.restart_before_worktrees().await;
+        let mut send = Box::pin(web.send());
+        tokio::time::pause();
+        tokio::select! {
+            result = &mut send => panic!("reply before index wait: {result:?}"),
+            entered = tokio::time::timeout(WAIT, waiting.notified()) => entered.unwrap(),
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(futures::poll!(&mut send).is_pending());
+        let result = tokio::time::timeout(Duration::from_millis(1100), send).await;
+        assert_eq!(result.unwrap(), Err(Unconfirmed));
+        tokio::time::resume();
+        web.rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_revocation_during_worktree_start() {
+        for incomplete in [false, true] {
+            let mut web = Box::pin(Web::open(slack_read_drivers())).await;
+            let waiting = web.restart_before_worktrees().await;
+            let kernel = &web.rig.kernel;
+            web.request.worktree = WorktreeId::new();
+            if incomplete {
+                incomplete_worktree_index(kernel);
+            }
+            let mut send = Box::pin(web.send());
+            tokio::time::timeout(WAIT, async {
+                tokio::select! {
+                    result = &mut send => panic!("reply before worktree start: {result:?}"),
+                    () = waiting.notified() => (),
+                }
+                let remote = kernel.remote_control();
+                remote.disconnect_remote_session(web.source.0.id()).unwrap();
+                kernel.worktrees.start();
+                assert_eq!(send.await, Err(Unauthorized));
+            })
+            .await
+            .unwrap();
+            kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_wait_ends_on_shutdown() {
+        hosted_wait_at_stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn hosted_wait_ends_before_remote_shutdown() {
+        hosted_wait_at_stop(false).await;
+    }
+
+    async fn hosted_wait_at_stop(lease_ends_first: bool) {
+        let mut web = Box::pin(Web::open(slack_read_drivers())).await;
+        let waiting = web.restart_before_worktrees().await;
+        let kernel = &web.rig.kernel;
+        let mut send = Box::pin(web.send());
+        tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                result = &mut send => panic!("reply before shutdown: {result:?}"),
+                () = waiting.notified() => (),
+            }
+            if lease_ends_first {
+                kernel.shutdown().await;
+                assert!(web.source.0.end().is_some());
+                assert_eq!(send.await, Err(Unconfirmed));
+            } else {
+                kernel.deps.shutdown.cancel();
+                assert_eq!(send.await, Err(Unconfirmed));
+                assert!(web.source.0.end().is_none() && web.source.0.pin_current());
+                kernel.shutdown().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -17378,6 +17474,26 @@ mod leases {
         assert_eq!(accepted["outcome"], "applied");
         assert_eq!(accepted["entityId"], reply["entityId"]);
         slack_idle(&kernel, &accepted, Some(turns.rows[0].turn)).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_status_waits_up_to_ten_seconds_for_worktrees() {
+        let (rig, _provider) = Box::pin(slack_rig()).await;
+        Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let (kernel, waiting) = Box::pin(reopen_before_worktrees(&rig.kernel)).await;
+        let remote = kernel.remote_control();
+        let mut read = Box::pin(remote.read_slack(None, "thread", "msg", || true));
+        tokio::time::pause();
+        assert!(futures::poll!(&mut read).is_pending());
+        let entered = std::pin::pin!(waiting.notified());
+        assert!(futures::poll!(entered).is_ready());
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(futures::poll!(&mut read).is_pending());
+        let result = tokio::time::timeout(Duration::from_millis(1100), read).await;
+        let unavailable = "This remote channel is not available.";
+        assert_eq!(result.unwrap().err(), Some(unavailable));
+        tokio::time::resume();
         kernel.shutdown().await;
     }
 
@@ -19062,21 +19178,152 @@ mod leases {
         }
 
         #[tokio::test]
+        async fn bg_linked_directory_forced_removal() {
+            let (_home, rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
+            let link = rig.tmp.path().join("link");
+            std::os::unix::fs::symlink(&rig.path, &link).unwrap();
+            let session = directory_job(&rig, &link).await;
+            rig.kernel.sessions.park(session).await.unwrap();
+            assert_eq!(rig.leases(), 1);
+            let removed = tokio::time::timeout(WAIT, rig.remove(true)).await;
+            removed.unwrap().unwrap();
+            assert!(!rig.worktree_exists());
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_attached_directory_requires_complete_index() {
+            for failed in [false, true] {
+                let (_home, mut rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
+                let ctx = RequestCtx::internal();
+                let cwd = rig.tmp.path().join("src");
+                let kernel = &rig.kernel;
+                let attach = (kernel.worktrees).attach(&ctx, rig.project, cwd.clone(), None);
+                attach.await.unwrap();
+                kernel.shutdown().await;
+                rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
+                    (*kernel.deps.paths).clone(),
+                    (*kernel.deps.config).clone(),
+                    fake(FakeConfig::default()),
+                    Supervisor::new(),
+                    Arc::default(),
+                ))
+                .await
+                .unwrap();
+                let session = resume_directory(&rig, &cwd).await;
+                let kernel = &rig.kernel;
+                let start = || kernel.handle(&ctx, pwd_job(session));
+                let empty = async || {
+                    assert_eq!(
+                        kernel.handle(&ctx, list_jobs(session)).await.unwrap(),
+                        ResponseBody::BackgroundJobs(vec![])
+                    );
+                };
+                if failed {
+                    let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+                    db.execute_batch(
+                        "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'other', '', '{}', 0)",
+                    ).unwrap();
+                } else {
+                    tokio::time::pause();
+                    let before = tokio::time::Instant::now();
+                    let error = tokio::time::timeout(Duration::from_secs(6), start())
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Unavailable);
+                    assert!(before.elapsed() >= Duration::from_secs(5));
+                    tokio::time::resume();
+                    empty().await;
+                }
+                kernel.worktrees.start();
+                let error = start().await.unwrap_err();
+                let codes = [ErrorCode::InvalidRequest, ErrorCode::Unavailable];
+                assert_eq!(error.code, codes[usize::from(failed)]);
+                assert_eq!(error.message.contains("Restart Fleet"), failed);
+                empty().await;
+                let (waiting, go_on) = kernel.sessions.close_pauses().job_index.arm(session);
+                let close = async {
+                    waiting.await.unwrap();
+                    kernel.deps.shutdown.cancel();
+                    go_on.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(start(), close);
+                assert!(result.unwrap_err().message.contains("shutting down"));
+                kernel.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn bg_authority_change_during_index_wait() {
+            use fleet_core::Change::Keep;
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (kernel, sessions) = (&rig.kernel, &rig.kernel.sessions);
+            let (_binding, agent) = agent_of(kernel, session);
+            for own in [false, true] {
+                let (waiting, go_on) = sessions.close_pauses().job_index.arm(session);
+                let change = async {
+                    waiting.await.unwrap();
+                    if own {
+                        let ask = Some(PermissionMode::Ask);
+                        let lower = sessions.update_settings(session, Keep, Keep, ask, None);
+                        lower.await.unwrap();
+                    } else {
+                        sessions.lower_an_authority_floor();
+                    }
+                    go_on.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(kernel.handle(&agent, pwd_job(session)), change);
+                let code = result.err().map(|error| error.code);
+                assert_eq!(code, own.then_some(ErrorCode::Unauthorized));
+            }
+            kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_agent_mode_report_during_index_wait() {
+            let probe = Arc::new(Probe::default());
+            let drivers = probe_registry(&probe, true);
+            let (_home, rig) = bg_rig_with(fleet_proc::ReaperKind::Auto, drivers).await;
+            let session = resume_directory(&rig, rig.tmp.path()).await;
+            let (sessions, person) = (&rig.kernel.sessions, RequestCtx::internal());
+            let (waiting, go_on) = sessions.close_pauses().job_index.arm(session);
+            let report = async {
+                waiting.await.unwrap();
+                let ask = HarnessEvent::PermissionMode(PermissionMode::Ask);
+                probe.sink(session).send(ask).await.unwrap();
+                while sessions.get(session).await.unwrap().permission_mode != PermissionMode::Ask {
+                    tokio::task::yield_now().await;
+                }
+                go_on.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(rig.kernel.handle(&person, pwd_job(session)), report);
+            assert!(result.unwrap_err().message.contains("Job access changed"));
+            rig.kernel.shutdown().await;
+        }
+
+        fn pwd_job(session: SessionId) -> RequestBody {
+            RequestBody::BackgroundJob {
+                session,
+                action: Start {
+                    argv: vec!["pwd".to_owned()],
+                },
+            }
+        }
+
+        #[tokio::test]
         async fn bg_unassigned_directory() {
             let (_home, rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
             let cwd = rig.path.with_file_name("unassigned");
             std::fs::create_dir(&cwd).unwrap();
             let session = resume_directory(&rig, &cwd).await;
-            let request = RequestBody::BackgroundJob {
-                session,
-                action: Start {
-                    argv: vec!["pwd".to_owned()],
-                },
-            };
+            let request = pwd_job(session);
             let ctx = RequestCtx::internal();
             let error = rig.kernel.handle(&ctx, request).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidRequest);
-            assert!(error.message.contains("worktree"));
+            assert!(error.message.contains(&cwd.display().to_string()));
+            assert!(error.message.contains("outside"));
+            assert!(error.message.contains("in a worktree"));
             rig.kernel.shutdown().await;
         }
 

@@ -22,6 +22,18 @@ pub(crate) fn json_col<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> Result
     Ok(serde_json::from_str(text)?)
 }
 
+pub(crate) fn fixed_json_col<T: DeserializeOwned>(
+    row: &Row<'_>,
+    idx: usize,
+    message: &str,
+) -> Result<T> {
+    json_col(row, idx).map_err(|error| match error {
+        StoreError::Serde(_) => StoreError::Serde(message.into()),
+        StoreError::Corrupt(_) => StoreError::Corrupt(message.into()),
+        other => other,
+    })
+}
+
 /// Runs a prepared (cached) query and decodes every row.
 pub(crate) fn query_rows<T>(
     conn: &Connection,

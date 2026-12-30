@@ -477,7 +477,9 @@ impl Broker {
         } else {
             let store = inner.sessions.attachment_store();
             let files = Some(input.attachments.clone());
-            let uploads = store.staged_uploads(child, files).await;
+            let uploads = store
+                .staged_uploads_for(child, files, input.meta.is_stored_only())
+                .await;
             let (receipt, launched, position) = {
                 let mut state = inner.state.lock();
                 let (receipt, launched) =

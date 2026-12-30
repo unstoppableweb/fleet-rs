@@ -385,6 +385,8 @@ pub struct ClosePauses {
     pub job_closing: TestPause,
     pub close_accepted: TestPause,
     pub tree_stop: TestPause,
+    pub forced_close: TestPause,
+    pub job_index: TestPause,
     pub job_check: TestPause,
     pub job_start: Arc<TestPause>,
     pub job_reply: TestPause<String>,
@@ -1004,6 +1006,13 @@ impl Env {
                 ServiceError::invalid(format!("cwd {}: {error}", cwd.display()))
             }
         };
+        fleet_core::check_local_path(cwd, cfg!(windows), true).map_err(|e| {
+            if handoff {
+                super::ops::handoff_cwd_refusal(e.kind())
+            } else {
+                ServiceError::invalid(e.to_string())
+            }
+        })?;
         let canonical = tokio::fs::canonicalize(cwd).await.map_err(check_error)?;
         let metadata = tokio::fs::metadata(&canonical).await.map_err(check_error)?;
         if !metadata.is_dir() {

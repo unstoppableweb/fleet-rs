@@ -481,7 +481,14 @@ impl Env {
             return Err(refusal);
         }
         let files = Some(input.attachments.clone());
-        let staged = self.attachments.staged_uploads(id, files).await;
+        let mut hide = input.meta.is_stored_only();
+        if !hide && !input.attachments.is_empty() {
+            let st = self.store();
+            let s = st.read(move |c| fleet_store::sessions::get(c, id)).await;
+            let h = s.ok().flatten().and_then(|s| s.handoff);
+            hide = h.is_some_and(|h| h.applying.is_some() || h.pending.is_some());
+        }
+        let staged = self.attachments.staged_uploads_for(id, files, hide).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses
@@ -2631,6 +2638,19 @@ impl Env {
         )
         .await
         .map(drop)
+    }
+
+    /// Compares in the close itself. After a refusal the next round compares again and says why.
+    pub(super) fn recheck(self: &Arc<Self>, auth: &CallerAuthority, live: &Arc<Live>) -> ParkGuard {
+        let all = Arc::new((Arc::clone(self), auth.clone(), Arc::clone(live)));
+        let reach: Option<SendGuard> = Some(Arc::new(move || {
+            let all = Arc::clone(&all);
+            Box::pin(async move { check_target(&all.0, &all.1, all.2.id, Some(&all.2)).await })
+        }));
+        ParkGuard {
+            reach,
+            dispatch_fence: None,
+        }
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an
