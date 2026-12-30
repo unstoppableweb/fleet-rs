@@ -2305,7 +2305,7 @@ impl SessionManager {
 
     pub(crate) async fn update_settings_from(
         &self,
-        caller: &Caller,
+        (caller, guard): (&Caller, Option<crate::reach::SendGuard>),
         id: SessionId,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
@@ -2319,7 +2319,7 @@ impl SessionManager {
                 reasoning_effort,
                 permission_mode,
                 speed,
-                None,
+                guard,
                 (caller.is_person(), caller.open_origin()),
                 None,
                 None,
