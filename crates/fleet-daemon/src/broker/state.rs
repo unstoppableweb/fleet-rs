@@ -345,6 +345,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
         self.cancel.cancel();
@@ -1484,6 +1485,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// For a note of `fleet_delegate_stop`: shared with each call that still holds it.
+    pub(super) calls: Option<std::sync::Arc<()>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -2635,6 +2638,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
     }
