@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 0c209fc..79b0df4 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1853,8 +1853,7 @@ impl Inner {
+         let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+         let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+         let silent = runs.filter(|run| {
+-            run.silence.1 >= SILENT_LOOKS
+-                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
++            run.silence.1 >= SILENT_LOOKS && last(run.rec.child).is_some()
+         });
+         let line = |run: &super::state::Run| (run.rec.child, silent_line(&run.rec));
+         silent.map(line).collect()

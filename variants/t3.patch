@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 0c209fc..4d10cd3 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1832,7 +1832,7 @@ impl Inner {
+         let reason = match row.as_ref().map(|row| &row.state) {
+             _ if own || run.rec.status == DelegationStatus::Queued => true,
+             Some(SessionState::AwaitingApproval { .. }) => true,
+-            Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
++            Some(SessionState::Running { .. }) => false,
+             _ => waits || Self::open_work(&st, child, None).1,
+         };
+         let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
