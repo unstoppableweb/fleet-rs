@@ -21,7 +21,7 @@ use std::io::Write as _;
 #[path = "../../../tests/support/daemon.rs"]
 mod daemon_guard;
 
-use daemon_guard::ChildGuard;
+use daemon_guard::{ChildGuard, TEST_CONFIG};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
@@ -73,7 +73,7 @@ fn write_config(home: &Path, extra_limits: &str) {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[agents.build]\nenabled = false\n[daemon.limits]\n{extra_limits}\n[claude]\nenabled = false\n[codex]\nenabled = false\n"
+            "{TEST_CONFIG}[daemon.limits]\n{extra_limits}\n[claude]\nenabled = false\n[codex]\nenabled = false\n"
         ),
     )
     .unwrap();
