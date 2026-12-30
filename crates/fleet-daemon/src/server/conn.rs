@@ -3206,16 +3206,19 @@ mod end_of_limit_tests {
     use super::*;
     use crate::server::{EXTENSION_TEST_PID, Server, ServerOptions};
 
-    /// A client outside. `then` runs after fleetd looked at the limit for it.
+    /// A client as the test runner, or as the process that the caller's scope
+    /// names. `then` runs after fleetd looked at the limit for it.
     async fn connect(server: &Server, options: &ConnectOptions, then: impl FnOnce()) -> Client {
         let shared = &server.inner.shared;
         let paths = Paths::new(&shared.kernel.deps.paths.home);
         let serving = async {
             let (stream, _) = server.inner.listener.accept().await.unwrap();
             let guard = ConnGuard::new(&shared.metrics);
-            let runner = fleet_proc::parent_pid(std::process::id());
+            let runner = || fleet_proc::parent_pid(std::process::id());
+            let peer = EXTENSION_TEST_PID.try_with(|pid| *pid);
+            let peer = peer.unwrap_or_else(|_| runner());
             let conn = serve(Arc::clone(shared), stream, 1, guard);
-            let mut conn = Box::pin(EXTENSION_TEST_PID.scope(runner, conn));
+            let mut conn = Box::pin(EXTENSION_TEST_PID.scope(peer, conn));
             assert!(futures::poll!(&mut conn).is_pending());
             then();
             tokio::spawn(conn);
@@ -3241,9 +3244,12 @@ mod end_of_limit_tests {
         let kernel = crate::test_support::open(home, config, drivers, children).await;
         let server = Server::bind(kernel.unwrap(), ServerOptions::default()).await;
         let mut server = server.unwrap();
-        // A session with no process in it, so that the test runner is outside.
+        // fleetd shares the session of process 1, and the test runner is outside. In a container
+        // the runner can be in that session: then fleetd leads one with no process in it.
+        let own = fleet_proc::session_id(std::process::id());
+        let init = fleet_proc::session_id(1).filter(|id| own != Some(*id));
         let shared = Arc::get_mut(&mut server.inner.shared).unwrap();
-        shared.sessions.daemon = DaemonSession::Leads(u32::MAX);
+        shared.sessions.daemon = init.map_or(DaemonSession::Leads(u32::MAX), DaemonSession::Shares);
         let kernel = Arc::clone(&shared.kernel);
         let gone = fleet_proc::SweepReport::default();
         let mut found = gone.clone();
@@ -3260,6 +3266,11 @@ mod end_of_limit_tests {
         let bridge = connect(&server, &bridge, || ()).await;
         let agent = connect(&server, &agent, || ()).await;
         let remote = connect(&server, &remote, || ()).await;
+        let mut cat = tokio::process::Command::new("cat");
+        cat.stdin(std::process::Stdio::piped()).kill_on_drop(true);
+        let cat = cat.spawn().unwrap();
+        let of = |pid| EXTENSION_TEST_PID.scope(pid, connect(&server, &person, || ()));
+        let (shared_session, own_tree) = (of(Some(1)).await, of(cat.id()).await);
         kernel.set_leftovers(&found); // Still limited: this ends nothing.
         assert_eq!(placed(&app).await, CallerKind::Unverified);
         let late = connect(&server, &person, || kernel.set_leftovers(&gone)).await;
@@ -3268,6 +3279,10 @@ mod end_of_limit_tests {
         assert_eq!(placed(&bridge).await, CallerKind::Unverified);
         assert_eq!(placed(&agent).await, CallerKind::Unverified);
         assert_eq!(placed(&remote).await, CallerKind::Remote);
+        if init.is_some() {
+            assert_eq!(placed(&shared_session).await, CallerKind::Unverified);
+        }
+        assert_eq!(placed(&own_tree).await, CallerKind::Session);
         let again = connect(&server, &person, || ()).await;
         assert_eq!(placed(&again).await, CallerKind::Person);
         kernel.shutdown().await;
