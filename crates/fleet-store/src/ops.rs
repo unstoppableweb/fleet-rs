@@ -3250,7 +3250,8 @@ impl Op {
                 conn.prepare_cached(
                     "DELETE FROM kv WHERE rowid IN (
                        SELECT rowid FROM kv WHERE key GLOB ?1 AND
-                       CASE WHEN length(value)<>8 THEN json_extract(CAST(value AS TEXT),'$.state')='finished'
+                       CASE WHEN length(value)<>8 AND json_valid(CAST(value AS TEXT))
+                       THEN json_extract(CAST(value AS TEXT),'$.state')='finished'
                          AND (json_extract(CAST(value AS TEXT),'$.cause') IS NOT 'shutdown'
                            OR json_extract(CAST(value AS TEXT),'$.told')) END
                        ORDER BY rowid LIMIT (SELECT max(count(*)-100,0) FROM kv WHERE key GLOB ?1))"
