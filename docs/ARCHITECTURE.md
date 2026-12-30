@@ -6346,7 +6346,12 @@ Implementation notes:
   same scope that arrive while one runs are folded into one more run, and a
   run whose future is dropped (a client disconnected, the last worktree of a
   repository was detached) frees its scope, so the scope can catch up again.
-  The slow starts of a batch are logged as one summary line.
+  The slow starts of a batch are logged as one summary line. Each catch-up also
+  tries to restore the registration name of a managed worktree that has none. It
+  reads files only, starts no git process, and takes a name only after it has
+  checked both Git links, the project and that the name is free. This runs at
+  the start, at a late catch-up and with the sweep below. With a watcher that
+  delivers there is no further try until `fleetd` starts again.
 
   **A stream not known to deliver is swept.** A user repository cannot be
   probed per root (nothing may be written into it) and its control directory
@@ -6357,7 +6362,8 @@ Implementation notes:
   if a linked worktree is attached and the common directory if the main
   checkout is: a commit in the main checkout says nothing about `worktrees/`),
   the daemon re-reads those worktrees' fingerprints (stats only, no git
-  process; a scan only for those that moved): once about 5 s and once about 30 s
+  process; a scan only for those that moved; a managed worktree without a
+  registration name also gets the restore step above): once about 5 s and once about 30 s
   after the stream is up, then about every 60 s (with jitter), and on an
   explicit refresh of one of the repository's worktrees. The cost is about four
   `stat`s per covered worktree per minute while unproven. A mirror whose probe
