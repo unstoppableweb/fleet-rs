@@ -32,6 +32,7 @@ tokio-util.workspace = true
 rustix = { workspace = true, features = ["stdio", "termios"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 fleet-test-tempdir.workspace = true
 fleet-daemon = { workspace = true, features = ["test-support"] }
 fleet-harness.workspace = true
