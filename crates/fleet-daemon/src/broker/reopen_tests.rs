@@ -4883,6 +4883,15 @@ struct ControlledFake {
     history_process_exit: Arc<crate::test_gate::Gate>,
     close_refusal: std::sync::OnceLock<Arc<Mutex<Option<SessionId>>>>,
     shutdown_calls: AtomicUsize,
+    edit: Arc<EditProbe>,
+}
+
+/// For an agent with `edit_probe=1`: a pause in the model step of an edit, and whether an edit
+/// took its automatic answers away.
+#[derive(Debug, Default)]
+struct EditProbe {
+    model_step: crate::test_gate::Gate,
+    withdrawn: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -5033,6 +5042,8 @@ impl HarnessDriver for ControlledFake {
             .as_deref()
             .is_some_and(|agent| agent.contains("panic_on_park=1"));
         let session = spec.session;
+        let agent = spec.harness.agent.as_deref();
+        let edit = agent.is_some_and(|agent| agent.contains("edit_probe=1"));
         let close_refusal = self.close_refusal.get().cloned();
         if let Some(pid) = self.next_pid.lock().take() {
             spec.on_process.as_ref().unwrap()(pid);
@@ -5050,6 +5061,7 @@ impl HarnessDriver for ControlledFake {
             || panic_on_park
             || fail_peer_steer.is_some()
             || open_model_report.is_some()
+            || edit
         {
             Ok(Arc::new(GatedHarness {
                 refused_start: self.refused_start.get().cloned(),
@@ -5071,6 +5083,7 @@ impl HarnessDriver for ControlledFake {
                 panic_on_park,
                 fail_peer_steer,
                 open_model_report: Mutex::new(open_model_report),
+                edit: Arc::clone(&self.edit),
             }))
         } else {
             Ok(handle)
@@ -5121,10 +5134,22 @@ struct GatedHarness {
     panic_on_park: bool,
     fail_peer_steer: Option<Arc<Mutex<Option<SessionId>>>>,
     open_model_report: Mutex<Option<HarnessEvent>>,
+    edit: Arc<EditProbe>,
 }
 
 #[async_trait]
 impl HarnessSession for GatedHarness {
+    async fn model_fault(&self) -> Result<bool, HarnessError> {
+        self.edit.model_step.pause(self.session).await;
+        self.handle.model_fault().await
+    }
+
+    fn begin_mode_edit(&self, mode: PermissionMode) -> Option<fleet_harness::ModeEditId> {
+        let withdraws = mode != PermissionMode::FullAccess;
+        self.edit.withdrawn.fetch_or(withdraws, Ordering::SeqCst);
+        None
+    }
+
     fn history_fork_point(&self, turn: TurnId) -> Option<String> {
         self.handle.history_fork_point(turn)
     }
@@ -19220,35 +19245,56 @@ async fn an_approval_counts_a_session_that_just_joined() {
 }
 
 /// A settings change is compared with the limit of its caller right before the edit is applied, for a
-/// live and a parked session, another one and its own.
+/// live and a parked session, another one and its own. A refusal changes nothing.
 #[tokio::test]
 async fn a_settings_change_is_compared_with_the_current_limit_of_its_caller() {
-    use PermissionMode::{Ask, FullAccess as Full};
-    for (own, from) in [(false, Ask), (false, Full), (true, Full)] {
+    for kind in ["raise", "lower", "own", "model", "model and raise", GONE] {
         for (parked, falls) in [(false, true), (true, true), (false, false), (true, false)] {
-            let case = format!("own {own}, from {from:?}, parked {parked}, falls {falls}");
-            let change = settings_change(&case, own, from, parked, falls);
+            // The limit falls in the model step, which only a live session has.
+            if parked && kind.starts_with("model and raise") {
+                continue;
+            }
+            let case = format!("{kind}, parked {parked}, falls {falls}");
+            let change = settings_change(&case, kind, parked, falls);
             Box::pin(mail_step(&case, change)).await;
         }
     }
 }
 
-async fn settings_change(case: &str, own: bool, from: PermissionMode, parked: bool, falls: bool) {
+/// The program of the caller ends in the model step, and nothing but a new look finds that.
+const GONE: &str = "model and raise, program of the caller ends";
+
+async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
     use crate::ctx::{Caller, Evidence, SessionCaller};
     use PermissionMode::{AcceptEdits, Ask, FullAccess as Full, Plan};
-    use fleet_core::Change::Keep;
+    use fleet_core::Change::{Keep, Set};
     use fleet_protocol::ErrorCode::Unauthorized;
-    let to = if from == Ask { AcceptEdits } else { Plan };
+    let (from, to, model) = match kind {
+        "raise" => (Ask, Some(AcceptEdits), Keep),
+        "lower" | "own" => (Full, Some(Plan), Keep),
+        "model" => (Full, None, Set("fake-deep".into())),
+        _ => (Ask, Some(AcceptEdits), Set("fake-deep".into())),
+    };
     let rig = Rig::new().await;
     // Only with `plan=1` does the agent offer `to`.
-    let root = |mode| rig.root_with_mode(HarnessKind::Fake, "fake:chunks=1,plan=1", Some(mode));
+    let agent = "fake:chunks=1,plan=1,edit_probe=1";
+    let root = |mode| rig.root_with_mode(HarnessKind::Fake, agent, Some(mode));
     let caller = root(Full).await;
+    let own = kind == "own";
     let id = if own { caller } else { root(from).await };
     let sessions = &rig.kernel.sessions;
     if parked {
         sessions.park(id).await.unwrap();
     }
-    let process = own_process(false).identities[0];
+    let mut program = tokio::process::Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = program.id().unwrap();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let process = crate::ctx::ProcessIdentity { pid, start_time };
     let credentials = &rig.kernel.deps.credentials;
     let _bound = credentials.register_process(process, caller, Full);
     let mut ctx = RequestCtx::internal();
@@ -19257,31 +19303,46 @@ async fn settings_change(case: &str, own: bool, from: PermissionMode, parked: bo
         session: Some(caller),
         harness: Some(process),
     });
-    let change = |permission_mode| RequestBody::UpdateSessionSettings {
+    let change = |permission_mode, model| RequestBody::UpdateSessionSettings {
         id,
-        model: Keep,
+        model,
         reasoning_effort: Keep,
         permission_mode,
         speed: None,
         handoff: None,
     };
-    let (ready, resume) = sessions.before_settings_edit().arm(id);
-    let mut request = Box::pin(rig.kernel.handle(&ctx, change(Some(to))));
+    let gate = match kind {
+        "model and raise" | GONE => &rig.probe.edit.model_step,
+        _ => sessions.before_settings_edit(),
+    };
+    let (ready, resume) = gate.arm(id);
+    let mut request = Box::pin(rig.kernel.handle(&ctx, change(to, model.clone())));
     tokio::select! {
         ended = &mut request => panic!("{case}: ended before the edit: {ended:?}"),
         reached = ready => reached.unwrap(),
     }
-    if falls {
+    if falls && kind == GONE {
+        let before = credentials.authority_generation();
+        program.wait().await.unwrap();
+        assert_eq!(credentials.authority_generation(), before, "{case}");
+    } else if falls {
         credentials.lower_floor(process, Ask);
     }
     resume.send(()).unwrap();
     let code = request.await.err().map(|error| error.code);
     assert_eq!(code, falls.then_some(Unauthorized), "{case}");
-    let mode = sessions.get(id).await.unwrap().permission_mode;
-    assert_eq!(mode, if falls { from } else { to }, "{case}");
+    let after = sessions.get(id).await.unwrap();
+    let stored = stored_session(&rig, id).await;
+    let kept = (from, None);
+    let taken = (to.unwrap_or(from), model.value().cloned());
+    let expected = if falls { kept } else { taken };
+    assert_eq!((after.permission_mode, after.model), expected, "{case}");
+    assert_eq!((stored.permission_mode, stored.model), expected, "{case}");
+    let withdrawn = rig.probe.edit.withdrawn.load(Ordering::SeqCst);
+    assert!(!(falls && withdrawn), "{case}: automatic answers are gone");
     if falls && from == Full {
         // Refused before the values are looked at.
-        let empty = rig.kernel.handle(&ctx, change(None)).await;
+        let empty = rig.kernel.handle(&ctx, change(None, Keep)).await;
         assert_eq!(empty.unwrap_err().code, Unauthorized, "{case}");
     }
     rig.kernel.shutdown().await;

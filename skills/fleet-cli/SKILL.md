@@ -672,7 +672,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   is out of reach. The floor never rises while the agent's harness process lives. A send
   or steer from an agent is checked when it arrives and again right before the harness
   takes it, so one whose agent was narrowed meanwhile is refused even after it was
-  accepted. The same floor applies to the fleet tools (`fleet_delegate`,
+  accepted. A change with `fleet session set` is checked again right before it takes
+  effect, and a refusal leaves the settings as they are. If the agent's own permission
+  fell, ask the person; any other refusal says itself what to do.
+  The same floor applies to the fleet tools (`fleet_delegate`,
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).

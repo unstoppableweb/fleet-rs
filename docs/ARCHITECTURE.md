@@ -8502,8 +8502,9 @@ mode fleet authorized: the session row's mode, which a harness report may
 lower but never raise, so a resume never starts from a mode the agent gave
 itself. (b) During the connection it only goes off, at once and under the lock,
 before the daemon acknowledges anything: on a downgrade edit (when the daemon
-registers it, `HarnessSession::begin_mode_edit`), an agent mode report below
-full access or an unmapped one, any mode edit that fails, is stale, or is
+registers it, `HarnessSession::begin_mode_edit`; one that can still be refused
+only holds them from then, and withdraws them at its switch), an agent mode
+report below full access or an unmapped one, any mode edit that fails, is stale, or is
 unsupported or deferred, and any failure or doubt at open (a full-access switch
 that fails, a start mode fleet cannot map with no lower mode to report). A mode
 edit's timeout is decided under the lock against its completion: either the
