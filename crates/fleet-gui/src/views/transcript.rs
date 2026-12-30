@@ -1129,6 +1129,7 @@ fn more_words(cut: usize, hidden: usize) -> String {
         (_, 0) => format!("Show {cut} more lines above"),
         (_, own) => format!("Show {cut} more lines above and {own} here"),
     }
+    .replace("Show 1 more lines", "Show 1 more line")
 }
 
 /// `cut`: folded lines of the note above, which "Show more" opens as well.
@@ -2273,8 +2274,9 @@ mod tests {
         let report = "[delegate update]\ndelegate a finished: completed\n\n";
         let mail = "[message from agent session ses_1]\nrebase now\n\n";
         let typed = "[delegate update]\nmy own words";
+        let typed_mail = "[message from agent session ses_2]\nmy own words";
         let long = format!("{mail}{}", "line\n".repeat(40));
-        let cases: [(&[&str], usize); 8] = [
+        let cases: [(&[&str], usize); 11] = [
             (&[long.as_str(), "what now?"], 1),
             (&[report, "what now?"], 1),
             (&[mail, "what now?"], 1),
@@ -2283,9 +2285,23 @@ mod tests {
             (&["what now?"], 0),
             (&[typed], 0),
             (&[report, typed], 1),
+            (&[typed_mail], 0),
+            (&[report, typed_mail], 1),
+            (&["a plain first block", "what now?"], 0),
         ];
-        for (blocks, held) in cases {
-            let (ix, runs) = collect_row(crate::transcript::sample::user_blocks(blocks), false);
+        // Each case again with a file: a file is no text of the person.
+        for ((blocks, held), file) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+            let mut item = crate::transcript::sample::user_blocks(blocks);
+            if let (true, ItemBody::Message { content, .. }) = (file, &mut item.body) {
+                let meta = fleet_core::attachment::Attachment {
+                    name: "a.txt".into(),
+                    kind: AttachmentKind::File,
+                    mime: "text/plain".into(),
+                    size: 1,
+                };
+                content.push(ContentBlock::attached("/files/a.txt", meta));
+            }
+            let (ix, runs) = collect_row(item, false);
             let (note, bubble) = runs.split_at(held.min(1));
             for run in note {
                 let text = blocks[..held].concat();
@@ -2294,14 +2310,17 @@ mod tests {
                 assert!(run.source.is_none(), "a note, not the bubble: {blocks:?}");
             }
             assert!(bubble.iter().all(|run| run.source.is_some()), "{blocks:?}");
-            assert_eq!(copy_all(ix, bubble).trim_end(), blocks[held].trim_end());
+            let own = blocks[held..].join("\n\n");
+            assert_eq!(copy_all(ix, bubble).trim_end(), own.trim_end());
         }
     }
 
     #[test]
     fn show_more_says_where_the_hidden_lines_are() {
         assert_eq!(more_words(0, 16), "Show 16 more lines");
-        assert_eq!(more_words(1, 1), "Show 1 more lines above");
+        assert_eq!(more_words(0, 1), "Show 1 more line");
+        assert_eq!(more_words(1, 1), "Show 1 more line above");
+        assert_eq!(more_words(1, 17), "Show 1 more line above and 16 here");
         assert_eq!(more_words(80, 80), "Show 80 more lines above");
         assert_eq!(more_words(80, 96), "Show 80 more lines above and 16 here");
     }

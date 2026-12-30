@@ -122,9 +122,10 @@ step is the same quiet row.
   more lines above", or "Show 80 more lines above and 16 here". The
   focus view leaves the note out. The app
   finds these blocks by the marks it shares with the daemon
-  (`fleet_core::handoff::split_held`), so older transcripts look the same. The
-  last block is always the message: a report that is a message of its own, or
-  a mark that a person types, stays in the bubble.
+  (`fleet_core::handoff::split_held`), so older transcripts look the same. A
+  marked block is taken out only when another text follows it. So a mark that a
+  person types stays in the bubble, with files, too. A report that is a message
+  of its own, or that stands in front of files without a text, also stays there.
 - User bubbles use the assistant's CommonMark/GFM renderer and bounded document
   cache. Markdown is parsed only when the shown source changes; the preview's
   cut and hidden-line count are cached per item revision. Expanding and folding
