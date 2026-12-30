@@ -10,14 +10,16 @@ tokio::task_local! {
 }
 
 struct Admission {
+    outcome: &'static str,
     delivered: AtomicBool,
     revoked: AtomicBool,
 }
 
-struct Receiver(watch::Sender<Value>);
+struct Receiver(watch::Sender<Value>, manager::SecureSession);
 
 impl Transport for Receiver {
     fn send(&self, message: &Value) -> Result<(), rpc::SendError> {
+        self.1.send(message)?;
         self.0.send_replace(message.clone());
         Ok(())
     }
@@ -65,7 +67,13 @@ impl HostEnv for Admission {
         assert!(active(&mut || self
             .delivered
             .store(true, Ordering::Release)));
-        let reply = json!({"commandId":id,"outcome":"applied","delivery":"accepted"});
+        if self.outcome == "rejected" {
+            return std::future::ready(Err("This remote channel is not available."));
+        }
+        let mut reply = json!({"commandId":id,"outcome":self.outcome});
+        if self.outcome == "applied" {
+            reply["delivery"] = json!("accepted");
+        }
         std::future::ready(Ok(reply.into()))
     }
 
@@ -117,9 +125,24 @@ impl HostEnv for Admission {
 
 #[tokio::test]
 async fn accepted_slack_reply_after_input_closes_requires_a_current_lease_and_grant() {
-    let (_stub, _host, _client, session) = test_session().await;
-    for (expired, revoked) in [(false, false), (true, false), (false, true)] {
+    #[derive(Debug)]
+    enum Change {
+        InputClosed,
+        Expired,
+        Revoked,
+        Draining,
+    }
+    for (outcome, change) in [
+        ("applied", Change::Draining),
+        ("applied", Change::InputClosed),
+        ("applied", Change::Expired),
+        ("applied", Change::Revoked),
+        ("already_applied", Change::InputClosed),
+        ("rejected", Change::InputClosed),
+    ] {
+        let (_stub, _host, _client, session) = test_session().await;
         let env = Arc::new(Admission {
+            outcome,
             delivered: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
         });
@@ -148,7 +171,7 @@ async fn accepted_slack_reply_after_input_closes_requires_a_current_lease_and_gr
         let (sender, received) = watch::channel(Value::Undefined);
         let replies = Arc::clone(&handler);
         let transport = outbound.session_with_replies(
-            Receiver(sender),
+            Receiver(sender, session.clone()),
             || false,
             move || replies.authorized_for_write(),
             Arc::clone(&handler.input),
@@ -164,7 +187,16 @@ async fn accepted_slack_reply_after_input_closes_requires_a_current_lease_and_gr
         let mut reply = Box::pin(server.request("ipc.invoke".into(), params.into()));
         assert!(reply.as_mut().now_or_never().is_none());
         assert!(env.delivered.load(Ordering::Acquire));
-        *lock(&server.handler.input.closed) = true;
+        let _drain = if matches!(change, Change::Draining) {
+            let hold = session.hold_drain_for_test().unwrap();
+            assert!(session.is_closing() && !session.is_closed());
+            Some(hold)
+        } else {
+            *lock(&server.handler.input.closed) = true;
+            None
+        };
+        let revoked = matches!(change, Change::Revoked);
+        let expired = matches!(change, Change::Expired);
         env.revoked.store(revoked, Ordering::Release);
         drop(slots);
         let result = if expired {
@@ -172,23 +204,28 @@ async fn accepted_slack_reply_after_input_closes_requires_a_current_lease_and_gr
         } else {
             reply.await
         };
-        if revoked || expired {
-            assert_eq!(result, Err(refused()));
+        let refused_reply = revoked || expired || outcome == "rejected";
+        if refused_reply {
+            assert_eq!(result, Err(refused()), "{outcome} {change:?}");
         } else {
+            let value = result.unwrap_or_else(|error| panic!("{outcome} {change:?}: {error:?}"));
             let response = Value::object([
                 ("kind", Value::from("response")),
                 ("id", Value::Number(1.0)),
                 ("ok", Value::Bool(true)),
-                ("value", result.unwrap()),
+                ("value", value),
             ]);
             server.transport.send(&response).unwrap();
         }
         drop(server);
         task.stop().await;
         writer.stop().await;
-        if !revoked && !expired {
+        if !refused_reply {
             let answer = received.borrow().to_json();
-            assert_eq!(answer["value"]["delivery"], "accepted");
+            assert_eq!(answer["value"]["outcome"], outcome);
+            if outcome == "applied" {
+                assert_eq!(answer["value"]["delivery"], "accepted");
+            }
         }
     }
 }
