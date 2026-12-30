@@ -2604,6 +2604,7 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Steer(c) => {
+                    drop(c.input);
                     let error = CallError::Gone.into_service(self.id).not_sent();
                     let _ = c.reply.send(Err(error.into()));
                 }
@@ -2729,16 +2730,21 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::Steer(c) => {
+                let refuse = |input, error| {
+                    drop(input);
+                    Err(error)
+                };
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
+                        drop(c.input);
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
                             Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
-                            Err(error) => Err(error),
+                            Err(error) => refuse(c.input, error),
                         },
-                        Err(error) => Err(error),
+                        Err(error) => refuse(c.input, error),
                     },
                     _ => self.steer(c.input, &c.provenance, c.guard).await,
                 };
@@ -8489,6 +8495,12 @@ impl Actor {
             }
             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {
                 Box::pin(self.on_turn_started(turn)).await;
+                // The start of a turn clears the notices in the app.
+                let text = self.live.plugins.lease.unreadable.lock().join("; ");
+                if !text.is_empty() {
+                    let notice = super::plugins::notice(Severity::Warning, "plugin_warning", text);
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
             }
             HarnessEvent::Event(EventKind::TurnEnded {
                 turn,

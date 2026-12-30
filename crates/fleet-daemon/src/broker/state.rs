@@ -219,6 +219,7 @@ pub(crate) struct ResumeJob {
 }
 
 pub(super) type RetrySender = (SessionId, QueuedAuthority);
+type StopAnswer = Weak<Mutex<Vec<Uuid>>>;
 
 #[derive(Clone)]
 pub(crate) struct CapacitySettings {
@@ -293,6 +294,14 @@ impl Job {
         authority.map_or(&[], |authority| &authority.followups)
     }
 
+    /// The senders of a follow-up, each with its own words.
+    pub(super) fn senders(&self) -> &[(SessionId, String)] {
+        match self {
+            Self::Resume(j) => j.authority.as_ref().map_or(&[], |auth| &auth.senders),
+            _ => &[],
+        }
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -345,6 +354,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
         self.cancel.cancel();
@@ -1484,6 +1494,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// For a note of `fleet_delegate_stop`: shared with each call that still holds it.
+    pub(super) calls: Option<std::sync::Arc<()>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -1551,8 +1563,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
-    /// The messages that a running `fleet_delegate_stop` took, for its answer.
-    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer, and its callers.
+    pub(super) stop_answers: HashMap<SessionId, (StopAnswer, Vec<SessionId>)>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -2635,6 +2647,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                calls: None,
             },
         );
     }
