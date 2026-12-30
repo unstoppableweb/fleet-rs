@@ -494,6 +494,7 @@ async fn new(
             None => None,
         };
         let entry = client
+            .with_timeout(Some(Ctx::LONG_REQUEST))
             .reuse_worktree(ReuseWorktree {
                 project,
                 worktree,
@@ -553,6 +554,7 @@ async fn new(
         )
     };
     let mut entry = client
+        .with_timeout(Some(Ctx::LONG_REQUEST))
         .create_worktree(params)
         .await
         .map_err(super::group::unsupported_group_error)

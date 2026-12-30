@@ -333,7 +333,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
-If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark. Until Fleet can read the map, new local sessions cannot read live GitHub pull requests through Fleet either.
 Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
@@ -679,6 +679,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
+- Most requests to Fleet have a 10-minute limit. Long Git and batch requests have a 3-hour limit.
+  These limits do not stop event streams or sign-in waits. A timeout does not cancel the work.
+  The result is unknown. Check it before you retry.
 - Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
