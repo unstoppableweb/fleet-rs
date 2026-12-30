@@ -11,7 +11,7 @@ use fleet_store::WriteCmd;
 use super::super::actor::{CallError, CloseCmd, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
-use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
+use super::{MAX_ATTEMPTS, NOTICE_WAIT, RETRY_PAUSE, check_target, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::Reach;
@@ -29,11 +29,14 @@ impl Env {
         expected: Option<(&Generation, Option<&ParkGuard>)>,
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        // A tree stop tries again by itself, and so does a send that restarts the harness.
+        let wait = [NOTICE_WAIT, Duration::ZERO][usize::from(ancestor || expected.is_some())];
+        let notice_until = tokio::time::Instant::now() + wait;
         let mut admitted = None;
         // Set when this stop goes on: then it ends the reopens that wait.
         let mut stop = None;
         for _ in 0..MAX_ATTEMPTS {
-            let slot = self.index.get(id);
+            let slot = self.slot(id, notice_until).await;
             #[cfg(feature = "test-support")]
             self.close_pauses.observed.pause(id).await;
             match slot {
@@ -46,7 +49,8 @@ impl Env {
                     if let Some((reach, caller)) = admission
                         && admitted.as_ref() != Some(&live.generation)
                     {
-                        check_live_admission(reach, caller, &live).await?;
+                        let auth = reach.authority(caller).await;
+                        check_target(self, &auth, id, Some(&live)).await?;
                         admitted = Some(live.generation.clone());
                     }
                     if mode == CloseMode::Stop {
@@ -153,7 +157,7 @@ impl Env {
                             && let Some((reach, caller)) = admission
                         {
                             let auth = reach.authority(caller).await;
-                            reach.check_reach(&auth, id).await?;
+                            check_target(self, &auth, id, None).await?;
                         }
                         stop = stop.or_else(|| self.cancel_queued_open(id));
                     }
@@ -163,16 +167,31 @@ impl Env {
                 }
                 None => {
                     if let Ok(claim) = self.claim(id) {
+                        // The claim keeps the row. A stop that ended a reopen was compared before.
+                        if mode == CloseMode::Stop
+                            && stop.is_none()
+                            && let Some((reach, caller)) = admission
+                        {
+                            let auth = reach.authority(caller).await;
+                            check_target(self, &auth, id, None).await?;
+                        }
                         let usage = if mode == CloseMode::Stop {
                             stop.get_or_insert_with(|| self.line_up(id, true));
                             self.usage_mark(id)
                         } else {
                             None
                         };
-                        self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
-                            .await?;
-                        self.supersede_usage_resume(id, usage).await;
-                        return Ok(None);
+                        // In a task of its own: the rest is done also when the caller leaves.
+                        let (env, tree) = (Arc::clone(self), tree_stop.clone());
+                        let close = async move {
+                            env.close_cold(claim, id, mode, ancestor, tree.as_deref())
+                                .await?;
+                            env.supersede_usage_resume(id, usage).await;
+                            Ok(None)
+                        };
+                        let closed = tokio::spawn(close).await;
+                        return closed
+                            .map_err(|_| ServiceError::internal("session close task failed"))?;
                     }
                 }
             }
@@ -189,12 +208,14 @@ impl Env {
     /// `park`/`stop` of a session without an actor: only the row changes.
     async fn close_cold(
         self: &Arc<Self>,
-        claim: Claim,
+        _claim: Claim,
         id: SessionId,
         mode: CloseMode,
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
     ) -> ServiceResult<()> {
+        // As for an edit: this must see the failure that an ended actor stored.
+        self.store().flush().await?;
         let mut session = self.load(id).await?;
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
@@ -205,6 +226,12 @@ impl Env {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(self);
+        }
+        // A dispatch repair does not park a failed session that was stopped.
+        if mode == CloseMode::Stop && matches!(session.state, SessionState::Failed { .. }) {
+            self.store()
+                .write(WriteCmd::SetDispatchFailure(id, None))
+                .await?;
         }
         if mode == CloseMode::Stop
             && session.harness.kind == HarnessKind::Acp
@@ -220,13 +247,10 @@ impl Env {
                         ServiceError::unavailable("ACP close recovery check timed out")
                     })??
             {
-                let env = Arc::clone(self);
-                return tokio::spawn(async move {
-                    let _claim = claim;
-                    env.retry_cold_acp_close(session, key, record).await
-                })
-                .await
-                .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
+                let closed = self.retry_cold_acp_close(session, key, record).await;
+                // Also a close that fails can store the end of the session.
+                let told = self.load(id).await.map(|row| self.cold_end(row, ancestor));
+                return closed.and(told);
             }
         }
         if mode == CloseMode::Stop {
@@ -242,13 +266,8 @@ impl Env {
         let target = match (mode, &session.state) {
             // Already terminal: nothing to do. (A `Failed` session keeps its
             // reason; stopping it must not turn it into a plain `Stopped`.)
-            (CloseMode::Stop, SessionState::Failed { .. }) => {
-                self.store()
-                    .write(WriteCmd::SetDispatchFailure(id, None))
-                    .await?;
-                return Ok(());
-            }
-            (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
+            (CloseMode::Park, SessionState::Parked)
+            | (CloseMode::Stop, SessionState::Stopped | SessionState::Failed { .. }) => {
                 return Ok(());
             }
             (CloseMode::Park, state) => {
@@ -259,7 +278,7 @@ impl Env {
             }
             (CloseMode::Stop, _) => SessionState::Stopped,
         };
-        let previous = std::mem::replace(&mut session.state, target.clone());
+        let previous = std::mem::replace(&mut session.state, target);
         let _history = self.source_uses.invalidate(id).await;
         session.last_active_at = Timestamp::now();
         let mut emitter = Emitter::restored(self.store(), self.bus().clone(), &session).await?;
@@ -285,13 +304,21 @@ impl Env {
                 &self.turn_signal_tap,
             )
             .await?;
-        let parent = session.parent;
-        self.bus().publish(EventBody::SessionUpserted(session));
+        #[cfg(feature = "test-support")]
+        self.close_pauses.close_accepted.pause(id).await;
+        self.cold_end(session, ancestor);
+        Ok(())
+    }
+
+    /// Tells the clients and the broker what the close of a session without an actor stored.
+    fn cold_end(&self, row: fleet_core::model::Session, ancestor: bool) {
+        let (session, parent, state) = (row.id, row.parent, row.state.clone());
+        self.bus().publish(EventBody::SessionUpserted(row));
         if let Some(hooks) = self.hooks() {
             hooks.session_ended(super::SessionEnd {
-                session: id,
+                session,
                 parent,
-                state: target,
+                state,
                 ancestor,
                 turn_cut: false,
                 continued: false,
@@ -300,6 +327,5 @@ impl Env {
                 writer_life: None,
             });
         }
-        Ok(())
     }
 }

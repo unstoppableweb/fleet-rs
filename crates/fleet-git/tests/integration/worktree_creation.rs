@@ -692,6 +692,45 @@ exec git "$@""#;
     Ok(())
 }
 
+/// A setting can tell Git to trust a file with the old size and the old file time.
+#[tokio::test]
+async fn a_removal_sees_an_edit_that_a_setting_hides() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let fx = fixture().await?;
+    for (key, value) in [("core.checkStat", "minimal"), ("core.trustctime", "false")] {
+        let path = add_wt(&fx, value).await?;
+        let file = path.join("README");
+        let write = |text: &str| -> Result<i64> {
+            std::fs::write(&file, text)?;
+            let old = std::time::UNIX_EPOCH + Duration::from_mins(25_000_000);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(old)?;
+            Ok(file.metadata()?.ctime())
+        };
+        let before = write("hello\n")?;
+        git(&path, &["update-index", "--refresh"])?;
+        git(&path, &["config", key, value])?;
+        // Git compares the change time in seconds.
+        while write("jello\n")? == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let background = fleet_git::status::status(&fx.runner, &path, P).await?;
+        assert!(
+            !background.is_dirty(),
+            "{key}: only a deletion pays for the look"
+        );
+        let (_, names, _) = status_for_removal(&fx.runner, &path).await?;
+        assert_eq!(names, [std::path::PathBuf::from("README")], "{key}");
+        let reuse = check_reset(&fx.runner, &path, &[], Reset::Recycled).await;
+        let reuse = reuse.err().context(key)?.to_string();
+        assert!(reuse.contains("README"), "{key}: {reuse}");
+        git(&path, &["config", "--unset", key])?;
+    }
+    Ok(())
+}
+
 /// The check before a reuse of a recycled checkout; a removal uses the same look.
 #[tokio::test]
 async fn an_ignored_file_in_the_main_folder_refuses() -> Result<()> {

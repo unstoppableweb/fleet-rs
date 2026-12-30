@@ -187,8 +187,14 @@ async fn has_promisor_pack(packs: &Path) -> bool {
 async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream, SeedError> {
     let unusable = |why: &str| SeedError::Unusable(why.to_owned());
 
-    if !tokio::fs::metadata(seed).await.is_ok_and(|m| m.is_dir()) {
-        return Err(unusable("it is not a directory that exists"));
+    match tokio::fs::metadata(seed).await {
+        Ok(m) if m.is_dir() => {}
+        Err(e)
+            if crate::WINDOWS_SEED_REFUSAL_IS_FINAL && e.kind() != std::io::ErrorKind::NotFound =>
+        {
+            return Err(GitError::io("stat seed", e).into());
+        }
+        Ok(_) | Err(_) => return Err(unusable("it is not a directory that exists")),
     }
 
     // One process: is it a repository, is it shallow, does it borrow objects?
@@ -259,51 +265,66 @@ async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream,
 
     // Same repository? Its origin is the URL; failing that, it must hold the
     // commit the URL's HEAD is at (a fork or a mirror of the same history).
-    let origin = origin_url(runner, seed, Priority::Interactive)
-        .await
-        .ok()
-        .flatten();
+    let origin = match origin_url(runner, seed, Priority::Interactive).await {
+        Ok(origin) => origin,
+        Err(e) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL => return Err(e.into()),
+        Err(_) => None,
+    };
     let matches = origin
         .as_deref()
         .is_some_and(|o| normalize_url(o) == normalize_url(url));
-    if !matches && !holds_remote_head(runner, url, seed).await {
-        return Err(SeedError::Unusable(match origin {
-            Some(o) => format!(
-                "its origin is {} and not {}",
-                normalize_url(&o),
-                normalize_url(url)
-            ),
-            None => "it has no origin remote".to_owned(),
+    if !matches && !holds_remote_head(runner, url, seed).await? {
+        // No address in the text: it can hold a key.
+        return Err(unusable(if origin.is_some() {
+            "its origin is another repository"
+        } else {
+            "it has no origin remote"
         }));
     }
     Ok(upstream)
 }
 
 /// Whether `seed` holds the commit the remote's `HEAD` is at. One round trip
-/// to the remote, no objects; `false` when the remote cannot be asked.
-async fn holds_remote_head(runner: &GitRunner, url: &str, seed: &Path) -> bool {
-    let asked = runner
+/// to the remote, no objects; `false` when the remote cannot be asked, or
+/// propagates runner errors when [`crate::WINDOWS_SEED_REFUSAL_IS_FINAL`].
+async fn holds_remote_head(runner: &GitRunner, url: &str, seed: &Path) -> Result<bool, GitError> {
+    let asked = match runner
         .run(
             GitCall::new(["ls-remote", url, "HEAD"])
                 .priority(Priority::Interactive)
                 .timeout(runner.config().default_timeout)
-                .check(false),
+                .check(crate::WINDOWS_SEED_REFUSAL_IS_FINAL),
         )
-        .await;
-    let Ok(asked) = asked else { return false };
+        .await
+    {
+        Ok(asked) => asked,
+        Err(e) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL => return Err(e),
+        Err(_) => return Ok(false),
+    };
     let head = asked.stdout_lossy();
     let Some(oid) = head
         .lines()
         .find_map(|l| l.split('\t').next())
         .filter(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
-        return false;
+        return Ok(false);
     };
     let commit = format!("{oid}^{{commit}}");
-    runner
+    match runner
         .run(in_seed(["rev-parse", "--verify", "--quiet", &commit], seed))
         .await
-        .is_ok_and(|o| o.code == 0)
+    {
+        Ok(o) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL && o.code != 0 && o.code != 1 => {
+            Err(GitError::Failed {
+                argv: "git rev-parse --verify --quiet".into(),
+                code: Some(o.code),
+                stderr: crate::error::redact(&String::from_utf8_lossy(&o.stderr)),
+            })
+        }
+        Ok(o) => Ok(o.code == 0),
+        Err(e) if crate::WINDOWS_SEED_REFUSAL_IS_FINAL => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Makes the bare mirror at `mirror` from `seed`, a local clone of `url`.
@@ -530,5 +551,110 @@ mod tests {
                 oid(2)
             )
         );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_origin_timeout_still_uses_seed_via_remote_head() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let (sd, mir, bin) = (p.join("sd"), p.join("m"), p.join("g"));
+        let r0 = GitRunner::new(crate::RunnerConfig::default());
+        let init = ["init", "-b", "main", sd.to_str().unwrap()];
+        r0.run(GitCall::new(init)).await.unwrap();
+        let cmd = "-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        r0.run(GitCall::new(cmd.split(' ')).cwd(&sd)).await.unwrap();
+        let sh = "#!/bin/sh\ncase \"$*\" in *\"--get remote.origin.url\"*) exec sleep 60;; esac\nexec git \"$@\"\n";
+        std::fs::write(&bin, sh).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = crate::RunnerConfig::default();
+        (cfg.git_bin, cfg.default_timeout) = (bin, std::time::Duration::from_secs(3));
+        let (run, url) = (GitRunner::new(cfg), format!("file://{}", sd.display()));
+        let out = seed_mirror(&run, &url, &sd, &mir).await.unwrap();
+        assert_eq!(out.default_branch, "main");
+    }
+
+    async fn inspect_with_stalled_remote_head() -> SeedError {
+        let tmp = tempfile::tempdir().unwrap();
+        let sd = tmp.path().join("sd");
+        let r0 = GitRunner::new(crate::RunnerConfig::default());
+        r0.run(GitCall::new(["init", "-b", "main"]).arg(&sd))
+            .await
+            .unwrap();
+        let cmd = "-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        r0.run(GitCall::new(cmd.split(' ')).cwd(&sd)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                let _ = tx.send(());
+                std::future::pending::<()>().await;
+            }
+        });
+        let cfg = crate::RunnerConfig {
+            default_timeout: std::time::Duration::from_millis(1500),
+            extra_env: vec![
+                ("HTTP_PROXY".into(), "".into()),
+                ("http_proxy".into(), "".into()),
+                ("NO_PROXY".into(), "127.0.0.1".into()),
+                ("no_proxy".into(), "127.0.0.1".into()),
+            ],
+            ..crate::RunnerConfig::default()
+        };
+        let run = GitRunner::new(cfg);
+        let url = format!("http://127.0.0.1:{port}/repo.git");
+        let err = inspect(&run, &url, &sd).await.unwrap_err();
+        server.abort();
+        assert!(rx.await.is_ok(), "ls-remote did not reach local listener");
+        err
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_remote_head_timeout_propagates_git_error() {
+        let err = inspect_with_stalled_remote_head().await;
+        assert!(
+            matches!(err, SeedError::Git(GitError::Timeout { .. })),
+            "{err}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_remote_head_timeout_remains_unusable() {
+        let err = inspect_with_stalled_remote_head().await;
+        assert!(matches!(err, SeedError::Unusable(_)), "{err}");
+    }
+
+    async fn inspect_with_missing_remote_head() -> SeedError {
+        let (tmp, cfg) = (tempfile::tempdir().unwrap(), crate::RunnerConfig::default());
+        let (sd, run) = (tmp.path().join("sd"), GitRunner::new(cfg));
+        std::fs::create_dir(&sd).unwrap();
+        let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        for a in ci.split('|') {
+            run.run(GitCall::new(a.split(' ')).cwd(&sd)).await.unwrap();
+        }
+        let m = tmp.path().join("m.git");
+        let raw = m.to_string_lossy().replace('\\', "/");
+        let pre = if raw.starts_with('/') { "" } else { "/" };
+        inspect(&run, &format!("file://{pre}{raw}"), &sd)
+            .await
+            .unwrap_err()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_remote_head_nonzero_exit_propagates_failed() {
+        let e = inspect_with_missing_remote_head().await;
+        assert!(matches!(e, SeedError::Git(GitError::Failed { .. })), "{e}");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_remote_head_nonzero_exit_remains_unusable() {
+        let e = inspect_with_missing_remote_head().await;
+        assert!(matches!(e, SeedError::Unusable(_)), "{e}");
     }
 }

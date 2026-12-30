@@ -47,6 +47,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+#[path = "../../../../tests/support/dead_addr.rs"]
+mod dead_addr;
+
 #[derive(Default)]
 struct TestVault {
     values: Mutex<HashMap<String, String>>,
@@ -1061,10 +1064,7 @@ async fn discovery_errors_name_the_server_url_and_initialize_probe_steps() {
     let provider = ProviderStub::start(3600).await;
     provider.stats.slack_shape.store(true, Ordering::SeqCst);
     let rig = Rig::new().await;
-    // Bound, but it does not listen: it refuses, and nobody else gets the port.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let closed = socket.local_addr().unwrap().port();
+    let (_port, dead) = dead_addr::dead_addr().await;
     let cases = [
         (
             "public-http",
@@ -1073,7 +1073,7 @@ async fn discovery_errors_name_the_server_url_and_initialize_probe_steps() {
         ),
         (
             "closed-port",
-            format!("http://127.0.0.1:{closed}/mcp"),
+            format!("http://{dead}/mcp"),
             "discovery failed: initialize probe: OAuth network request failed",
         ),
         (

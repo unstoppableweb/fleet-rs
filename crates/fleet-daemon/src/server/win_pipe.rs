@@ -5,8 +5,7 @@ use std::io::Read as _;
 use std::mem::{MaybeUninit, size_of};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, ptr};
 
 use fleet_core::win_fs::{
@@ -157,31 +156,72 @@ impl BindError {
 
 /// Listens on a local Windows named pipe for the current user account.
 ///
-/// `_anchor` stays open in the disconnected state for the listener's lifetime,
+/// `anchor` stays open in the disconnected state for the listener's lifetime,
 /// keeping the pipe name and owner-only DACL pinned while standby instances
-/// rotate or retry. Field order drops `standby` before `_anchor`.
+/// rotate or retry. Explicit `Drop` calls `close_handles`, dropping `standby`
+/// before `anchor`.
 #[derive(Debug)]
 pub(super) struct WinPipeListener {
     pipe: PathBuf,
     sd: OwnerOnlySd,
     standby: Option<NamedPipeServer>,
-    _anchor: OwnedHandle,
+    anchor: Option<OwnedHandle>,
 }
 
 pub(super) type BindResult = Result<WinPipeListener, BindError>;
+
+pub(super) const CLOSE_WAIT_LIMIT: Duration = Duration::from_millis(250);
 
 impl WinPipeListener {
     pub(super) fn bind(pipe: PathBuf) -> BindResult {
         use BindStage as S;
         let sd = OwnerOnlySd::for_user_ace("A;;GA").map_err(|e| BindError(S::Descriptor, e))?;
-        let anchor = bind_anchor(&pipe, &sd)?;
+        let anchor = Some(bind_anchor(&pipe, &sd)?);
         let standby = Some(mk_pipe(&pipe, &sd).map_err(|e| BindError(S::StandbyCreate, e))?);
         Ok(Self {
             pipe,
             sd,
             standby,
-            _anchor: anchor,
+            anchor,
         })
+    }
+
+    pub(super) fn close_handles(&mut self) {
+        if let Some(s) = self.standby.take() {
+            let _ = s.disconnect();
+        }
+        self.anchor = None;
+    }
+
+    pub(super) fn close_blocking(&mut self, poll: bool) {
+        self.close_handles();
+        // Skip polling when inline or unwinding so drop cannot stall shutdown/panic.
+        if !poll || std::thread::panicking() {
+            return;
+        }
+        #[cfg(test)]
+        let dl = Instant::now() + tests::close_wait();
+        #[cfg(not(test))]
+        let dl = Instant::now() + CLOSE_WAIT_LIMIT;
+        loop {
+            match probe_pipe_is_live_until(&self.pipe, Some(dl)) {
+                Ok(false) => return,
+                Ok(true) if Instant::now() < dl => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < dl => {}
+                Ok(true) => {
+                    return tracing::warn!(
+                        pipe = %self.pipe.display(),
+                        state = "live_at_deadline",
+                        "pipe still live"
+                    );
+                }
+                Err(e) => return tracing::warn!(kind = ?e.kind(), "named pipe close probe failed"),
+            }
+            let rem = dl.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+        }
     }
 
     fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
@@ -208,6 +248,12 @@ impl WinPipeListener {
             Err(error) => tracing::debug!(%error, "deferred next named-pipe instance"),
         }
         Ok((conn, accepted_at))
+    }
+}
+
+impl Drop for WinPipeListener {
+    fn drop(&mut self) {
+        self.close_handles();
     }
 }
 
@@ -641,19 +687,29 @@ pub(super) fn verify_and_classify_peer(
     ))
 }
 
+/// Checks whether the current daemon process belongs to any Windows job object.
+pub(crate) fn current_process_in_job() -> bool {
+    in_job_raw(None, None).unwrap_or(false)
+}
+fn in_job_raw(h: Option<BorrowedHandle<'_>>, job: Option<&OwnedHandle>) -> io::Result<bool> {
+    let mut v = 0i32;
+    let j = job.map_or(ptr::null_mut(), |j| j.as_raw_handle().cast());
+    // SAFETY: `h` or `GetCurrentProcess()` is valid; `j` is null or a valid job handle.
+    let ok = unsafe {
+        let p = h.map_or_else(|| GetCurrentProcess(), |h| h.as_raw_handle().cast());
+        IsProcessInJob(p, j, &raw mut v)
+    };
+    (ok != 0)
+        .then_some(v != 0)
+        .ok_or_else(io::Error::last_os_error)
+}
+
 /// Checks whether process `h` belongs to `job`.
 pub(super) fn process_in_job(
     h: BorrowedHandle<'_>,
     job: Option<&OwnedHandle>,
 ) -> io::Result<Option<bool>> {
-    let Some(job) = job else {
-        return Ok(None);
-    };
-    let (mut in_job, p, j) = (0i32, h.as_raw_handle().cast(), job.as_raw_handle().cast());
-    // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
-    let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
-    ok.then_some(Some(in_job != 0))
-        .ok_or_else(io::Error::last_os_error)
+    job.map(|j| in_job_raw(Some(h), Some(j))).transpose()
 }
 /// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
 pub(super) fn console_process_ids() -> Option<Vec<u32>> {
@@ -684,6 +740,10 @@ pub(super) fn console_process_ids() -> Option<Vec<u32>> {
 }
 /// Probes whether a same-user server owns `path`, retrying `ERROR_PIPE_BUSY` briefly.
 pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
+    probe_pipe_is_live_until(path, None)
+}
+
+fn probe_pipe_is_live_until(path: &Path, deadline: Option<Instant>) -> io::Result<bool> {
     let wide = encode_wide_nul(path.as_os_str())?;
     let busy = || io::Error::new(io::ErrorKind::WouldBlock, "pipe busy; owner unverified");
     let (wp, nul, z) = (wide.as_ptr(), ptr::null(), ptr::null_mut());
@@ -705,8 +765,18 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
                 ));
             }
             231 if attempt < 4 => {
+                let wait_ms = match deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem < Duration::from_millis(1) {
+                            return Err(busy());
+                        }
+                        u32::try_from(rem.as_millis()).unwrap_or(20).min(20)
+                    }
+                    None => 20,
+                };
                 // SAFETY: `wp` is a valid NUL-terminated UTF-16 pipe name; next loop re-opens.
-                let _ = unsafe { WaitNamedPipeW(wp, 20) };
+                let _ = unsafe { WaitNamedPipeW(wp, wait_ms) };
             }
             231 => return Err(busy()),
             e => return Err(io::Error::from_raw_os_error(i32::try_from(e).unwrap_or(0))),
@@ -1463,5 +1533,80 @@ mod tests {
             .unwrap();
         let _enter = rt2.enter();
         let _rebound = WinPipeListener::bind(pipe).unwrap();
+    }
+
+    thread_local! {
+        static CLOSE_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    }
+    pub(super) fn close_wait() -> Duration {
+        CLOSE_WAIT
+            .with(std::cell::Cell::get)
+            .unwrap_or(CLOSE_WAIT_LIMIT)
+    }
+
+    #[tokio::test]
+    async fn close_blocking_disconnects_early_reader_and_warns_at_deadline() {
+        let wait = Duration::from_secs(5);
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let mut acc = Box::pin(l1.accept());
+        tokio::select! {
+            _ = &mut acc => panic!("accept should wait for client"),
+            () = tokio::task::yield_now() => {}
+        }
+        let mut cli = ClientOptions::new().open(&pipe).unwrap();
+        let rd = tokio::spawn(async move { cli.read(&mut [0u8; 8]).await });
+        tokio::task::yield_now().await;
+        drop(acc);
+        let tr = l1.standby.as_ref().unwrap().try_read(&mut [0u8; 1]);
+        assert!(
+            matches!(tr, Err(ref e) if e.kind() == K::WouldBlock),
+            "got {tr:?}"
+        );
+        tokio::time::timeout(
+            wait,
+            tokio::task::spawn_blocking(move || l1.close_blocking(true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!probe_pipe_is_live(&pipe).unwrap());
+        let r = tokio::time::timeout(Duration::from_secs(2), rd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(r, Ok(0)) || r.is_err());
+
+        let pipe2 = generate_pipe_path();
+        let mut l2 = WinPipeListener::bind(pipe2.clone()).unwrap();
+        let extra = mk_pipe(&pipe2, &l2.sd).unwrap();
+        let t0 = Instant::now();
+        let text = tokio::time::timeout(
+            wait,
+            tokio::task::spawn_blocking(move || {
+                let logs = crate::secrets::log_capture::logs();
+                CLOSE_WAIT.with(|c| c.set(Some(Duration::ZERO)));
+                l2.close_blocking(true);
+                CLOSE_WAIT.with(|c| c.set(None));
+                logs.text()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1) && text.contains("live_at_deadline"));
+        drop(extra);
+        assert!(!probe_pipe_is_live(&pipe2).unwrap());
+
+        let pipe3 = generate_pipe_path();
+        let sd3 = OwnerOnlySd::for_user_ace("A;;GA").unwrap();
+        let _srv3 = mk_pipe(&pipe3, &sd3).unwrap();
+        let _cli3 = ClientOptions::new().open(&pipe3).unwrap();
+        for off in [Duration::ZERO, Duration::from_micros(500)] {
+            let tb = Instant::now();
+            let busy_err = probe_pipe_is_live_until(&pipe3, Some(tb + off)).unwrap_err();
+            assert_eq!(busy_err.kind(), K::WouldBlock);
+            assert!(tb.elapsed() < Duration::from_millis(50));
+        }
     }
 }

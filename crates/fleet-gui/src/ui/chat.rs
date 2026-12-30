@@ -405,6 +405,10 @@ pub struct ApprovalChoice {
 pub struct ApprovalCard {
     title: SharedString,
     detail: Option<SharedString>,
+    pub(crate) warning: Option<AnyElement>,
+    pub(crate) input: Option<AnyElement>,
+    /// The buttons keep their places but do nothing until the card is measured.
+    pub(crate) measuring: bool,
     preview: Option<AnyElement>,
     field: Option<AnyElement>,
     choices: SmallVec<[(ApprovalChoice, ClickHandler); 4]>,
@@ -417,6 +421,9 @@ impl ApprovalCard {
         Self {
             title: title.into(),
             detail: None,
+            warning: None,
+            input: None,
+            measuring: false,
             preview: None,
             field: None,
             choices: SmallVec::new(),
@@ -460,21 +467,29 @@ impl RenderOnce for ApprovalCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         let hw = hairline(window);
-        let buttons = self
-            .choices
+        // A long label takes rows of its own: last, so that the short ones share a row.
+        let mut choices: Vec<_> = self.choices.into_iter().enumerate().collect();
+        choices.sort_by_key(|(_, (choice, _))| choice.label.len() > 40);
+        let buttons = choices
             .into_iter()
-            .enumerate()
+            // The number in the id stays the place in which the choice was added.
             .map(|(ix, (choice, on_click))| {
-                Button::new(("approval-choice", ix), choice.label)
+                let mut button = Button::new((choice.id, ix), choice.label)
                     .variant(choice.variant)
                     .size(ButtonSize::Compact)
-                    .on_click(on_click)
+                    .disabled(self.measuring)
+                    .on_click(on_click);
+                button.wraps = true;
+                button
             });
+        let title = div().medium().truncate().text_color(t.fg_primary);
         div()
+            .debug_selector(|| "approval-card".into())
             .w_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(space::ITEM))
+            .gap(px(space::INLINE))
             .p(px(space::ITEM))
             .rounded(px(radius::LG))
             .hairline(hw)
@@ -482,6 +497,7 @@ impl RenderOnce for ApprovalCard {
             .bg(t.bg_primary)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_start()
@@ -503,17 +519,20 @@ impl RenderOnce for ApprovalCard {
                             .flex_row()
                             .flex_wrap()
                             .gap_x(px(6.))
-                            .child(div().medium().text_color(t.fg_primary).child(self.title))
+                            .child(title.child(self.title))
                             .children(
                                 self.detail
                                     .map(|d| div().text_color(t.fg_tertiary).child(d)),
                             ),
                     ),
             )
+            .children(self.warning)
             .children(self.preview)
+            .children(self.input)
             .children(self.field)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .flex_wrap()

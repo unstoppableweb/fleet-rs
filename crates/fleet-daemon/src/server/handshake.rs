@@ -43,6 +43,7 @@ pub(super) struct Accepted {
     /// Who the peer is (its process tree and any session proof).
     pub(super) caller: Caller,
     pub(super) lifecycle_caller: Caller,
+    pub(super) direct_proof: bool,
     pub(super) tool_credential_generation: Option<u64>,
 }
 
@@ -335,7 +336,20 @@ async fn exchange(
     };
 
     let mut manifest = Manifest::current();
-    manifest.methods.retain(|method| method != "run_extension");
+    let caller = policy_caller(&lifecycle_caller, hello.client.kind);
+    if !super::EXTENSION_SOCKET
+        || !cfg!(all(
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ))
+        || !matches!(caller, Caller::Person | Caller::Session(_))
+        || !matches!(
+            hello.client.kind,
+            fleet_protocol::ClientKind::Cli | fleet_protocol::ClientKind::Gui
+        )
+    {
+        manifest.methods.retain(|method| method != "run_extension");
+    }
     let welcome = ServerMessage::Welcome(Welcome {
         protocol,
         epoch: shared.kernel.bus().epoch(),
@@ -344,16 +358,21 @@ async fn exchange(
     });
     send_msg(writer, codec, &welcome, deadline).await?;
     Ok(Accepted {
-        caller: policy_caller(&lifecycle_caller, hello.client.kind),
+        caller,
         hello,
         protocol,
         codec,
         lifecycle_caller,
+        direct_proof: direct_proof(person_proof, session_check),
         tool_credential_generation: match session_check {
             Some(ProofCheck::Valid(_, generation)) => Some(generation),
             _ => None,
         },
     })
+}
+
+fn direct_proof(person_proof: bool, session: Option<ProofCheck>) -> bool {
+    person_proof && session.is_none()
 }
 
 const UNVERIFIED_OTHER: Caller = Caller::Unverified {
@@ -556,6 +575,11 @@ mod tests {
         // (a non-descendant there) proving the inherited credential is its
         // person; with no proof, or another, it is unverified.
         let shared = PeerClass::SharedSession;
+        assert!(super::direct_proof(true, None));
+        assert!(!super::direct_proof(false, None));
+        for local in [true, false] {
+            assert!(!super::direct_proof(local, Some(ProofCheck::Inherited)));
+        }
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Inherited), CLI, served(&[])),
             Caller::Person

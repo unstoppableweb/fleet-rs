@@ -279,6 +279,33 @@ pub(in crate::broker_delivery) fn apply(
         && matches!(end.evidence, EndEvidence::Waiting(_))
         && current.phase == OwnerPhase::WaitExpiring
         && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
+    // The IDs of one process grow: a turn of the agent since this end began refuses it, also when
+    // that turn is over. An ID above a new one is of a process before the clock was set back.
+    // The newest mark of the session is enough: the marks of a session stand in their order.
+    if previous_wait.is_some()
+        && current.phase == OwnerPhase::Waiting
+        && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+            if record.status == DelegationStatus::Completed)
+        && conn
+            .prepare_cached(
+                "SELECT operation_id BETWEEN ?1 AND ?3 FROM broker_delivery_owner_operations
+                 WHERE session_id = ?2 AND session_incarnation = ?4 AND kind = 'provider_fence'
+                 ORDER BY sequence DESC LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    end.operation,
+                    end.session.as_uuid(),
+                    Uuid::now_v7(),
+                    owner.incarnation
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false)
+    {
+        return Err(refused("provider_turn_busy"));
+    }
     let revision = owner
         .revision
         .checked_add(1)
@@ -347,6 +374,9 @@ pub(in crate::broker_delivery) fn apply(
             ":restarting": restarting,
         })?;
     if changed != 1 {
+        if previous_wait.is_some() && current.provider_fence.is_some() {
+            return Err(refused("provider_turn_busy"));
+        }
         return Err(refused("end_unconfirmed"));
     }
     if matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {
@@ -380,8 +410,15 @@ pub(in crate::broker_delivery) fn apply(
         .execute(params![end.session.as_bytes(), end.turn.turn.as_bytes()])?;
     }
     if reservation.is_none() || !matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {
+        // The owner update above accepts this end only if every attempt of the turn was refused.
+        let unsent = matches!(end.evidence, EndEvidence::DefinitelyUnsent(_))
+            && fence.is_none()
+            && current.provider_fence.is_none()
+            && crate::kv::hosted_message(conn, end.session, end.turn.turn)?.is_none();
         conn.prepare_cached(
-            "UPDATE broker_delivery_owner_operations SET person_ended_at = ?4
+            "UPDATE broker_delivery_owner_operations SET person_ended_at = ?4,
+                 person_verdict = CASE WHEN ?6 THEN COALESCE(person_verdict, 'unsent')
+                                       ELSE person_verdict END
              WHERE reservation_id IS ?1 AND person_turn = ?2 AND session_id = ?3
                AND session_incarnation = ?5 AND person_ended_at IS NULL",
         )?
@@ -390,7 +427,8 @@ pub(in crate::broker_delivery) fn apply(
             end.turn.turn.as_uuid(),
             end.session.as_uuid(),
             fleet_core::Timestamp::now().0,
-            owner.incarnation
+            owner.incarnation,
+            unsent
         ])?;
     }
     if let EndDisposition::Settle { record, report } = &end.disposition {

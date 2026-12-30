@@ -418,6 +418,30 @@ async fn an_open_git_operation_stays_until_its_owner_ends_it() -> TestResult {
     Ok(())
 }
 
+/// Also for the person. The answer names the folder that it would have taken.
+#[tokio::test]
+async fn a_forced_reuse_without_a_name_is_refused() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?.id;
+    let wt = env.worktree(project).await?;
+    env.kernel.worktrees.recycle(wt.id, true, false).await?;
+    std::fs::write(wt.path.join("README"), "mine")?;
+    let mut ctx = Env::ctx();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let params = serde_json::json!({"project": project, "create_if_none": true, "force": true});
+    let forced = serde_json::json!({"method": "reuse_worktree", "params": params});
+    let forced = serde_json::from_value(forced)?;
+    let refused = env.kernel.handle(&ctx, forced).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    let path = wt.path.to_string_lossy();
+    assert!(refused.message.contains(&*path), "{refused}");
+    assert_eq!(std::fs::read_to_string(wt.path.join("README"))?, "mine");
+    // Not claimed any more, and still recycled.
+    let undone = env.kernel.worktrees.recycle(wt.id, false, false).await?;
+    assert_eq!(undone.worktree.recyclable_since, None);
+    Ok(())
+}
+
 /// A program saves files when Fleet stops it: the reset does not start. After
 /// that, a retry without force keeps all work and stops no process.
 #[tokio::test]
@@ -482,6 +506,62 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     let again = reuse(failed.id, "next").await?.worktree;
     assert_eq!(again.state, WorktreeState::Ready);
     assert!(path.join("target/warm").exists());
+    Ok(())
+}
+
+/// A program that the reuse stops commits a submodule, after the preflight. The
+/// status is clean, and `git clean` would delete the files in the folder.
+#[tokio::test]
+async fn a_late_submodule_refuses_a_reuse_and_the_worktree_can_be_removed() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    let path = &wt.path;
+    let admin = git_admin(path)?;
+    let link = format!("160000,{},child", git(path, &["rev-parse", "HEAD"])?);
+    git(path, &["update-index", "--add", "--cacheinfo", &link])?;
+    git(path, &["commit", "-qm", "submodule"])?;
+    git(path, &["branch", "late"])?;
+    std::fs::copy(admin.join("index"), admin.join("index.late"))?;
+    git(path, &["reset", "-q", "--hard", "HEAD~1"])?;
+    std::fs::create_dir(path.join("child"))?;
+    svc.recycle(wt.id, true, false).await?;
+    let (up, a) = (env.root.join("up"), admin.display());
+    let head = format!("echo \"ref: refs/heads/late\" > \"{a}/HEAD\"");
+    let save =
+        format!("(cd /; mv \"{a}/index.late\" \"{a}/index\"); {head}; echo mine > child/note");
+    let script = format!(
+        "trap '{save}; exit' TERM; : > {}; sleep 60 & wait",
+        up.display()
+    );
+    let _saves = holder(path, &script)?;
+    tokio::time::timeout(WAIT, async {
+        while !up.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let request = reuse_request(project.id, Some(wt.id), "first");
+    let refused = svc.reuse(&Env::ctx(), reuse_origin(), request).await;
+    let text = refused.expect_err("a late submodule").message;
+    assert!(text.contains("does not support submodules"), "{text}");
+    assert_eq!(std::fs::read(path.join("child/note"))?, b"mine\n");
+    let rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let failed = &rows.items[0].worktree;
+    assert_eq!(failed.state, WorktreeState::Failed { reason: text });
+    // No reuse takes it, also not with force. A removal can.
+    let mut request = reuse_request(project.id, Some(failed.id), "next");
+    request.force = true;
+    let refused = svc.reuse(&Env::ctx(), reuse_origin(), request).await;
+    let text = refused.expect_err("force").message;
+    assert!(text.contains("does not support submodules"), "{text}");
+    let kept = svc.remove(failed.id, false).await;
+    let kept = kept.expect_err("files in the folder").message;
+    assert!(kept.contains("/child. Move its files out"), "{kept}");
+    assert_eq!(std::fs::read(path.join("child/note"))?, b"mine\n");
+    svc.remove(failed.id, true).await?;
+    assert!(!path.exists());
     Ok(())
 }
 

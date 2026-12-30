@@ -19,8 +19,8 @@
 //! Lifetime: Canopy's, per session instead of per worktree. Sent files stay
 //! as long as the session's transcript can show them; the folder goes when
 //! the session or its worktree is gone ([`Attachments::sweep`], after a
-//! worktree or project removal and at start). Uploads that were never sent
-//! go when the session stops and after a day.
+//! worktree or project removal, at start and each hour). Uploads that were
+//! never sent are removed after a day.
 //!
 //! Every filesystem step runs on tokio's blocking pool.
 
@@ -32,6 +32,7 @@ mod ops;
 pub(crate) use directory::Directory;
 #[cfg(windows)]
 pub use ops::AttachmentSweepSummary;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
@@ -43,7 +44,7 @@ use std::time::{Duration, SystemTime};
 
 use compact_str::CompactString;
 use fleet_core::SessionId;
-use fleet_core::attachment::paths::SourceLocation;
+use fleet_core::attachment::paths::{SourceLocation, same_path};
 use fleet_core::attachment::{
     Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
     MAX_PER_MESSAGE, SNIFF_BYTES, Size, classify, disk_name,
@@ -62,6 +63,9 @@ use crate::worktrees::ledger::{KeyGuard, KeyedLocks};
 const STAGED: &str = "staged";
 /// How long an upload that was never sent is kept.
 pub const STAGED_MAX_AGE: Duration = Duration::from_hours(24);
+/// Folders that a pass holds open together. Each takes up to two open files, and macOS can limit
+/// Fleet to 10,240 in all.
+const SWEEP_GROUP: usize = 64;
 /// Most `-N` suffixes tried for a free name.
 const MAX_SUFFIX: u32 = 999;
 
@@ -110,6 +114,10 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    /// One upload at a time for each session, or two of them pass the limit together.
+    #[cfg(any(unix, test))]
+    uploads: Arc<KeyedLocks>,
+    pub(crate) sweep_requested: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
     #[cfg(test)]
@@ -284,6 +292,9 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            #[cfg(any(unix, test))]
+            uploads: Arc::default(),
+            sweep_requested: Arc::default(),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
             #[cfg(test)]
@@ -574,6 +585,8 @@ impl Attachments {
             + Send
             + 'static,
     {
+        #[cfg(windows)]
+        reject_unc_requests(&input.attachments)?;
         if input.attachments.len() > MAX_PER_MESSAGE {
             return Err(ServiceError::invalid(format!(
                 "{} files attached; a message can carry at most {MAX_PER_MESSAGE}",
@@ -728,7 +741,9 @@ impl Attachments {
             }
             #[cfg(test)]
             self.note_caller_path_probe();
-            let stored = [Some(&*dir.path), Some(&*staged)].contains(&request.path.parent());
+            let stored = [&dir.path, &staged]
+                .iter()
+                .any(|d| same_parent(&request.path, d));
             if stored_only && !stored {
                 return Err(read_failure(io::ErrorKind::PermissionDenied.into()));
             }
@@ -742,13 +757,13 @@ impl Attachments {
                 .map_err(read_failure)?;
             let real = admitted.path().to_path_buf();
             let leaf = real.file_name();
-            let staging = (real.parent() == Some(staged.as_path()))
+            let staging = same_parent(&real, &staged)
                 .then(|| dir.child(STAGED))
                 .transpose()
                 .map_err(read_failure)?;
             let owned = staging
                 .as_ref()
-                .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
+                .or_else(|| same_parent(&real, &dir.path).then_some(&dir));
             let source = match owned {
                 Some(parent) => {
                     parent
@@ -761,6 +776,22 @@ impl Attachments {
                 None => admitted.open_regular(),
             }
             .map_err(|error| {
+                #[cfg(windows)]
+                if let Some(e) = error.get_ref()
+                    && e.is::<directory::OwLocked>()
+                {
+                    if stored_only || hide_diagnostics {
+                        return read_failure(io::ErrorKind::NotFound.into());
+                    }
+                    let raw = leaf.map_or("attachment".into(), OsStr::to_string_lossy);
+                    let name = if staging.is_some() { plain_name(&raw) } else { &raw };
+                    let req = request.name.as_deref().and_then(|n| display_name(n).ok());
+                    let name = req.as_deref().filter(|n| !n.contains(['/', '\\'])).unwrap_or(name);
+                    return ServiceError::invalid(format!(
+                        "{name}: Fleet can't send this upload, because an earlier crash left it read-only. Attach the original file again."
+                    ))
+                    .not_sent();
+                }
                 if error.kind() == io::ErrorKind::IsADirectory {
                     ServiceError::invalid(format!(
                         "cannot attach {shown}: it is a folder; attach the files in it"
@@ -788,6 +819,10 @@ impl Attachments {
             let file_name = real
                 .file_name()
                 .map_or_else(|| "attachment".into(), |n| n.to_string_lossy().into_owned());
+            let file_name = match staging {
+                Some(_) => plain_name(&file_name).to_owned(),
+                None => file_name,
+            };
             let (stored, file) = if let Some(staged) = staging {
                 // An upload: move it beside the sent ones.
                 let was = leaf.ok_or_else(refused_reference)?;
@@ -855,7 +890,7 @@ impl Attachments {
                     Arc::new(reopened)
                 };
                 (dir.path.join(to), source)
-            } else if real.parent() == Some(dir.path.as_path()) {
+            } else if same_parent(&real, &dir.path) {
                 // Already this session's (sent before): attach it again.
                 (real, Arc::new(source))
             } else {
@@ -941,9 +976,11 @@ impl Attachments {
             )));
         }
         let home = self.home.clone();
+        let turn = self.uploads.lock(session.to_string()).await;
         #[cfg(test)]
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             #[cfg(test)]
             this.note_session_dir_access();
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
@@ -961,7 +998,11 @@ impl Attachments {
                     "{waiting} uploads are waiting to be sent in this session; send or remove some first"
                 )));
             }
-            let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
+            // Never used again: an old reference must not find a later upload.
+            // The `_` marks the unique part: `disk_name` never writes one.
+            let unique = format!("{}-{}", uuid::Uuid::now_v7().simple(), disk_name(&name));
+            let leaf = OsString::from(disk_name(&unique).replacen('-', "_", 1));
+            let mut file = dir.create(&leaf.to_string_lossy())
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
                 let expected =
@@ -990,23 +1031,19 @@ impl Attachments {
         .map_err(|e| ServiceError::internal(format!("attachment task: {e}")))?
     }
 
-    /// Removes `session`'s uploads that were never sent (it stopped).
-    pub async fn discard_staged(&self, session: SessionId) {
-        let store = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_ok(
-                store
-                    .cleanup_root()
-                    .and_then(|root| root.folder(session)?.stop()),
-            )
-        })
-        .await;
-    }
-
     pub(crate) async fn staged_uploads(
         &self,
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+        self.staged_uploads_for(session, send, false).await
+    }
+
+    pub(crate) async fn staged_uploads_for(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+        hide_details: bool,
     ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
@@ -1016,14 +1053,29 @@ impl Attachments {
                 "attachment delivery is unavailable on this platform",
             ));
         }
-        self.staged_uploads_local(session, send).await
+        self.staged_uploads_local_for(session, send, hide_details, resolve_staged)
+            .await
     }
 
+    #[cfg(test)]
     async fn staged_uploads_local(
         &self,
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
     ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+        self.staged_uploads_local_for(session, send, false, resolve_staged)
+            .await
+    }
+
+    async fn staged_uploads_local_for(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+        hide_details: bool,
+        resolve: impl Fn(&Path) -> io::Result<Option<PathBuf>> + Send + 'static,
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+        #[cfg(windows)]
+        reject_unc_requests(send.as_deref().unwrap_or(&[]))?;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(files) = send {
@@ -1041,12 +1093,18 @@ impl Attachments {
                 for file in files {
                     #[cfg(test)]
                     store.note_caller_path_probe();
-                    match file.path.canonicalize() {
-                        Ok(path) if path.parent() == Some(staged.as_path()) => {
-                            uploads.push((file.path, Some(path)));
+                    match resolve(&file.path).or_else(|e| {
+                        if !hide_details {
+                            return Err(e);
                         }
-                        Err(_) if file.path.parent() == Some(staged.as_path()) => {
-                            uploads.push((file.path, None));
+                        tracing::debug!(error = %e, "could not check staged upload");
+                        Ok(None)
+                    })? {
+                        Some(path) if same_parent(&path, &staged) => {
+                            uploads.push((file, Some(path)));
+                        }
+                        None if same_parent(&file.path, &staged) => {
+                            uploads.push((file, None));
                         }
                         _ => {}
                     }
@@ -1055,10 +1113,21 @@ impl Attachments {
                     return Ok(None);
                 }
                 let lock = dir.try_lock_staged_shared()?;
-                if uploads.into_iter().any(|(path, resolved)| {
-                    resolved.is_none() || path.canonicalize().ok() != resolved
+                if hide_details {
+                    return Ok(Some(lock));
+                }
+                let mut err = None;
+                if let Some((file, _)) = uploads.iter().find(|(file, res)| {
+                    res.as_deref().is_none_or(|e| {
+                        let p = resolve(&file.path).map_err(|e| err = Some(e)).ok();
+                        !p.flatten().is_some_and(|p| same_path(&p, e))
+                    })
                 }) {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                    err.map_or(Ok(()), Err)?;
+                    let leaf = file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let name = file.name.as_deref().unwrap_or_else(|| plain_name(&leaf));
+                    let gone = format!("staged upload gone: {name}");
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, gone));
                 }
                 return Ok(Some(lock));
             }
@@ -1078,7 +1147,7 @@ impl Attachments {
         .map_err(|error| ServiceError::internal(format!("attachment task: {error}")))?
         .map_err(|error: io::Error| match error.kind() {
             io::ErrorKind::WouldBlock => ServiceError::conflict("staged uploads are in use"),
-            io::ErrorKind::InvalidInput => ServiceError::invalid("staged upload gone").not_sent(),
+            io::ErrorKind::InvalidInput => ServiceError::invalid(error.to_string()).not_sent(),
             _ => internal("access staged uploads", &error),
         })
     }
@@ -1094,17 +1163,21 @@ impl Attachments {
         Ok(Arc::new(root))
     }
 
-    /// Pins listed folders not in use by a create until the sweep finishes.
-    pub(crate) async fn sweep_snapshot(&self) -> SweepSnapshot {
+    /// Pins listed folders not in use by a create until they are swept. Also says why others
+    /// could not be opened.
+    async fn sweep_snapshot(
+        &self,
+        group: Vec<(OsString, directory::EntryId)>,
+    ) -> (SweepSnapshot, Vec<io::ErrorKind>) {
         let store = self.clone();
         let creates = self.creates.clone();
         tokio::task::spawn_blocking(move || {
-            let Ok(root) = store.cleanup_root() else {
-                return Vec::new();
+            let mut failed = Vec::new();
+            let root = match store.cleanup_root() {
+                Ok(root) => root,
+                Err(e) => return (Vec::new(), vec![e.kind(); group.len()]),
             };
-            root.dir
-                .entries()
-                .unwrap_or_default()
+            let pinned = group
                 .into_iter()
                 .filter_map(|(name, ino)| {
                     let id: SessionId = name.to_str()?.parse().ok()?;
@@ -1113,11 +1186,12 @@ impl Attachments {
                         return None;
                     }
                     let reservation = creates.try_lock(key)?;
-                    let folder = root.folder(id).ok()?;
+                    let folder = root.folder(id).map_err(|e| failed.push(e.kind())).ok()?;
                     (directory::file_ino(&folder.dir.fd).ok() == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
-                .collect()
+                .collect();
+            (pinned, failed)
         })
         .await
         .unwrap_or_default()
@@ -1134,23 +1208,46 @@ impl Attachments {
             Some(id) => Some(self.hold_create(id).await),
             None => None,
         };
-        self.sweep(self.sweep_snapshot().await, keep).await
+        let gone = |id: &SessionId| !keep(*id);
+        self.sweep(|ids| std::future::ready(Some(ids.into_iter().filter(gone).collect())))
+            .await
     }
 
-    /// Removes the folders of sessions `keep` says are gone (the session row
+    /// Removes the folders of the sessions that `gone` answers (the session row
     /// or its worktree no longer exists), and uploads older than
     /// [`STAGED_MAX_AGE`] everywhere. Returns how many folders went.
-    ///
-    /// `keep` is asked once per session folder, on a blocking thread.
-    pub(crate) async fn sweep<F>(&self, folders: SweepSnapshot, keep: F) -> usize
+    pub(crate) async fn sweep<F>(&self, gone: impl Fn(Vec<SessionId>) -> F) -> usize
     where
-        F: Fn(SessionId) -> bool + Send + 'static,
+        F: Future<Output = Option<HashSet<SessionId>>>,
     {
+        let store = self.clone();
+        let list = move || store.cleanup_root()?.dir.entries();
+        let listed = tokio::task::spawn_blocking(list).await;
+        let listed = listed.unwrap_or_else(|_| Ok(Vec::new()));
+        let mut failed = Vec::from_iter(listed.as_ref().err().map(io::Error::kind));
+        let mut removed = 0;
+        for group in listed.unwrap_or_default().chunks(SWEEP_GROUP) {
+            // First pinned, then compared: a session can be created in between.
+            let (folders, unopened) = self.sweep_snapshot(group.to_vec()).await;
+            failed.extend(unopened);
+            let ids = folders.iter().map(|(id, _)| *id).collect();
+            let Some(gone) = gone(ids).await else { break };
+            removed += Self::sweep_group(folders, gone).await;
+        }
+        failed.retain(|kind| *kind != io::ErrorKind::NotFound);
+        if let Some(kind) = failed.first() {
+            let folders = failed.len();
+            tracing::warn!(folders, ?kind, "could not open attachment folders");
+        }
+        removed
+    }
+
+    async fn sweep_group(folders: SweepSnapshot, gone: HashSet<SessionId>) -> usize {
         tokio::task::spawn_blocking(move || {
             let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
             let mut removed = 0;
             for (id, (_reservation, folder)) in folders {
-                if keep(id) {
+                if !gone.contains(&id) {
                     if let Some(before) = cutoff {
                         cleanup_ok(folder.expire(before));
                     }
@@ -1215,6 +1312,32 @@ impl Undo {
 
 fn rollback_conflict() -> ServiceError {
     ServiceError::conflict("attachment rollback could not finish; check the files before retrying")
+}
+
+fn same_parent(p: &Path, d: &Path) -> bool {
+    p.parent().is_some_and(|x| same_path(x, d))
+}
+fn resolve_staged(p: &Path) -> io::Result<Option<PathBuf>> {
+    use io::ErrorKind::{InvalidFilename, NotADirectory, NotFound, PermissionDenied};
+    #[cfg(windows)]
+    let r = SourceLocation::resolve(p).map(SourceLocation::existing_path);
+    #[cfg(not(windows))]
+    let r = p.canonicalize().map(Some);
+    let ok = [NotFound, PermissionDenied, NotADirectory, InvalidFilename];
+    r.or_else(|e| ok.contains(&e.kind()).then_some(None).ok_or(e))
+}
+#[cfg(windows)]
+fn reject_unc_requests(items: &[AttachmentRequest]) -> ServiceResult<()> {
+    use fleet_core::{attachment::paths as p, file_uri::is_invalid_windows_component as bad};
+    let err = |m| ServiceError::invalid(m).not_sent();
+    for i in items {
+        p::reject_unc_or_device(&i.path).map_err(|e| err(e.to_string()))?;
+        let inv = |c| matches!(c, std::path::Component::Normal(s) if bad(&s.to_string_lossy()));
+        if i.path.components().any(inv) {
+            return Err(err("invalid Windows path component".into()));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses input whose content already carries attachment metadata: only
@@ -1464,6 +1587,13 @@ fn display_name(name: &str) -> ServiceResult<CompactString> {
     Ok(name.into())
 }
 
+/// A staged file's name without the unique part [`Attachments::stage`] adds.
+fn plain_name(leaf: &str) -> &str {
+    leaf.split_once('_')
+        .filter(|(id, _)| uuid::Uuid::try_parse(id).is_ok())
+        .map_or(leaf, |(_, name)| name)
+}
+
 fn internal(what: &str, e: &io::Error) -> ServiceError {
     ServiceError::internal(format!("could not {what}: {e}"))
 }
@@ -1471,11 +1601,12 @@ fn internal(what: &str, e: &io::Error) -> ServiceError {
 fn cleanup_ok(result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        #[cfg(windows)]
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && e.get_ref().is_none() => false,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock && e.get_ref().is_none() => false,
         Err(e) => {
-            tracing::warn!(kind = ?e.kind(), "could not remove attachments");
+            let kind = e.kind();
+            let skipped = e.downcast::<cleanup::Skipped>().ok().map(|count| count.0);
+            tracing::warn!(?kind, skipped, "could not remove attachments");
             false
         }
     }
@@ -1676,32 +1807,28 @@ mod tests {
             .stage_local(session, "note".into(), vec![1])
             .await
             .unwrap();
-        #[cfg(windows)]
-        let mut folder = store
+        let folder = store
             .cleanup_root()
             .unwrap()
             .folder_for_discard(session)
             .unwrap();
-        #[cfg(not(windows))]
-        let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
-        #[cfg(not(windows))]
-        let lock = folder.dir.try_lock_staged_exclusive().unwrap();
-        folder.stop().unwrap();
+        folder.expire(SystemTime::now() + STAGED_MAX_AGE).unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store
             .staged_uploads_local(session, files())
             .await
             .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
-        #[cfg(not(windows))]
-        drop(lock);
         drop(folder);
+        let again = store.stage_local(session, "note".into(), vec![2]).await;
+        assert_ne!(again.unwrap().path, upload.path);
         let missing = store
             .staged_uploads_local(session, files())
             .await
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidRequest);
         assert!(missing.not_sent);
+        assert_eq!(missing.message, "staged upload gone: note");
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
     }
@@ -1831,15 +1958,13 @@ mod tests {
         let _first = store.hold_create(first).await;
         Directory::session(base.path(), first).unwrap();
         Directory::session(base.path(), orphan).unwrap();
-        let snapshot = store.sweep_snapshot().await;
-        assert_eq!(
-            snapshot.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [orphan]
-        );
-        let second = store.hold_create(SessionId::new());
-        tokio::pin!(second);
-        assert!(futures::poll!(&mut second).is_ready());
-        assert_eq!(store.sweep(snapshot, |_| false).await, 1);
+        let gone = |ids: Vec<SessionId>| {
+            assert_eq!(ids, [orphan]);
+            let second = store.hold_create(SessionId::new());
+            assert!(futures::FutureExt::now_or_never(second).is_some());
+            all_gone(ids)
+        };
+        assert_eq!(store.sweep(gone).await, 1);
         assert!(store.session_dir(first).exists());
     }
 
@@ -1854,6 +1979,61 @@ mod tests {
         );
     }
 
+    async fn all_gone(ids: Vec<SessionId>) -> Option<HashSet<SessionId>> {
+        Some(ids.into_iter().collect())
+    }
+
+    #[tokio::test]
+    async fn a_pass_opens_one_group_of_folders_at_a_time() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        for _ in 0..=SWEEP_GROUP {
+            Directory::session(base.path(), SessionId::new()).unwrap();
+        }
+        // This one cannot be opened as a folder.
+        fs::write(store.session_dir(SessionId::new()), b"").unwrap();
+        let logs = crate::secrets::log_capture::logs();
+        let groups = parking_lot::Mutex::new(Vec::new());
+        let gone = |ids: Vec<SessionId>| {
+            groups.lock().push(ids.len());
+            all_gone(ids)
+        };
+        assert_eq!(store.sweep(gone).await, SWEEP_GROUP + 1);
+        let groups = groups.into_inner();
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert!(groups.iter().all(|open| *open <= SWEEP_GROUP), "{groups:?}");
+        let text = logs.text();
+        assert_eq!(text.matches("could not open attachment folders").count(), 1);
+        assert!(text.contains("folders=1"), "{text}");
+    }
+
+    /// The second one waits, then it reads the words of the limit.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn two_uploads_do_not_pass_the_limit_together() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let upload = || store.stage_local(session, "note".into(), vec![1]);
+        for _ in 1..MAX_STAGED_PER_SESSION {
+            upload().await.unwrap();
+        }
+        let turn = store.uploads.lock(session.to_string()).await;
+        let both = async { tokio::join!(upload(), upload()) };
+        tokio::pin!(both);
+        while !store.uploads.contended(&session.to_string()) {
+            assert!(futures::poll!(&mut both).is_pending(), "no upload waits");
+            tokio::task::yield_now().await;
+        }
+        drop(turn);
+        let (one, two) = both.await;
+        let refused = one.err().xor(two.err()).expect("one of them is refused");
+        assert_eq!(
+            refused.message,
+            "32 uploads are waiting to be sent in this session; send or remove some first"
+        );
+    }
+
     #[tokio::test]
     async fn orphan_pass_waits_for_uncommitted_initial_copies() {
         let base = tempfile::tempdir().unwrap();
@@ -1865,12 +2045,10 @@ mod tests {
         dir.create("note").unwrap().write_all(b"fixture").unwrap();
         drop(dir);
         let copy = folder.join("note");
-        let snapshot = store.sweep_snapshot().await;
-        assert_eq!(store.sweep(snapshot, |_| false).await, 0);
+        assert_eq!(store.sweep(all_gone).await, 0);
         assert!(copy.exists());
         drop(writing);
-        let snapshot = store.sweep_snapshot().await;
-        assert_eq!(store.sweep(snapshot, |_| false).await, 1);
+        assert_eq!(store.sweep(all_gone).await, 1);
         assert!(!folder.exists());
     }
 
@@ -1890,6 +2068,8 @@ mod tests {
         assert!(display_name("").is_err());
         assert!(display_name("a\nb").is_err());
         assert!(display_name(&"x".repeat(300)).is_err());
+        let old_upload = "00000000000000000000000000000000-report.txt";
+        assert_eq!(plain_name(old_upload), old_upload);
     }
 
     #[cfg(windows)]
@@ -2050,7 +2230,7 @@ mod tests {
             .await
             .unwrap();
         let pinned = store.cleanup_root().unwrap().folder(session).unwrap();
-        store.discard_staged(session).await;
+        fs::rename(pinned.dir.path.join(STAGED), base.path().join("old")).unwrap();
         let fresh = store
             .stage_local(session, "new.txt".into(), b"new".to_vec())
             .await
@@ -2069,8 +2249,7 @@ mod tests {
             .stage_local(session, "up.txt".into(), b"staged".to_vec())
             .await
             .unwrap();
-        let snap = store.sweep_snapshot().await;
-        assert_eq!(store.sweep(snap, |_| false).await, 1);
+        assert_eq!(store.sweep(all_gone).await, 1);
         assert!(!store.session_dir(session).exists());
     }
 
@@ -2087,14 +2266,15 @@ mod tests {
             .stage_local(session, "second.txt".into(), b"second".to_vec())
             .await
             .unwrap();
+        let [one, two] = [&first, &second].map(|it| it.path.file_name().unwrap());
         let dir = Directory::session(base.path(), session).unwrap();
         let staged = dir.child(STAGED).unwrap();
-        let f1 = staged.entry("first.txt".as_ref()).unwrap();
+        let f1 = staged.entry(one).unwrap();
         let first_id = directory::file_ino(&f1).unwrap();
         let first_tok = directory::EntryToken::from_file(&f1).unwrap();
         drop(f1);
         let (to, ()) = staged
-            .with_claim("first.txt".as_ref(), &first_tok, &dir, |e| {
+            .with_claim(one, &first_tok, &dir, |e| {
                 with_free_name("first.txt", |n| e.move_to(&dir, n.as_ref()))
             })
             .unwrap();
@@ -2102,16 +2282,16 @@ mod tests {
             dir: dir.clone(),
             now: to.clone(),
             staged: staged.clone(),
-            was: "first.txt".into(),
+            was: one.into(),
             expected: first_tok,
         }]);
         assert!(!first.path.exists());
         assert_eq!(fs::read(dir.path.join(&to)).unwrap(), b"first");
-        let reader = staged.entry("second.txt".as_ref()).unwrap();
+        let reader = staged.entry(two).unwrap();
         let second_tok = directory::EntryToken::from_file(&reader).unwrap();
         assert!(
             staged
-                .with_claim("second.txt".as_ref(), &second_tok, &dir, |e| {
+                .with_claim(two, &second_tok, &dir, |e| {
                     e.move_to(&dir, "second.txt".as_ref())
                 })
                 .is_err()
@@ -2170,6 +2350,21 @@ mod tests {
             if attempt == 0 {
                 assert!(!store.session_dir(session).exists());
             }
+        }
+        let inv = fleet_protocol::ErrorCode::InvalidRequest;
+        let bad = [
+            r"\\192.0.2.1\share\file.txt",
+            r"C:\work\NUL:",
+            r"C:\work\a.txt:stream",
+        ];
+        for raw in bad {
+            let r = AttachmentRequest::new(raw);
+            let i = TurnInput::text("u").with_attachments(vec![r.clone()]);
+            let e1 = store.resolve_local(session, i, false, None).await;
+            let e2 = store.staged_uploads_local(session, Some(vec![r])).await;
+            let (e1, e2) = (e1.unwrap_err(), e2.unwrap_err());
+            assert_eq!((e1.code, e2.code), (inv, inv));
+            assert!(e1.not_sent && e2.not_sent && store.access_counts() == (0, 0));
         }
         #[cfg(windows)]
         {
@@ -2919,5 +3114,200 @@ fn main() {
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ow_locked_upload_refuses_cleanly_preserves_siblings_and_stays_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(tmp.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let (store, sid) = (Attachments::new(&paths), SessionId::new());
+        let st = |n: &str, b: &[u8]| store.stage_local(sid, n.into(), b.to_vec());
+        let (n1, r1) = (
+            st("normal.txt", b"ok").await.unwrap(),
+            st("report.pdf", b"pdf").await.unwrap(),
+        );
+        crate::win_fs::test_apply_sddl(&r1.path, "D:P(A;;FR;;;OW)", false);
+        let go = |ps: &[&Path]| {
+            let atts: Vec<_> = ps.iter().map(AttachmentRequest::new).collect();
+            store.resolve_local(
+                sid,
+                TurnInput::text("hi").with_attachments(atts),
+                false,
+                None,
+            )
+        };
+        let err = go(&[&n1.path, &r1.path]).await.unwrap_err();
+        let want = "report.pdf: Fleet can't send this upload, because an earlier crash left it read-only. Attach the original file again.";
+        assert_eq!(
+            (err.code, err.not_sent, err.message.as_str()),
+            (fleet_protocol::ErrorCode::InvalidRequest, true, want)
+        );
+        let nr = AttachmentRequest::new(&r1.path).named("Q4.pdf");
+        let ni = TurnInput::text("n").with_attachments(vec![nr]);
+        let ne = store.resolve_local(sid, ni, false, None).await.unwrap_err();
+        assert_eq!((ne.code, ne.not_sent), (err.code, true));
+        assert_eq!(ne.message, want.replace("report.pdf", "Q4.pdf"));
+        let miss = r1.path.with_file_name("missing.pdf");
+        for (so, hd) in [(true, false), (false, true)] {
+            let mk = |p: &Path| {
+                let mut i = TurnInput::text("r").with_attachments(vec![AttachmentRequest::new(p)]);
+                *i.meta.stored_only() = so;
+                store.resolve_local(sid, i, hd, None)
+            };
+            let a = mk(&r1.path).await.unwrap_err();
+            let b = mk(&miss).await.unwrap_err();
+            let exp = if so {
+                crate::reach::FILES_REFUSED
+            } else {
+                "an attachment could not be read; check its file and retry"
+            };
+            assert_eq!((a.code, a.message.as_str()), (err.code, exp));
+            assert_eq!(
+                (a.code, a.not_sent, a.message),
+                (b.code, b.not_sent, b.message)
+            );
+            let stg = |p: &Path| {
+                let req = Some(vec![AttachmentRequest::new(p)]);
+                store.staged_uploads_local_for(sid, req, true, resolve_staged)
+            };
+            assert!(stg(&miss).await.unwrap().is_some() && stg(&r1.path).await.unwrap().is_some());
+        }
+        assert!(n1.path.exists() && r1.path.exists());
+        let r2 = st("report.pdf", b"fresh").await.unwrap();
+        assert!(go(&[&r2.path]).await.is_ok() && go(&[&n1.path]).await.is_ok());
+        let root = Arc::new(cleanup::Root::open(&paths.home).unwrap());
+        let f = root.folder(sid).unwrap();
+        let ex = f
+            .expire(SystemTime::now() + Duration::from_secs(60))
+            .unwrap_err();
+        assert_eq!(ex.kind(), io::ErrorKind::PermissionDenied);
+        assert!(store.staged_uploads_local(sid, None).await.is_err());
+        store.sweep_startup_leftovers(&lock).unwrap();
+        assert!(r1.path.exists());
+        let dc = root.folder_for_discard(sid).unwrap().discard().unwrap_err();
+        assert!(dc.kind() == io::ErrorKind::PermissionDenied && r1.path.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_staged_junction_no_follow_and_daemon_inline_image_lookup() {
+        use crate::win_fs::{create_test_junction, tests::create_raw_ntfs_junction as mkj};
+        use fleet_harness::attachments::read_inline_image as read_img;
+        let (base, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (store, sid) = (Attachments::new(&Paths::new(base.path())), SessionId::new());
+        let st = |n: &str, d: &[u8]| store.stage_local(sid, n.into(), d.to_vec());
+        let png = st("shot.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        let (png, txt) = (png.await.unwrap(), st("note.txt", b"hi").await.unwrap());
+        let (ju, js) = (tmp.path().join("ju"), tmp.path().join("js"));
+        let sj = txt.path.with_file_name("sj");
+        let (nt, unc) = (r"\??\UNC\192.0.2.1\nonexistent", r"\\192.0.2.1\nonexistent");
+        mkj(&ju, nt, unc).unwrap();
+        mkj(&sj, nt, unc).unwrap();
+        create_test_junction(&js, txt.path.parent().unwrap());
+        let stg = |p: &Path| store.staged_uploads_local(sid, Some(vec![AttachmentRequest::new(p)]));
+        let rlv = |ps: &[&Path]| {
+            let a: Vec<_> = ps.iter().map(AttachmentRequest::new).collect();
+            store.resolve_local(sid, TurnInput::text("m").with_attachments(a), false, None)
+        };
+        let (juf, inv) = (ju.join("a.txt"), fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(stg(&juf).await.unwrap().is_none());
+        assert_eq!(rlv(&[&juf]).await.unwrap_err().code, inv);
+        assert_eq!(stg(&sj).await.unwrap_err().code, inv);
+        let _ = fs::remove_dir(&sj);
+        let via = js.join(txt.path.file_name().unwrap());
+        assert!(stg(&via).await.unwrap().is_none());
+        assert_eq!(rlv(&[&via]).await.unwrap_err().code, inv);
+        let raw = txt.path.to_string_lossy();
+        let plain = PathBuf::from(fleet_core::file_uri::strip_verbatim(&raw));
+        assert!(plain != txt.path && stg(&plain).await.unwrap().is_some());
+        let (inp, _u) = rlv(&[&png.path, &txt.path]).await.unwrap().into_parts();
+        let mut it = inp.content.iter().filter_map(ContentBlock::as_attachment);
+        let ((p0, m0), (p1, m1)) = (it.next().unwrap(), it.next().unwrap());
+        let stored = inp.meta.stored_copy(sid, Path::new(p0.as_ref()));
+        assert!(it.next().is_none() && !p0.starts_with(r"\\?\") && stored.is_some());
+        let img = read_img(sid, &inp, &p0, m0, true).await.unwrap().unwrap();
+        assert!(img.mime == "image/png" && img.data == "iVBORw0KGgoAAAANSUhEUg==");
+        let no_img = read_img(sid, &inp, &p1, m1, true).await.unwrap();
+        assert!(no_img.is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_uploads_for_stored_only_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, sid) = (Attachments::new(&Paths::new(tmp.path())), SessionId::new());
+        let st = store.stage_local(sid, "live.txt".into(), b"hi".to_vec());
+        let live = st.await.unwrap();
+        let miss = live.path.with_file_name("gone.txt");
+        let stg = |p: &Path, so| {
+            let req = Some(vec![AttachmentRequest::new(p)]);
+            store.staged_uploads_local_for(sid, req, so, resolve_staged)
+        };
+        let shape = |e: ServiceError| (e.code, e.not_sent, e.message);
+        let inv = fleet_protocol::ErrorCode::InvalidRequest;
+        let gone = stg(&miss, false).await.unwrap_err();
+        let want_gone = (inv, true, "staged upload gone: gone.txt".to_owned());
+        assert_eq!(shape(gone), want_gone);
+        assert!(stg(&miss, true).await.unwrap().is_some());
+        let mut inp = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&miss)]);
+        *inp.meta.stored_only() = true;
+        #[cfg(unix)]
+        let res = store.resolve_with_privacy(sid, inp, false, None).await;
+        #[cfg(not(unix))]
+        let res = store.resolve_local(sid, inp, false, None).await;
+        let res = res.map_err(ServiceError::not_sent).unwrap_err();
+        let want = (inv, true, crate::reach::FILES_REFUSED.to_owned());
+        assert_eq!(shape(res), want);
+        #[cfg(unix)]
+        {
+            let f = Some(vec![AttachmentRequest::new(&miss)]);
+            let pe = store.staged_uploads_for(sid, f, true).await;
+            assert!(pe.unwrap().is_some());
+        }
+        let hd = TurnInput::text("m").with_attachments(vec![AttachmentRequest::new(&miss)]);
+        let hd = store.resolve_local(sid, hd, true, None).await;
+        let msg = "an attachment could not be read; check its file and retry";
+        assert_eq!(hd.unwrap_err().message, msg);
+        assert!(stg(&live.path, true).await.unwrap().is_some());
+        let out = tmp.path().join("outside.txt");
+        let to = |p: &Path| {
+            let req = Some(vec![AttachmentRequest::new(p)]);
+            let res = |_: &Path| Err(io::Error::new(io::ErrorKind::TimedOut, "staged probe"));
+            store.staged_uploads_local_for(sid, req, true, res)
+        };
+        assert!(to(&live.path).await.unwrap().is_some() && to(&out).await.unwrap().is_none());
+        let root = store.cleanup_root().unwrap();
+        let sess = root.dir.existing(sid.to_string().as_ref()).unwrap();
+        let excl = sess.try_lock_staged_exclusive().unwrap();
+        let busy = (
+            fleet_protocol::ErrorCode::Conflict,
+            false,
+            "staged uploads are in use".to_owned(),
+        );
+        for err in [
+            stg(&miss, true).await.unwrap_err(),
+            stg(&live.path, true).await.unwrap_err(),
+            to(&live.path).await.unwrap_err(),
+        ] {
+            assert_eq!(shape(err), busy);
+        }
+        assert!(stg(&out, true).await.unwrap().is_none() && to(&out).await.unwrap().is_none());
+        drop(excl);
+        let k = io::ErrorKind::TimedOut;
+        for seq in [vec![Some(k)], vec![None, Some(k)]] {
+            let q = std::sync::Mutex::new(std::collections::VecDeque::from(seq));
+            let res = move |p: &Path| match q.lock().unwrap().pop_front().flatten() {
+                Some(kind) => Err(io::Error::new(kind, "staged probe")),
+                None => resolve_staged(p),
+            };
+            let req = Some(vec![AttachmentRequest::new(&live.path)]);
+            let e = store.staged_uploads_local_for(sid, req, false, res).await;
+            let e = e.unwrap_err();
+            assert_eq!(e.code, fleet_protocol::ErrorCode::Internal);
+            assert!(!e.message.contains("staged upload gone"));
+        }
+        store.staged_uploads(sid, None).await.unwrap();
+        assert!(!live.path.exists());
     }
 }

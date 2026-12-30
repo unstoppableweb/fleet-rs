@@ -40,6 +40,9 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    pub(crate) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
+    pub(crate) const LONG_REQUEST: std::time::Duration = std::time::Duration::from_hours(3);
+
     pub(crate) fn new(cli: &Cli) -> Self {
         let home = cli.home.as_deref().filter(|p| !p.as_os_str().is_empty());
         let session_home = (home.is_none()
@@ -68,6 +71,7 @@ impl Ctx {
     fn options() -> ConnectOptions {
         use fleet_protocol::handshake::feature::REPLAYED_TURN_REPLIES;
         let mut options = ConnectOptions::new(ClientKind::Cli, "fleet")
+            .request_timeout(Some(Self::REQUEST_TIMEOUT))
             .build_id(crate::BUILD_ID)
             .queued_turn_replies()
             .held_turn_replies();
@@ -83,9 +87,18 @@ impl Ctx {
 
     /// Connects, starting the daemon if none is running.
     pub(crate) async fn client(&self) -> Result<Client> {
-        self.client_with_spawn_status()
-            .await
-            .map(|(client, _)| client)
+        let (client, status) = self.client_with_spawn_status().await?;
+        if cfg!(windows)
+            && status.connected_to_spawned()
+            && tokio::time::timeout(std::time::Duration::from_secs(2), client.daemon_status())
+                .await
+                .is_ok_and(|r| r.is_ok_and(|s| s.in_job))
+        {
+            crate::out::note(
+                "fleetd runs in this window's job; it can end when you close this window.",
+            );
+        }
+        Ok(client)
     }
 
     /// Connects, starting the daemon if none is running, and reports whether

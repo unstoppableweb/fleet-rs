@@ -61,8 +61,9 @@ cannot grant consent or change an extension mode.
    items may be missing. Reading never changes the delegate.
 4. For a follow-up, `fleet_delegate_message {delegate, message}`: the delegate keeps its
    conversation, so you can refer to earlier work. If it is idle a new run (generation 2,
-   3, ...) starts at once and ends with a new notice; if it is working the message waits
-   and starts the next run when the current one ends. After a daemon restart the notice
+   3, ...) starts at once and ends with a new notice; if it is working the message waits,
+   and then continues the run if that is still open, else it starts the next run. If the
+   run fails or is stopped first, the message is not sent, and a notice says so. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept. The notice says what to do for each of them. When a later run
    of it exists, look at that run in `fleet_delegates` first: it can work, have finished or have
@@ -94,7 +95,7 @@ fleet_delegate_output  -> {"ok":true,"delegate":"ses_...","status":"completed","
                            "result_status":"completed",
                            "answer":{"text":"...","offset":0,"bytes":19,"total_bytes":19,"truncated":false}}
 fleet_delegate_message -> {"ok":true,"delegate":"ses_...","generation":2,"status":"running",
-                           "phase":"starting","delivery":"started"}
+                           "phase":"starting","delivery":"starting"}
 fleet_delegate_stop    -> {"ok":true,"delegate":"ses_...","stopped":true,"scope":"tree","was_queued":false}
 fleet_send_message     -> {"ok":true,"accepted":true,"to":"ses_...","delivery":"started_turn"}
 errors                 -> {"ok":false,"error":{"code":"invalid_request","message":"...","retryable":false}}
@@ -179,6 +180,12 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 latest finished run), `offset` (byte position; use `next_offset`), `limit` (4 to 65536 bytes).
 If `answer.truncated` is true, call again with `offset` = `next_offset`. Each generation keeps
 its own result. A failed or stopped run includes `reason` and any partial answer.
+After a failed run, `answer` is the last complete answer of the delegate, if the last turn that
+ended gave one. `note` says so, and that it may be not final or that a later turn can be without an
+answer: look at the transcript of the delegate before you use the answer or start the work again.
+After `Fleet lost the start or the end of its last turn`, `answer` is the last complete answer that
+Fleet knows. The last turn can have done more: look at the transcript of the delegate before you
+start the work again. Fleet does not start it again.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
 When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get
@@ -192,13 +199,17 @@ Outcomes are `report_unread`, `report_accepted`, `delivery_unknown`, `requires_n
 `delivery_unresolved`, or `storage_error`. Unread includes held reports. Accepted means the
 report is stored on a turn, not necessarily read by the agent. Use the row's `child` and
 `generation` with `fleet_delegate_output` to read that result.
-A storage error means no settlement report committed for that generation. An unresolved
-delivery is not retried. Inspection does not accept a report or change its wake.
+A storage error means no settlement report committed for that generation. Fleet can add a report to a running turn. If that turn ends and
+Fleet has no proof that the agent read the report, it stays unread and comes one more time, in a
+later turn, after the line `This result may have reached you before`. An accepted report does not
+come again. `delivery_unresolved` stays after a Stop, a restart or an exit without proof,
+and is not retried.
+Inspection does not accept a report or change its wake.
 A final completed turn keeps `completed` and its answer. If Fleet could not confirm
 a child report, the notice and `unconfirmed_children` in the output name the child,
 unless the delegate read that result with `fleet_delegate_output`. They name at most
 eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen, a wait that ends without a
-completed turn, or a session that Fleet ends during a report wait gives `failed (resume_failed)`.
+completed turn, or a restart while a child report was not confirmed gives `failed (resume_failed)`.
 Its transcript can hold an answer: look there before you start the work again.
 
 Rows in the other views carry `status`
@@ -222,8 +233,13 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
+A follow-up that the agent starts itself closes the run five seconds after its end, if it gave an
+answer, no other turn started and nothing else is open. After the close, such a turn is in the
+transcript of the delegate only: you get no notice of it.
 The deadline for the background wait is one hour. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
+The hour starts again when the agent completes a turn of its own with an answer and a job is still
+listed or a question is open. So a delegate that does this at least once an hour runs with no limit: stop it if you do not need it.
 The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send
 without steering returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
@@ -248,7 +264,9 @@ have no live-task set, so their turn-end settlement stays unchanged.
 
 `fleet_delegate_message`: `delegate`*, `message`* (aliases `prompt`, `text`), `operation`
 (`follow_up` default, or `steer` to inject into the run in progress where the agent supports
-it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort` (aliases
+it, otherwise queued like a follow-up). `delivery: "starting"` means that Fleet starts a turn for the message;
+the agent does not have it yet. A waiting delegate can run a turn that it started itself: then a
+follow-up waits behind this turn (`queued_behind_current_run`) and continues the run. Also `if_busy`, `model` and `reasoning_effort` (aliases
 `effort`, `thinking_effort`): switch the delegate's model and/or thinking effort from its
 next run on. A model-only `fleet_session_set` keeps the current effort without a new check.
 When a delegate retune or restore changes the model, Fleet checks the retained effort
@@ -286,10 +304,16 @@ Fleet never retries permanent conflicts. All attempts, including validation, sha
 Fleet does not use the provider capacity schedule for a restore.
 It waits for the result of a write that already started.
 During the wait, Fleet reports plain peer messages as accepted and queued.
-These messages and all previously queued peer mail stay queued after the wait ends.
-Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.
+These messages and all previously queued peer mail stay queued until the retry turn ends.
+If the run of the delegate is still open then, they start a turn in it when the tree has a free slot and the delegate can start one. A message of the person that waits goes first. A stop and a usage limit hold them.
+If the run is over, they start an ordinary turn after it, but not at a usage limit. A restart of Fleet loses them.
+
+If the agent of a waiting delegate dies in a turn that it started itself, its run ends as `interrupted`, unless another turn of the run starts first (for a report, or for a follow-up that was in line already). While that end is on its way and no other turn is about to start, Fleet refuses a follow-up with a retryable error that says that it was not sent. Send it again when you have the result.
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
+
+The same notice comes when the run of the delegate ends while your follow-up waits for a slot or is about to start.
+If that run failed with `busy in another turn`, the agent ran another turn when your follow-up came. Send it again when the agent is idle.
 
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
@@ -306,12 +330,15 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
-When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
-a forced worktree removal, your transcript gets one notice with its first words.
-`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
-it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses
-mail that was held before the shutdown began, and a stored turn that the agent refuses can lose it
-too. No notice is no proof of a delivery.
+When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure, a
+closed tab, or a forced removal, a reuse or a detach of its worktree, your transcript gets one notice with its first words.
+`held_turn_not_sent`: the recipient did not get it. Send it again only when the notice says that you can:
+a session that ended or was closed, or whose worktree is gone, takes no message.
+`delivery_unknown`: the recipient may have it, so do not repeat it blindly. A normal stop of Fleet ends all mail that waits: you get one notice
+for each of the two answers, with a line for each message, and no turn starts for it. After a restart,
+look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
+for all its notices, and a stored turn that the agent refuses can lose mail too. No notice is no proof
+of a delivery.
 
 **Lost messages.** You also read such a notice as one line. Lines that come close together make one
 turn if you are idle. There is no such turn after a turn that already began with a line, in plan
@@ -319,12 +346,23 @@ mode, with an open plan or question, at a usage limit, or when your session is p
 Then the line comes with the next turn from the person or with the next report. A stop or a restart
 of Fleet can lose it.
 
+**Lost follow-ups.** The same line comes when Fleet drops your `fleet_delegate_message` that it still holds,
+behind the run or for a slot: "Follow-up to <delegate> (<first words>) was not sent." It can come with the report of
+the run, or before it. Fleet sends nothing again by itself. If more of your messages waited together, you get one line
+with the first words of the first one. You never read the words of another agent. The words are missing if your message is long and starts with a session ID. A delegate that was stopped or that
+failed takes no message: look at its state in `fleet_delegates` before you send it again.
+No line does not mean that the follow-up arrived. There is none when Fleet did not hold the text any more (it had its
+slot or was in its start), after a restart of Fleet, and while your own `fleet_delegate_stop` of the delegate runs.
+A successful stop answer names the follow-up (`unsent_followups`). After a stop that failed, look in your transcript
+for a follow-up that was dropped.
+
 **If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
 
 With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
+In an open run of a delegate, a line about a lost message starts no turn.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
@@ -348,15 +386,26 @@ before the follow-up is committed, or when Fleet shuts down, the next start writ
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Except for a Claude session, set `next_turn: true` to skip steering
 and queue behind a busy recipient (`delivery: "queued"`).
-This uses the same bounded peer mail and sender checks, not a delegate slot
-or a dedicated turn. Idle recipients start immediately; `wake` still governs
+This uses the same bounded peer mail and sender checks. A delegate that is idle while its own
+delegates, a job or a report are open gets a turn for the message when the tree has a free slot
+and the delegate can start a turn. If it cannot (for example, its model change needs a restart that is
+not possible now), Fleet tries some times, and then the message waits for a turn, a report or a new
+message there. When an idle recipient cannot take its settings, a new message is not sent and not
+held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent". If other
+sessions end again and again while Fleet looks at the recipient, the tool returns "not sent: busy, try
+again" (`conflict`, `retryable: true`): nothing was sent or held, so send it again.
+One turn takes all messages that wait when it starts. A message of the person that waits goes first.
+The last answer of its run goes to its parent, and the turn tells it so. If that turn fails, the run ends
+`failed`. The reason says that the message failed and not the task: send a follow-up to continue.
+Other idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
 or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
-starting, the tool can return `queued` without a `note`. While Fleet must still
+starting, the tool can return `queued` without a `note`: a new session without a first turn starts
+one for the message when its start is complete. While Fleet must still
 continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
 held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.
 When the tool sees that Fleet shuts down, it holds no message. It returns a `runtime_error` with

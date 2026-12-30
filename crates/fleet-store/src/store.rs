@@ -579,6 +579,23 @@ impl Store {
         self.submit(cmd.prepare(Timestamp::now())?).await
     }
 
+    pub async fn update_project_selection(
+        &self,
+        project: fleet_core::ProjectId,
+        record: &fleet_core::plugins::SelectionRecord,
+    ) -> Result<Vec<SessionId>> {
+        let affected = Arc::new(Mutex::new(Vec::new()));
+        self.submit(Op::UpdatePluginSelection {
+            scope: crate::SelectionScope::Project(project),
+            data: serde_json::to_string(record)?,
+            updated_at: Timestamp::now().as_millis(),
+            required: true,
+            affected: Some(Arc::clone(&affected)),
+        })
+        .await?;
+        Ok(std::mem::take(&mut *affected.lock()))
+    }
+
     /// Like [`Self::write`], but checks a precondition on the writer thread
     /// immediately before applying the command. The check must not block.
     ///

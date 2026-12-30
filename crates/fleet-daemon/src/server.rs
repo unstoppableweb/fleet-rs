@@ -64,6 +64,8 @@ mod files;
 #[cfg(any(unix, windows))]
 mod handshake;
 #[cfg(any(unix, windows))]
+const EXTENSION_SOCKET: bool = false;
+#[cfg(any(unix, windows))]
 mod idle;
 #[cfg(any(unix, windows))]
 mod peer;
@@ -76,6 +78,36 @@ pub(crate) use peer::ListPeer;
 ))]
 pub(crate) fn test_peer(root: crate::ctx::ProcessIdentity) -> ListPeer {
     ListPeer(root, u32::MAX - 1)
+}
+#[cfg(all(
+    test,
+    feature = "ext-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+tokio::task_local! {
+    static EXTENSION_TEST_PID: Option<u32>;
+}
+
+#[cfg(all(
+    test,
+    feature = "ext-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl Server {
+    pub(crate) async fn wait_for_request_slot(&self) {
+        assert!(self.inner.shared.request_slots.acquire().await.is_ok());
+    }
+
+    pub(crate) fn extension_test_stream(&self, pid: Option<u32>) -> std::io::Result<Stream> {
+        let (client, server) = Stream::pair()?;
+        let shared = Arc::clone(&self.inner.shared);
+        let guard = ConnGuard::new(&shared.metrics);
+        let id = shared
+            .next_conn
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(EXTENSION_TEST_PID.scope(pid, conn::serve(shared, server, id, guard)));
+        Ok(client)
+    }
 }
 #[cfg(any(unix, windows))]
 mod sub;
@@ -161,6 +193,25 @@ pub struct ServerOptions {
     pub shutdown_grace: Duration,
 }
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const CHILDREN_FLUSH: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const CLOSE_HANDOFF_LIMIT: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const WIN_CLOSE_LIMIT: Duration = CLOSE_HANDOFF_LIMIT.saturating_add(win_pipe::CLOSE_WAIT_LIMIT);
+#[cfg(not(windows))]
+const WIN_CLOSE_LIMIT: Duration = Duration::ZERO;
+
+/// The sum of the fixed limits of a server's stop: the hook, the connections
+/// and the requests, the sessions, the queued texts, the scheduled sends, the list of children.
+pub const STOP_LIMIT: Duration = SHUTDOWN_GRACE
+    .saturating_mul(3)
+    .saturating_add(crate::sessions::SHUTDOWN_LIMIT)
+    .saturating_add(crate::broker::UNSENT_LIMIT)
+    .saturating_add(crate::scheduled::DRAIN_WAIT)
+    .saturating_add(CHILDREN_FLUSH)
+    .saturating_add(WIN_CLOSE_LIMIT);
+
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
@@ -174,7 +225,7 @@ impl Default for ServerOptions {
             idle_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(15),
             delta_interval: Duration::from_millis(16),
-            shutdown_grace: Duration::from_secs(5),
+            shutdown_grace: SHUTDOWN_GRACE,
         }
     }
 }
@@ -975,6 +1026,14 @@ impl Drop for InstanceLock {
     }
 }
 
+/// What a stopped server still holds: the lock of the data root. Drop it when
+/// nothing of this daemon works any more: then the next one can start.
+#[derive(Debug)]
+pub struct InstanceHold {
+    #[cfg(any(unix, windows))]
+    _files: FilesGuard,
+}
+
 /// The bound, not-yet-running server.
 #[derive(Debug)]
 pub struct Server {
@@ -1044,7 +1103,7 @@ impl Server {
     pub async fn run_with_pre_shutdown(
         self,
         _pre_shutdown: impl std::future::Future<Output = ()> + Send,
-    ) -> Result<()> {
+    ) -> Result<InstanceHold> {
         Err(ServerError::Unsupported)
     }
 }
@@ -1109,17 +1168,40 @@ fn warn_rollback(step: &'static str, res: std::io::Result<()>) {
 }
 
 #[cfg(windows)]
+fn offload_or_inline(rt: Option<tokio::runtime::Handle>, work: impl FnOnce(bool) + Send + 'static) {
+    struct RunOnDrop<F: FnOnce(bool)>(Arc<parking_lot::Mutex<Option<F>>>);
+    impl<F: FnOnce(bool)> Drop for RunOnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.lock().take() {
+                f(false);
+            }
+        }
+    }
+    let slot = Arc::new(parking_lot::Mutex::new(Some(work)));
+    let guard = RunOnDrop(Arc::clone(&slot));
+    let Some(h) = tokio::runtime::Handle::try_current().ok().or(rt) else {
+        return;
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let task = move || {
+            if let Some(f) = guard.0.lock().take() {
+                f(true);
+            }
+        };
+        #[cfg(test)]
+        let task = win_tests::maybe_retain_and_panic(task);
+        drop(h.spawn_blocking(task));
+    }));
+    let _ = res.is_err().then(|| RunOnDrop(slot));
+}
+
+#[cfg(windows)]
 impl Drop for PendingPipeRotation {
     fn drop(&mut self) {
         let Some(mut guard) = self.rollback.take() else {
             return;
         };
-        let rt = self.rt.take();
-        if let Some(rt) = rt.or_else(|| tokio::runtime::Handle::try_current().ok()) {
-            drop(rt.spawn_blocking(move || guard.run()));
-        } else {
-            guard.run();
-        }
+        offload_or_inline(self.rt.take(), move |_poll| guard.run());
     }
 }
 
@@ -1266,7 +1348,7 @@ struct WinStartResources {
 #[cfg(windows)]
 struct WinStartOwner {
     res: Option<Box<WinStartResources>>,
-    rt: tokio::runtime::Handle,
+    rt: Option<tokio::runtime::Handle>,
     blocking: Option<std::thread::ThreadId>,
 }
 #[cfg(windows)]
@@ -1274,8 +1356,67 @@ impl WinStartOwner {
     fn new(lock: InstanceLock, rt: tokio::runtime::Handle) -> Self {
         let mut inner = Box::<WinStartResources>::default();
         inner.lock = Some(lock);
-        let (res, blocking) = (Some(inner), None);
+        let (res, rt, blocking) = (Some(inner), Some(rt), None);
         Self { res, rt, blocking }
+    }
+    fn for_run(listener: Listener, files: FilesGuard) -> Self {
+        let mut r = Box::<WinStartResources>::default();
+        (r.listener, r.files) = (Some(listener), Some(files));
+        let (res, rt, blocking) = (Some(r), None, None);
+        Self { res, rt, blocking }
+    }
+    fn listener_mut(&mut self) -> Option<&mut Listener> {
+        self.res.as_deref_mut().and_then(|r| r.listener.as_mut())
+    }
+    async fn close_listener(&mut self) -> Result<FilesGuard> {
+        self.close_listener_with(CLOSE_HANDOFF_LIMIT, win_pipe::CLOSE_WAIT_LIMIT, || {})
+            .await
+    }
+    async fn close_listener_with(
+        &mut self,
+        handoff: Duration,
+        wait: Duration,
+        after_take: impl FnOnce() + Send + 'static,
+    ) -> Result<FilesGuard> {
+        if let Some(mut l) = self.res_mut()?.listener.take() {
+            l.close_handles();
+            let slot = Arc::new(parking_lot::Mutex::new(Some(l)));
+            let worker_slot = Arc::clone(&slot);
+            let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let task = move || {
+                    let Some(mut l) = worker_slot.lock().take() else {
+                        return;
+                    };
+                    after_take();
+                    l.close_blocking(true);
+                };
+                #[cfg(test)]
+                let task = win_tests::maybe_retain_and_panic(task);
+                tokio::task::spawn_blocking(task)
+            }));
+            match spawn_res {
+                Ok(mut jh) => match tokio::time::timeout(handoff, &mut jh).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        let _ = slot.lock().take();
+                    }
+                    Err(_) => {
+                        if slot.lock().take().is_none()
+                            && tokio::time::timeout(wait, jh).await.is_err()
+                        {
+                            tracing::warn!("named pipe close poll timed out");
+                        }
+                    }
+                },
+                Err(_) => {
+                    let _ = slot.lock().take();
+                }
+            }
+        }
+        self.res
+            .take()
+            .and_then(|mut res| res.files.take())
+            .ok_or_else(Self::missing)
     }
     fn missing() -> ServerError {
         let e = std::io::Error::other("missing");
@@ -1297,11 +1438,19 @@ impl WinStartOwner {
 #[cfg(windows)]
 impl Drop for WinStartOwner {
     fn drop(&mut self) {
-        let Some(res) = self.res.take() else { return };
-        if self.blocking == Some(std::thread::current().id()) {
+        let Some(mut res) = self.res.take() else {
+            return;
+        };
+        let run = move |poll| {
+            if let Some(mut l) = res.listener.take() {
+                l.close_blocking(poll);
+            }
             drop(res);
+        };
+        if self.blocking == Some(std::thread::current().id()) {
+            run(!std::thread::panicking());
         } else {
-            drop(self.rt.spawn_blocking(move || drop(res)));
+            offload_or_inline(self.rt.take(), run);
         }
     }
 }
@@ -1491,7 +1640,17 @@ impl Server {
         let (paths, info, mcp_http) = (paths.clone(), info.clone(), mcp_http.cloned());
         let fin_err =
             |e: std::io::Error| ServerError::io("finalize ipc", Path::new("run/daemon.json"), e);
-        let (pending, token, sessions) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let inst_id = owner
+            .res
+            .as_deref()
+            .and_then(|r| r.lock.as_ref())
+            .map(|l| *l.instance_id.as_bytes());
+        let fin_task = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(id) = inst_id {
+                win_tests::record_fin_entry(id);
+            }
             owner.blocking = Some(std::thread::current().id());
             Self::finalize_ipc(
                 &paths,
@@ -1503,9 +1662,10 @@ impl Server {
                 #[cfg(test)]
                 on_sessions,
             )
-        })
-        .await
-        .map_err(|e| fin_err(std::io::Error::other(e)))??;
+        });
+        let (pending, token, sessions) = tokio_util::task::AbortOnDropHandle::new(fin_task)
+            .await
+            .map_err(|e| fin_err(std::io::Error::other(e)))??;
         let (listener, files) = pending
             .commit()
             .ok_or_else(|| fin_err(std::io::Error::other("missing finalized ipc")))?;
@@ -1711,7 +1871,9 @@ impl Server {
     /// Accepts connections until shutdown, then tears everything down; see
     /// the module docs for the sequence.
     pub async fn run(self) -> Result<()> {
-        self.run_with_pre_shutdown(std::future::ready(())).await
+        self.run_with_pre_shutdown(std::future::ready(()))
+            .await
+            .map(drop)
     }
 
     /// Runs the server and awaits `pre_shutdown` before the kernel stops.
@@ -1719,15 +1881,21 @@ impl Server {
     /// The hook runs on a Shutdown request, a stop signal or idle exit.
     /// Use it to drain services that need the kernel during shutdown.
     /// It has at most [`ServerOptions::shutdown_grace`] to finish.
+    /// The lock of the data root goes to the caller.
     pub async fn run_with_pre_shutdown(
         self,
         pre_shutdown: impl std::future::Future<Output = ()> + Send,
-    ) -> Result<()> {
+    ) -> Result<InstanceHold> {
         let UnixServer {
             shared,
+            #[cfg(unix)]
             mut listener,
+            #[cfg(windows)]
+            listener,
             files,
         } = self.inner;
+        #[cfg(windows)]
+        let mut win = WinStartOwner::for_run(listener, files);
         // If this future is dropped, connections must still wind down.
         let _stop_on_drop = shared.stop.clone().drop_guard();
         shared.kernel.start_restart_recovery();
@@ -1758,7 +1926,12 @@ impl Server {
                         break;
                     }
                 }
-                accepted = accept_next(&mut listener) => match accepted {
+                accepted = accept_next(
+                    #[cfg(unix)]
+                    &mut listener,
+                    #[cfg(windows)]
+                    &mut win,
+                ) => match accepted {
                     Ok(stream) => accept(&shared, stream),
                     Err(error) => {
                         // EMFILE and friends: back off instead of spinning.
@@ -1781,7 +1954,12 @@ impl Server {
             tracing::warn!("pre-shutdown hook did not finish in time");
         }
         // Stop accepting and make the socket unreachable first.
+        #[cfg(unix)]
         drop(listener);
+        #[cfg(windows)]
+        if let Some(l) = win.listener_mut() {
+            l.close_handles();
+        }
         #[cfg(unix)]
         if let Err(error) = std::fs::remove_file(&files.socket) {
             tracing::debug!(%error, "socket already gone");
@@ -1821,11 +1999,12 @@ impl Server {
             requests = shared.metrics.requests.load(Ordering::Relaxed),
             "server stopped"
         );
+        #[cfg(windows)]
+        let files = win.close_listener().await?;
         if let Some(children) = &files.lock.children {
-            let _ = tokio::time::timeout(Duration::from_millis(500), children.flush()).await;
+            let _ = tokio::time::timeout(CHILDREN_FLUSH, children.flush()).await;
         }
-        drop(files); // removes the socket and discovery file, releases the lock
-        Ok(())
+        Ok(InstanceHold { _files: files })
     }
 }
 
@@ -1840,8 +2019,11 @@ async fn accept_next(listener: &mut Listener) -> std::io::Result<AcceptedStream>
 }
 
 #[cfg(windows)]
-async fn accept_next(listener: &mut Listener) -> std::io::Result<AcceptedStream> {
-    listener.accept().await
+async fn accept_next(win: &mut WinStartOwner) -> std::io::Result<AcceptedStream> {
+    win.listener_mut()
+        .ok_or_else(|| std::io::Error::other("no listener"))?
+        .accept()
+        .await
 }
 
 #[cfg(any(unix, windows))]
@@ -1864,7 +2046,8 @@ fn accept(shared: &Arc<Shared>, accepted: AcceptedStream) {
     shared.conns.spawn(fut);
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod win_tests {
     use super::*;
 
@@ -2753,9 +2936,39 @@ mod win_tests {
         drop(s5);
     }
 
+    type FinHook = ([u8; 32], Arc<std::sync::atomic::AtomicBool>);
+    static FIN_HOOKS: parking_lot::Mutex<Vec<FinHook>> = parking_lot::Mutex::new(Vec::new());
+    pub(super) fn record_fin_entry(id: [u8; 32]) {
+        let mut h = FIN_HOOKS.lock();
+        if let Some(i) = h.iter().position(|(k, _)| *k == id) {
+            h.swap_remove(i)
+                .1
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    type RetainedSlot = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+    thread_local! {
+        static RETAINED_OFFLOAD: std::cell::RefCell<Option<RetainedSlot>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn maybe_retain_and_panic<R: 'static, F: FnOnce() -> R + Send + 'static>(
+        task: F,
+    ) -> F {
+        if let Some(slot) = RETAINED_OFFLOAD.with(|r| r.borrow_mut().take()) {
+            *slot.lock() = Some(Box::new(move || {
+                let _ = task();
+            }));
+            panic!("no threads");
+        }
+        task
+    }
+
     #[test]
     fn windows_start_shutdown_closes_pipe_before_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc::sync_channel;
+        use tokio::sync::oneshot::error::TryRecvError::Empty;
         let tmp = crate::test_tempdir::tempdir().unwrap();
         let pa = crate::config::Paths::new(tmp.path());
         let wait = Duration::from_secs(5);
@@ -2767,30 +2980,221 @@ mod win_tests {
         bld.worker_threads(1).max_blocking_threads(1).enable_all();
         let rt = bld.build().unwrap();
         let lock = rt.block_on(InstanceLock::acquire(&pa)).unwrap();
-        let (tx, rb_rx) = tokio::sync::oneshot::channel();
-        ROLLBACK_HOOKS
-            .lock()
-            .push((*lock.instance_id.as_bytes(), tx));
+        let inst_id = *lock.instance_id.as_bytes();
+        let (tx, mut rb_rx) = tokio::sync::oneshot::channel();
+        ROLLBACK_HOOKS.lock().push((inst_id, tx));
         let ((otx, orx), (rtx, rrx)) = (sync_channel(1), sync_channel(1));
         let ((btx, brx), mut rrx) = (sync_channel(1), Some(rrx));
+        let ((ytx, yrx), fin) = (sync_channel(1), Arc::new(AtomicBool::new(false)));
+        FIN_HOOKS.lock().push((inst_id, Arc::clone(&fin)));
         let (p1, h_rt) = (pa.clone(), rt.handle().clone());
         rt.spawn(async move {
-            let _ = Server::publish_ipc_with(&p1, &inf, None, lock, move |pipe| {
+            let bnd = move |pipe| {
                 let listener = win_pipe::WinPipeListener::bind(pipe)?;
                 if let Some(rx) = rrx.take() {
                     let tx = otx.clone();
                     drop(h_rt.spawn_blocking(move || (tx.send(()), rx.recv())));
-                    let _ = orx.recv_timeout(wait);
+                    orx.recv_timeout(wait).unwrap();
                 }
                 let _ = btx.send(());
                 Ok(listener)
-            })
-            .await;
+            };
+            let _ =
+                Server::publish_ipc_with_hooks(&p1, &inf, None, lock, bnd, None, None, None).await;
         });
         brx.recv_timeout(wait).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        rt.shutdown_timeout(Duration::from_millis(50));
+        rt.spawn(async move {
+            let _ = ytx.send(());
+        });
+        yrx.recv_timeout(wait).unwrap();
+        rt.shutdown_timeout(Duration::from_millis(250));
         let _ = rtx.send(());
-        assert!(rb_rx.blocking_recv().unwrap().1 && !pa.discovery.exists());
+        let dl = std::time::Instant::now() + wait;
+        let closed = loop {
+            match rb_rx.try_recv() {
+                Ok((_, c)) => break c,
+                Err(Empty) if std::time::Instant::now() < dl => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("rollback wait failed: {e:?}"),
+            }
+        };
+        FIN_HOOKS.lock().retain(|(k, _)| *k != inst_id);
+        assert_eq!(
+            (fin.load(Ordering::SeqCst), closed, pa.discovery.exists()),
+            (false, true, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_run_exits_and_offload_fallbacks_close_pipe_before_lock() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::time::timeout;
+        let wait = Duration::from_secs(5);
+        let async_tid = std::thread::current().id();
+        let mk = |d: PathBuf| async move {
+            let p = crate::config::Paths::new(&d);
+            let k = crate::test_support::open(
+                p.clone(),
+                crate::config::DaemonConfig::default(),
+                crate::DriverRegistry::new(),
+                fleet_proc::Supervisor::new(),
+            )
+            .await
+            .unwrap();
+            let lock = InstanceLock::acquire(&p).await.unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            ROLLBACK_HOOKS
+                .lock()
+                .push((*lock.instance_id.as_bytes(), tx));
+            let s = Server::bind_locked(k, ServerOptions::default(), lock)
+                .await
+                .unwrap();
+            (s, rx)
+        };
+        // 1. Normal exit with connected client closes quickly before releasing lock.
+        let d1 = crate::test_tempdir::tempdir().unwrap();
+        let (s1, mut rx1) = mk(d1.path().to_path_buf()).await;
+        let (p1, stop1) = (s1.socket_path().to_path_buf(), s1.stop_token());
+        let run1 = tokio::spawn(s1.run_with_pre_shutdown(std::future::ready(())));
+        let _cli1 = fleet_client::Client::connect(&fleet_client::Paths::new(d1.path()))
+            .await
+            .unwrap();
+        let logs = crate::secrets::log_capture::logs();
+        let p1_s = p1.to_string_lossy();
+        let t0 = std::time::Instant::now();
+        stop1.cancel();
+        let hold = timeout(wait, run1).await.unwrap().unwrap().unwrap();
+        let warned = logs
+            .text()
+            .lines()
+            .any(|l| l.contains("live_at_deadline") && l.contains(p1_s.as_ref()));
+        assert!(!warned && t0.elapsed() < Duration::from_secs(2) && rx1.try_recv().is_err());
+        assert!(!win_pipe::probe_pipe_is_live(&p1).unwrap());
+        drop(hold);
+        assert!(timeout(wait, rx1).await.unwrap().unwrap().1);
+        // 2. Cancel closes pipe off async worker before releasing lock (with early client).
+        let d2 = crate::test_tempdir::tempdir().unwrap();
+        let (s2, rx2) = mk(d2.path().to_path_buf()).await;
+        let p2 = s2.socket_path().to_path_buf();
+        let mut fut = Box::pin(s2.run_with_pre_shutdown(std::future::ready(())));
+        tokio::select! {
+            _ = &mut fut => panic!("run exited unexpectedly"),
+            () = tokio::task::yield_now() => {}
+        }
+        let _cli = ClientOptions::new().open(&p2).unwrap();
+        drop(fut);
+        let (tid2, closed2) = timeout(wait, rx2).await.unwrap().unwrap();
+        assert!(closed2 && tid2 != async_tid);
+        // 3. Panic inside pre_shutdown closes pipe before releasing lock.
+        let d3 = crate::test_tempdir::tempdir().unwrap();
+        let (s3, rx3) = mk(d3.path().to_path_buf()).await;
+        s3.stop_token().cancel();
+        let jh = tokio::spawn(s3.run_with_pre_shutdown(async { panic!("boom") }));
+        assert!(jh.await.unwrap_err().is_panic());
+        assert!(timeout(wait, rx3).await.unwrap().unwrap().1);
+        // 4. Offload poll flags: false on panic/no-runtime/queued-drop, true on live worker.
+        let polls = Arc::new(parking_lot::Mutex::new(Vec::<bool>::new()));
+        let (p_a, ret) = (Arc::clone(&polls), Arc::new(parking_lot::Mutex::new(None)));
+        RETAINED_OFFLOAD.with(|r| *r.borrow_mut() = Some(Arc::clone(&ret)));
+        offload_or_inline(None, move |poll| p_a.lock().push(poll));
+        assert!(ret.lock().is_some() && *polls.lock() == [false]);
+        drop(ret.lock().take());
+        assert_eq!(*polls.lock(), [false]);
+        let no_rt_polls = std::thread::spawn(move || {
+            let got = Arc::new(parking_lot::Mutex::new(Vec::<bool>::new()));
+            let g1 = Arc::clone(&got);
+            offload_or_inline(None, move |poll| g1.lock().push(poll));
+            let rt3 = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let h3 = rt3.handle().clone();
+            rt3.shutdown_timeout(Duration::ZERO);
+            let g2 = Arc::clone(&got);
+            offload_or_inline(Some(h3), move |poll| g2.lock().push(poll));
+            got.lock().clone()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(no_rt_polls, [false, false]);
+        let ok_rt = tokio::task::spawn_blocking(move || {
+            let rt1 = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let rt2 = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (id1, id2, h1) = (rt1.handle().id(), rt2.handle().id(), rt1.handle().clone());
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            rt2.block_on(async move {
+                offload_or_inline(Some(h1), move |poll| {
+                    let _ = tx.send((tokio::runtime::Handle::current().id(), poll));
+                });
+            });
+            let (got, poll) = rx.recv_timeout(wait).unwrap();
+            drop((rt2, rt1));
+            got == id2 && got != id1 && poll
+        })
+        .await
+        .unwrap();
+        assert!(ok_rt);
+        // 5. close_listener recovers FilesGuard and closes pipe inline on spawn panic.
+        let d5 = crate::test_tempdir::tempdir().unwrap();
+        let pa5 = crate::config::Paths::new(d5.path());
+        let lock5 = InstanceLock::acquire(&pa5).await.unwrap();
+        let pipe5 = win_pipe::generate_pipe_path();
+        let lis5 = win_pipe::WinPipeListener::bind(pipe5.clone()).unwrap();
+        let files5 = FilesGuard {
+            socket: pipe5.clone(),
+            discovery: pa5.discovery.clone(),
+            mcp_token: pa5.mcp_token.clone(),
+            discovery_id: None,
+            lock: lock5,
+        };
+        let mut own5 = WinStartOwner::for_run(lis5, files5);
+        let ret5 = Arc::new(parking_lot::Mutex::new(None));
+        RETAINED_OFFLOAD.with(|r| *r.borrow_mut() = Some(Arc::clone(&ret5)));
+        let got_files = own5.close_listener().await.unwrap();
+        assert!(ret5.lock().is_some() && !win_pipe::probe_pipe_is_live(&pipe5).unwrap());
+        drop(ret5.lock().take());
+        drop(got_files);
+        // 6. close_listener keeps FilesGuard/InstanceLock with caller if poll worker times out.
+        let d6 = crate::test_tempdir::tempdir().unwrap();
+        let pa6 = crate::config::Paths::new(d6.path());
+        let lock6 = InstanceLock::acquire(&pa6).await.unwrap();
+        let pipe6 = win_pipe::generate_pipe_path();
+        let lis6 = win_pipe::WinPipeListener::bind(pipe6.clone()).unwrap();
+        let files6 = FilesGuard {
+            socket: pipe6.clone(),
+            discovery: pa6.discovery.clone(),
+            mcp_token: pa6.mcp_token.clone(),
+            discovery_id: None,
+            lock: lock6,
+        };
+        let mut own6 = WinStartOwner::for_run(lis6, files6);
+        let ((taken_tx, taken_rx), (rel_tx, rel_rx)) = (
+            std::sync::mpsc::sync_channel(1),
+            std::sync::mpsc::sync_channel(1),
+        );
+        let got6 = own6
+            .close_listener_with(
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                move || {
+                    let _ = taken_tx.send(());
+                    let _ = rel_rx.recv_timeout(wait);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(taken_rx.recv_timeout(wait).is_ok());
+        assert!(!win_pipe::probe_pipe_is_live(&pipe6).unwrap());
+        assert!(InstanceLock::acquire(&pa6).await.is_err());
+        let _ = rel_tx.send(());
+        drop(got6);
+        assert!(InstanceLock::acquire(&pa6).await.is_ok());
     }
 }

@@ -318,7 +318,7 @@ fn first_nul_record(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// The path of the first gitlink (mode `160000`) in `ls-tree -r -z` or
-/// `ls-files -s -z` output: `<mode> <rest>\t<path>` records.
+/// `ls-files -s [-v] -z` output: `[<tag> ]<mode> <rest>\t<path>` records.
 fn first_gitlink(records: &[u8]) -> Option<&[u8]> {
     gitlinks(records).next()
 }
@@ -326,14 +326,14 @@ fn first_gitlink(records: &[u8]) -> Option<&[u8]> {
 pub(crate) fn gitlinks(records: &[u8]) -> impl Iterator<Item = &[u8]> {
     records
         .split(|byte| *byte == 0)
-        .filter(|record| record.starts_with(b"160000 "))
+        .filter(|record| record.split(|b| *b == b' ').take(2).any(|f| f == b"160000"))
         .filter_map(|record| {
             let tab = record.iter().position(|byte| *byte == b'\t')?;
             Some(&record[tab + 1..])
         })
 }
 
-fn submodule_error(path: &str, source: &str) -> GitError {
+pub(crate) fn submodule_error(path: &str, source: &str) -> GitError {
     GitError::InvalidInput(format!(
         "worktree reuse does not support submodules ({path} in the {source}); create a new \
          worktree instead"

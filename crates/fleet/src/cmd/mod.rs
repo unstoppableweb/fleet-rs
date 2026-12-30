@@ -35,6 +35,7 @@ mod project;
 mod proxy;
 mod remote;
 mod run;
+pub(crate) use run::extension_note;
 mod scheduled;
 mod session;
 mod settings;
@@ -54,10 +55,26 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     let ctx = Ctx::new(&cli);
     match cli.command {
         Command::Status => daemon::status(&ctx, true).await,
-        Command::Bg { session, get, argv } => {
+        Command::Bg {
+            session,
+            get,
+            list,
+            argv,
+        } => {
             use fleet_protocol::request::BackgroundAction;
 
             let session = crate::resolve::parse_id(&session, "session")?;
+            if list {
+                let jobs = ctx.client().await?.background_jobs(session).await?;
+                if ctx.json {
+                    crate::out::json(&jobs)?;
+                } else {
+                    for job in jobs {
+                        crate::out::line(&format!("{} {}", job.id, job.status))?;
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let action = match get {
                 Some(id) => BackgroundAction::Get { id },
                 None => BackgroundAction::Start { argv },

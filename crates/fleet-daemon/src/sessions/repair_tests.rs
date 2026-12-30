@@ -72,6 +72,7 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
                     ..source.clone()
                 },
                 is_new: true,
+                creation: None,
                 existing_acp: None,
                 acp_launch: None,
                 acp_deadline: None,
@@ -2917,7 +2918,7 @@ async fn marker_proof_retry_stops_at_a_new_session_slot() {
     )
     .await
     .unwrap();
-    let claimed = env.index.try_claim(id).is_ok();
+    let claimed = env.index.try_claim(id, false).is_ok();
     sqlite
         .execute_batch("DROP TRIGGER reject_marker_proof")
         .unwrap();
@@ -2930,7 +2931,7 @@ async fn marker_proof_retry_stops_at_a_new_session_slot() {
 async fn marker_proof_retry_keeps_its_own_session_slot() {
     let (rig, id, owner) = marker_proof_rig(8).await;
     let env = &rig.kernel.sessions.env;
-    let claimed = env.index.try_claim(id).is_ok();
+    let claimed = env.index.try_claim(id, false).is_ok();
     let sqlite = reject_marker_proof(&rig, TRANSIENT);
     let no_turns = std::collections::HashSet::new();
     let closed = timeout(
@@ -2960,7 +2961,7 @@ async fn marker_proof_retry_stops_after_a_released_claim() {
     )
     .await
     .unwrap();
-    let generation = env.index.try_claim(id).unwrap();
+    let generation = env.index.try_claim(id, false).unwrap();
     env.index.release_opening(id, &generation);
     sqlite
         .execute_batch("DROP TRIGGER reject_marker_proof")

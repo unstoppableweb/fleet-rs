@@ -154,7 +154,7 @@ impl ClaudeSession {
             .reserve("start_turn", deadline)
             .await
             .map_err(HarnessError::not_dispatched)?;
-        let (reply, accepted) = oneshot::channel();
+        let (reply, mut accepted) = oneshot::channel();
         // The engine checks `epoch` where it accepts the turn:
         // attachments were read and queue room waited for above.
         permit.send(Cmd::StartTurn {
@@ -169,11 +169,25 @@ impl ClaudeSession {
         // The engine answers as soon as it has decided, before it emits
         // anything. If this future is dropped (or times out) while waiting,
         // the closed reply tells the engine not to start the turn.
-        match tokio::time::timeout_at(deadline, accepted).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(HarnessError::Closed),
-            Err(_) => Err(HarnessError::Timeout("start_turn")),
-        }
+        let answer = if let Ok(answer) = tokio::time::timeout_at(deadline, &mut accepted).await {
+            answer.unwrap_or(Err(HarnessError::Closed))
+        } else {
+            #[cfg(test)]
+            if let Some(gate) = self.link.shared.late_start.get() {
+                gate.wait().await;
+                gate.wait().await;
+            }
+            // From here the engine cannot take the turn. One that it took before is sent.
+            accepted.close();
+            accepted
+                .try_recv()
+                .unwrap_or(Err(HarnessError::Timeout("start_turn")))
+        };
+        // The engine queues the line only after it answered `Ok`.
+        answer.map_err(|error| match error {
+            HarnessError::Closed | HarnessError::Timeout(_) => error.not_dispatched(),
+            error => error,
+        })
     }
 
     fn message_parts<'input>(&self, input: &'input TurnInput) -> (Vec<Cow<'input, str>>, usize) {
@@ -517,12 +531,12 @@ impl HarnessSession for ClaudeSession {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    async fn close(&self, _mode: CloseMode) -> Result<NativeRef, HarnessError> {
+    async fn close(&self, mode: CloseMode) -> Result<NativeRef, HarnessError> {
         // The process exits and the conversation stays resumable from its
         // transcript for both modes; there is nothing to release for `Park`
         // beyond the process itself. The exit is reported as `Exited`.
         match tokio::time::timeout(CALL_BUDGET, self.link.cmd_tx.reserve()).await {
-            Ok(Ok(permit)) => permit.send(Cmd::Close),
+            Ok(Ok(permit)) => permit.send(Cmd::Close(mode)),
             // The engine is already gone: closing twice is harmless.
             Ok(Err(_)) => return Ok(self.native_ref()),
             // The engine is wedged (for example the daemon stopped draining

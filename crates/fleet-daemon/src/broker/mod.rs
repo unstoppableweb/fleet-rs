@@ -117,13 +117,14 @@ mod control;
 mod error;
 mod host;
 mod legacy_recovery;
+pub(crate) use legacy_recovery::{gone_processes, look_at_process};
 mod notice;
 #[doc(hidden)]
 pub use notice::{MailAttempt, MailClaimHandle};
 pub(crate) use state::{MailEvidence, MailVerdict};
 mod persist;
 mod person_send;
-pub(crate) use person_send::PersonSendResponse;
+pub(crate) use person_send::{PersonSendResponse, UNCONFIRMED, UNSENT_LIMIT, whole_text};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
@@ -132,7 +133,7 @@ mod settle;
 mod spawn;
 mod state;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use fleet_core::model::{Delegation, Session};
@@ -149,8 +150,8 @@ use crate::config::AgentLimits;
 use crate::error::{ServiceError, ServiceResult};
 use crate::kernel::{Deps, DriverRegistry};
 use crate::sessions::{
-    OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SessionManager, TurnEnd,
-    TurnFrom,
+    Answer, OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SessionManager,
+    TurnEnd, TurnFrom,
 };
 use crate::worktrees::WorktreeService;
 use persist::Persister;
@@ -254,6 +255,11 @@ pub(crate) struct Inner {
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
     send_keys: crate::worktrees::ledger::KeyedLocks,
+    /// Queued texts of the person that have no saved notice yet. `None`: in its start, or a task
+    /// has the line.
+    unsent: Mutex<BTreeMap<(SessionId, TurnId), Option<String>>>,
+    /// Lost messages of agents while Fleet stops: the lines for each sender and code.
+    left_mail: Mutex<BTreeMap<(SessionId, &'static str), Vec<String>>>,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -289,7 +295,8 @@ pub(crate) struct Gates {
     pub(crate) run_tool_dispatch: crate::test_gate::Gate,
     pub(crate) run_tool_response: crate::test_gate::Gate,
     pub(crate) run_tool_entries: std::sync::atomic::AtomicUsize,
-    pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
+    pub(crate) retry_checks: std::sync::atomic::AtomicUsize,
+    pub(crate) queue_visits: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
     /// The same, before it reads the row of the parent.
@@ -303,6 +310,11 @@ pub(crate) struct Gates {
     pub(crate) late_snapshot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
+    /// The same, after its last look at the life of the batch.
+    pub(crate) send_checked: crate::test_gate::Gate,
+    pub(crate) accepted_read: crate::test_gate::FailOnce,
+    /// A report steer has its answer; its reports are not back in the batch yet.
+    pub(crate) steer_answered: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
     pub(crate) skip_mail_end_wake: crate::test_gate::FailOnce,
@@ -324,6 +336,9 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) own_turn_asks: crate::test_gate::Gate<Option<tokio::time::Instant>>,
+    pub(crate) own_turn_acts: crate::test_gate::Gate,
+    pub(crate) own_turn_checked: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
@@ -356,6 +371,11 @@ pub(crate) struct Gates {
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
     pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
     pub(crate) settlement_exit: crate::test_gate::Gate,
+    /// A run with equal looks, before the net does anything.
+    pub(crate) stuck_acting: crate::test_gate::Gate,
+    /// A run with equal looks, after the store was read and before the second look.
+    pub(crate) stuck_read: crate::test_gate::Gate,
+    pub(crate) stuck_checked: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
     pub(crate) admit: crate::test_gate::Gate,
@@ -373,6 +393,8 @@ pub(crate) struct Gates {
     pub(crate) reopening: crate::test_gate::Gate,
     pub(crate) resume_sending: crate::test_gate::Gate,
     pub(crate) resume_conflict_read: crate::test_gate::Gate,
+    pub(crate) resume_taken: crate::test_gate::Gate,
+    pub(crate) stop_refused: crate::test_gate::Gate,
     pub(crate) resume_terminal_settlement: crate::test_gate::Gate,
     pub(crate) reopen_before_begin: crate::test_gate::Gate,
     pub(crate) resume_read_error: crate::test_gate::FailOnce,
@@ -490,7 +512,12 @@ impl Inner {
 
     /// Spawns the tasks of jobs a pump admitted.
     pub(crate) fn launch(self: &Arc<Self>, jobs: Vec<GrantedJob>) {
-        for GrantedJob { job, reservation } in jobs {
+        for GrantedJob {
+            job,
+            reservation,
+            works,
+        } in jobs
+        {
             let inner = Arc::clone(self);
             tokio::spawn(async move {
                 tracing::trace!("dispatching admitted broker job");
@@ -506,6 +533,7 @@ impl Inner {
                     Job::Wake { parent } => inner.run_wake(parent, reservation).await,
                     Job::Person(send) => inner.run_person_send(*send, reservation).await,
                 }
+                drop(works);
             });
         }
     }
@@ -725,7 +753,8 @@ impl SessionHooks for Hooks {
             if person {
                 run.retries = 0;
                 run.capacity_progress = None;
-                run.retry_sender = None;
+                // An end that is on its way still tells the sender of a start that did not go.
+                run.retry_sender.take_if(|_| !run.settling);
             }
             run.submit_turn(turn, None);
             if run.owned_wait.take().is_some() || pending {
@@ -751,29 +780,44 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>) {
+    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>, answer: Answer) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
+            (inner.state.lock().mail_tries.entry(session)).and_modify(|n| *n = 0);
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
-            let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+            inner.resume_held(session);
+            let mut st = inner.state.lock();
+            let _ = st.runs.get_mut(&session).and_then(|run| {
+                // A run that is queued and had no turn does not take the answer of another one.
+                run.answer = answer.filter(|_| run.turn.is_some());
+                run.owed = run.answer.map(|item| (item, false));
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
+                if run.retry_wait.is_some() {
+                    // A retry that was cancelled in this turn could not end the run.
+                    inner.reconcile_retry(session);
+                }
                 let wait = run.background_wait.as_mut()?;
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
                 if same_life && open {
                     wait.proof = Some(proof);
                 }
-                if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
-                    return None;
-                }
-                wait.notify_expiry()
+                Some(())
             });
-            if let Some((proof, epoch)) = check {
-                inner.spawn_due(session, epoch, Some(proof));
-            }
+            inner.ask_hour(&mut st, session);
+        }
+    }
+
+    fn may_start_again(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.resume_held(session);
+            // A look can have met the close that failed.
+            inner.ask_hour(&mut inner.state.lock(), session);
+            inner.after_idle(session);
+            inner.stop_over(session);
         }
     }
 
@@ -869,6 +913,7 @@ impl SessionHooks for Hooks {
             if st.kids_of(session) > 0 {
                 inner.cancel_child_retries(&mut st, session);
             }
+            inner.close_mail(&mut st, session, false);
         }
     }
 
@@ -907,6 +952,12 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn mail_ended(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.close_mail(&mut inner.state.lock(), session, false);
+        }
+    }
+
     fn report_wait_exit(&self, session: SessionId, parked: bool) {
         if let Some(inner) = self.0.upgrade() {
             inner.routes.revoke(session);
@@ -921,8 +972,7 @@ impl SessionHooks for Hooks {
             }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            inner.tell_senders(session, st.take_mail(session));
-            inner.interest_changed(&st, session);
+            inner.close_mail(&mut st, session, true);
         }
     }
 
@@ -935,13 +985,11 @@ impl SessionHooks for Hooks {
         if let Some(inner) = self.0.upgrade() {
             let mut st = inner.state.lock();
             if let Some(run) = st.runs.get_mut(&session)
-                && let Some(stamp) = run.observed_turn().filter(|stamp| stamp.turn == turn)
+                && !run.settling
+                && run.observed_turn().is_some_and(|stamp| stamp.turn == turn)
             {
-                inner.record_unresolved_steer(
-                    run,
-                    stamp,
-                    reports.iter().map(|id| (id.child, id.generation)),
-                );
+                let ids = reports.iter().map(|id| (id.child, id.generation));
+                run.unresolved_delivery.extend(ids);
             }
         }
     }
@@ -1003,7 +1051,22 @@ impl SessionHooks for Hooks {
     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
         if let Some(inner) = self.0.upgrade() {
             inner.release_idle_grant(session, life);
+            inner.ask_hour(&mut inner.state.lock(), session);
         }
+    }
+
+    fn claim_released(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.ask_hour(&mut inner.state.lock(), session);
+        }
+    }
+
+    fn check_begins_again(&self, session: SessionId) -> bool {
+        self.0.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock();
+            let wait = (state.runs.get(&session)).and_then(|run| run.background_wait.as_ref());
+            wait.is_some_and(|wait| wait.phase == state::ExpiryPhase::CheckingAgain)
+        })
     }
 
     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {
@@ -1071,7 +1134,8 @@ impl std::fmt::Debug for Broker {
 }
 
 impl Broker {
-    /// Checks or discards held mail after the worktree has begun draining.
+    /// Checks held mail after the worktree has begun draining. With `force`, and when the row is
+    /// gone, it ends the mail and tells each sender.
     pub(crate) async fn settle_worktree_mail(
         &self,
         worktree: WorktreeId,
@@ -1100,12 +1164,12 @@ impl Broker {
         let mut state = self.inner.state.lock();
         for (id, title) in recipients {
             if force {
-                let gone = state.take_mail(id);
-                for (mail, _) in &gone {
-                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
+                for (mail, may_have) in state.take_mail(id) {
+                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail: its worktree goes away");
+                    self.inner
+                        .tell_senders(id, vec![(mail, may_have)], "Its worktree is gone.");
                 }
-                self.inner.tell_senders(id, gone);
-                self.inner.interest_changed(&state, id);
+                self.inner.close_mail(&mut state, id, true);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(
                     "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or remove the worktree with --force"
@@ -1165,6 +1229,8 @@ impl Broker {
             reach,
             state: Mutex::new(State::starting()),
             send_keys: crate::worktrees::ledger::KeyedLocks::default(),
+            unsent: Mutex::default(),
+            left_mail: Mutex::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
@@ -1187,6 +1253,8 @@ impl Broker {
                 .sessions
                 .set_hooks(Arc::new(Hooks(Arc::downgrade(&inner))));
             tasks.spawn(settle::consume(Arc::downgrade(&inner), rx));
+            let shutdown = inner.deps.shutdown.clone();
+            tasks.spawn(settle::watch_runs(Arc::downgrade(&inner), shutdown));
         }
         Arc::new(Self { inner, tasks })
     }
@@ -1446,7 +1514,10 @@ impl Broker {
     /// Stops issuing slot grants, drains queued hooks, and commits the resulting
     /// record changes before the writer closes. Call after session shutdown.
     pub async fn shutdown(&self) {
-        self.inner.reservation_issuer.write().take();
+        self.end_queued_texts();
+        let until = tokio::time::Instant::now() + UNSENT_LIMIT / 2;
+        self.save_unsent(true).await;
+        self.inner.tell_left_mail(until).await;
         let (ack, drained) = oneshot::channel();
         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
             let _ = drained.await;

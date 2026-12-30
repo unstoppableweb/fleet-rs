@@ -313,7 +313,7 @@ Fleet refuses an approval from an agent that Fleet started.
 Another program running as your user can approve an extension. Use
 `fleet plugin approvals` to see current approvals. The notice reports a
 change but does not prove who made it.
-Removing a project approval does not remove copies in existing sessions.
+Removing a project approval removes pending session copies but keeps ready copies.
 
 ### Import from Canopy
 
@@ -332,6 +332,7 @@ marketplaces and the plugins you selected. Canopy is only read. Secret values
 server refers to `${FLEET_MCP_...}` variables and the output names the ones to
 set. Running it again changes nothing that is already in fleet. The desktop app
 has the same flow under "Import from Canopy".
+Import from Canopy is not available on Windows yet.
 
 ### ACP agents
 

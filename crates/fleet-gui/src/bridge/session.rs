@@ -244,10 +244,16 @@ pub(super) async fn act(client: Client, mailbox: Arc<Mailbox>, reads: Arc<Reads>
                 mailbox.push(target.refused("This worktree is being removed".to_owned(), true));
                 return;
             }
-            let why = explain(&error, &mailbox);
             let precondition = matches!(&error, ClientError::Daemon(error)
                 if error.code == fleet_protocol::ErrorCode::Conflict);
-            mailbox.push(target.refused(format!("Could not {what}: {why}"), precondition));
+            let message = if error.is_disconnected() {
+                format!(
+                    "Connection to fleetd lost. It is unclear whether it could {what}. Check before you try again."
+                )
+            } else {
+                format!("Could not {what}: {}", explain(&error, &mailbox))
+            };
+            mailbox.push(target.refused(message, precondition));
         }
     }
 }
@@ -300,13 +306,18 @@ async fn turn_input(
 
 /// Removes a session: awaits `stop` (its tree's), and only once it succeeded
 /// awaits `hide`. Futures do nothing until awaited, so a failed stop never
-/// sends the hide.
-async fn stop_then_hide<T>(
+/// sends the hide. `discard` (its unsent uploads) runs last: a session that
+/// stays shown keeps them. Answers its failure when uploads can remain.
+async fn stop_then_hide<T, U>(
     stop: impl Future<Output = Result<(), ClientError>>,
     hide: impl Future<Output = Result<T, ClientError>>,
-) -> Result<(), ClientError> {
+    discard: impl Future<Output = Result<U, ClientError>>,
+) -> Result<Option<ClientError>, ClientError> {
     stop.await?;
-    hide.await.map(drop)
+    hide.await?;
+    let failed = discard.await.err();
+    // An older daemon removed them at the stop.
+    Ok(failed.filter(|error| !matches!(error, ClientError::Unsupported { .. })))
 }
 
 impl NewSession {
@@ -412,11 +423,17 @@ async fn run(
             client.set_worktree_pinned(worktree, pinned).await?;
         }
         Action::RemoveSession { session } => {
-            stop_then_hide(
+            let failed = Box::pin(stop_then_hide(
                 client.stop_session_scoped(session, StopScope::Tree),
                 client.update_session(session, None, Some(true), None),
-            )
+                client.request(fleet_protocol::RequestBody::DiscardStagedUploads { session }),
+            ))
             .await?;
+            if let Some(error) = failed {
+                tracing::warn!(%error, "could not remove a removed session's unsent uploads");
+                let stay = "The session was removed. Any unsent files stay for up to a day.";
+                mailbox.push(Update::ActionFailed(stay.to_owned()));
+            }
         }
         Action::ReorderTabs { worktree, sessions } => {
             client.reorder_tabs(worktree, sessions).await?;
@@ -970,16 +987,23 @@ mod tests {
     #[tokio::test]
     async fn remove_hides_only_after_the_tree_stopped() {
         let log = RefCell::new(Vec::new());
-        stop_then_hide(step(&log, "stop", true), step(&log, "hide", true))
+        let discard = step(&log, "discard", false);
+        let failed = stop_then_hide(step(&log, "stop", true), step(&log, "hide", true), discard)
             .await
-            .expect("both steps succeed");
-        assert_eq!(*log.borrow(), ["stop", "hide"]);
+            .expect("a failed discard does not fail the removal");
+        assert_eq!(*log.borrow(), ["stop", "hide", "discard"]);
+        assert!(failed.is_some(), "the app says that files stay");
+        let old = async { Err::<(), _>(ClientError::Unsupported { method: "" }) };
+        let failed = stop_then_hide(async { Ok(()) }, async { Ok(()) }, old).await;
+        assert!(matches!(failed, Ok(None)), "an older daemon kept no files");
     }
 
     #[tokio::test]
     async fn a_failed_stop_does_not_hide() {
         let log = RefCell::new(Vec::new());
-        let result = stop_then_hide(step(&log, "stop", false), step(&log, "hide", true)).await;
+        let discard = step(&log, "discard", true);
+        let result =
+            stop_then_hide(step(&log, "stop", false), step(&log, "hide", true), discard).await;
         assert!(result.is_err(), "the stop's failure is the action's");
         assert_eq!(*log.borrow(), ["stop"], "the hide was never sent");
     }

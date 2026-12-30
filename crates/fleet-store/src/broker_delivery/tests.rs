@@ -1112,11 +1112,11 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.db");
     let parent = SessionId::new();
-    let child = SessionId::new();
-    drop(fixture(&path, 21, &[parent, child]));
+    let children = [(); 4].map(|()| SessionId::new());
+    drop(fixture(&path, 21, &[&[parent][..], &children].concat()));
+    let mut children = children.into_iter();
     let store = open(&path);
     cutover::activate_store(&store).await.unwrap();
-    let id = cutover_report(&store, parent, child).await;
     let claim = running_dispatch_fixture(&store, parent).await;
     for (method, right, wrong) in [
         (
@@ -1136,10 +1136,12 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
         ),
         (
             steer::Method::NativeWait,
-            steer::Verdict::NativeWaitNotSubmitted,
             steer::Verdict::CodexEndedWithoutEcho,
+            steer::Verdict::CodexTransportNotReached,
         ),
     ] {
+        let id = cutover_report(&store, parent, children.next().unwrap()).await;
+        let read = || store.read_blocking(|conn| unread_generation(conn, id));
         let identity = steer_identity(claim, method);
         write(
             &store,
@@ -1163,12 +1165,9 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
                 Err(StoreError::Refused(_))
             ));
         }
-        assert_eq!(
-            store
-                .read_blocking(|conn| unread(conn, parent, None, 10))
-                .unwrap(),
-            []
-        );
+        assert_eq!(read().unwrap(), None);
+        let taken = store.read_blocking(|conn| accepted(conn, &[id]));
+        assert_eq!(taken.unwrap(), []);
         write(
             &store,
             Write::Steer(steer::Write::Resolve {
@@ -1178,13 +1177,14 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            store
-                .read_blocking(|conn| unread(conn, parent, None, 10))
-                .unwrap()
-                .len(),
-            1
-        );
+        // The report may have arrived: the store knows it, and takes no second steer for it.
+        let repeat = right == steer::Verdict::CodexEndedWithoutEcho;
+        assert_eq!(read().unwrap().unwrap().repeat, repeat);
+        if repeat {
+            let (identity, reports) = (steer_identity(claim, method), vec![id]);
+            let again = Write::Steer(steer::Write::Reserve { identity, reports });
+            assert!(write(&store, again).await.is_err());
+        }
     }
     close(store).await;
 }
@@ -2883,6 +2883,74 @@ async fn keyed_input_replays_only_its_receiver_and_request_until_seven_days_afte
 }
 
 #[tokio::test]
+async fn a_send_key_is_free_only_after_a_proved_unsent_end() {
+    use DispatchVerdict::{DefinitelyRefused as Refused, Unknown};
+    use EndEvidence::{DefinitelyUnsent, RestartCessation};
+    let attempts = [DispatchAttempt::First, DispatchAttempt::Retry];
+    for (verdicts, case, free) in [
+        (&[Some(Refused)][..], "", true),
+        (&[Some(Refused), Some(Refused)][..], "", true),
+        (&[Some(Refused)][..], "start before the end", false),
+        (&[Some(Refused)][..], "start after the end", false),
+        (&[Some(Refused)][..], "hosted", false),
+        (&[Some(Unknown)][..], "", false),
+        (&[Some(Refused), Some(Unknown)][..], "", false),
+        (&[None][..], "", false),
+    ] {
+        let last = attempts[verdicts.len() - 1];
+        let unsent = DefinitelyUnsent(Some(last));
+        let refused = verdicts.last() == Some(&Some(Refused));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, mut claim) = accepted_dispatch_fixture(&path).await;
+        let turn = claim.turn.turn;
+        let db = Connection::open(&path).unwrap();
+        let bind = "UPDATE broker_delivery_owner_operations SET person_key = zeroblob(32),
+                    person_turn = ?1 WHERE kind = 'accept_input'";
+        assert_eq!(db.execute(bind, [turn.as_uuid()]).unwrap(), 1);
+        if case == "hosted" {
+            let key = crate::kv::hosted_message_key(claim.session, turn);
+            let bind = "INSERT INTO kv(key, value) VALUES (?1, CAST('msg' AS BLOB))";
+            assert_eq!(db.execute(bind, [key]).unwrap(), 1);
+        }
+        let submit = claim.update;
+        for (attempt, verdict) in attempts.into_iter().zip(verdicts) {
+            claim.attempt = attempt;
+            for update in [Some(submit), verdict.map(DispatchUpdate::Resolve)] {
+                let Some(update) = update else { continue };
+                (claim.operation, claim.update) = (Uuid::now_v7(), update);
+                let change = Write::DispatchOwner(Box::new(claim));
+                write(&store, change).await.unwrap();
+            }
+        }
+        let mut end = EndOwner {
+            operation: Uuid::now_v7(),
+            session: claim.session,
+            owner: claim.owner,
+            turn: claim.turn,
+            evidence: unsent,
+            disposition: EndDisposition::Idle,
+        };
+        if !refused {
+            refused_write(&store, Write::EndOwner(Box::new(end.clone()))).await;
+            end.evidence = RestartCessation(last);
+        }
+        let start = || write_cmd(&store, WriteCmd::ConfirmPersonStart(claim.session, turn));
+        if case == "start before the end" {
+            start().await.unwrap();
+        }
+        let end = Write::EndOwner(Box::new(end));
+        write(&store, end).await.unwrap();
+        if case == "start after the end" {
+            start().await.unwrap();
+        }
+        let found = person_wake_session(&db, [0; 32]).unwrap();
+        assert_eq!(found.is_none(), free, "{verdicts:?}, {case}");
+        close(store).await;
+    }
+}
+
+#[tokio::test]
 async fn dispatch_permission_is_exact_and_is_not_reissued_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.db");
@@ -3881,6 +3949,94 @@ async fn restart_undoes_an_unused_charged_wake_and_ends_its_wait_once() {
                 Ok(())
             })
             .unwrap();
+    }
+    close(store).await;
+}
+
+/// What the store proves of a run in which nothing works: what a restart takes as a proof, and the
+/// end that the agent reported in place of its exit.
+#[tokio::test]
+async fn a_stuck_run_has_the_proofs_of_a_restart_or_the_end_of_its_agent() {
+    use cutover::{StuckRun, stuck_run};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (store, _issuer, running, owner) = charged_input_fixture(&path).await;
+    let (id, turn) = (GenerationId::from(&running), owner.turn.unwrap());
+    let ask = |id| store.read_blocking(|conn| stuck_run(conn, id)).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let wait = Uuid::now_v7();
+    let unsent = Some(EndEvidence::DefinitelyUnsent(None));
+    let over = Some(EndEvidence::Confirmed(DispatchAttempt::First));
+    let waiting = Some(EndEvidence::Waiting(wait));
+    let (local, native) = (r#""Local""#, r#"{"Native":{"fork_point":null}}"#);
+    let mark = "INSERT OR REPLACE INTO turns (session_id, turn_id, started_at, native_end)
+                VALUES (?1, ?2, 1, ?3)";
+    // `None`: nothing proves an end.
+    for (columns, end, want) in [
+        ("phase = 'input_committed'", local, unsent),
+        ("phase = 'submitting', dispatch_attempt = 1", local, None),
+        ("phase = 'submitting'", native, over),
+        ("phase = 'running'", native, over),
+        ("phase = 'unresolved'", native, over),
+        ("reopening = 1", native, None),
+        ("reopening = 0", native, over),
+        ("provider_fence_id = zeroblob(16)", native, None),
+        ("provider_fence_id = NULL", native, over),
+        ("dispatch_attempt = NULL", native, None),
+        ("phase = 'waiting', wait_id = ?2", local, waiting),
+        ("phase = 'reserved'", local, None),
+    ] {
+        let sql = format!(
+            "UPDATE broker_delivery_turn_owners SET {columns}
+             WHERE session_id = ?1 AND ?2 IS NOT NULL"
+        );
+        let changed = db.execute(&sql, params![id.child.as_uuid(), wait]);
+        assert_eq!(changed.unwrap(), 1, "{columns}");
+        db.execute(
+            mark,
+            params![id.child.as_bytes(), turn.turn.as_bytes(), end],
+        )
+        .unwrap();
+        match (ask(id), want) {
+            (StuckRun::Proved(key, stamp, evidence), Some(want)) => {
+                assert_eq!((key, stamp, evidence), (owner.key, turn, want), "{columns}");
+            }
+            (StuckRun::Open, None) => {}
+            (found, want) => panic!("{columns}: {found:?}, not {want:?}"),
+        }
+    }
+    // The slot of the next run has no turn. A turn of the session outside that run can be open.
+    let mut other = id;
+    other.generation = 2;
+    for (fence, reopening, phase, unused) in [
+        ("NULL", 0, "reserved", true),
+        ("zeroblob(16)", 0, "reserved", false),
+        ("NULL", 1, "reserved", false),
+        ("NULL", 0, "unresolved", false),
+    ] {
+        let sql = format!(
+            "UPDATE broker_delivery_turn_owners SET provider_fence_id = {fence},
+             reopening = {reopening}, phase = '{phase}' WHERE session_id = ?1"
+        );
+        assert_eq!(db.execute(&sql, [id.child.as_uuid()]).unwrap(), 1);
+        let found = match ask(other) {
+            StuckRun::Unused => true,
+            StuckRun::Open => false,
+            found => panic!("{fence} {reopening} {phase}: {found:?}"),
+        };
+        assert_eq!(found, unused, "{fence} {reopening} {phase}");
+    }
+    // A run that the store put aside has no end.
+    for (state, status, ended) in [
+        ("quarantined", "running", false),
+        ("settled", "failed", true),
+    ] {
+        let sql = "UPDATE broker_delivery_generations SET state = ?1,
+                   data = json_set(data, '$.status', ?2)";
+        db.execute(sql, [state, status]).unwrap();
+        assert_eq!(matches!(ask(id), StuckRun::Ended(_)), ended, "{state}");
     }
     close(store).await;
 }

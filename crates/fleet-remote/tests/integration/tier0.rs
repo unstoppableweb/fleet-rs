@@ -252,6 +252,7 @@ fn detail_of(data: &Data, id: SessionId, index: usize) -> SessionDetail {
         dispatch_blocked: None,
         dispatch_unconfirmed: None,
         dispatch_repair: None,
+        background_command: false,
     }
 }
 

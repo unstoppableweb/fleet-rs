@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::event::TurnInput;
-use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, WorktreeState};
 use fleet_core::plugins::PluginSelection;
 use fleet_core::{SessionId, Timestamp, WorktreeId};
 use fleet_git::{GitRunner, RunnerConfig};
@@ -248,7 +248,10 @@ async fn recover_broker_delivery(
     cutover::recover_launch_grants(store).await?;
     cutover::recover_steers(store).await?;
     let now = Timestamp::now();
-    let failed = if let Some(gone) = restart_children_gone {
+    let failed = if let Some(mut gone) = restart_children_gone {
+        // No list names a process that ended before the last Fleet did.
+        let open = store.read(cutover::open_turn_processes).await?;
+        gone.extend(crate::broker::gone_processes(open).await);
         cutover::recover_generations_after_restart(store, import, now, gone).await?
     } else {
         cutover::recover_generations(store, import, now).await?
@@ -301,6 +304,7 @@ pub struct Kernel {
     projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
     info: DaemonInfo,
+    in_job: bool,
 }
 
 /// A one-shot test gate for the direct steer authorization race.
@@ -329,17 +333,15 @@ impl Drop for ClearWorktreeDraining {
 
 /// Removes, on a task of its own, the attachment folders of sessions that are
 /// gone (their row, or their worktree's) and uploads never sent for a day.
-fn sweep_attachments(attachments: &Attachments, store: &Store) {
+fn start_sweeps(attachments: &Attachments, store: &Store, shutdown: CancellationToken) {
+    let wake = attachments.sweep_requested.clone();
     let attachments = attachments.clone();
     let store = store.clone();
-    tokio::spawn(async move {
-        let snapshot = attachments.sweep_snapshot().await;
-        let folders: Vec<_> = snapshot.iter().map(|(id, _)| *id).collect();
+    let sweep = async move || {
         // Which of the sessions with a folder are gone, or their worktree
-        // is: one keyed lookup per folder. A folder made after this listing
-        // (a new session's) is not judged.
-        let gone = store
-            .read(move |conn| {
+        // is: one keyed lookup per folder.
+        let gone = |folders: Vec<SessionId>| {
+            let read = store.read(move |conn| {
                 let mut stmt = conn.prepare_cached(
                     "SELECT 1 FROM sessions s WHERE s.id = ?1 \
                      AND (s.worktree_id IS NULL \
@@ -352,20 +354,29 @@ fn sweep_attachments(attachments: &Attachments, store: &Store) {
                     }
                 }
                 Ok(gone)
-            })
-            .await;
-        let gone = match gone {
-            Ok(gone) => gone,
-            Err(e) => {
-                tracing::warn!(error = %e, "attachment sweep skipped: sessions unreadable");
-                return;
+            });
+            async move {
+                let warn = "attachment sweep skipped: sessions unreadable";
+                (read
+                    .await
+                    .inspect_err(|e| tracing::warn!(error = %e, "{warn}")))
+                .ok()
             }
         };
-        let removed = attachments
-            .sweep(snapshot, move |id| !gone.contains(&id))
-            .await;
+        let removed = attachments.sweep(gone).await;
         if removed > 0 {
             tracing::info!(removed, "removed attachments of sessions that are gone");
+        }
+    };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_hours(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = wake.notified() => sweep().await,
+                _ = tick.tick() => sweep().await,
+            }
         }
     });
 }
@@ -707,19 +718,14 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
-        let origin = self.origin.clone();
-        let mut pending = None;
+        let mut origin = self
+            .origin
+            .clone()
+            .map(|(remote, root)| Kernel::root_check(remote, root));
         self.retry_guarded(caller, |guard, cx, retry| {
             let mut _lock = None;
-            if let Some((remote, root)) = &origin {
-                let check = pending.get_or_insert_with(|| {
-                    Box::pin(async {
-                        let lock = remote.root_lock(*root).await;
-                        (lock, remote.is_external_root(*root).await)
-                    })
-                });
-                let (lock, marked) = ready!(check.as_mut().poll(cx));
-                pending = None;
+            if let Some(check) = &mut origin {
+                let (lock, marked) = ready!(check(cx));
                 if marked.map_err(|_| Self::github_refused())? {
                     let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
                     let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
@@ -858,6 +864,26 @@ impl Kernel {
             shutdown: self.deps.shutdown.clone(),
             epochs: None,
         })
+    }
+
+    pub(crate) fn root_check(
+        remote: Arc<crate::canopy::remote::RemoteService>,
+        root: SessionId,
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<(crate::worktrees::ledger::KeyGuard, ServiceResult<bool>)>
+    {
+        let mut pending = None;
+        move |cx| {
+            let check = pending.get_or_insert_with(|| {
+                let remote = Arc::clone(&remote);
+                Box::pin(async move {
+                    let lock = remote.root_lock(root).await;
+                    (lock, remote.is_external_root(root).await)
+                })
+            });
+            let result = ready!(check.as_mut().poll(cx));
+            pending = None;
+            Poll::Ready(result)
+        }
     }
 
     pub(crate) async fn full_access_authority(
@@ -1672,6 +1698,7 @@ impl Kernel {
             delivery,
         );
         worktrees.register_broker(&broker);
+        let _ = remote.broker.set(Arc::downgrade(&broker));
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
@@ -1730,7 +1757,7 @@ impl Kernel {
             Arc::clone(&sessions),
         ));
         let attachments = sessions.attachment_store().clone();
-        sweep_attachments(&attachments, &deps.store);
+        start_sweeps(&attachments, &deps.store, deps.shutdown.clone());
         let build_id = deps.config.build_id.clone();
         Ok(Arc::new(Self {
             deps,
@@ -1753,6 +1780,10 @@ impl Kernel {
             recovered: CancellationToken::new(),
             projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
+            #[cfg(windows)]
+            in_job: crate::server::win_pipe::current_process_in_job(),
+            #[cfg(not(windows))]
+            in_job: false,
             info: DaemonInfo {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -2070,6 +2101,7 @@ impl Kernel {
                 _ => None,
             },
             store_copy: Some(Box::new(self.deps.store.copier().status())),
+            in_job: self.in_job,
         })
     }
 
@@ -2206,6 +2238,14 @@ impl Kernel {
             }
             other => other,
         };
+        #[cfg(all(
+            test,
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if let R::GetSession { id } = &body {
+            crate::ext_scope::tests::socket::before_session_read(*id, ctx).await;
+        }
         match body {
             body @ (R::GetRemoteControl
             | R::GetRemoteMessaging
@@ -2294,7 +2334,7 @@ impl Kernel {
                 }
                 self.projects.remove_as(id, force, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
-                sweep_attachments(&self.attachments, &self.deps.store);
+                self.attachments.sweep_requested.notify_one();
                 Ok(S::Ok)
             }
             R::ListWorktrees {
@@ -2322,7 +2362,7 @@ impl Kernel {
                 recyclable,
                 force,
             } => self
-                .recycle_worktree(ctx, id, recyclable, force)
+                .recycle_worktree(ctx, id, recyclable, force, admission)
                 .await
                 .map(S::Worktree),
             R::ReuseWorktree {
@@ -2354,7 +2394,7 @@ impl Kernel {
                         force,
                     };
                     // Keep this cold future off the frame shared by every request.
-                    Box::pin(self.reuse_worktree(ctx, req))
+                    Box::pin(self.reuse_worktree(ctx, req, admission))
                         .await
                         .map(S::Worktree)
                 }
@@ -2363,9 +2403,9 @@ impl Kernel {
                 self.worktrees.hints(project).await.map(S::WorktreeHints)
             }
             R::RemoveWorktree { id, force } => {
-                let warning = self.remove_worktree(id, force).await?;
+                let warning = self.remove_worktree(id, force, admission).await?;
                 // Its sessions' attachments go with it.
-                sweep_attachments(&self.attachments, &self.deps.store);
+                self.attachments.sweep_requested.notify_one();
                 Ok(warning
                     .filter(|_| ctx.meta.include_removal_warning)
                     .map_or(S::Ok, S::RemovalWarning))
@@ -2449,8 +2489,8 @@ impl Kernel {
                 .await
                 .map(S::WorktreesAttached),
             R::DetachWorktree { id, force } => {
-                self.detach_worktree(id, force).await?;
-                sweep_attachments(&self.attachments, &self.deps.store);
+                self.detach_worktree(id, force, admission).await?;
+                self.attachments.sweep_requested.notify_one();
                 Ok(S::Ok)
             }
             R::GithubPrView {
@@ -2499,8 +2539,22 @@ impl Kernel {
                 .await
                 .map(S::SessionUsage),
             R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
-            R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
-                S::SessionDetail(Box::new(SessionDetail {
+            R::GetSessionDetail { id } => {
+                let detail = self.sessions.detail(id).await?;
+                let background_command = ctx.client.kind == fleet_protocol::ClientKind::Cli
+                    && match ctx.caller {
+                        Caller::Person => self.sessions.has_park_blocking_command(id),
+                        Caller::Session(_) => {
+                            let epoch = self.deps.credentials.authority_generation();
+                            let auth = self.reach.authority(&ctx.caller).await;
+                            auth.floor == Some(PermissionMode::FullAccess)
+                                && self.reach.verified_sender(&ctx.caller, &auth)
+                                && self.sessions.has_park_blocking_command(id)
+                                && self.reach.authority_settled(epoch)
+                        }
+                        _ => false,
+                    };
+                Ok(S::SessionDetail(Box::new(SessionDetail {
                     session: detail.session,
                     pending_approvals: detail.pending_approvals,
                     capabilities: detail.capabilities,
@@ -2514,8 +2568,9 @@ impl Kernel {
                     last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
                     running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
-                }))
-            }),
+                    background_command,
+                })))
+            }
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
             R::CreateSession(req)
             | R::CreateSessionWithTurn(req)
@@ -2661,10 +2716,18 @@ impl Kernel {
                 let guard = request_send_guard(&self.reach, &ctx.caller, session, false, files);
                 let _staged = self
                     .attachments
-                    .staged_uploads(session, Some(input.attachments.clone()))
+                    .staged_uploads_for(
+                        session,
+                        Some(input.attachments.clone()),
+                        input.meta.is_stored_only(),
+                    )
                     .await
                     .map_err(ServiceError::not_sent)?;
-                let (input, undo) = self.attach(session, input).await?.into_parts();
+                let (input, undo) = self
+                    .attach(session, input)
+                    .await
+                    .map_err(ServiceError::not_sent)?
+                    .into_parts();
                 #[cfg(feature = "test-support")]
                 let test_gate = self
                     .steer_test_gate
@@ -2730,11 +2793,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
-            R::BackgroundJob { session, action } => self
-                .sessions
-                .background_job(&self.reach, ctx, session, action)
-                .await
-                .map(S::BackgroundJob),
+            R::BackgroundJob { session, action } => {
+                self.sessions
+                    .background_job(&self.reach, ctx, session, action)
+                    .await
+            }
             R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
                 .await
                 .map(S::BackgroundJob),
@@ -2750,17 +2813,8 @@ impl Kernel {
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                let stop = self.broker.stop_session_request(ctx, id, scope, admission);
-                let stopped = Box::pin(stop).await;
-                // Uploads it never sent will not be sent now, also when the
-                // accepted stop goes on after the deadline.
-                if stopped
-                    .as_ref()
-                    .map_or_else(|error| error.stop_accepted, |()| true)
-                {
-                    self.attachments.discard_staged(id).await;
-                }
-                stopped.map(|()| S::Ok)
+                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
+                Ok(S::Ok)
             }
             R::ResumeSession { id, scope } => {
                 let auth = self.reach.authority(&ctx.caller).await;
@@ -3492,6 +3546,21 @@ impl Kernel {
         }
     }
 
+    /// Compares the caller, drains, compares again (no session can come in now), and stops all.
+    async fn stop_for_force(
+        &self,
+        id: WorktreeId,
+        admission: Option<(&crate::reach::Reach, &Caller)>,
+    ) -> ServiceResult<ClearWorktreeDraining> {
+        self.sessions.check_worktree(id, admission).await?;
+        self.worktrees.begin_draining(id)?;
+        let worktrees = Arc::clone(&self.worktrees);
+        let draining = ClearWorktreeDraining { worktrees, id };
+        let compared = self.sessions.check_worktree(id, admission).await?;
+        self.sessions.stop_in_worktree(id, compared).await?;
+        Ok(draining)
+    }
+
     /// Marks a worktree recyclable (or clears the mark). Forced: drain,
     /// stop its sessions, then mark, like a forced removal.
     async fn recycle_worktree(
@@ -3500,6 +3569,7 @@ impl Kernel {
         id: WorktreeId,
         recyclable: bool,
         force: bool,
+        admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
         // A keyed retry replays before anything is drained or stopped: by
         // then the worktree may be back in use by another task.
@@ -3523,12 +3593,7 @@ impl Kernel {
             if !matches!(&row.state, WorktreeState::Ready) {
                 return Err(ServiceError::conflict("worktree is not ready"));
             }
-            self.worktrees.begin_draining(id)?;
-            let _draining = ClearWorktreeDraining {
-                worktrees: Arc::clone(&self.worktrees),
-                id,
-            };
-            self.sessions.stop_in_worktree(id).await?;
+            let _draining = Box::pin(self.stop_for_force(id, admission)).await?;
             return self
                 .worktrees
                 .recycle_keyed(key, id, recyclable, force)
@@ -3545,6 +3610,7 @@ impl Kernel {
         &self,
         ctx: &RequestCtx,
         req: crate::worktrees::ReuseRequest,
+        admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
         if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
             return Ok(entry);
@@ -3570,12 +3636,7 @@ impl Kernel {
             if !matches!(&row.state, WorktreeState::Ready) && !failed_reuse {
                 return Err(ServiceError::conflict("worktree is not ready"));
             }
-            self.worktrees.begin_draining(id)?;
-            let _draining = ClearWorktreeDraining {
-                worktrees: Arc::clone(&self.worktrees),
-                id,
-            };
-            self.sessions.stop_in_worktree(id).await?;
+            let _draining = self.stop_for_force(id, admission).await?;
             let entry = self.worktrees.reuse(ctx, origin, req).await?;
             self.sessions.acp_binding_released();
             return Ok(entry);
@@ -3595,7 +3656,12 @@ impl Kernel {
     ///   admission or opening — wait until the leases are gone, then remove.
     ///   If anything fails the draining mark is cleared, so the worktree is
     ///   usable again.
-    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
+    async fn remove_worktree(
+        &self,
+        id: WorktreeId,
+        force: bool,
+        admission: Option<(&crate::reach::Reach, &Caller)>,
+    ) -> ServiceResult<Option<String>> {
         // Checked before anything is drained or stopped: an attached
         // worktree is the user's, so a forced removal must not even stop its
         // sessions.
@@ -3605,24 +3671,12 @@ impl Kernel {
                  fleet; detach it instead",
             ));
         }
+        let mut draining = None;
         if force {
-            self.worktrees.begin_draining(id)?;
+            draining = Some(Box::pin(self.stop_for_force(id, admission)).await?);
         }
-        let result = async {
-            if force {
-                self.broker.settle_worktree_mail(id, true).await?;
-                self.sessions.stop_in_worktree(id).await?;
-            }
-            self.worktrees.remove(id, force).await
-        }
-        .await;
-        if let Err(error) = result {
-            if force {
-                // Best effort: the worktree may be gone (nothing to clear).
-                let _ = self.worktrees.set_draining(id, false);
-            }
-            return Err(error);
-        }
+        let warning = self.worktrees.remove(id, force).await?;
+        drop(draining);
         self.sessions.acp_binding_released();
         if !force {
             self.sessions.stop_worktree_jobs(id).await;
@@ -3630,7 +3684,7 @@ impl Kernel {
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }
-        result
+        Ok(warning)
     }
 
     /// Stops tracking an attached worktree (the checkout is never touched).
@@ -3638,7 +3692,12 @@ impl Kernel {
     /// Not forced: refused while any session holds a lease. Forced: drain
     /// first (no new leases), stop the sessions, wait for the leases, then
     /// detach; the draining mark is cleared again if anything fails.
-    async fn detach_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    async fn detach_worktree(
+        &self,
+        id: WorktreeId,
+        force: bool,
+        admission: Option<(&crate::reach::Reach, &Caller)>,
+    ) -> ServiceResult<()> {
         // Checked before anything is drained or stopped: detaching a worktree
         // fleet owns is refused, and must not have stopped its sessions first.
         if !self.worktrees.get(id).await?.origin.is_attached() {
@@ -3651,18 +3710,10 @@ impl Kernel {
             self.sessions.acp_binding_released();
             return Ok(());
         }
-        self.worktrees.begin_draining(id)?;
-        let result = async {
-            self.sessions.stop_in_worktree(id).await?;
-            self.worktrees.detach(id, true).await
-        }
-        .await;
-        if result.is_err() {
-            let _ = self.worktrees.set_draining(id, false);
-        } else {
-            self.sessions.acp_binding_released();
-        }
-        result
+        let _draining = Box::pin(self.stop_for_force(id, admission)).await?;
+        self.worktrees.detach(id, true).await?;
+        self.sessions.acp_binding_released();
+        Ok(())
     }
 
     /// Starts restart recovery once the server is bound and serving. It never
@@ -3749,7 +3800,9 @@ impl Kernel {
     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
     /// down, and closes the store.
     pub async fn shutdown(&self) {
+        self.broker.end_queued_texts(); // No wait between this and the token.
         self.deps.stop_before_sessions().await;
+        self.broker.save_unsent(false).await;
         self.sessions.shutdown().await;
         self.broker.shutdown().await;
         // Sends cut off by shutdown record their outcome before the flush.
@@ -4129,6 +4182,7 @@ mod earlier_children_tests {
             label: "agent".into(),
             program: "agy".into(),
             spawned_at: 3,
+            job_owned: false,
         }
     }
 

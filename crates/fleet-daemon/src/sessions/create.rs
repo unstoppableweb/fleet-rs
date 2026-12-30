@@ -104,7 +104,12 @@ pub(crate) struct ChildLaunch {
 
 pub(super) enum ChoiceSource {
     Requested,
-    Stored(SessionId, Instant),
+    /// The stored choices of a session that is forked.
+    Stored {
+        source: SessionId,
+        root: SessionId,
+        deadline: Instant,
+    },
 }
 
 #[derive(Default)]
@@ -680,7 +685,9 @@ impl Env {
                 "fork_origin_unknown",
                 "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
                  Its sessions cannot read live GitHub pull requests through Fleet. \
-                 To avoid the mark, start a new local session instead of a fork.",
+                 To avoid the mark, start a new local session instead of a fork. \
+                 Until Fleet can read the record, new local sessions cannot read live GitHub pull requests \
+                 through Fleet either.",
             ));
         }
         Ok(marked)
@@ -697,7 +704,7 @@ impl Env {
     ) -> ServiceResult<CreatedSession> {
         let mut notices = Vec::new();
         let mut external_marked = false;
-        if let ChoiceSource::Stored(root, deadline) = choice_source {
+        if let ChoiceSource::Stored { root, deadline, .. } = choice_source {
             let mark = self.inherit_external_root_mark(root, id, &mut notices);
             // An unused mark is harmless if the fork stops before saving a session.
             external_marked = tokio::select! {
@@ -966,6 +973,8 @@ impl Env {
                         l.parent
                     )));
                 }
+                #[cfg(feature = "test-support")]
+                self.close_pauses.tree_stop.pause(id).await;
             }
             // Held until this session is open (the native fork is done), so no
             // compaction of the source runs between the row read below and the
@@ -1199,6 +1208,16 @@ impl Env {
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
             fleet_core::session_credential::redact(&mut title);
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
+            let mut permission_mode = permission_mode.unwrap_or(PermissionMode::Ask);
+            let mut open_guard = fork_guard.or_else(|| launch_guard.clone());
+            if let ChoiceSource::Stored { source, .. } = choice_source {
+                let current = self.get_session(source).await?.reopen_mode();
+                permission_mode =
+                    std::cmp::min_by_key(permission_mode, current, |mode| mode.rank());
+                // A person's fork has no guard: a change of another session never ends it.
+                open_guard =
+                    open_guard.map(|caller| self.fork_mode_guard(source, permission_mode, caller));
+            }
             let session = Session {
                 pinned: false,
                 open_questions: 0,
@@ -1229,7 +1248,7 @@ impl Env {
                 reasoning_effort,
                 select,
                 speed: speed.unwrap_or_default(),
-                permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
+                permission_mode,
                 endpoint: endpoint_id,
                 title,
                 labels,
@@ -1300,7 +1319,8 @@ impl Env {
                     }
                 }
                 FirstTurn {
-                    send: None,
+                    // A delegate's task is a run: its parent reads the end.
+                    send: lineage.is_none().then_some(super::Waits(None)),
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
@@ -1413,7 +1433,7 @@ impl Env {
                 self.write_fork(
                     fork.attempt.source,
                     WriteCmd::Batch(reserve),
-                    fork_guard.as_ref(),
+                    open_guard.as_ref(),
                 )
                 .await?;
             } else if !driver.uses_acp_journal() {
@@ -1428,12 +1448,27 @@ impl Env {
                 None
             };
             let first_turn_id = first_turn.as_ref().map(|first| first.turn);
+            let source = match choice_source {
+                ChoiceSource::Stored { source, .. } if ctx.caller.is_person() => Some(source),
+                _ => None,
+            };
+            let modes = caps.permission_modes.iter().copied();
+            let modes = modes.filter(|mode| mode.within(permission_mode));
+            let strictest = modes.min_by_key(|mode| mode.rank());
             let params = OpenParams {
                 env: Arc::clone(self),
                 driver,
                 origin: open_origin,
                 session,
                 is_new: true,
+                creation: Some(super::actor::Creation {
+                    source,
+                    history: attempt.is_some(),
+                    strictest: strictest.unwrap_or(PermissionMode::Plan),
+                    // The maker of a hosted chat sends its first turn.
+                    wake: first_turn_id.is_none()
+                        && !matches!(ctx.caller, crate::ctx::Caller::Remote(_)),
+                }),
                 existing_acp: None,
                 acp_launch,
                 acp_deadline: wait.response_deadline(),
@@ -1461,7 +1496,6 @@ impl Env {
             if let Some(may_have_dispatched) = may_have_dispatched {
                 *may_have_dispatched = first_turn_id.is_some();
             }
-            let open_guard = fork_guard.clone().or_else(|| launch_guard.clone());
             let opened = if attempt.is_some() {
                 Box::pin(super::open::open_session(params, open_guard)).await?
             } else {
@@ -1481,6 +1515,10 @@ impl Env {
                 return Err(ServiceError::conflict(
                     "the worktree was removed while the session was starting",
                 ));
+            }
+            // A fork has no first turn: this is the refusal by its actor.
+            if matches!(choice_source, ChoiceSource::Stored { .. }) {
+                opened.first_turn.clone()?;
             }
             // A tab a person (or a client) created: they are at it now.
             if ctx.queue.is_none()
@@ -1509,7 +1547,7 @@ impl Env {
             };
             let delivery_unknown = first_turn.as_ref().is_err_and(|error| !error.not_sent);
             let initial_turn =
-                first_turn_id.map(|turn| first_turn.map(|()| turn).map_err(Into::into));
+                first_turn_id.map(|turn| first_turn.map(|()| turn).map_err(first_prompt_error));
             // A refused initial prompt of an ordinary session was announced on
             // it; the session itself exists, so the create succeeded. After a
             // failed retry of its first turn `opened.live` may
@@ -1587,6 +1625,13 @@ fn recorded_session(op: &Operation) -> Option<SessionId> {
     op.data.get("session")?.as_str()?.parse().ok()
 }
 
+/// The words of the notice. The reply to a resume would ask for a new session.
+fn first_prompt_error(mut error: ServiceError) -> ProtoError {
+    error.message = super::actor::initial_prompt_error(&error);
+    error.resume_reply = None;
+    error.into()
+}
+
 fn indeterminate_create() -> ServiceError {
     ServiceError::conflict(
         "the previous create_session outcome is indeterminate; Fleet will not send its prompt again",
@@ -1619,6 +1664,13 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_prompt_error_never_asks_for_a_second_session() {
+        let mut error = ServiceError::conflict("gone").not_sent();
+        error.resume_reply = Some(&crate::error::SESSION_GONE);
+        assert!(!first_prompt_error(error).message.contains("new session"));
+    }
 
     #[test]
     fn legacy_create_binding_is_byte_stable() {

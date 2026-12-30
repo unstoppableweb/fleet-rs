@@ -296,7 +296,8 @@ impl Unanswered {
     }
 }
 
-/// Why a set of answers does not fit its questions.
+/// Why a set of answers does not fit its questions. A number is the place of the question: its id
+/// can be a text of the agent, which must not stand in an error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AnswerError {
     /// An answer names a question that was not asked.
@@ -314,14 +315,14 @@ pub enum AnswerError {
         label: String,
     },
     /// Several picks for a single-select question.
-    #[error("question `{0}` takes one option")]
-    TooMany(CompactString),
+    #[error("question {0} takes one option")]
+    TooMany(usize),
     /// Text for a question that only takes its options.
-    #[error("question `{0}` takes one of its options, not text")]
-    TextNotAllowed(CompactString),
+    #[error("question {0} takes one of its options, not text")]
+    TextNotAllowed(usize),
     /// A required question left unanswered.
-    #[error("question `{0}` must be answered")]
-    Required(CompactString),
+    #[error("question {0} must be answered")]
+    Required(usize),
     /// An option id from the legacy form that names no option.
     #[error("option `{0}` was not offered for this request")]
     UnknownChoice(CompactString),
@@ -344,12 +345,13 @@ pub fn vet(questions: &[Question], answers: Vec<Answer>) -> Result<Vec<Answer>, 
         if slots[at].is_some() {
             return Err(AnswerError::Duplicate(question));
         }
-        slots[at] = Some(vet_reply(&questions[at], reply)?);
+        slots[at] = Some(vet_reply(&questions[at], at + 1, reply)?);
     }
     questions
         .iter()
         .zip(slots)
-        .map(|(q, reply)| {
+        .enumerate()
+        .map(|(at, (q, reply))| {
             let reply = reply.unwrap_or_else(Reply::skipped);
             // A required question cannot be skipped, but the card can always
             // be closed, and the person can always write instead.
@@ -361,7 +363,7 @@ pub fn vet(questions: &[Question], answers: Vec<Answer>) -> Result<Vec<Answer>, 
                     }
             );
             if q.required && !excused {
-                return Err(AnswerError::Required(q.id.clone()));
+                return Err(AnswerError::Required(at + 1));
             }
             Ok(Answer {
                 question: q.id.clone(),
@@ -371,7 +373,7 @@ pub fn vet(questions: &[Question], answers: Vec<Answer>) -> Result<Vec<Answer>, 
         .collect()
 }
 
-fn vet_reply(q: &Question, reply: Reply) -> Result<Reply, AnswerError> {
+fn vet_reply(q: &Question, number: usize, reply: Reply) -> Result<Reply, AnswerError> {
     let Reply::Given {
         chosen,
         text,
@@ -387,7 +389,7 @@ fn vet_reply(q: &Question, reply: Reply) -> Result<Reply, AnswerError> {
     let text = text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
     let notes = notes.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
     if text.is_some() && !q.takes_text() {
-        return Err(AnswerError::TextNotAllowed(q.id.clone()));
+        return Err(AnswerError::TextNotAllowed(number));
     }
     let options = q.options();
     for label in &chosen {
@@ -399,7 +401,7 @@ fn vet_reply(q: &Question, reply: Reply) -> Result<Reply, AnswerError> {
         }
     }
     if !q.multi_select() && chosen.len() + usize::from(text.is_some()) > 1 {
-        return Err(AnswerError::TooMany(q.id.clone()));
+        return Err(AnswerError::TooMany(number));
     }
     if chosen.is_empty() && text.is_none() {
         return Ok(Reply::skipped());
@@ -762,20 +764,20 @@ mod tests {
                 question: "planet".into(),
                 reply: given(&["Venus", "Mercury"], None)
             }]),
-            AnswerError::TooMany("planet".into())
+            AnswerError::TooMany(1)
         );
         assert_eq!(
             bad(vec![Answer {
                 question: "planet".into(),
                 reply: given(&[], Some("Pluto"))
             }]),
-            AnswerError::TextNotAllowed("planet".into())
+            AnswerError::TextNotAllowed(1)
         );
         let mut required = qs.clone();
         required[2].required = true;
         assert_eq!(
             vet(&required, Vec::new()).unwrap_err(),
-            AnswerError::Required("name".into())
+            AnswerError::Required(3)
         );
     }
 
@@ -786,7 +788,7 @@ mod tests {
         let qs = [q];
         assert_eq!(
             vet(&qs, unanswered(&qs, Unanswered::Skipped)).unwrap_err(),
-            AnswerError::Required("name".into())
+            AnswerError::Required(1)
         );
         for reason in [Unanswered::Dismissed, Unanswered::RepliedInChat] {
             let out = vet(&qs, unanswered(&qs, reason)).unwrap();

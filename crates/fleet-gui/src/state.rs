@@ -67,6 +67,8 @@ pub struct DaemonReadout {
     /// The GitHub status as displayed in Settings. Poll-only timestamps such
     /// as bucket resets do not redraw the window when this line is unchanged.
     pub github: Option<SharedString>,
+    /// True when Windows `fleetd` runs inside a caller-owned Job Object.
+    pub in_job: bool,
 }
 
 /// The fraction of the shown memory figure the daemon's RSS must move by
@@ -98,6 +100,7 @@ impl DaemonReadout {
             child_processes: status.counters.child_processes,
             events_per_sec,
             github,
+            in_job: status.in_job,
         }
     }
 }
@@ -3165,6 +3168,7 @@ mod tests {
             earlier_registry_problem: None,
             agent_build_error: None,
             store_copy: None,
+            in_job: false,
             rss_bytes: Some(rss),
             counters: fleet_protocol::DaemonCounters {
                 child_processes: procs,
@@ -3280,6 +3284,10 @@ mod tests {
         assert_ne!(spawned, grown);
         let busy = DaemonReadout::of(poll(32 * MB, 3), Some(41.6), Some(&spawned));
         assert_eq!(busy.events_per_sec, Some(42));
+        assert!(!busy.in_job);
+        let mut job = poll(32 * MB, 3);
+        job.in_job = true;
+        assert!(DaemonReadout::of(job, None, None).in_job);
     }
 
     #[test]

@@ -84,6 +84,7 @@ jobs:
             crates/fleet-daemon/src/broker/mod.rs crates/fleet-daemon/src/broker/settle.rs \
             crates/fleet-daemon/src/server.rs crates/fleet-daemon/src/server/peer.rs \
             crates/fleet-daemon/src/server/handshake.rs \
+            crates/fleet-daemon/src/server/writer.rs crates/fleet-daemon/src/policy.rs \
             crates/fleet-daemon/src/server/conn.rs crates/fleet-daemon/src/test_gate.rs \
             crates/fleet-daemon/src/sessions/actor.rs crates/fleet-daemon/src/sessions/create.rs \
             crates/fleet-daemon/src/sessions/env.rs crates/fleet-daemon/src/sessions/tabs.rs \

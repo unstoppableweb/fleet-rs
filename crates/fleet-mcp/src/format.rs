@@ -1303,6 +1303,7 @@ mod tests {
             earlier_registry_problem: None,
             agent_build_error: None,
             store_copy: None,
+            in_job: false,
         }
     }
 

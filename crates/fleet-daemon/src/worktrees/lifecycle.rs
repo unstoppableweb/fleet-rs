@@ -298,6 +298,27 @@ impl Inner {
         }
 
         let project = self.ready_project(project_id).await?;
+        #[cfg(windows)]
+        {
+            let (wt, ps, sl) = (
+                self.deps.paths.worktrees.clone(),
+                project.slug.clone(),
+                slug.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let p = wt.join(ps.as_str());
+                let c = std::fs::canonicalize(&p)
+                    .unwrap_or_else(|_| std::fs::canonicalize(&wt).unwrap_or(wt).join(ps.as_str()));
+                if let Some(s) = &sl {
+                    fleet_git::git_path_arg(&c.join(s.as_str())).map_err(map_git)?;
+                } else {
+                    pick_auto_slug(&c)?;
+                }
+                ServiceResult::Ok(())
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("preflight worktree path: {e}")))??;
+        }
         self.ensure_watcher(&project).await;
         if let Some(b) = &branch {
             self.check_branch(b).await?;
@@ -806,7 +827,7 @@ impl Inner {
         force: bool,
     ) -> ServiceResult<(Busy, Draining, Worktree)> {
         let mut st = self.state.write();
-        let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+        let entry = st.get_mut(id).ok_or_else(|| self.unknown(id))?;
         if entry.busy || (entry.draining && !force) {
             return Err(ServiceError::conflict(
                 "worktree removal already in progress",
@@ -966,14 +987,14 @@ impl Inner {
     /// never discarded without `force`.
     pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
         let mut checked = fleet_git::status::status_for_removal(&self.deps.git, &row.path).await;
-        if checked.as_ref().is_ok_and(|(st, _)| !st.is_dirty()) {
+        if checked.as_ref().is_ok_and(|(st, ..)| !st.is_dirty()) {
             let keep = super::reuse::kept_roots(&self.project(row.project_id).await?);
             let ignored =
                 fleet_git::status::refuse_ignored_files(&self.deps.git, &row.path, &keep).await;
             checked = ignored.and(checked);
         }
         match checked {
-            Ok((st, _)) => refuse_dirty(row, &st),
+            Ok((st, ..)) => refuse_dirty(row, &st),
             Err(GitError::RemovalRefused(why)) => Err(ServiceError::conflict(format!(
                 "worktree {} was not recycled: {why}. Use --force to recycle it anyway",
                 row.slug
@@ -1015,14 +1036,10 @@ impl Inner {
                     Err(_) => return Err(refuse("could not open its directory")),
                 };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
-                    Ok((st, _)) => {
+                    Ok((st, _, links)) => {
                         refuse_dirty(row, &st)?;
                         if let Some(admin) = self.owned_admin(project, row).await {
-                            if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
-                                .await
-                            {
-                                return Err(refuse("it has or may have local submodule data"));
-                            }
+                            let data = fleet_git::status::submodule_data(links, &admin).await;
                             let keep = super::reuse::kept_roots(project);
                             match fleet_git::status::refuse_ignored_files(
                                 &self.deps.git,
@@ -1030,6 +1047,7 @@ impl Inner {
                                 &keep,
                             )
                             .await
+                            .and(data)
                             {
                                 Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
                                 checked => checked.map_err(map_git)?,
@@ -1190,6 +1208,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(row.id).await;
         if empty {
             // No worktrees left: stop watching so the mirror can be deleted
             // (a live watcher would recreate its `worktrees/` directory).
@@ -1795,10 +1814,13 @@ mod win_path_tests {
         ctx.meta.idempotency_key = Some(key.into());
         let err = k
             .worktrees
-            .create(&ctx, pid, None, None, None)
+            .create(&ctx, pid, None, None, Some("no-such-base-ref".into()))
             .await
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+        assert!(
+            err.code == ErrorCode::InvalidRequest && err.message.contains("200"),
+            "{err}"
+        );
         assert!(
             !k.deps.paths.worktrees.join("demo").exists(),
             "refused path must not create parent directory"

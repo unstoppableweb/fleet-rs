@@ -22,7 +22,7 @@ use crate::error::GitError;
 use crate::parse::{
     TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, path_from_bytes, status_paths,
 };
-use crate::reuse::{Reset, is_inside_kept_root};
+use crate::reuse::{Reset, gitlinks, is_inside_kept_root, submodule_error};
 use crate::runner::{GitCall, GitRunner, Priority, STDERR_CAP};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
 
@@ -51,25 +51,26 @@ pub async fn status(
 ) -> Result<WorktreeStatus, GitError> {
     status_snapshot(runner, worktree, priority, &[])
         .await
-        .map(|(status, _)| status)
+        .map(|(status, ..)| status)
 }
 
 /// Status arguments of a check before a deletion.
 const REMOVAL: &[&str] = &["--ignore-submodules=none"];
 
 /// The status that decides whether a checkout may be removed or reused.
-/// Refuses a clean one whose detached `HEAD` has commits that no ref has.
+/// Refuses a clean one whose detached `HEAD` has commits that no ref has. Also
+/// names changed paths, and the submodule folders for [`submodule_data`].
 pub async fn status_for_removal(
     git: &GitRunner,
     path: &Path,
-) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
-    let (status, raw) = status_snapshot(git, path, Priority::Interactive, REMOVAL).await?;
+) -> Result<(WorktreeStatus, Vec<PathBuf>, Vec<PathBuf>), GitError> {
+    let (status, raw, links) = status_snapshot(git, path, Priority::Interactive, REMOVAL).await?;
     let mut paths = status_paths(&raw)?.paths;
     paths.truncate(5);
     if status.branch.is_none() && !status.is_dirty() {
         refuse_unnamed_commits(git, path).await?;
     }
-    Ok((status, paths))
+    Ok((status, paths, links))
 }
 
 /// Refuses when a file that Git ignores lies directly in the checkout: a note or
@@ -156,7 +157,7 @@ pub async fn check_reset(
         Reset::Recycled => REMOVAL,
         Reset::Again => &["--ignore-submodules=none", "--ignored=matching"],
     };
-    let (status, raw) = status_snapshot(git, path, Priority::Interactive, args).await?;
+    let (status, raw, links) = status_snapshot(git, path, Priority::Interactive, args).await?;
     let names = raw.split(|byte| *byte == 0).filter_map(|record| {
         let fields = match record.first()? {
             b'#' => return None,
@@ -180,6 +181,9 @@ pub async fn check_reset(
         return Err(GitError::RemovalRefused(format!(
             "a reset would delete files in it: {names:?}{more}"
         )));
+    }
+    if let Some(link) = links.first() {
+        return Err(submodule_error(&link.to_string_lossy(), "checkout index"));
     }
     if status.branch.is_none() {
         refuse_unnamed_commits(git, path).await?;
@@ -222,30 +226,24 @@ async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitE
     )))
 }
 
-/// Whether a removal of this checkout would drop local submodule data. Uses
-/// the rule of `git worktree remove`: submodule data in the admin directory,
-/// or a gitlink with its own repository. An unreadable answer counts as yes.
-pub async fn has_submodules(runner: &GitRunner, worktree: &Path, admin: &Path) -> bool {
-    let present = |path| async move {
-        !tokio::fs::symlink_metadata(path)
-            .await
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-    };
-    if present(admin.join("modules")).await {
-        return true;
-    }
-    let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
-    // If index output exceeds the limit, refuse removal rather than use partial results.
-    let Ok(out) = runner.run(call).await else {
-        return true;
-    };
-    for link in crate::reuse::gitlinks(&out.stdout) {
-        let child = worktree.join(crate::parse::path_from_bytes(link));
-        if present(child.join(".git")).await {
-            return true;
+/// Refuses a removal that would drop local submodule data: the folder of a gitlink
+/// or `modules` in the admin directory holds anything or is a link. No Git command
+/// names a file in a folder that was never filled. An unreadable answer refuses.
+pub async fn submodule_data(mut folders: Vec<PathBuf>, admin: &Path) -> Result<(), GitError> {
+    folders.push(admin.join("modules"));
+    for folder in folders {
+        let link = tokio::fs::read_link(&folder).await.is_ok();
+        let empty = match tokio::fs::read_dir(&folder).await {
+            Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if link || !empty {
+            let (what, path) = ("it may have local submodule data in", folder.display());
+            let how = "Move its files out, and push or save its commits";
+            return Err(GitError::RemovalRefused(format!("{what} {path}. {how}")));
         }
     }
-    false
+    Ok(())
 }
 
 /// Computes status and line statistics, reusing committed and uncommitted
@@ -274,7 +272,7 @@ async fn scan_with_diff(
     priority: Priority,
     inputs: DiffInputs,
 ) -> Result<(WorktreeStatus, DiffCache, DiffScan), GitError> {
-    let (mut status, porcelain) = status_snapshot(runner, worktree, priority, &[]).await?;
+    let (mut status, porcelain, _) = status_snapshot(runner, worktree, priority, &[]).await?;
     let head = status.head.clone().unwrap_or_default();
     let (committed, committed_cache) = match committed_delta(
         runner,
@@ -461,7 +459,7 @@ async fn status_snapshot(
     worktree: &Path,
     priority: Priority,
     extra: &[&str],
-) -> Result<(WorktreeStatus, Vec<u8>), GitError> {
+) -> Result<(WorktreeStatus, Vec<u8>, Vec<PathBuf>), GitError> {
     let started = Timestamp::now();
     let args = [
         "status",
@@ -471,14 +469,16 @@ async fn status_snapshot(
         "--untracked-files=normal",
         "--no-renames",
     ];
-    let mut call = worktree_call(worktree, priority, args);
-    for arg in extra {
-        call = call.arg(arg);
-    }
+    // Before a deletion, no setting may hide an edit that kept the size and the file
+    // time. Git then reads each file again whose other file data changed.
+    let stat = ["-c", "core.checkStat=default", "-c", "core.trustctime=true"];
+    let stat = stat.iter().filter(|_| !extra.is_empty());
+    let call = worktree_call(worktree, priority, stat.chain(&args).chain(extra).copied());
     // Before the status, which then sees what is saved during this look.
     let unseen = refuse_unseen_changes(runner, worktree, extra).await;
     let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;
+    let mut links = Vec::new();
     let complete = out.stdout.starts_with(b"# branch.oid ") && out.stdout.ends_with(&[0]);
     if !extra.is_empty() && !complete {
         return Err(GitError::InvalidInput("incomplete git status".into()));
@@ -506,7 +506,7 @@ async fn status_snapshot(
             return Err(GitError::RemovalRefused(why));
         }
         // The status was good: an error here never means a missing checkout.
-        unseen.map_err(|e| match e {
+        links = unseen.map_err(|e| match e {
             GitError::RemovalRefused(_) => e,
             e => GitError::RemovalRefused(format!(
                 "could not check for changes that Git status does not show: {e}"
@@ -523,7 +523,7 @@ async fn status_snapshot(
             .ok()
             .flatten();
     }
-    Ok((st, out.stdout))
+    Ok((st, out.stdout, links))
 }
 
 /// What Git keeps in a registration while an operation is open. The first one
@@ -573,17 +573,20 @@ fn open_operation(checkout: &Path) -> Option<String> {
 /// Refuses what a status before a deletion does not name: a changed file
 /// that Git is told not to look at. Only reads and only looks with `extra`. A
 /// marked file that is not there is no change: a sparse checkout has many.
+/// The same list names the submodule folders, so no later Git call is necessary.
 async fn refuse_unseen_changes(
     git: &GitRunner,
     path: &Path,
     extra: &[&str],
-) -> Result<(), GitError> {
+) -> Result<Vec<PathBuf>, GitError> {
     let refuse = |why| Err(GitError::RemovalRefused(why));
     if extra.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let call = |args: &'static str| worktree_call(path, Priority::Interactive, args.split(' '));
     let index = git.run(call("ls-files -s -v -z")).await?.stdout;
+    let links = gitlinks(&index).map(|link| path.join(path_from_bytes(link)));
+    let links = links.collect();
     let root = path.to_owned();
     // `<tag> <mode> <object> <stage>\t<name>`: `S` is skip-worktree, a small letter
     // is assume-unchanged. A name that is not UTF-8 fails in `hash-object`.
@@ -603,7 +606,7 @@ async fn refuse_unseen_changes(
     let marked = marked.await;
     let marked = marked.map_err(|e| GitError::io("marked files", std::io::Error::other(e)))?;
     if marked.is_empty() {
-        return Ok(());
+        return Ok(links);
     }
     let (objects, names): (Vec<_>, Vec<_>) = marked.into_iter().unzip();
     let hashes = call("hash-object --stdin-paths").stdin(names.join("\n").into_bytes());
@@ -613,7 +616,7 @@ async fn refuse_unseen_changes(
     let changed = names.iter().zip(objects).filter(changed);
     let names: Vec<_> = changed.map(|(name, _)| name).take(5).collect();
     if names.is_empty() {
-        return Ok(());
+        return Ok(links);
     }
     refuse(format!("Git is told not to look at changes in: {names:?}"))
 }

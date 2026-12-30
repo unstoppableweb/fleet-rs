@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use fleet_client::{Client, SubscriptionItem, TurnSubmission};
 use fleet_core::attachment::AttachmentRequest;
-use fleet_core::background::BackgroundTask;
+use fleet_core::background::{BackgroundKind, BackgroundTask};
 use fleet_core::commands::{CommandKind, SessionCommands};
 use fleet_core::event::{
     ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, EventKind, TurnInput,
@@ -20,7 +20,7 @@ use fleet_core::model::{
 use fleet_core::order::Place;
 use fleet_core::question::{self, Answer, Question, Reply, Unanswered};
 use fleet_core::session_credential::display_text;
-use fleet_core::{Change, ProjectId, RequestId, SessionId, WorktreeId};
+use fleet_core::{Change, ProjectId, RequestId, SessionId, Timestamp, WorktreeId};
 use fleet_protocol::request::RequestBody;
 use fleet_protocol::response::{DispatchRepairOutcome, DispatchRepairResult};
 use fleet_protocol::{
@@ -37,6 +37,7 @@ use crate::{follow, render, resolve};
 /// How long the approval lookup waits for journal replay to go quiet.
 const REPLAY_QUIET: Duration = Duration::from_millis(300);
 const TITLE_CHARS: usize = 60;
+const BACKGROUND_COMMAND: &str = "background-cmd";
 
 pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> {
     let client = ctx.client().await?;
@@ -126,6 +127,13 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     #[serde(skip_serializing_if = "Option::is_none")]
                     dispatch_repair: Option<&'a DispatchRepairResult>,
                 }
+                if detail.background_command {
+                    // Keep the task shape for clients that deserialize the array.
+                    detail.session.background.push(
+                        BackgroundTask::new("", BackgroundKind::Other, BACKGROUND_COMMAND)
+                            .started(Timestamp(0)),
+                    );
+                }
                 json(&Shown {
                     session: &detail.session,
                     usage: usage.as_ref(),
@@ -136,7 +144,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     dispatch_repair: detail.dispatch_repair.as_ref(),
                 })?;
             } else {
-                show(&detail.session)?;
+                show(&detail.session, detail.background_command)?;
                 if detail.stale_legacy_owner {
                     line("stale legacy owner: only a person can release it with session stop")?;
                 }
@@ -152,7 +160,8 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 print_usage(usage.as_ref())?;
                 for request in &detail.pending_approvals {
                     line("")?;
-                    line(&render::approval(detail.session.id, request))?;
+                    let (id, row) = (detail.session.id, Some(&detail.session));
+                    line(&render::approval(id, row, request, true, render::columns()))?;
                 }
             }
         }
@@ -1040,6 +1049,13 @@ async fn create_with_route_notice<T>(
     dispatch(request).await
 }
 
+/// The session exists without a known first turn: a second one could run the prompt twice.
+fn first_prompt_failed(id: SessionId, error: &fleet_protocol::ProtoError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "start the initial prompt: {error}. Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id} --all` shows the whole chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt."
+    )
+}
+
 async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     let worktree = match &args.worktree {
         Some(text) => Some(resolve::worktree(client, text).await?),
@@ -1121,8 +1137,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             receipt
                 .initial_turn
                 .context("create did not acknowledge an initial prompt")?
-                .map_err(fleet_client::ClientError::Daemon)
-                .context("start the initial prompt")
+                .map_err(|error| first_prompt_failed(session, &error))
         };
         return follow::follow_created_turn(client, session, turn, events, ctx.json).await;
     }
@@ -1140,11 +1155,21 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             .find(|line| !line.is_empty())
             .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     }
-    let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
-        client.create_session(request).await
-    })
-    .await
-    .context("create session")?;
+    // The daemon answers when the first turn is accepted or refused.
+    let with_turn = request.initial_prompt.is_some()
+        && client.manifest().serves_method("create_session_with_turn");
+    let (session, first_turn) =
+        create_with_route_notice(request, warning.as_deref(), note, async |request| {
+            if with_turn {
+                let created = client.create_session_with_turn(request).await;
+                created.map(|receipt| (receipt.session, receipt.initial_turn))
+            } else {
+                let created = client.create_session(request).await;
+                created.map(|session| (session, None))
+            }
+        })
+        .await
+        .context("create session")?;
 
     let Some(input) = followed else {
         if ctx.json {
@@ -1156,6 +1181,9 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
                 render::session_state(&session.state),
                 session.cwd.display()
             ))?;
+        }
+        if let Some(Err(error)) = first_turn {
+            return Err(first_prompt_failed(session.id, &error));
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -1881,7 +1909,7 @@ fn pending_line(pending: &fleet_core::handoff::PendingHandoff) -> String {
     .into_owned()
 }
 
-fn show(s: &Session) -> std::io::Result<()> {
+fn show(s: &Session, background_command: bool) -> std::io::Result<()> {
     let mut rows = Vec::from([
         ("id", s.id.to_string()),
         ("title", s.title.to_string()),
@@ -1950,6 +1978,14 @@ fn show(s: &Session) -> std::io::Result<()> {
                 .map_or_else(|| "no token yet".to_owned(), |t| format!("token {t}"));
             line(&format!("{:<width$}  {text}  ({token})", ""))?;
         }
+    }
+    if background_command {
+        let key = if s.background.is_empty() {
+            "background"
+        } else {
+            ""
+        };
+        line(&format!("{key:<width$}  {BACKGROUND_COMMAND}"))?;
     }
     Ok(())
 }
@@ -2100,19 +2136,16 @@ fn answers_of(
     for raw in &args.choices {
         let (q, value) = keyed(questions, raw, "--choice")?;
         let Some(label) = q.option_label(value) else {
-            let options: Vec<String> = q
-                .options()
-                .iter()
-                .enumerate()
-                .map(|(i, o)| format!("{}) {}", i + 1, o.label))
-                .collect();
-            if options.is_empty() {
-                bail!("question {} has no options; answer it with --text", q.id);
+            if q.options().is_empty() {
+                bail!(
+                    "question {} has no options; answer it with --text",
+                    at(q) + 1
+                );
             }
             bail!(
-                "question {} has no option `{value}`; options: {}",
-                q.id,
-                options.join(", ")
+                "question {} has no option `{value}`; see `fleet session show {}`",
+                at(q) + 1,
+                args.session
             );
         };
         let slot = &mut replies[at(q)].chosen;
@@ -2299,26 +2332,21 @@ fn decide(
         };
         return Ok(Decision::Answered { text });
     }
+    let fits = found.options.iter().filter(|o| o.effect.allows() == allow);
     let option = match &args.option {
         Some(id) => found.options.iter().find(|o| o.id == id.as_str()),
-        None => found.options.iter().find(|o| o.effect.allows() == allow),
+        // Not a lasting denial if the agent offers one for this time.
+        None => fits.min_by_key(|o| o.effect == DecisionEffect::DenyAlways),
     };
     let Some(option) = option else {
-        let choices: Vec<String> = found
-            .options
-            .iter()
-            .map(|o| format!("{} ({:?})", o.id, o.effect))
-            .collect();
-        match &args.option {
-            Some(id) => bail!(
-                "request {request} has no option `{id}`; options: {}",
-                choices.join(", ")
-            ),
-            None => bail!(
-                "request {request} has no option to {verb}; options: {}",
-                choices.join(", ")
-            ),
+        if !allow && args.option.is_none() && found.subject.questions().is_none() {
+            note("the agent offers no choice to deny; cancelling the request");
+            return Ok(Decision::Cancelled);
         }
+        bail!(
+            "request {request} has no such option to {verb}; see `fleet session show {}`",
+            args.session
+        );
     };
     check_direction(option.effect, allow, &option.id)?;
     Ok(Decision::Selected {
@@ -2456,8 +2484,8 @@ mod tests {
     /// A daemon without `session.handoff` (it would apply `--model` to the
     /// current harness): `set --harness` is refused before anything is sent,
     /// and the refusal names the missing feature (plan test L3).
-    #[tokio::test]
-    async fn a_handoff_to_an_older_daemon_is_refused_before_sending() {
+    #[tokio::test(start_paused = true)]
+    async fn local_handoff_refusal_precedes_a_silent_approval_read_that_times_out() {
         use fleet_protocol::{
             ClientMessage, Codec, DaemonInfo, Epoch, Manifest, ProtocolRange, RequestBody,
             ServerCodec, ServerMessage, Welcome,
@@ -2507,10 +2535,9 @@ mod tests {
             }))
             .await
             .unwrap();
-            // The first request after the refusal is the test's ping.
             loop {
                 match io.next().await {
-                    Some(Ok(Ok(ClientMessage::Request(request)))) => return request.body,
+                    Some(Ok(Ok(ClientMessage::Request(request)))) => return (request.body, io),
                     Some(Ok(Ok(_))) => {}
                     other => panic!("connection ended: {other:?}"),
                 }
@@ -2518,7 +2545,7 @@ mod tests {
         });
         let options = fleet_client::ConnectOptions {
             session_credential: None,
-            ..fleet_client::ConnectOptions::default()
+            ..crate::ctx::Ctx::connect_options()
         };
         let client = fleet_client::Client::handshake_over(a, b"token", &options)
             .await
@@ -2555,19 +2582,31 @@ mod tests {
             text.starts_with("fleet: ") && text.contains("session.handoff"),
             "{text}"
         );
-        let ping = tokio::spawn({
+        let session = fleet_core::SessionId::new();
+        let read = tokio::spawn({
             let client = client.clone();
-            async move { client.ping().await }
+            async move { client.get_session_detail(session).await }
         });
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
+        let (first, _open_socket) = tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
             .await
             .expect("the daemon saw a request")
             .unwrap();
         assert!(
-            matches!(first, RequestBody::Ping),
+            matches!(first, RequestBody::GetSessionDetail { id } if id == session),
             "nothing else was sent: {first:?}"
         );
-        ping.abort();
+        tokio::time::advance(std::time::Duration::from_secs(599)).await;
+        assert!(!read.is_finished());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+            .await
+            .expect("the CLI must stop waiting even if the daemon keeps the socket open")
+            .unwrap()
+            .unwrap_err();
+        let (code, text) = crate::report(&error.into(), true, false);
+        assert_eq!(code, 1);
+        let text = text.unwrap();
+        assert!(text.contains("get_session_detail") && text.contains("timed out"));
+        assert!(text.contains("unknown") && text.contains("may still run"));
     }
 
     /// A control character in a requested agent or model never reaches the
@@ -2750,6 +2789,18 @@ mod tests {
     }
 
     #[test]
+    fn deny_without_a_denying_option_cancels() {
+        let mut req = request();
+        req.options.pop();
+        let decision = decide(false, Some(&req), &args(None), req.id).unwrap();
+        assert_eq!(decision, Decision::Cancelled);
+        let mut req = request();
+        req.options[0].effect = DecisionEffect::DenyAlways;
+        let decision = decide(false, Some(&req), &args(None), req.id).unwrap();
+        assert!(matches!(decision, Decision::Selected { option, .. } if option == "deny"));
+    }
+
+    #[test]
     fn an_explicit_option_must_match_the_direction() {
         let req = request();
         let error = decide(true, Some(&req), &args(Some("deny")), req.id).unwrap_err();
@@ -2757,11 +2808,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_options_list_the_choices() {
+    fn an_unknown_option_names_the_command_that_lists_them() {
         let req = request();
         let error = decide(true, Some(&req), &args(Some("maybe")), req.id).unwrap_err();
         let text = error.to_string();
-        assert!(text.contains("allow") && text.contains("deny"), "{text}");
+        assert!(
+            text.contains("session show") && !text.contains("allow"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2862,7 +2916,7 @@ mod tests {
         .unwrap();
         assert_eq!(out[1].reply, Reply::skipped());
         assert_eq!(out[2].reply, Reply::skipped());
-        // Several questions need the question named; a wrong option says the options.
+        // Several questions need the question named; a wrong option does not repeat the agent's text.
         let err = answers_of(
             &qs,
             &answer_args(&["Venus"], &[], &[], false),
@@ -2876,7 +2930,7 @@ mod tests {
             &mut no_stdin,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("2) Mercury"), "{err}");
+        assert!(!err.to_string().contains("Mercury"), "{err}");
         // A lone question needs no name; `=` in the text is kept.
         let one = &qs[2..];
         let out = answers_of(one, &answer_args(&[], &["a=b"], &[], false), &mut no_stdin).unwrap();

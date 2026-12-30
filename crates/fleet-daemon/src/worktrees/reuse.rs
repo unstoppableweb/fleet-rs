@@ -170,7 +170,7 @@ impl Inner {
         self.ready().await?;
         let unchanged = {
             let st = self.state.read();
-            let entry = st.get(id).ok_or_else(|| ServiceError::not_found(id))?;
+            let entry = st.get(id).ok_or_else(|| self.unknown(id))?;
             if entry.row.origin.is_attached() {
                 return Err(ServiceError::invalid(
                     "attached worktrees cannot be recycled or reused",
@@ -248,9 +248,17 @@ impl Inner {
         const MAX_SKIPPED: usize = 8;
         let mut skip = HashSet::new();
         loop {
-            let Some((claim, row)) =
-                self.claim_reuse(req.worktree, Some(req.project), req.force, false, &skip)?
-            else {
+            let found =
+                self.claim_reuse(req.worktree, Some(req.project), req.force, false, &skip)?;
+            if req.force && req.worktree.is_none() {
+                let path = found.map(|(_, row)| row.path.display().to_string());
+                let path = path.as_deref().unwrap_or("no folder");
+                return Err(ServiceError::invalid(format!(
+                    "a forced reuse needs a named worktree. Without a name it takes the one that \
+                     was recycled last: {path}. Nothing changed"
+                )));
+            }
+            let Some((claim, row)) = found else {
                 return Ok(None);
             };
             if req.force {
@@ -619,6 +627,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(old.id).await;
         self.reset_reuse(&project, row, &intent, &mut op).await
     }
 

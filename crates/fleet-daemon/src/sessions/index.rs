@@ -280,6 +280,8 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
+    /// The last turn of a delegate failed at a usage limit: queued mail waits for its next turn.
+    pub(super) limited: AtomicBool,
     pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
@@ -450,14 +452,12 @@ impl Live {
     /// Check for one dedicated process without waiting for a binding update.
     pub(super) fn try_dedicated_root(
         &self,
-        root: crate::ctx::ProcessIdentity,
-    ) -> Result<bool, ToolBusy> {
+    ) -> Result<Option<crate::ctx::ProcessIdentity>, ToolBusy> {
         let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
-        Ok(state.active
-            && !state.pooled
-            && !state.unresolved
-            && state.identities.len() == 1
-            && state.identities.contains_key(&root))
+        if !state.active || state.pooled || state.unresolved || state.identities.len() != 1 {
+            return Ok(None);
+        }
+        Ok(state.identities.keys().next().copied())
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
@@ -537,6 +537,7 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
+            limited: AtomicBool::new(false),
             jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
@@ -692,11 +693,15 @@ impl std::fmt::Debug for Live {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Generation(pub(super) Arc<Notify>);
+pub(crate) struct Generation {
+    pub(super) changed: Arc<Notify>,
+    /// The claim only writes a notice: nothing opens or closes.
+    pub(super) notice: bool,
+}
 
 impl PartialEq for Generation {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.changed, &other.changed)
     }
 }
 
@@ -870,12 +875,13 @@ impl Index {
     }
 
     /// Reserves `id` for an operation that must be the only one touching it.
-    pub(super) fn try_claim(&self, id: SessionId) -> Result<Generation, Slot> {
+    pub(super) fn try_claim(&self, id: SessionId, notice: bool) -> Result<Generation, Slot> {
         use std::collections::hash_map::Entry;
         match self.map.write().entry(id) {
             Entry::Occupied(e) => Err(e.get().clone()),
             Entry::Vacant(e) => {
-                let generation = Generation(Arc::new(Notify::new()));
+                let changed = Arc::new(Notify::new());
+                let generation = Generation { changed, notice };
                 e.insert(Slot::Opening(generation.clone()));
                 self.claims.lock().entry(id).or_default().0 += 1;
                 Ok(generation)
@@ -927,7 +933,7 @@ impl Index {
         }
         map.remove(&live.id);
         drop(map);
-        live.generation.0.notify_waiters();
+        live.generation.changed.notify_waiters();
         self.slot_changed.notify_waiters();
     }
 
@@ -1402,7 +1408,7 @@ mod tests {
         let plugins = super::super::plugins::PluginState::inert(
             crate::plugins::PluginLease::detached(store, "test"),
         );
-        let generation = index.try_claim(id).unwrap();
+        let generation = index.try_claim(id, false).unwrap();
         let live = Arc::new(Live::new(
             session,
             generation,
@@ -1548,11 +1554,11 @@ mod tests {
     fn claims_are_exclusive_and_release_only_openings() {
         let index = Index::default();
         let id = SessionId::new();
-        let generation = index.try_claim(id).unwrap();
-        assert!(matches!(index.try_claim(id), Err(Slot::Opening(_))));
+        let generation = index.try_claim(id, false).unwrap();
+        assert!(matches!(index.try_claim(id, false), Err(Slot::Opening(_))));
         index.release_opening(id, &generation);
         assert!(index.get(id).is_none());
-        let current = index.try_claim(id).unwrap();
+        let current = index.try_claim(id, false).unwrap();
         index.release_opening(id, &generation);
         assert!(matches!(index.get(id), Some(Slot::Opening(owner)) if owner == current));
     }

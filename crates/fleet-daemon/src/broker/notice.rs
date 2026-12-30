@@ -34,6 +34,7 @@
 //! run, so that turn takes a slot of the tree like any other delegate turn
 //! (queued first-in-first-out when the tree is full).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -45,14 +46,16 @@ use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
 use fleet_store::broker_delivery::cutover::InputCommit;
-use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
+use fleet_store::broker_delivery::{
+    GenerationId, NOT_UNREAD, WakeReservation, accepted, owner_snapshot, steer,
+};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
-    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
+    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome, REFUSED,
 };
 use super::state::{
-    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
+    Away, Continuation, GrantedJob, Guard, Job, Key, Life, Mail, NoticeEntry, Notices, State,
 };
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
@@ -74,12 +77,14 @@ const RESUME_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Failed resumes after which the delegation fails.
 pub(super) const MAX_RESUME_RETRIES: u32 = 8;
 const RECEIVER_READ_BUDGET: Duration = Duration::from_secs(5);
-const REPORT_WAIT_RECOVERY_GRACE: Duration = Duration::from_secs(25);
 
 /// Heads the completion notices that ride in front of a turn somebody else
 /// started (see [`Inner::prepare_turn`]), like `mail_text`'s header does for
 /// an agent message. A notice that is a turn of its own needs none.
 const HELD_NOTICE_MARK: &str = "[delegate update]";
+
+/// Ends the turn that a message starts in the open run of a delegate.
+pub(super) const OPEN_TASK: &str = "Your own task is still open; the last thing you say goes to the agent that waits for you, so repeat its result if you have one already.";
 
 /// What a delivery attempt came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +133,7 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    if let Some(told) = &e.told {
+    if let Some((told, _)) = &e.told {
         return told.clone();
     }
     let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
@@ -284,6 +289,8 @@ impl Inner {
                 return;
             };
             if !eligible || n.is_empty() {
+                // The delivery that has the reports in its hands looks again at its end.
+                n.redo |= n.delivering;
                 if let Some(timer) = n.timer.take() {
                     timer.cancel();
                 }
@@ -407,12 +414,13 @@ impl Inner {
             authority: Some(crate::reach::QueuedAuthority {
                 floor,
                 processes,
-                senders: vec![child],
+                senders: vec![(child, String::new())],
                 followups: Vec::new(),
             }),
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
+        let limit = limit.unwrap_or(fleet_core::model::PermissionMode::Plan);
         #[cfg(test)]
         self.gates.peer_sending.pause(parent).await;
         let mut st = self.state.lock();
@@ -490,6 +498,52 @@ impl Inner {
         self.gates.mail_spawned.signal(session);
     }
 
+    /// The sender of the first mail that may start a turn on `session` now.
+    pub(super) fn waking_mail(&self, st: &State, session: SessionId) -> Option<SessionId> {
+        self.sessions.idle_mail_actor(session, true)?;
+        let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
+        let held = st.intents.contains_key(&session)
+            || st.mail_refused.contains(&session)
+            || st.mail_tries.get(&session) > Some(&MAX_RESUME_RETRIES)
+            || st.check_followup(session).is_err()
+            || st.runs.get(&session).is_some_and(person);
+        let head = st.mail.get(&session)?.front()?;
+        (!held).then_some(head.from)
+    }
+
+    /// As `waking_mail`, if no other send holds the mail. Else the end of that send wakes it.
+    fn free_mail(&self, st: &mut State, session: SessionId) -> Option<SessionId> {
+        let from = self.waking_mail(st, session)?;
+        let token = st.claim_mail(session, 1, true, None)?;
+        st.finish_mail(session, token, true)?;
+        Some(from)
+    }
+
+    /// The last look of a message turn, until the store has its input.
+    pub(super) fn mail_may_start(&self, session: SessionId) -> bool {
+        let st = self.state.lock();
+        let run = st.runs.get(&session);
+        run.is_none_or(|run| run.owned_wait.is_none()) || self.waking_mail(&st, session).is_some()
+    }
+
+    /// In an owned wait mail needs a slot: queues a turn that takes it.
+    fn queue_mail_turn(self: &Arc<Self>, st: &mut State, session: SessionId) -> bool {
+        let Some(run) = st.runs.get(&session).filter(|r| r.owned_wait.is_some()) else {
+            return false;
+        };
+        let root = run.rec.root;
+        if !st.retry_blocked(root, session) && self.free_mail(st, session).is_some() {
+            if let Some(run) = st.runs.get_mut(&session) {
+                run.wake_queued = true;
+            }
+            st.push_job(root, Job::Wake { parent: session }, false);
+            let cap = self.limits().tree_concurrency_cap();
+            self.launch(self.pump(st, root, cap));
+            self.publish_waits(st);
+        }
+        true
+    }
+
     /// `session`'s running turn just entered its native wait: a notice that
     /// is due now would otherwise wait for a turn end that never comes.
     pub(super) fn native_wait_started(self: &Arc<Self>, session: SessionId) {
@@ -563,7 +617,19 @@ impl Inner {
 
     /// A queued notice turn got its slot.
     pub(super) async fn run_wake(self: Arc<Self>, parent: SessionId, grant: SlotReservationProof) {
-        let (reservation, life, launched) = {
+        let mail = self.free_mail(&mut self.state.lock(), parent);
+        if let Some(from) = mail {
+            let job = super::state::ResumeJob {
+                retry: None,
+                restart: None,
+                child: parent,
+                from,
+                text: OPEN_TASK.into(),
+                authority: None,
+            };
+            return Box::pin(self.run_resume(job, grant)).await;
+        }
+        let (held, life, launched) = {
             let mut st = self.state.lock();
             let Some(reservation) = grant
                 .live_id_for(parent)
@@ -591,12 +657,15 @@ impl Inner {
             } else {
                 Vec::new()
             };
-            (reservation, life, launched)
+            (
+                (reservation, st.runs[&parent].works.clone()),
+                life,
+                launched,
+            )
         };
         self.launch(launched);
         if let Some(life) = life {
-            self.deliver_claimed(parent, Some(reservation), life, false)
-                .await;
+            self.deliver_claimed(parent, Some(held), life, false).await;
         }
     }
 
@@ -607,7 +676,7 @@ impl Inner {
     async fn deliver_claimed(
         self: &Arc<Self>,
         parent: SessionId,
-        mut reservation: Option<ReservationId>,
+        mut reservation: Option<(ReservationId, Guard)>,
         life: Life,
         fallback_only: bool,
     ) -> Delivery {
@@ -630,9 +699,9 @@ impl Inner {
         }
         let (retries, redo, launched) = {
             let mut st = self.state.lock();
-            let launched = match reservation {
-                Some(id) if !matches!(outcome, Delivery::Delivered | Delivery::InFlight) => {
-                    self.undo_wake_locked(&mut st, parent, id)
+            let launched = match &reservation {
+                Some((id, _)) if !matches!(outcome, Delivery::Delivered | Delivery::InFlight) => {
+                    self.undo_wake_locked(&mut st, parent, *id)
                 }
                 _ => Vec::new(),
             };
@@ -804,7 +873,7 @@ impl Inner {
     async fn deliver(
         self: &Arc<Self>,
         parent: SessionId,
-        reservation: &mut Option<ReservationId>,
+        reservation: &mut Option<(ReservationId, Guard)>,
         life: Life,
         fallback_only: bool,
         continuation: &mut Option<WakeReservation>,
@@ -821,11 +890,10 @@ impl Inner {
             )
         {
             // A reopen holds what it loads (and what settles meanwhile)
-            // while its row still reads `stopped`, however long it waits for
+            // while its row still reads as ended, however long it waits for
             // room or its harness: that batch is not a stopped parent's to
             // drop.
-            let reopening = row.state == SessionState::Stopped
-                && !row.hidden
+            let reopening = !row.hidden
                 && matches!(
                     self.state.lock().away.get(&parent),
                     Some(Away::Reopening(_))
@@ -839,7 +907,8 @@ impl Inner {
         // At a usage limit the turn fails, and what it carries is used up. It stays news.
         let limit = fleet_core::model::InterruptionCause::UsageLimit;
         let stop = row.interrupted.as_ref().map(|stop| stop.cause);
-        if stop == Some(limit) && !self.waits_for_notices(parent) {
+        let limited = row.state == SessionState::Idle && self.sessions.limited(parent);
+        if limited || stop == Some(limit) && !self.waits_for_notices(parent) {
             return Delivery::Held;
         }
         let parked = row.state == SessionState::Parked;
@@ -855,9 +924,14 @@ impl Inner {
             {
                 return Delivery::Later;
             }
+            let run = st.runs.contains_key(&parent);
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
+            // Here, before it takes a slot.
+            if run && !batch.holds_run() {
+                return Delivery::Held;
+            }
             if fallback_only
                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
                 && now < batch.deadline(limits.notice_quiet, limits.notice_cap)
@@ -908,12 +982,12 @@ impl Inner {
         // A delegate's notice turn is part of its run: it needs a slot (a
         // steered notice rides the turn that holds one).
         if steer.is_none() {
-            match self.take_slot_for_wake(&row, *reservation) {
+            match self.take_slot_for_wake(&row, reservation.clone()) {
                 Ok(slot) => *reservation = slot,
                 Err(later) => return later,
             }
         }
-        if let Some(reservation) = *reservation
+        if let Some((reservation, _)) = *reservation
             && self.delivery.get().is_some()
         {
             let attempt = self
@@ -951,6 +1025,9 @@ impl Inner {
             let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.wakes(may_wake) => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                    // A second steer could end without an echo, too: a repeat waits for a turn.
+                    let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
+                    n.restore(entries.extract_if(.., repeat).collect());
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
@@ -985,8 +1062,10 @@ impl Inner {
             // pause of a send that found the actor gone) can still deliver a
             // report the reopen also loaded. Claiming the batch in the
             // session's own turn preparation would close it by construction.
-            let wake_attempt =
-                reservation.and_then(|id| ResumeAttempt::new(st.runs.get(&parent)?, id));
+            // The next refused turn takes that report out ([`Notices::put_back`]).
+            let wake_attempt = reservation
+                .as_ref()
+                .and_then(|(id, _)| ResumeAttempt::new(st.runs.get(&parent)?, *id));
             if let Some(batch) = st.notices_in(parent, life) {
                 if reservation.is_some() && wake_attempt.is_none() {
                     batch.restore(entries);
@@ -994,11 +1073,15 @@ impl Inner {
                     return Delivery::Held;
                 }
             } else {
-                st.drop_reports(parent, entries);
+                if self.delivery.get().is_none() {
+                    st.drop_reports(parent, entries);
+                }
                 return Delivery::Held;
             }
             wake_attempt
         };
+        #[cfg(test)]
+        self.gates.send_checked.pause(parent).await;
         let first = entries[0].child;
         let text = self.report_batch(&entries, kids);
         if let Some((turn, method)) = steer
@@ -1035,6 +1118,7 @@ impl Inner {
                 mail_life: None,
                 mail_attempt: None,
                 accepting: false,
+                accepted: HashSet::new(),
                 sender_releases: true,
                 lost,
             });
@@ -1060,7 +1144,7 @@ impl Inner {
         });
         match sent {
             Ok(_) => {
-                if let Some(id) = *reservation {
+                if let Some((id, _)) = *reservation {
                     let mut st = self.state.lock();
                     if Self::owns_wake(&st, parent, id)
                         && let Some(run) = st.runs.get_mut(&parent)
@@ -1105,6 +1189,7 @@ impl Inner {
                 let waiting = self.waits_for_notices(parent);
                 let idle_recheck = self.delivery.get().is_some()
                     && e.not_sent
+                    && e.unsent_cause != Some(UnsentCause::SettingsRefused)
                     && e.code == ErrorCode::Conflict
                     && self.sessions.is_live(parent);
                 if !waiting || idle_recheck {
@@ -1224,14 +1309,17 @@ impl Inner {
             _ if !started.swap(true, Ordering::AcqRel) => {
                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
             }
-            Err(_) if method == steer::Method::CodexTransport => {
-                tracing::warn!(%parent, %turn, "Codex report steer not confirmed yet");
+            Err(_) => {
+                tracing::warn!(%parent, %turn, ?method, reports = ?report_ids(parent, &entries), "report steer not confirmed yet");
                 submission
                     .await
                     .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
             }
-            _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
+            Ok(Err(_)) => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
+        tracing::info!(%parent, %turn, ?method, ?result, reports = ?report_ids(parent, &entries), "report steer settled");
+        #[cfg(test)]
+        self.gates.steer_answered.pause(parent).await;
         match result {
             ReportSteerOutcome::Resolved(steer::Resolution::Accepted) => {
                 self.persist.reports_accepted(report_ids(parent, &entries));
@@ -1239,12 +1327,15 @@ impl Inner {
                 Delivery::Delivered
             }
             ReportSteerOutcome::HeldForProviderEnd
+            | ReportSteerOutcome::Refused
             | ReportSteerOutcome::Resolved(steer::Resolution::Released) => {
-                let mut st = self.state.lock();
-                if let Some(batch) = st.notices_in(parent, life) {
-                    batch.restore(entries);
-                } else {
-                    st.drop_reports(parent, entries);
+                let mut accepted = HashSet::new();
+                if result == ReportSteerOutcome::Refused {
+                    accepted = self.accepted_of(parent, &entries).await;
+                }
+                // After a reopen the store decides. It had this release before the reopen read it.
+                if let Some(batch) = self.state.lock().notices_in(parent, life) {
+                    batch.put_back(entries, &accepted);
                 }
                 if result == ReportSteerOutcome::HeldForProviderEnd {
                     Delivery::Later
@@ -1253,11 +1344,13 @@ impl Inner {
                 }
             }
             ReportSteerOutcome::ReleasedWithoutEcho => {
-                let mut st = self.state.lock();
-                if let Some(batch) = st.notices_in(parent, life) {
+                if let Some(batch) = self.state.lock().notices_in(parent, life) {
                     batch.retry_unconfirmed(entries);
-                } else {
-                    st.drop_reports(parent, entries);
+                    return Delivery::Later;
+                }
+                // The session ended meanwhile, and a later life may have used them already.
+                for id in report_ids(parent, &entries) {
+                    Box::pin(self.reconcile_settlement_report(id, true)).await;
                 }
                 Delivery::Later
             }
@@ -1270,11 +1363,9 @@ impl Inner {
                 if let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
-                    let ids = entries.iter().map(NoticeEntry::key);
-                    if method == steer::Method::NativeWait {
-                        self.record_unresolved_steer(run, stamp, ids);
-                    } else if run.rec.generation == stamp.generation {
+                    if run.rec.generation == stamp.generation {
                         // Fleet can repeat this turn, so nothing ends the run here.
+                        let ids = entries.iter().map(NoticeEntry::key);
                         run.unresolved_delivery.extend(ids);
                     }
                     run.read_reports.extend(read.into_iter().flatten());
@@ -1283,57 +1374,6 @@ impl Inner {
                 Delivery::Fenced
             }
         }
-    }
-
-    pub(super) fn record_unresolved_steer(
-        self: &Arc<Self>,
-        run: &mut super::state::Run,
-        stamp: TurnStamp,
-        ids: impl IntoIterator<Item = (SessionId, u32)>,
-    ) {
-        if run.rec.generation != stamp.generation || run.turn_life != stamp.life || run.settling {
-            return;
-        }
-        run.unresolved_delivery.extend(ids);
-        if run.observed_turn() == Some(stamp) && run.delivery_teardown != Some(stamp) {
-            run.delivery_teardown = Some(stamp);
-            self.arm_delivery_teardown(run.rec.child, stamp);
-        }
-    }
-
-    fn arm_delivery_teardown(self: &Arc<Self>, parent: SessionId, stamp: TurnStamp) {
-        let inner = Arc::downgrade(self);
-        let shutdown = self.deps.shutdown.clone();
-        let deadline = tokio::time::Instant::now() + REPORT_WAIT_RECOVERY_GRACE;
-        tokio::spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep_until(deadline) => {}
-            }
-            let Some(inner) = inner.upgrade() else { return };
-            let claim_inner = Arc::clone(&inner);
-            let claim = Arc::new(move || {
-                claim_inner
-                    .state
-                    .lock()
-                    .runs
-                    .get(&parent)
-                    .is_some_and(|run| {
-                        !claim_inner.closing()
-                            && !run.settling
-                            && run.observed_turn() == Some(stamp)
-                            && run.delivery_teardown == Some(stamp)
-                    })
-            });
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                result = inner.sessions.end_report_wait(parent, stamp.turn, claim) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%parent, %error, "report wait teardown did not confirm exit");
-                    }
-                }
-            }
-        });
     }
 
     /// Steers `entries` (rendered as `text`) into `parent`'s running turn.
@@ -1438,6 +1478,24 @@ impl Inner {
         }
     }
 
+    /// The reports of `entries` that the store has accepted. Without its answer: none.
+    async fn accepted_of(&self, parent: SessionId, entries: &[NoticeEntry]) -> HashSet<Key> {
+        let ids = report_ids(parent, entries);
+        #[cfg(test)]
+        let fails = self.gates.accepted_read.take(parent);
+        let read = self.deps.store.read(move |conn| {
+            #[cfg(test)]
+            if fails {
+                return Err(fleet_store::StoreError::Closed);
+            }
+            accepted(conn, &ids)
+        });
+        match tokio::time::timeout(RECEIVER_READ_BUDGET, read).await {
+            Ok(Ok(ids)) => ids.iter().map(|id| (id.child, id.generation)).collect(),
+            _ => HashSet::new(),
+        }
+    }
+
     /// Whether `session` is a delegate with an active run, i.e. waiting for
     /// the notices it is owed (see `State::pin_of`).
     fn waits_for_notices(&self, session: SessionId) -> bool {
@@ -1451,8 +1509,8 @@ impl Inner {
     fn take_slot_for_wake(
         &self,
         row: &Session,
-        reserved: Option<ReservationId>,
-    ) -> Result<Option<ReservationId>, Delivery> {
+        reserved: Option<(ReservationId, Guard)>,
+    ) -> Result<Option<(ReservationId, Guard)>, Delivery> {
         let parent = row.id;
         if row.depth == 0 && reserved.is_none() {
             return Ok(None);
@@ -1474,12 +1532,12 @@ impl Inner {
             return Err(Delivery::Later);
         }
         let root = run.rec.root;
-        if let Some(id) = reserved {
+        if let Some((id, works)) = reserved {
             if run.reservation.as_ref().is_none_or(|slot| slot.id() != id) {
                 return Err(Delivery::Later);
             }
             run.rec.phase = DelegationPhase::Starting;
-            return Ok(Some(id));
+            return Ok(Some((id, works)));
         }
         if run.reservation.is_some() {
             // A turn of this delegate is being started by someone else.
@@ -1498,11 +1556,12 @@ impl Inner {
             return Ok(None);
         };
         if take {
-            let id = run.reserve_slot(issuer).id();
+            let (slot, works) = run.reserve_slot(issuer);
+            let id = slot.id();
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             st.trees.entry(root).or_default().running += 1;
-            Ok(Some(id))
+            Ok(Some((id, works)))
         } else if run.wake_queued || in_line {
             Err(Delivery::Later)
         } else {
@@ -1526,6 +1585,17 @@ impl Inner {
         parent: SessionId,
         id: ReservationId,
     ) -> Vec<GrantedJob> {
+        self.undo_wake_at(st, parent, id, true)
+    }
+
+    /// Undoes a start. A held follow-up goes to the front or to the back of the line.
+    pub(super) fn undo_wake_at(
+        self: &Arc<Self>,
+        st: &mut State,
+        parent: SessionId,
+        id: ReservationId,
+        front: bool,
+    ) -> Vec<GrantedJob> {
         if !Self::owns_wake(st, parent, id) {
             return Vec::new();
         }
@@ -1545,14 +1615,7 @@ impl Inner {
                 st.waiting.remove(&parent);
             }
         }
-        if st
-            .runs
-            .get(&parent)
-            .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
-            && let Some((from, text, authority)) = st.take_followup(parent)
-        {
-            st.enqueue_resume(root, parent, from, text, true, authority);
-        }
+        self.wake_held(st, parent, front);
         self.reconcile_parent_wait_locked(st, parent);
         if st.runs[&parent]
             .retry_wait
@@ -1561,9 +1624,51 @@ impl Inner {
         {
             self.reconcile_retry(parent);
         }
+        if st.runs[&parent].mail_slot == Some(id) {
+            *st.mail_tries.entry(parent).or_default() += 1;
+            // A report that came due during this start looks again.
+            self.arm_notice_locked(st, parent);
+        }
+        if let Some(actor) = self.sessions.mail_actor(parent) {
+            self.arm_mail_wait(st, parent, actor);
+        }
         let launched = self.pump(st, root, cap);
         self.publish_waits(st);
         launched
+    }
+
+    /// Puts the held follow-up of `child` in line if nothing works on its run, and gives the root
+    /// of its tree. The phase does not say that. A slot, an open turn and an end on its way do:
+    /// each of them asks here when it is over, or takes the text itself. A message of the person
+    /// that waits for a slot goes first.
+    fn wake_held(&self, st: &mut State, child: SessionId, front: bool) -> Option<SessionId> {
+        let run = st.runs.get(&child)?;
+        run.queued_followup.as_ref()?;
+        let root = run.rec.root;
+        let works = run.reservation.is_some()
+            || run.settling
+            || run.pending_end.is_some()
+            || run.owned_wait.is_none() && run.observed_turn().is_some();
+        let row = self.sessions.live_row(child);
+        if works
+            || row.is_some_and(|row| row.state.is_busy())
+            || st.has_waiting_person_send(root, child)
+        {
+            return None;
+        }
+        let (from, text, authority) = st.take_followup(child)?;
+        st.enqueue_resume(root, child, from, text, front, authority);
+        Some(root)
+    }
+
+    /// What held the follow-up of `child` can be over: a turn without a slot, a close or a reopen.
+    pub(super) fn resume_held(self: &Arc<Self>, child: SessionId) {
+        let mut st = self.state.lock();
+        if let Some(root) = self.wake_held(&mut st, child, false) {
+            let launched = self.pump(&mut st, root, self.limits().tree_concurrency_cap());
+            self.publish_waits(&mut st);
+            self.launch(launched);
+        }
     }
 
     // ---- notices held for a parked parent ----------------------------------------
@@ -1587,7 +1692,7 @@ impl Inner {
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
         let mut outside = Vec::new();
-        let (entries, life, mail, mail_life, kids) = {
+        let (entries, life, mail, mail_life, kids, mail_turn) = {
             let mut st = self.state.lock();
             let limits = self.limits();
             let reports = st.notices.get(&session).is_some_and(Notices::has_reports);
@@ -1638,9 +1743,13 @@ impl Inner {
             });
             self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, session, &entries);
-            (entries, life, mail, mail_life, kids)
+            let slot = st.runs.get(&session).and_then(|run| run.mail_slot);
+            let mail_turn = slot.is_some_and(|id| Self::owns_wake(&st, session, id));
+            (entries, life, mail, mail_life, kids, mail_turn)
         };
-        if entries.is_empty() && mail_life.is_none() {
+        // A message turn takes its message here, or it does not start.
+        let refused = mail_turn && mail_life.is_none();
+        if !refused && entries.is_empty() && mail_life.is_none() {
             return PreparedTurn::unchanged(input);
         }
         let mut lead = String::new();
@@ -1709,7 +1818,7 @@ impl Inner {
         prepared.meta.prepend_authorship(starts.into_iter());
         prepared.meta.set_origins(origins);
         PreparedTurn {
-            refused_for_reports: false,
+            refused_for_reports: refused,
             input: prepared,
             riders,
             claim: Some(Box::new(Claim {
@@ -1722,6 +1831,7 @@ impl Inner {
                 mail_life,
                 mail_attempt: None,
                 accepting: false,
+                accepted: HashSet::new(),
                 sender_releases: false,
                 lost: false,
             })),
@@ -1765,9 +1875,11 @@ impl Inner {
         )
     }
 
-    fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
+    fn claim_head(self: &Arc<Self>, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() {
+        // After its last try mail rests, here as in an open wait (`waking_mail`).
+        let last = st.mail_tries.get(&session) > Some(&MAX_RESUME_RETRIES);
+        if self.closing() || self.queue_mail_turn(&mut st, session) || last {
             return None;
         }
         if let Some((actor, _)) = st.mail_waits.get(&session) {
@@ -1782,6 +1894,7 @@ impl Inner {
     }
 
     fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        let tries = st.mail_tries.get(&session).copied().unwrap_or(0);
         if self.closing()
             || !st.mail.contains_key(&session)
             || self.sessions.mail_actor(session).as_ref() != Some(&actor)
@@ -1798,6 +1911,9 @@ impl Inner {
                     && inner.sessions.mail_timer_ready(session, &actor)
             };
             let poll = async {
+                if tries > 0 {
+                    tokio::time::sleep(Self::retry_delay(tries)).await;
+                }
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {
@@ -1831,14 +1947,8 @@ impl Inner {
                         continue;
                     }
                     st.mail_waits.remove(&session);
-                    let mail = st
-                        .mail
-                        .get(&session)
-                        .and_then(|queue| queue.front())
-                        .cloned();
-                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
                     drop(st);
-                    inner.launch_mail(session, mail.zip(token));
+                    inner.spawn_mail(session, true);
                     return;
                 }
                 let mut st = inner.state.lock();
@@ -1902,9 +2012,9 @@ impl Inner {
                 },
             )
             .await;
-        let retry = sent
-            .as_ref()
-            .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
+        // `Ok` can also be a turn that ended after refusals: then the claim decides.
+        let later = |e| matches!(classify(e), Delivery::Later | Delivery::Retry);
+        let retry = sent.as_ref().err().is_none_or(later);
         if let Err(e) = &sent
             && e.code == ErrorCode::Unauthorized
         {
@@ -1915,10 +2025,11 @@ impl Inner {
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+        let life = sent.as_ref().ok().map(|(_, life)| life.clone());
+        let sent_by = life.or_else(|| self.sessions.mail_actor(session));
         let lost = sent.is_err().then_some(false);
         if let Some(idle) = worker.finish(retry, lost, sent_by)
-            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
+            && (!retry || sent.as_ref().err().is_none_or(|e| idle && e.not_sent))
         {
             self.spawn_mail(session, idle);
         }
@@ -2028,11 +2139,20 @@ impl MailWorker {
         let mut st = self.inner.state.lock();
         let may_have = st.claim_was_sent(self.session, token)? || lost == Some(true);
         let keep = keep && !may_have;
+        // Mail behind a lost one waits for the next wake.
+        let by = by.filter(|_| keep || lost != Some(false));
         let head = st.mail.get(&self.session)?.front()?;
         let lost = lost.filter(|_| !keep).map(|_| (head.clone(), may_have));
         let idle = st.finish_mail(self.session, token, keep)?;
-        self.inner.tell_senders(self.session, Vec::from_iter(lost));
+        self.inner
+            .tell_senders(self.session, Vec::from_iter(lost), REFUSED);
+        if !keep {
+            st.mail_tries.remove(&self.session);
+        }
         if let Some(actor) = by {
+            if keep {
+                *st.mail_tries.entry(self.session).or_default() += 1;
+            }
             self.inner.arm_mail_wait(&mut st, self.session, actor);
         }
         self.inner.interest_changed(&st, self.session);
@@ -2141,6 +2261,8 @@ struct Claim {
     mail_life: Option<Life>,
     mail_attempt: Option<MailAttempt>,
     accepting: bool,
+    /// What the store has accepted already of a claim that it refused.
+    accepted: HashSet<Key>,
     sender_releases: bool,
     /// Only lines about lost messages start this turn.
     lost: bool,
@@ -2202,11 +2324,12 @@ impl Claim {
                         remove = !n.delivering && n.is_idle() && !n.loading();
                     }
                     (Some(n), true, false) => {
-                        n.restore(entries.clone());
+                        n.put_back(entries.clone(), &self.accepted);
                         if !self.sender_releases {
                             n.delivering = false;
                             n.redo = false;
                             redo = true;
+                            remove = n.is_idle() && !n.loading();
                         }
                     }
                     (Some(n), false, true) => n.forget(&entries),
@@ -2216,7 +2339,7 @@ impl Claim {
                 if remove {
                     st.notices.remove(&self.session);
                 }
-                if stale {
+                if stale && inner.delivery.get().is_none() {
                     st.drop_reports(self.session, entries.iter().cloned());
                 }
                 if inner.delivery.get().is_some()
@@ -2240,7 +2363,7 @@ impl Claim {
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
-                    inner.tell_senders(self.session, vec![(rider, !refused)]);
+                    inner.tell_senders(self.session, vec![(rider, !refused)], REFUSED);
                 }
             }
             if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {
@@ -2342,6 +2465,7 @@ impl TurnClaim for Claim {
             let mail = self.mail_attempt.clone();
             let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let lost = self.lost;
+            let own = self.sender_releases;
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
@@ -2356,6 +2480,7 @@ impl TurnClaim for Claim {
                     let may_wake = |row: Session| inner.state.lock().line_may_wake(&row);
                     !cancel.is_cancelled()
                         && !inner.closing()
+                        && (!own || !inner.sessions.limited(parent))
                         && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
                         && match &mail {
@@ -2394,6 +2519,11 @@ impl TurnClaim for Claim {
                     Err(ServiceError::conflict("report input was not accepted").not_sent())
                 }
                 cutover::InputCommit::Refused(reason) => {
+                    if reason == NOT_UNREAD {
+                        self.accepted = self.inner.accepted_of(parent, &self.entries).await;
+                    }
+                    let reports = report_ids(parent, &self.entries).len();
+                    tracing::warn!(session = %parent, %reason, reports, accepted = self.accepted.len(), "the store refused a turn");
                     #[cfg(test)]
                     self.inner
                         .gates
@@ -2401,7 +2531,11 @@ impl TurnClaim for Claim {
                         .pause_with(parent, reason.clone())
                         .await;
                     self.accepting = false;
-                    Err(ServiceError::conflict(reason).not_sent())
+                    let mut error = ServiceError::conflict(reason).not_sent();
+                    if !self.accepted.is_empty() {
+                        error = error.unsent(UnsentCause::ReportsLeft);
+                    }
+                    Err(error)
                 }
                 cutover::InputCommit::Unresolved => {
                     Err(ServiceError::unavailable("input_verdict_unresolved"))
@@ -2528,7 +2662,7 @@ mod tests {
             "{text}"
         );
         let mut own = entry("", DelegationStatus::Failed, 1);
-        own.told = Some("a line of Fleet.".into());
+        own.told = Some(("a line of Fleet.".into(), false));
         let text = notice_text(&[cut, own]);
         assert!(text.starts_with("2 updates from Fleet:\n- "), "{text}");
         assert!(

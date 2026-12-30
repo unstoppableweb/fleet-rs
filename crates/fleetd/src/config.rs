@@ -2120,6 +2120,7 @@ esac
                     label: label.into(),
                     program: "codex".into(),
                     spawned_at: 0,
+                    job_owned: false,
                 },
                 why: "no recorded start time",
             }],
@@ -2182,7 +2183,10 @@ esac
     fn bare_names_resolve_on_path_and_paths_must_exist() {
         assert!(!resolves(Path::new("definitely-not-a-real-binary-xyz")));
         assert!(!resolves(Path::new("/definitely/not/here")));
+        #[cfg(unix)]
         assert!(resolves(Path::new("/bin/sh")));
+        #[cfg(windows)]
+        assert!(resolves(&std::env::current_exe().unwrap()));
     }
 
     #[cfg(unix)]

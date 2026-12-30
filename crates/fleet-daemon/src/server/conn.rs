@@ -227,6 +227,14 @@ async fn serve_inner(
             tracing::warn!("rejecting connection from a different user");
             return;
         };
+        #[cfg(all(
+            test,
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let peer_pid = super::EXTENSION_TEST_PID
+            .try_with(|pid| *pid)
+            .unwrap_or(peer_pid);
         let mut accepted = None;
         let class = super::peer::classify_with_peer(peer_pid, me, &shared.sessions, &mut accepted);
         let (read_half, write_half) = stream.into_split();
@@ -389,6 +397,7 @@ async fn serve_inner(
         #[cfg(unix)]
         list_peer,
         lifecycle_caller: accepted.lifecycle_caller,
+        direct_proof: accepted.direct_proof,
         tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
@@ -492,6 +501,7 @@ struct Conn {
     #[cfg(unix)]
     list_peer: Option<super::ListPeer>,
     lifecycle_caller: crate::ctx::Caller,
+    direct_proof: bool,
     tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
@@ -554,6 +564,8 @@ impl Conn {
     }
 
     async fn on_request(&mut self, request: Request) -> Flow {
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        let received = Instant::now();
         let Request { id, body, meta } = request;
         self.requests += 1;
         self.shared.metrics.requests.fetch_add(1, Ordering::Relaxed);
@@ -584,6 +596,50 @@ impl Conn {
             return self.reply(id, Err(refused.into())).await;
         }
         match body {
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            RequestBody::RunExtension(request) if super::EXTENSION_SOCKET => {
+                use super::writer::ExtensionReply;
+                let ctx = self.request_context(meta);
+                let shared = self.shared.clone();
+                let out = self.out.clone();
+                let permits = self
+                    .permits
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .zip(shared.request_slots.clone().try_acquire_owned().ok());
+                let received = permits.is_some().then_some(received);
+                let task = async move {
+                    let _permits = permits;
+                    let (outcome, audit) = {
+                        let run = shared.kernel.run_extension(&ctx, request, received);
+                        tokio::pin!(run);
+                        tokio::select! {
+                            biased;
+                            () = shared.stop.cancelled() => {
+                                ctx.cancel.cancel();
+                                run.await
+                            }
+                            result = &mut run => result,
+                        }
+                    };
+                    let reply = RunToolReply {
+                        list: None,
+                        reply: Response::ok(id, ResponseBody::ExtensionOutcome(outcome)),
+                        caller: ctx.caller.clone(),
+                        generation: ctx.tool_credential_generation,
+                        sessions: shared.kernel.sessions.clone(),
+                        extension: Some(Box::new(ExtensionReply { shared, ctx, audit })),
+                    };
+                    let _ = out.send(Outbound::RunTool(Box::new(reply))).await;
+                };
+                if received.is_some() {
+                    self.spawn_request(id, method, task);
+                } else {
+                    task.await;
+                }
+                Flow::Continue
+            }
             RequestBody::Ping => self.reply(id, Ok(ResponseBody::Pong)).await,
             RequestBody::DaemonStatus => {
                 let metrics = &self.shared.metrics;
@@ -681,23 +737,7 @@ impl Conn {
         } else {
             None
         };
-        let ctx = RequestCtx {
-            conn: self.id,
-            client: self.client.clone(),
-            queued_turn_replies: self.understands.queued_turn_replies,
-            replayed_turn_replies: self.understands.replayed_turn_replies,
-            held_turn_replies: self.understands.held_turn_replies,
-            compact_thread_reply: self.understands.compact_thread_reply,
-            meta,
-            cancel: self.cancel.child_token(),
-            queue: None,
-            caller: self.caller.clone(),
-            #[cfg(unix)]
-            list_peer: self.list_peer,
-            tool_credential_generation: self.tool_credential_generation,
-            local_repair: self.local_repair.clone(),
-            create_id: None,
-        };
+        let ctx = self.request_context(meta);
         let task = run_request(
             Arc::clone(&self.shared.kernel),
             self.shared
@@ -712,10 +752,44 @@ impl Conn {
             self.understands,
             self.earlier_run_hint.clone(),
             subscribed_create,
-        )
-        .instrument(tracing::debug_span!("request", conn = self.id, id, method));
-        self.shared.requests.spawn(task);
+        );
+        self.spawn_request(id, method, task);
         Flow::Continue
+    }
+
+    fn spawn_request(
+        &self,
+        id: u64,
+        method: &'static str,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let task = task.instrument(tracing::debug_span!("request", conn = self.id, id, method));
+        self.shared.requests.spawn(async move {
+            let running = Running(Some(method));
+            task.await;
+            running.done();
+        });
+    }
+
+    fn request_context(&self, meta: RequestMeta) -> RequestCtx {
+        RequestCtx {
+            conn: self.id,
+            client: self.client.clone(),
+            queued_turn_replies: self.understands.queued_turn_replies,
+            replayed_turn_replies: self.understands.replayed_turn_replies,
+            held_turn_replies: self.understands.held_turn_replies,
+            compact_thread_reply: self.understands.compact_thread_reply,
+            meta,
+            cancel: self.cancel.child_token(),
+            queue: None,
+            caller: self.caller.clone(),
+            #[cfg(unix)]
+            list_peer: self.list_peer,
+            tool_credential_generation: self.tool_credential_generation,
+            direct_proof: self.direct_proof,
+            local_repair: self.local_repair.clone(),
+            create_id: None,
+        }
     }
 
     fn subscribe_for_create(
@@ -1033,6 +1107,23 @@ impl CreateSubscription {
     }
 }
 
+/// Names in the log the request that the end of the daemon cancels.
+struct Running(Option<&'static str>);
+
+impl Running {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(method) = self.0 {
+            tracing::warn!(method, "request still ran at exit; cancelled");
+        }
+    }
+}
+
 /// Runs one service request to completion and queues its response.
 ///
 /// - A panic in a service becomes an `Internal` error response instead of a
@@ -1180,6 +1271,8 @@ async fn run_request(
                 | ResponseBody::SessionMcpToolResult(_))
         ) {
         Outbound::RunTool(Box::new(RunToolReply {
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            extension: None,
             list,
             reply,
             caller: ctx.caller.clone(),
@@ -1328,6 +1421,7 @@ async fn queued_reply(
             list_peer: ctx.list_peer,
             lifecycle_caller: caller.clone(),
             tool_credential_generation: ctx.tool_credential_generation,
+            direct_proof: ctx.direct_proof,
             local_repair: None,
             earlier_run_hint: None,
         };

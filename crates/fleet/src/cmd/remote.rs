@@ -23,11 +23,7 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
     match execute(ctx, command).await {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(error) => {
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
-            }) {
+            if crate::closed_output(&error) {
                 return Err(error);
             }
             // Keep the daemon's refusal text unchanged.
@@ -48,7 +44,9 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
                 if let Some(error) = daemon {
                     body["code"] = serde_json::to_value(error.code)?;
                 }
-                json(&body)?;
+                if json(&body).is_err() {
+                    note(&terminal_safe(&message));
+                }
             } else {
                 note(&message);
             }

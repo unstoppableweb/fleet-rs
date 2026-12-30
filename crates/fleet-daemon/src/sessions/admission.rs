@@ -134,7 +134,7 @@ impl Wait {
 #[derive(Debug, Default)]
 pub(super) struct ReopenLine {
     places: usize,
-    stops: usize,
+    pub(super) stops: usize,
     pub(super) next: u64,
     last_stop: u64,
 }
@@ -360,6 +360,14 @@ impl Env {
             id,
             at: line.next,
             stop,
+        }
+    }
+
+    /// Returns when a stop of `id`, or of Fleet, waits for the actor.
+    pub(super) async fn stop_waits(&self, id: SessionId) {
+        let none = |line: &ReopenLine| line.stops == 0;
+        while !self.is_closing() && self.reopen_lines.lock().get(&id).is_none_or(none) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 

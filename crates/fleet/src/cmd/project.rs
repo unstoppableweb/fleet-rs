@@ -42,6 +42,11 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             params.default_branch = branch.map(Into::into);
             params.background = background;
             params.seed_from.clone_from(&seed_from);
+            let client = if background {
+                client
+            } else {
+                client.with_timeout(Some(Ctx::LONG_REQUEST))
+            };
             let project = client.add_project(params).await.context("add project")?;
             if ctx.json {
                 json(&project)?;
@@ -166,6 +171,7 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             let has_source = source.is_some();
             let updated = match (source, reuse) {
                 (Some(source), Some(reuse)) => client
+                    .with_timeout(Some(Ctx::LONG_REQUEST))
                     .set_project_source_with_options(
                         id,
                         source,
@@ -175,6 +181,7 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
                     .await
                     .context("set project source and reuse policy")?,
                 (Some(source), None) => client
+                    .with_timeout(Some(Ctx::LONG_REQUEST))
                     .set_project_source_with_options(id, source, None, allow_unrelated_history)
                     .await
                     .context("set project source")?,
@@ -352,6 +359,17 @@ pub(super) fn removed(ctx: &Ctx, kind: &str, id: &str) -> std::io::Result<()> {
 /// cloned.
 fn project_source(arg: &str) -> Result<ProjectSource> {
     let path = Path::new(arg);
+    #[cfg(windows)]
+    {
+        let b = arg.as_bytes();
+        let loc = (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+            || arg.starts_with(r"\\")
+            || arg.starts_with("//");
+        if loc || !(arg.contains("://") || arg.contains('@') && arg.contains(':')) {
+            fleet_core::win_fs::check_plain_path_components(path)
+                .with_context(|| format!("resolve {arg}"))?;
+        }
+    }
     if path.exists() {
         let path = std::fs::canonicalize(path).with_context(|| format!("resolve {arg}"))?;
         return Ok(ProjectSource::Local { path });
@@ -392,6 +410,19 @@ mod tests {
                 project_source(url).unwrap(),
                 ProjectSource::Remote { .. }
             ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_source_refuses_dotted_local_path_and_keeps_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(project_source(&format!("{}.", repo.display())).is_err());
+        for u in ["https://host./r.git", "git@host.:org/r.git"] {
+            let r = project_source(u).unwrap();
+            assert!(matches!(r, ProjectSource::Remote { .. }));
         }
     }
 

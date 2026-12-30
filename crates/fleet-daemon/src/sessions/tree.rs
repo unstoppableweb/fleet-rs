@@ -19,14 +19,17 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fleet_core::SessionId;
+use fleet_core::{SessionId, WorktreeId};
 use fleet_harness::CloseMode;
 use fleet_store::sessions::{self, TreeNode};
 use futures::stream::{self, StreamExt as _};
 
 use super::actor::{CallError, ClosePolicy, Command};
-use super::env::Env;
+use super::ops::check_target;
+use super::{SessionManager, env::Env};
+use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
+use crate::reach::{CallerAuthority, Reach};
 
 /// Largest subtree a tree operation accepts.
 pub(super) const MAX_TREE: usize = 8192;
@@ -34,6 +37,9 @@ pub(super) const MAX_TREE: usize = 8192;
 pub(super) const TREE_CONCURRENCY: usize = 16;
 /// Re-walks of the tree for sessions that appeared during a stop.
 const MAX_ROUNDS: usize = 4;
+
+/// A caller that is compared, and its own delegates, which are free. `None`: nothing to compare.
+pub(super) type Compared = Option<(CallerAuthority, HashSet<SessionId>)>;
 
 pub(super) struct TreeStop {
     pub(super) started: tokio::time::Instant,
@@ -85,65 +91,125 @@ impl Env {
         Ok(nodes)
     }
 
+    /// Compares the caller with each of `ids` before the first one changes. The answer serves
+    /// for the whole request: the stop of a root can end the process of its caller.
+    async fn check_targets(
+        &self,
+        admission: Option<(&Reach, &Caller)>,
+        ids: &[SessionId],
+    ) -> ServiceResult<Option<CallerAuthority>> {
+        let Some((reach, caller)) = admission else {
+            return Ok(None);
+        };
+        self.check_ids(reach.authority(caller).await, ids).await
+    }
+
+    async fn check_ids(
+        &self,
+        auth: CallerAuthority,
+        ids: &[SessionId],
+    ) -> ServiceResult<Option<CallerAuthority>> {
+        if auth.floor == Some(fleet_core::model::PermissionMode::FullAccess) {
+            return Ok(None);
+        }
+        for &id in ids {
+            let live = self.index.live(id);
+            if let Err(mut error) = check_target(self, &auth, id, live.as_deref()).await {
+                // Each local caller can read each session; a rule for reads belongs here.
+                let title = self.get_session(id).await?.title;
+                error.message = format!("Nothing changed, see \"{title}\". {}", error.message);
+                return Err(error);
+            }
+        }
+        Ok(Some(auth))
+    }
+
     /// Stops `root` and every descendant (`scope: Tree`).
-    pub(super) async fn stop_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<()> {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
+        let auth = &self.check_targets(admission, &stopping.ids).await?;
         self.close_session(
             root,
             CloseMode::Stop,
             ClosePolicy::Stop,
             false,
             Some(Arc::clone(&stopping)),
-            None,
+            admission,
             None,
         )
         .await?;
         let mut attempted: HashSet<SessionId> = HashSet::new();
-        let mut failures: Vec<ServiceError> = Vec::new();
-        for _ in 0..MAX_ROUNDS {
+        let mut failures: Vec<(SessionId, ServiceError)> = Vec::new();
+        let mut end = None;
+        for round in 0..=MAX_ROUNDS {
+            // In this order a start that is too early to be ended here has a row below.
+            TreeStop::new(tree, root, &nodes).announce(self);
+            #[cfg(feature = "test-support")]
+            self.close_pauses.tree_stop.pause(root).await;
+            // After a failed read the last list counts, and the next round reads again.
+            let unread = self.subtree(root).await.map(|read| nodes = read).err();
             let victims: Vec<SessionId> = nodes
                 .iter()
                 .filter(|n| attempted.insert(n.id))
                 .map(|n| n.id)
                 .collect();
-            if victims.is_empty() {
+            if victims.is_empty() || round == MAX_ROUNDS {
+                let late = || ServiceError::unavailable("new sessions still start in it");
+                end = unread.or_else(|| (!victims.is_empty()).then(late));
                 break;
             }
             let env = Arc::clone(self);
-            let results: Vec<ServiceResult<()>> = stream::iter(victims)
+            let results: Vec<Option<(SessionId, ServiceError)>> = stream::iter(victims)
                 .map(|id| {
                     let env = Arc::clone(&env);
                     let stopping = Arc::clone(&stopping);
-                    async move { env.stop_as_descendant(id, stopping).await }
+                    async move {
+                        let stopped = env.stop_as_descendant(id, stopping, auth.as_ref()).await;
+                        stopped.err().map(|error| (id, error))
+                    }
                 })
                 .buffer_unordered(TREE_CONCURRENCY)
                 .collect()
                 .await;
-            failures.extend(results.into_iter().filter_map(Result::err));
-            // Sessions a still-running descendant created meanwhile.
-            nodes = self.subtree(root).await?;
-            TreeStop::new(tree, root, &nodes).announce(self);
+            failures.extend(results.into_iter().flatten());
         }
-        match failures.into_iter().next() {
-            None => Ok(()),
-            Some(first) => Err(ServiceError::new(
-                first.code,
-                format!("a descendant could not be stopped: {}", first.message),
-            )),
-        }
+        let ids = failures.iter().take(20).map(|(id, _)| id.to_string());
+        let ids = ids.collect::<Vec<_>>().join(", ");
+        let left = match failures.len() {
+            0 => "The root is stopped".to_owned(),
+            n => format!("{n} of the tree did not stop ({ids})"),
+        };
+        let (error, rest) = match (end, failures.into_iter().next()) {
+            (None, None) => return Ok(()),
+            (None, Some((_, first))) => (first, "the others are stopped"),
+            (Some(end), _) => (end, "more can still run below, so stop the tree again"),
+        };
+        let text = format!("{left}, {rest}: {}", error.message);
+        Err(ServiceError::new(error.code, text))
     }
 
     /// Interrupts the running turns of `root` and its descendants
     /// (`scope: Tree`). `Conflict` only if nothing in the tree was running.
-    pub(super) async fn interrupt_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn interrupt_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<()> {
         self.check_open()?;
         let nodes = self.subtree(root).await?;
         let targets: Vec<(SessionId, bool)> = std::iter::once((root, false))
             .chain(nodes.iter().map(|n| (n.id, true)))
+            .filter(|(id, _)| self.index.live(*id).is_some())
             .collect();
+        let ids: Vec<_> = targets.iter().map(|(id, _)| *id).collect();
+        self.check_targets(admission, &ids).await?;
         let results: Vec<ServiceResult<bool>> = stream::iter(targets)
             .map(|(id, ancestor)| {
                 let env = Arc::clone(self);
@@ -193,5 +259,44 @@ impl Env {
             }
             Err(CallError::Rejected(e) | CallError::Busy(e)) => Err(e),
         }
+    }
+}
+
+impl SessionManager {
+    /// Compares the caller with each session of `worktree`, in any state: the folder has their
+    /// work. The caller's own delegates are free, as with `fleet_delegate_stop`.
+    pub(crate) async fn check_worktree(
+        &self,
+        worktree: WorktreeId,
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<Compared> {
+        let (env, Some((reach, caller))) = (&self.env, admission) else {
+            return Ok(None);
+        };
+        let read = move |conn: &_| sessions::in_worktree(conn, worktree);
+        let mut ids = env.store().read(read).await?;
+        // A new session has a lease before it has a row that can be compared.
+        let open = |id: &&SessionId| env.index.get(**id).is_some();
+        let known = ids.iter().filter(open).count() + env.jobs.count_in(worktree);
+        if env.worktrees.lease_count(worktree) as usize > known {
+            let text = "a session is starting in this worktree; try again";
+            return Err(ServiceError::conflict(text));
+        }
+        let mut own = HashSet::new();
+        if let Some(me) = caller.session() {
+            // Without this list each session is compared.
+            let below = env.subtree(*me).await.unwrap_or_default();
+            own.extend(below.iter().map(|node| node.id));
+        }
+        // After the reads, and one time for the whole compare.
+        let auth = reach.authority(caller).await;
+        own.retain(|_| caller.session().is_some_and(|me| auth.tree.contains(me)));
+        ids.retain(|id| !own.contains(id));
+        let auth = env.check_ids(auth, &ids).await?;
+        #[cfg(feature = "test-support")]
+        if let Some(me) = caller.session() {
+            env.close_pauses.tree_stop.pause(*me).await;
+        }
+        Ok(auth.map(|auth| (auth, own)))
     }
 }

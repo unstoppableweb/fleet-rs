@@ -51,6 +51,17 @@ fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
+#[cfg(windows)]
+fn check_client_path(path: &std::path::Path) -> Result<()> {
+    fleet_core::check_local_path(path, false, false).map_err(|e| ClientError::io(e.to_string(), e))
+}
+
+#[cfg(windows)]
+fn check_abs(path: PathBuf) -> Result<PathBuf> {
+    check_client_path(&path)?;
+    Ok(absolute(path))
+}
+
 /// Parameters of `add_project`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddProject {
@@ -408,7 +419,13 @@ impl Client {
         if let ProjectSource::Local { path } = &mut source {
             // The daemon refuses relative paths (its working directory is
             // not the caller's): resolve against ours.
+            #[cfg(windows)]
+            check_client_path(path)?;
             *path = absolute(std::mem::take(path));
+        }
+        #[cfg(windows)]
+        if let Some(p) = &seed_from {
+            check_client_path(p)?;
         }
         let body = RequestBody::AddProject {
             name,
@@ -473,6 +490,10 @@ impl Client {
         local_repo: Option<PathBuf>,
         reuse: Option<WorktreeReuse>,
     ) -> Result<Project> {
+        #[cfg(windows)]
+        if let Some(p) = &local_repo {
+            check_client_path(p)?;
+        }
         let local_repo = local_repo.map(absolute);
         expect!(self, RequestBody::UpdateProject { id, local_repo, source: None, allow_unrelated_history: false, reuse }, ResponseBody::Project(project) => project)
     }
@@ -633,6 +654,9 @@ impl Client {
         path: impl Into<PathBuf>,
         slug: Option<Slug>,
     ) -> Result<WorktreeEntry> {
+        #[cfg(windows)]
+        let path = check_abs(path.into())?;
+        #[cfg(not(windows))]
         let path = absolute(path.into());
         expect!(self, RequestBody::AttachWorktree { project, path, slug }, ResponseBody::Worktree(entry) => entry)
     }
@@ -653,7 +677,32 @@ impl Client {
         project: ProjectId,
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Vec<AttachResult>> {
+        #[cfg(windows)]
+        let (paths, done) = {
+            use fleet_protocol::{ErrorCode::InvalidRequest as Inv, ProtoError as Pe};
+            let (mut v, mut s) = (Vec::new(), Vec::new());
+            let fail = |e: ClientError| AttachOutcome::Failed(Pe::new(Inv, e.to_string()));
+            for path in paths {
+                match check_abs(path.clone()) {
+                    Ok(p) => (v.push(p), s.push(None)).0,
+                    Err(e) => s.push(Some(AttachResult {
+                        path: PathBuf::new(),
+                        outcome: fail(e),
+                    })),
+                }
+            }
+            if v.is_empty() {
+                return Ok(s.into_iter().flatten().collect());
+            }
+            (v, move |o: Vec<AttachResult>| {
+                let mut it = o.into_iter();
+                Vec::from_iter(s.into_iter().filter_map(|x| x.or_else(|| it.next())))
+            })
+        };
+        #[cfg(not(windows))]
         let paths: Vec<PathBuf> = paths.into_iter().map(absolute).collect();
+        #[cfg(not(windows))]
+        let done = |o| o;
         let mut out = Vec::with_capacity(paths.len());
         if !self.manifest().serves_method("attach_worktrees") {
             // A daemon from before bulk attach: one request per path. Its
@@ -688,7 +737,7 @@ impl Client {
                 };
                 out.push(AttachResult { path, outcome });
             }
-            return Ok(out);
+            return Ok(done(out));
         }
         for chunk in paths.chunks(MAX_ATTACH_PATHS) {
             let paths = chunk.to_vec();
@@ -697,7 +746,7 @@ impl Client {
                 expect!(self, body, ResponseBody::WorktreesAttached(results) => results);
             out.extend(results?);
         }
-        Ok(out)
+        Ok(done(out))
     }
 
     /// Stops tracking an attached worktree (never touches its files); `force`
@@ -917,6 +966,7 @@ impl Client {
                     last_turn_hosted_message_id: None,
                     running_turn_user_item: None,
                     running_turn_hosted_message_id: None,
+                    background_command: false,
                 },
                 false,
             )),
@@ -1810,6 +1860,14 @@ impl Client {
         action: fleet_protocol::request::BackgroundAction,
     ) -> Result<fleet_protocol::response::BackgroundJob> {
         expect!(self, RequestBody::BackgroundJob { session, action }, ResponseBody::BackgroundJob(job) => job)
+    }
+
+    pub async fn background_jobs(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<fleet_protocol::response::JobSummary>> {
+        let action = fleet_protocol::request::BackgroundAction::List;
+        expect!(self, RequestBody::BackgroundJob { session, action }, ResponseBody::BackgroundJobs(jobs) => jobs)
     }
 
     /// Releases the session's harness process, keeping it resumable.

@@ -80,6 +80,7 @@ mod interrupted;
 mod jobs;
 pub use jobs::BackgroundCommand;
 mod lifecycle;
+pub(crate) use lifecycle::SHUTDOWN_LIMIT;
 mod open;
 mod ops;
 mod order;
@@ -94,10 +95,12 @@ mod recovery;
 pub(crate) mod repair;
 mod replay;
 mod resume;
+pub(crate) use resume::earlier_turn_message;
 mod settings;
 mod source_use;
 mod tabs;
 mod tree;
+use tree::Compared;
 mod turn_signal;
 mod usage;
 
@@ -128,7 +131,7 @@ use crate::worktrees::WorktreeService;
 use actor::{CallError, CloseCmd, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
-pub(crate) use hooks::OwnedEnd;
+pub(crate) use hooks::{Answer, OwnedEnd};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -145,6 +148,10 @@ pub use turn_signal::{
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
 pub(crate) type OwnedSend = (SendBinding, Arc<crate::worktrees::ledger::KeyGuard>);
+/// The sender of a message, with its key if it has one. It waits for the answer of the start and
+/// gets a text back that the agent never got. A start without it reads the end of its turn.
+#[derive(Clone)]
+pub(crate) struct Waits(pub(crate) Option<OwnedSend>);
 
 tokio::task_local! {
     pub(crate) static STOP_ACCEPTED: (Instant, Arc<std::sync::atomic::AtomicBool>);
@@ -163,11 +170,19 @@ pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Ga
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
+pub(crate) static BEFORE_RESEND: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
 pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
+pub(crate) static BEFORE_FENCE_WRITE: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
@@ -374,8 +389,13 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Only for a caller with proof that every process of the earlier run is gone.
     pub(crate) async fn reconcile_restart_dispatches(&self) -> ServiceResult<()> {
-        self.env.reconcile_restart_dispatches().await
+        // First, because the other step can wake a conversation. An error of one
+        // does not hold back the other.
+        let settled = self.env.settle_earlier_acp().await;
+        self.env.reconcile_restart_dispatches().await?;
+        settled
     }
 
     pub(crate) fn start_idle_parker(&self) {
@@ -463,6 +483,10 @@ impl SessionManager {
     /// and `None` unless it is live).
     pub async fn detail(&self, id: SessionId) -> ServiceResult<SessionDetail> {
         self.env.session_detail(id).await
+    }
+
+    pub(crate) fn has_park_blocking_command(&self, id: SessionId) -> bool {
+        self.env.jobs.blocking_job(id).is_some()
     }
 
     /// Durable native consumption, independent of actor lifetime.
@@ -667,6 +691,11 @@ impl SessionManager {
         &self.env.reopen_first_turn
     }
 
+    #[cfg(test)]
+    pub(crate) fn mailbox_closed_gate(&self) -> &crate::test_gate::Gate {
+        &self.env.after_actor_mailbox_close
+    }
+
     /// See `Env::reopen_gate`.
     #[cfg(test)]
     pub(crate) fn reopen_gate(&self) -> &crate::test_gate::Gate {
@@ -829,7 +858,7 @@ impl SessionManager {
                     if !session.state.is_live() {
                         return Ok(None);
                     }
-                    probed.try_with_authority(None, || Some(use_caller(session)))
+                    probed.try_with_authority(false, || Some(use_caller(session)))
                 })
             })
         })
@@ -973,13 +1002,13 @@ impl SessionManager {
     #[must_use]
     pub fn activity(&self, id: SessionId) -> Activity {
         match self.env.index.get(id) {
-            Some(index::Slot::Opening(_)) => Activity::Settling,
+            Some(index::Slot::Opening(claim)) if !claim.notice => Activity::Settling,
             Some(index::Slot::Live(live)) => match live.phase() {
                 index::Phase::Starting | index::Phase::Closing => Activity::Settling,
                 index::Phase::Busy => Activity::Busy,
                 index::Phase::Idle => Activity::Free,
             },
-            None => Activity::Free,
+            _ => Activity::Free,
         }
     }
 
@@ -997,7 +1026,8 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
+        let send = Some(Waits(None));
+        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false, send)
             .await
             .map(|(turn, _)| turn)
     }
@@ -1012,6 +1042,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
+        send: Option<Waits>,
     ) -> ServiceResult<(TurnId, ActorLife)> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
@@ -1023,6 +1054,7 @@ impl SessionManager {
                 None,
                 ops::TurnPlan {
                     guard,
+                    send,
                     dispatch_fence,
                     explicit,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
@@ -1042,16 +1074,19 @@ impl SessionManager {
         check: crate::reach::CommitCheck,
         send: Option<OwnedSend>,
     ) -> ServiceResult<TurnId> {
-        let options = send.as_ref().map(|_| fleet_protocol::request::SendOptions {
-            if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
-            steer: false,
-        });
+        let options = send
+            .as_ref()
+            .filter(|(binding, _)| binding.hosted)
+            .map(|_| fleet_protocol::request::SendOptions {
+                if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
+                steer: false,
+            });
         let provenance = ctx.caller.provenance();
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         let plan = ops::TurnPlan {
             guard: Some(guard),
             commit_check: Some(check),
-            send,
+            send: Some(Waits(send)),
             ..ops::TurnPlan::default()
         };
         let wait = create::wait_of(ctx);
@@ -1237,7 +1272,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
-                    send,
+                    send: Some(Waits(send)),
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1266,6 +1301,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     turn: Some(turn),
                     dispatch_fence: Some(dispatch_fence),
+                    send: Some(Waits(None)),
                     explicit: true,
                     interactive_person: true,
                     ..ops::TurnPlan::default()
@@ -1355,7 +1391,7 @@ impl SessionManager {
                     hand_off: false,
                     handoff_deferred: false,
                     hold_policy: HoldPolicy::Never,
-                    send: None,
+                    send: Some(Waits(None)),
                 },
             )
             .await
@@ -1729,6 +1765,7 @@ impl SessionManager {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn end_report_wait(
         &self,
         id: SessionId,
@@ -1740,6 +1777,12 @@ impl SessionManager {
                 Command::EndReportWait(Box::new(actor::EndReportWaitCmd { turn, claim, reply }))
             })
             .await
+    }
+
+    /// Returns when the actor of `id` is done with its present step and the hooks of it.
+    pub(crate) async fn actor_step(&self, id: SessionId) -> ServiceResult<u64> {
+        let scope = actor::FlushScope::Accounts;
+        self.env.flush_transcript(id, scope).await
     }
 
     pub(crate) async fn release_wait_install(&self, id: SessionId) -> ServiceResult<()> {
@@ -1822,7 +1865,7 @@ impl SessionManager {
                     })
                     .await
             }
-            StopScope::Tree => self.env.interrupt_tree(id).await,
+            StopScope::Tree => self.env.interrupt_tree(id, admission).await,
         }
     }
 
@@ -1927,7 +1970,7 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id).await,
+            StopScope::Tree => self.env.stop_tree(id, None).await,
         }
     }
 
@@ -1964,7 +2007,7 @@ impl SessionManager {
                     .map(drop),
                 fleet_harness::CloseMode::Stop => match scope {
                     StopScope::Session => self.env.stop_with_admission(id, admission).await,
-                    StopScope::Tree => self.env.stop_tree(id).await,
+                    StopScope::Tree => self.env.stop_tree(id, admission).await,
                 },
             }
         };
@@ -2001,7 +2044,7 @@ impl SessionManager {
     ///
     /// `Unsupported` (with the reason) if the session cannot resume (its
     /// harness cannot, or no native id was recorded); `Conflict` if it
-    /// failed, is closed (hidden) or its working directory is gone; whatever
+    /// failed (a person can), is closed (hidden) or its working directory is gone; whatever
     /// starting the harness fails with (the row stays `parked`).
     pub async fn resume(
         &self,
@@ -2513,7 +2556,7 @@ impl SessionManager {
 
     pub(crate) async fn mail_actor_ended(&self, id: SessionId, actor: &ActorLife) {
         loop {
-            let changed = actor.0.notified();
+            let changed = actor.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if self.mail_actor(id).as_ref() != Some(actor) {
@@ -2527,6 +2570,11 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.shown_row())
     }
 
+    /// Whether no turn runs in the live session `id` and no input is on its way to it.
+    pub(crate) fn idle_without_input(&self, id: SessionId) -> bool {
+        (self.env.index.live(id)).is_some_and(|live| live.idle_without_input())
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {
@@ -2537,13 +2585,21 @@ impl SessionManager {
         })
     }
 
+    /// Whether the last turn of the delegate `id` failed at a usage limit.
+    pub(crate) fn limited(&self, id: SessionId) -> bool {
+        let live = self.env.index.live(id);
+        live.is_some_and(|live| live.limited.load(Ordering::Acquire))
+    }
+
     pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
         self.env.index.live(id).and_then(|live| {
             let row = live.row.lock();
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
             (!row.hidden
+                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|line| line.stops == 0)
                 && row.state == SessionState::Idle
+                && !live.limited.load(Ordering::Acquire)
                 && (phase == index::Phase::Idle
                     || (allow_pending && phase != index::Phase::Closing)))
                 .then(|| live.generation.clone())
@@ -2681,14 +2737,14 @@ impl SessionManager {
     /// Covers every stage: sessions still queued for admission are cancelled,
     /// sessions whose harness is opening are stopped as soon as the open
     /// returns, live ones are closed. Returns how many live sessions were
-    /// closed.
+    /// closed. A caller in `by` is compared again in each round and in each close.
     ///
     /// # Errors
     ///
     /// `Unavailable` if sessions still hold the checkout after the budget
     /// (150 s, a little more than the open timeout).
-    pub async fn stop_in_worktree(&self, worktree: WorktreeId) -> ServiceResult<usize> {
-        self.env.stop_in_worktree(worktree).await
+    pub async fn stop_in_worktree(&self, id: WorktreeId, by: Compared) -> ServiceResult<usize> {
+        self.env.stop_in_worktree(id, by).await
     }
 
     pub(crate) async fn clear_removed_worktree_usage(

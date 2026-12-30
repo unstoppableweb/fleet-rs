@@ -13,6 +13,7 @@
 
 const BUILD_ID: &str = env!("FLEET_BUILD_ID_RESOLVED");
 const DAEMON_NOT_RUNNING: u8 = 3;
+const UNKNOWN_RESULT: &str = "The result is unknown. The request may still run in Fleet.";
 
 mod cli;
 mod cmd;
@@ -157,6 +158,22 @@ fn parse_failed(error: &clap::Error) -> ExitCode {
         let _ = error.print();
         return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
     }
+    let options = || std::env::args_os().skip(1).take_while(|arg| arg != "--");
+    let mut args = options();
+    let commands = std::iter::from_fn(|| {
+        loop {
+            let arg = args.next()?;
+            if arg == "--home" || arg == "--fleetd" {
+                args.next()?;
+            } else if !arg.as_encoded_bytes().starts_with(b"-") {
+                return Some(arg);
+            }
+        }
+    });
+    if commands.take(2).eq(["run", "ext"]) {
+        let json = options().any(|arg| arg == "--json");
+        return cmd::extension_note(json, 2, cli::EXT_USAGE);
+    }
     out::note(&parse_error_text(error));
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
 }
@@ -176,19 +193,29 @@ fn safe_lines(text: &str) -> String {
         .join("\n")
 }
 
-/// The exit code of a failed command and the line it prints on stderr
-/// (none for a closed stdout pipe, `fleet ... | head`, which is no error).
-fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<String>) {
+fn closed_output(error: &anyhow::Error) -> bool {
+    use fleet_client::ClientError;
     let closed_pipe = error
         .chain()
         .filter_map(|e| e.downcast_ref::<io::Error>())
         .any(|e| e.kind() == io::ErrorKind::BrokenPipe);
-    if closed_pipe {
+    closed_pipe && error.chain().all(|cause| !cause.is::<ClientError>())
+}
+
+/// The exit code of a failed command and the line it prints on stderr
+/// (none for a closed stdout pipe, `fleet ... | head`, which is no error).
+fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<String>) {
+    if closed_output(error) {
         return (0, None);
     }
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
+    if let Some(fleet_client::ClientError::Timeout { method, .. }) = client_error
+        && fleet_protocol::RequestBody::is_known_method(method)
+    {
+        return (1, Some(format!("{}. {UNKNOWN_RESULT}", plain(error))));
+    }
     if let Some(error @ fleet_client::ClientError::StartDisabled(_)) = client_error {
         let text = if as_json {
             serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})
@@ -230,6 +257,18 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::refusal;
+
+    #[test]
+    fn broken_pipe_in_client_error_reports_the_reason() {
+        let error = anyhow::Error::new(fleet_client::ClientError::Io {
+            context: "connection".into(),
+            source: std::io::ErrorKind::BrokenPipe.into(),
+        })
+        .context("handshake");
+        let (code, text) = super::report(&error, false, false);
+        assert_eq!(code, 1);
+        assert!(text.unwrap().contains("connection"));
+    }
 
     /// The `(exit, JSON)` a refusal maps to, or `None` for exit 1.
     fn mapped(error: &ProtoError, delivery: bool) -> Option<(u8, Value)> {

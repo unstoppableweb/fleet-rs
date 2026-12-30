@@ -1489,6 +1489,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 bytes: Some(21_000_000_000),
                 ..Default::default()
             })),
+            in_job: false,
         }),
         ResponseBody::Subscribed {
             sub: SubscriptionId(5),
@@ -1576,6 +1577,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             last_turn_hosted_message_id: None,
             running_turn_user_item: Some(ItemId::from_uuid(Uuid::from_u128(0x0506))),
             running_turn_hosted_message_id: None,
+            background_command: false,
         })),
         ResponseBody::Plugins(vec![plugin_entry()]),
         ResponseBody::Plugin(plugin_entry()),

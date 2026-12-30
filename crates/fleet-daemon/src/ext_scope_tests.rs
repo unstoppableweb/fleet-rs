@@ -7,7 +7,8 @@ use fleet_core::{ProjectId, SessionId, WorktreeId};
 use fleet_harness::{
     EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec, fake::FakeDriver,
 };
-use fleet_protocol::{CreateSession, ErrorCode};
+use fleet_protocol::request::{ExtensionAction, RunExtension};
+use fleet_protocol::{ClientKind, CreateSession, ErrorCode};
 use fleet_store::{SelectionScope, WriteCmd};
 use serde_json::{from_value, json};
 
@@ -29,25 +30,36 @@ static COMPONENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     .unwrap()
 });
 pub(crate) static DURING_START: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static ROOT_CHECKED: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static ROOT_WAIT: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static AFTER_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static DURING_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static BEFORE_DISCOVERY: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static CALLER_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
-struct Driver(HarnessKind, FakeDriver);
+#[path = "ext_scope/socket_tests.rs"]
+pub(crate) mod socket;
+
+struct Driver {
+    kind: HarnessKind,
+    fake: FakeDriver,
+    pid: Mutex<Option<u32>>,
+    credential: Mutex<Option<fleet_core::session_credential::SessionCredential>>,
+}
 
 #[async_trait::async_trait]
 impl HarnessDriver for Driver {
     fn kind(&self) -> HarnessKind {
-        self.0
+        self.kind
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        self.1.capabilities(agent)
+        self.fake.capabilities(agent)
     }
 
     async fn open(
@@ -55,12 +67,14 @@ impl HarnessDriver for Driver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        spec.on_process.as_ref().unwrap()(std::process::id());
-        self.1.open(spec, sink).await
+        spec.on_process.as_ref().unwrap()(self.pid.lock().unwrap_or_else(std::process::id));
+        *self.credential.lock() = spec.credential.clone();
+        self.fake.open(spec, sink).await
     }
 }
 
 struct Fixture {
+    driver: Arc<Driver>,
     kernel: Arc<Kernel>,
     id: SessionId,
     entry: PluginEntry,
@@ -68,6 +82,35 @@ struct Fixture {
 }
 
 impl Kernel {
+    async fn admit_extension(
+        &self,
+        ctx: &RequestCtx,
+        target: Target,
+        extension: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> ServiceResult<Admission> {
+        self.admit_package(
+            ctx,
+            target,
+            extension,
+            Some(tool.into()),
+            arguments,
+            Self::pinned,
+        )
+        .await
+        .map(Package::call)
+    }
+
+    async fn extension_target(
+        &self,
+        ctx: &RequestCtx,
+        requested: Option<SessionId>,
+    ) -> Result<Target, ExtensionOutcome> {
+        self.extension_target_at(ctx, requested, Instant::now(), false)
+            .await
+    }
+
     async fn admit_fixture(
         &self,
         ctx: &RequestCtx,
@@ -77,9 +120,22 @@ impl Kernel {
     ) -> ServiceResult<Admission> {
         let target = self
             .extension_target(ctx, None)
-            .map_err(|_| super::refused())?;
-        self.admit_package(ctx, target, extension, tool, arguments, |_| true)
             .await
+            .map_err(|_| super::refused())?;
+        self.admit_package(ctx, target, extension, Some(tool.into()), arguments, |_| {
+            true
+        })
+        .await
+        .map(Package::call)
+    }
+}
+
+impl Package {
+    fn call(self) -> Admission {
+        let Self::Call(call) = self else {
+            panic!("expected a call")
+        };
+        *call
     }
 }
 
@@ -88,10 +144,14 @@ impl Fixture {
         let target = self
             .kernel
             .extension_target(ctx, id)
+            .await
             .map_err(|_| super::refused())?;
         self.kernel
-            .admit_package(ctx, target, "notes", "add", &json!({}), |_| true)
+            .admit_package(ctx, target, "notes", Some("add".into()), &json!({}), |_| {
+                true
+            })
             .await
+            .map(Package::call)
     }
 
     async fn new(kind: HarnessKind) -> Self {
@@ -100,16 +160,26 @@ impl Fixture {
 
     async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
+        let driver = Arc::new(Driver {
+            kind,
+            fake: FakeDriver::new(fleet_harness::fake::FakeConfig {
+                plan: true,
+                ..Default::default()
+            }),
+            pid: Mutex::default(),
+            credential: Mutex::default(),
+        });
         let kernel = test_support::open(
             Paths::new(dir.path().join("home")),
             config,
-            DriverRegistry::new().with(Arc::new(Driver(kind, FakeDriver::default()))),
+            DriverRegistry::new().with(driver.clone()),
             fleet_proc::Supervisor::new(),
         )
         .await
         .unwrap();
         let entry = Self::install(&kernel, dir.path(), "notes").await;
         Self {
+            driver,
             kernel,
             id: SessionId::new(),
             entry,
@@ -234,7 +304,8 @@ impl Fixture {
             }),
             tool_credential_generation: self.kernel.sessions.run_tool_generation(self.id),
             list_peer: Some(crate::server::test_peer(root)),
-            ..RequestCtx::internal()
+            direct_proof: false,
+            ..person()
         }
     }
 
@@ -400,6 +471,16 @@ async fn reapproval_after_an_authority_change_does_not_reverse_a_refusal() {
 #[tokio::test]
 async fn lower_mode_during_read_refuses() {
     let result = during_read(async |rig| rig.lower().await).await;
+    assert!(refused(result));
+}
+
+#[tokio::test]
+async fn admission_refuses_a_lower_mode_even_with_a_held_lowering() {
+    let result = during_read(async |rig| {
+        rig.lower().await;
+        rig.kernel.deps.credentials.cold_lowering().unwrap()
+    })
+    .await;
     assert!(refused(result));
 }
 
@@ -614,6 +695,7 @@ async fn an_update_retires_each_session() {
     rig.kernel.shutdown().await;
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
     use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
@@ -850,9 +932,12 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
     matches!(result, Err(error) if error.code == ErrorCode::ResourceExhausted && error.not_sent)
 }
 
-#[tokio::test]
-async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
-    let rig = approved().await;
+async fn install_probe(rig: &Fixture) {
+    let entry = install_unapproved_probe(rig).await;
+    enable_probe(rig, &entry).await;
+}
+
+async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
     let path = rig.dir.path().join("probe");
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
@@ -872,14 +957,357 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
         })
         .await
         .unwrap();
-    let approve = async |entry: &PluginEntry| {
-        rig.change(json!({"enable":["probe"],"extensions":[{
-            "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
-        }]}))
-        .await;
+    entry
+}
+
+async fn enable_probe(rig: &Fixture, entry: &PluginEntry) {
+    rig.change(json!({"enable":["probe"],"extensions":[{
+        "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
+    }]}))
+    .await;
+}
+
+fn probe_call() -> ExtensionAction {
+    ExtensionAction::Call {
+        extension: "probe".into(),
+        tool: "read".into(),
+        arguments: from_value(json!({"input":"argument-marker"})).unwrap(),
+    }
+}
+
+impl Fixture {
+    async fn run(&self, ctx: &RequestCtx, action: ExtensionAction) -> ExtensionOutcome {
+        let session = matches!(ctx.caller, Caller::Person).then_some(self.id);
+        let (outcome, audit) = self
+            .kernel
+            .run_extension(ctx, RunExtension { session, action }, Some(Instant::now()))
+            .await;
+        audit.delivered(&outcome);
+        outcome
+    }
+}
+
+fn person() -> RequestCtx {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Person;
+    ctx.direct_proof = true;
+    ctx.client.kind = ClientKind::Cli;
+    ctx
+}
+
+#[tokio::test]
+async fn only_direct_clients_can_act_as_a_person() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    for kind in [
+        ClientKind::McpStdio,
+        ClientKind::McpHttp,
+        ClientKind::Gui,
+        ClientKind::Cli,
+        ClientKind::Remote,
+        ClientKind::Other,
+    ] {
+        let mut ctx = person();
+        ctx.client.kind = kind;
+        let eligible = matches!(kind, ClientKind::Gui | ClientKind::Cli);
+        let result = rig.run(&ctx, ExtensionAction::List).await;
+        if eligible {
+            assert!(matches!(result, ExtensionOutcome::Extensions { .. }));
+        } else {
+            assert_eq!(result, ExtensionOutcome::Refused, "{kind:?}");
+            assert_eq!(rig.run(&ctx, probe_call()).await, ExtensionOutcome::Refused);
+        }
+        let mut agent = rig.ctx();
+        agent.client.kind = kind;
+        if kind != ClientKind::Cli {
+            assert_eq!(
+                rig.run(&agent, ExtensionAction::List).await,
+                ExtensionOutcome::Refused
+            );
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_inherited_proof_is_not_a_person_for_extensions() {
+    let rig = approved().await;
+    let mut ctx = person();
+    ctx.direct_proof = false;
+    assert!(ctx.is_direct_person());
+    assert!(refused(rig.selected(&ctx, Some(rig.id)).await));
+    assert_eq!(
+        rig.run(&ctx, ExtensionAction::List).await,
+        ExtensionOutcome::Refused
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_refuses_an_approval_retired_while_waiting_for_the_selection_lock() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let ctx = person();
+    let (read, release) = BEFORE_RECHECK.arm(rig.id);
+    let mut pending = Box::pin(rig.run(&ctx, ExtensionAction::List));
+    tokio::select! {
+        ready = read => ready.unwrap(),
+        result = &mut pending => panic!("no discovery read: {result:?}"),
+    }
+    let guard = rig.kernel.deps.plugins.selection_lock().lock_owned().await;
+    release.send(()).unwrap();
+    assert!(futures::poll!(&mut pending).is_pending());
+    rig.kernel
+        .sessions
+        .selection_changing(rig.id, &PluginSelection::default());
+    drop(guard);
+    let outcome = pending.await;
+    assert_ne!(
+        outcome,
+        ExtensionOutcome::Busy,
+        "a retired approval is not busy"
+    );
+    assert_eq!(outcome, ExtensionOutcome::Refused);
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_discovery_checks_selection_and_never_starts_a_worker() {
+    use ExtensionAction::{List, Tools};
+    let rig = approved().await;
+    let person = person();
+    let agent = rig.ctx();
+    let tools = Tools {
+        extension: "probe".into(),
     };
-    approve(&entry).await;
-    let target = rig.kernel.extension_target(&rig.ctx(), None).unwrap();
+    let empty = ExtensionOutcome::Extensions {
+        extensions: vec![],
+        temporary: true,
+    };
+    assert_eq!(rig.run(&agent, List).await, empty);
+    let mut no_peer = agent.clone();
+    no_peer.list_peer = None;
+    let target = rig.kernel.extension_target(&agent, None).await.unwrap();
+    let epoch = rig.kernel.deps.credentials.authority_generation();
+    let _binding = rig.lower_other_floor();
+    let proof = target.check(
+        &rig.kernel,
+        &no_peer,
+        &mut ToolRetry::default(),
+        Some(epoch),
+        Some,
+    );
+    assert!(matches!(proof, Ok(Some(Err(error))) if error.code == ErrorCode::Unauthorized));
+    assert_eq!(rig.run(&no_peer, List).await, ExtensionOutcome::Refused);
+    install_probe(&rig).await;
+    for ctx in [&person, &agent] {
+        assert_eq!(
+            rig.run(ctx, List).await,
+            ExtensionOutcome::Extensions {
+                extensions: vec!["probe".into()],
+                temporary: true
+            }
+        );
+        let result = rig.run(ctx, tools.clone()).await;
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({
+                "kind":"tools", "temporary":true, "tools":[{
+                    "name":"read", "description":"Return zero.", "input_schema":{"type":"object"}
+                }]
+            })
+        );
+    }
+    let (read, release) = BEFORE_RECHECK.arm(rig.id);
+    let mut pending = Box::pin(rig.run(&person, tools.clone()));
+    tokio::select! {
+        ready = read => ready.unwrap(),
+        result = &mut pending => panic!("no discovery read: {result:?}"),
+    }
+    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+        .await;
+    assert_eq!(rig.run(&agent, List).await, empty);
+    enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
+    release.send(()).unwrap();
+    assert_eq!(pending.await, ExtensionOutcome::Refused);
+    rig.lower().await;
+    for action in [List, tools, probe_call()] {
+        assert_eq!(rig.run(&agent, action).await, ExtensionOutcome::Refused);
+    }
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_returns_the_same_refusal_before_install_and_without_approval() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    rig.call(&ctx).await.unwrap();
+    let output = rig.dir.path().join("audit.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let absent = rig.run(&ctx, probe_call()).await;
+    let entry = install_unapproved_probe(&rig).await;
+    let never_approved = rig.run(&ctx, probe_call()).await;
+    enable_probe(&rig, &entry).await;
+    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+        .await;
+    let unapproved = rig.run(&ctx, probe_call()).await;
+    drop(capture);
+    assert_eq!(json!(absent), json!({"kind":"refused"}));
+    assert_eq!(json!(never_approved), json!(absent));
+    assert_eq!(json!(unapproved), json!(absent));
+    let audit: Vec<_> = fs::read_to_string(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| {
+            entry["target"] == "fleet::audit" && entry["fields"]["message"] == "run_extension"
+        })
+        .map(|mut entry| entry["fields"].take())
+        .collect();
+    let fields = json!({
+        "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
+    });
+    assert_eq!(audit, [fields.clone(), fields.clone(), fields]);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_audits_results_without_input_or_unchecked_names() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let workers = crate::ext_worker::tests::built();
+    rig.kernel.queue().workers.set(workers.clone()).unwrap();
+    let ctx = rig.ctx();
+    let output = rig.dir.path().join("audit.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let bad = ExtensionAction::Tools {
+        extension: "unchecked-marker".into(),
+    };
+    assert_eq!(rig.run(&ctx, bad).await, ExtensionOutcome::Refused);
+    let claim = SessionId::new();
+    let mut unverified = person();
+    unverified.caller = Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
+    let request = RunExtension {
+        session: Some(claim),
+        action: ExtensionAction::List,
+    };
+    let (outcome, audit) = rig
+        .kernel
+        .run_extension(&person(), request.clone(), Some(Instant::now()))
+        .await;
+    assert_eq!(outcome, ExtensionOutcome::Refused);
+    audit.delivered(&outcome);
+    let _ = rig
+        .kernel
+        .run_extension(&unverified, request, Some(Instant::now()))
+        .await;
+    let (reading, release) = DURING_READ.arm(rig.id);
+    let mut waiting = Box::pin(rig.run(&ctx, probe_call()));
+    tokio::select! {
+        event = reading => event.unwrap(),
+        result = &mut waiting => panic!("missing read: {result:?}"),
+    }
+    drop(waiting);
+    release.send(()).unwrap();
+    assert_eq!(crate::ext_worker::tests::spawned(&workers), 0);
+    assert_eq!(
+        rig.run(&ctx, probe_call()).await,
+        ExtensionOutcome::Result {
+            text: "0".into(),
+            is_error: false,
+            temporary: true
+        }
+    );
+    let request = RunExtension {
+        session: None,
+        action: probe_call(),
+    };
+    let (outcome, undelivered) = rig
+        .kernel
+        .run_extension(&ctx, request, Some(Instant::now()))
+        .await;
+    assert_eq!(
+        outcome,
+        ExtensionOutcome::Result {
+            text: "0".into(),
+            is_error: false,
+            temporary: true
+        }
+    );
+    drop(undelivered);
+    drop(capture);
+    let log = fs::read_to_string(output).unwrap();
+    let audit: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| {
+            entry["target"] == "fleet::audit" && entry["fields"]["message"] == "run_extension"
+        })
+        .map(|mut entry| entry["fields"].take())
+        .collect();
+    assert!(!log.contains(&claim.to_string()));
+    let expected = [
+        ("session", "tools", "refused", None),
+        ("person", "list", "refused", None),
+        ("unverified", "list", "abandoned", None),
+        ("session", "call", "abandoned", None),
+        ("session", "call", "success", Some(rig.id)),
+        ("session", "call", "abandoned", Some(rig.id)),
+    ];
+    assert_eq!(audit.len(), expected.len(), "{audit:?}");
+    for (row, (caller, phase, result, session)) in audit.into_iter().zip(expected) {
+        let mut fields = json!({
+            "message": "run_extension", "caller": caller, "phase": phase, "result": result
+        });
+        if let Some(id) = session {
+            fields["session"] = json!(id.to_string());
+        }
+        assert_eq!(row, fields);
+    }
+    assert!(!log.contains("argument-marker") && !log.contains("unchecked-marker"));
+    assert_eq!(crate::ext_worker::tests::spawned(&workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_never_repeats_an_invoke_that_loses_its_reply() {
+    use crate::ext_worker::tests::{silent_invoke, spawned};
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let (workers, sent) = silent_invoke(rig.id);
+    rig.kernel.queue().workers.set(workers.clone()).unwrap();
+    let ctx = rig.ctx();
+    let mut call = Box::pin(rig.run(&ctx, probe_call()));
+    let observed = tokio::select! {
+        observed = sent => observed,
+        result = &mut call => panic!("no invoke: {result:?}"),
+    };
+    let ((), result) = tokio::join!(observed.check(), call);
+    assert_eq!(result, ExtensionOutcome::Unknown);
+    assert_eq!(spawned(&workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let plugins = &rig.kernel.deps.plugins;
+    let target = rig.kernel.extension_target(&rig.ctx(), None).await.unwrap();
     let call = async || {
         rig.kernel
             .admit_extension(&rig.ctx(), target, "probe", "read", &json!({}))
@@ -892,11 +1320,15 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
     );
     let _second = call().await.unwrap();
     assert!(busy(&call().await));
+    assert_eq!(
+        rig.run(&rig.ctx(), probe_call()).await,
+        ExtensionOutcome::SessionBusy
+    );
     admission.charge.leave();
     assert!(call().await.is_ok());
-    fs::write(path.join("extra.txt"), "changed").unwrap();
+    fs::write(rig.dir.path().join("probe/extra.txt"), "changed").unwrap();
     plugins.update("probe").await.unwrap();
-    approve(&plugins.get("probe").await.unwrap()).await;
+    enable_probe(&rig, &plugins.get("probe").await.unwrap()).await;
     assert!(refused(call().await));
     rig.kernel.shutdown().await;
 }
@@ -904,7 +1336,7 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
 #[tokio::test]
 async fn admission_refuses_an_approved_package_other_than_the_probe() {
     let rig = approved().await;
-    let target = rig.kernel.extension_target(&rig.ctx(), None).unwrap();
+    let target = rig.kernel.extension_target(&rig.ctx(), None).await.unwrap();
     let other = rig
         .kernel
         .admit_extension(&rig.ctx(), target, "notes", "add", &json!({}))
@@ -1014,14 +1446,14 @@ async fn queue_limits_charge_pending_reads_before_the_component_size_is_known() 
 }
 
 #[tokio::test]
-async fn queue_limits_count_escaped_argument_bytes() {
+async fn admission_limits_count_escaped_argument_bytes() {
     let rig = approved().await;
     let args = json!({"text":"\"".repeat(512 * 1024)});
     let result = rig
         .kernel
         .admit_fixture(&rig.ctx(), "notes", "add", &args)
         .await;
-    assert!(busy(&result));
+    assert!(matches!(result, Err(error) if error.code == ErrorCode::InvalidRequest));
     rig.kernel.shutdown().await;
 }
 
@@ -1092,20 +1524,482 @@ async fn shutdown_wakes_the_head_and_the_call_behind_it_without_a_start() {
 }
 
 #[tokio::test]
+async fn a_busy_target_row_is_not_a_missing_session() {
+    use tokio::time::{advance, pause, resume};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    pause();
+    let mut target = Box::pin(rig.kernel.extension_target(&ctx, None));
+    rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(target.as_mut().poll(&mut cx).is_pending());
+    });
+    advance(crate::credentials::TOOL_BUSY_BUDGET).await;
+    assert!(matches!(target.await, Err(ExtensionOutcome::Busy)));
+    resume();
+    assert!(matches!(
+        rig.kernel
+            .extension_target_at(
+                &ctx,
+                None,
+                Instant::now() - std::time::Duration::from_secs(6),
+                true
+            )
+            .await,
+        Err(ExtensionOutcome::Busy)
+    ));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_person_loses_rights_before_the_first_byte_or_the_reply() {
+    for (gate, sent) in [(&BEFORE_WRITE, false), (&AFTER_REPLY, true)] {
+        let rig = approved().await;
+        let person = person();
+        let call = rig.selected(&person, Some(rig.id)).await.unwrap();
+        let calls = Calls::new();
+        let (reached, release) = gate.arm(rig.id);
+        let mut invoke = Box::pin(calls.workers.invoke(&rig.kernel, &person, call));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut invoke => panic!("person missed the gate: {result:?}"),
+        }
+        rig.lower().await;
+        release.send(()).unwrap();
+        assert_eq!(invoke.await, denied(sent));
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_wins_when_another_session_lowers_its_mode() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let reached = tokio::sync::Notify::new();
+    let mut write = Box::pin(caller.run(|_| {
+        reached.notify_one();
+        Poll::<()>::Pending
+    }));
+    tokio::select! {
+        () = reached.notified() => {}
+        result = &mut write => panic!("no pending write: {result:?}"),
+    }
+    let _binding = rig.lower_other_floor();
+    rig.withdraw().await;
+    assert_eq!(
+        write.await,
+        Err(WorkerError::Denied {
+            may_have_run: false
+        })
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_input_blocks_both_callers_at_admission() {
+    let rig = approved().await;
+    let remote = rig.kernel.remote_control();
+    let root = SessionId::new();
+    rig.kernel.sessions.set_extension_test_root(rig.id, root);
+    let person = person();
+    remote.mark_external_root(SessionId::new()).await.unwrap();
+    assert!(rig.selected(&person, Some(rig.id)).await.is_ok());
+    remote.mark_external_root(root).await.unwrap();
+    assert!(refused(rig.selected(&person, Some(rig.id)).await));
+    assert!(refused(rig.call(&rig.ctx()).await));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_input_before_invoke_or_reply_refuses_without_retry() {
+    for (gate, sent) in [(&BEFORE_WRITE, false), (&AFTER_REPLY, true)] {
+        let rig = approved().await;
+        let calls = Calls::new();
+        let remote = rig.kernel.remote_control();
+        let result = calls
+            .paused(&rig, gate, async || {
+                let _guard = remote.root_lock(rig.id).await;
+                remote.mark_external_root(rig.id).await.unwrap();
+            })
+            .await;
+        assert_eq!(result, denied(sent));
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pending_write_releases_the_root_and_checks_it_on_wake() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let remote = rig.kernel.remote_control();
+    let (reached, mut written) = tokio::sync::oneshot::channel();
+    let mut first = Some(reached);
+    let mut write = Box::pin(caller.run(|cx| {
+        if let Some(ready) = first.take() {
+            ready.send(()).unwrap();
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    }));
+    tokio::select! {
+        biased;
+        ready = &mut written => ready.unwrap(),
+        result = &mut write => panic!("no pending write: {result:?}"),
+    }
+    let guard = remote.root_lock(rig.id).await;
+    remote.mark_external_root(rig.id).await.unwrap();
+    drop(guard);
+    assert_eq!(
+        write.await,
+        Err(WorkerError::Denied {
+            may_have_run: false
+        })
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn expire_call() {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_package_read_cannot_extend_the_deadline() {
+    assert!(busy(&during_read(async |_| expire_call().await).await));
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let first = rig.call(&ctx).await.unwrap();
+    let (reading, release) = DURING_READ.arm(rig.id);
+    let mut second = Box::pin(rig.call(&ctx));
+    tokio::select! {
+        ready = reading => ready.unwrap(),
+        _ = &mut second => panic!("no read"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    assert!(busy(&second.await));
+    tokio::time::resume();
+    assert!(busy(&rig.call(&ctx).await));
+    release.send(()).unwrap();
+    drop(first);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_cannot_return_an_empty_list_after_expiry() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let target = rig
+        .kernel
+        .extension_target_at(&ctx, None, Instant::now(), true)
+        .await
+        .unwrap();
+    let (selected, release) = BEFORE_DISCOVERY.arm(rig.id);
+    let args = json!({});
+    let mut read =
+        Box::pin(
+            rig.kernel
+                .read_package(&ctx, target, "probe", None, &args, Kernel::pinned),
+        );
+    tokio::select! {
+        event = selected => event.unwrap(),
+        _ = &mut read => panic!("no discovery check"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    release.send(()).unwrap();
+    assert!(matches!(read.await, Err(error) if error.code == ErrorCode::ResourceExhausted));
+    tokio::time::resume();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_root_wait_cannot_restart_or_outlast_the_request() {
+    use tokio::time::{Duration, advance, pause, resume};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let lock = rig.kernel.remote_control().root_lock(rig.id).await;
+    for (remaining, before_limit_ms) in [(60, 2_999), (1, 999)] {
+        pause();
+        let caller = CallerCheck {
+            kernel: &rig.kernel,
+            ctx: &ctx,
+            target: Target {
+                deadline: Instant::now() + Duration::from_secs(remaining),
+                ..call.target
+            },
+            scope: &call.scope,
+        };
+        let (reached, _release) = ROOT_WAIT.arm(rig.id);
+        let mut check = Box::pin(caller.guarded::<()>(|_| panic!("root is locked")));
+        tokio::select! {
+            event = reached => event.unwrap(),
+            result = &mut check => panic!("no root wait: {result:?}"),
+        }
+        advance(Duration::from_millis(before_limit_ms)).await;
+        assert!(futures::poll!(check.as_mut()).is_pending());
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            futures::poll!(check.as_mut()),
+            Poll::Ready(Err(WorkerError::Busy))
+        );
+        resume();
+    }
+    drop(lock);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn root_wait_has_its_own_limit_before_and_after_invoke() {
+    use tokio::time::{Duration, pause, resume, timeout};
+
+    for (gate, expected) in [
+        (&BEFORE_WRITE, WorkerError::Busy),
+        (&AFTER_REPLY, WorkerError::ReplyBusy),
+    ] {
+        let rig = approved().await;
+        let other = approved().await;
+        let calls = Calls::new();
+        let (reached, release) = gate.arm(rig.id);
+        let mut first = Box::pin(calls.invoke(&rig));
+        tokio::select! {
+            event = reached => event.unwrap(),
+            result = &mut first => panic!("missed gate: {result:?}"),
+        }
+        let lock = rig.kernel.remote_control().root_lock(rig.id).await;
+        let (reading, proceed) = CALLER_READ.arm(rig.id);
+        release.send(()).unwrap();
+        tokio::select! {
+            event = reading => event.unwrap(),
+            result = &mut first => panic!("no check: {result:?}"),
+        }
+        pause();
+        proceed.send(()).unwrap();
+        let result = timeout(Duration::from_secs(4), first)
+            .await
+            .expect("root held dispatch");
+        resume();
+        assert_eq!(result, Err(expected.clone()));
+        calls.count(&other, "1").await;
+        drop(lock);
+        calls
+            .count(
+                &rig,
+                if expected == WorkerError::Busy {
+                    "1"
+                } else {
+                    "2"
+                },
+            )
+            .await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        other.kernel.shutdown().await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_a_root_does_not_start_the_exchange_clock() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: call.target,
+        ctx: &ctx,
+        scope: &call.scope,
+    };
+    let workers = crate::ext_worker::tests::built();
+    let mut worker = workers.start(&call.component).await.unwrap();
+    let running = crate::ext_worker::tests::clock_running(&worker);
+    let guard = rig.kernel.remote_control().root_lock(rig.id).await;
+    let open = json!({"op":"open","scope":{"session":1,"activation":1}});
+    let mut exchange = Box::pin(worker.guarded(&open, Some(&caller)));
+    assert!(futures::poll!(exchange.as_mut()).is_pending());
+    assert!(!running());
+    drop(guard);
+    assert_eq!(exchange.await.unwrap(), json!({"ok":true}));
+    worker.stop().await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stalled_watchdog_blocks_the_first_byte_after_a_root_wait() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: call.target,
+        ctx: &ctx,
+        scope: &call.scope,
+    };
+    let (mut worker, expire, release) =
+        crate::ext_worker::tests::stalled_watchdog(&call.component).await;
+    let guard = rig.kernel.remote_control().root_lock(rig.id).await;
+    let invoke = json!({"op":"invoke"});
+    let mut exchange = Box::pin(worker.guarded(&invoke, Some(&caller)));
+    assert!(futures::poll!(exchange.as_mut()).is_pending());
+    expire();
+    drop(guard);
+    let result = exchange.await;
+    drop(release);
+    assert_eq!(
+        result,
+        Err(WorkerError::Ended {
+            cause: crate::ext_worker::End::Unsupervised,
+            may_have_run: false,
+        })
+    );
+    worker.stop().await;
+    rig.kernel.shutdown().await;
+}
+
+async fn refusal_during_authority_change(replace: bool) {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let mut check = Box::pin(caller.run(|_| Poll::Ready(())));
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
+    let _binding = rig.lower_other_floor();
+    let _replacement = if replace {
+        Some(rig.kernel.deps.credentials.issue(rig.id))
+    } else {
+        rig.lower().await;
+        None
+    };
+    assert_eq!(
+        check.await,
+        Err(WorkerError::Denied {
+            may_have_run: false
+        })
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_access_refuses_despite_an_unrelated_authority_change() {
+    refusal_during_authority_change(false).await;
+}
+
+#[tokio::test]
+async fn a_replaced_credential_refuses_despite_an_unrelated_authority_change() {
+    refusal_during_authority_change(true).await;
+}
+
+#[tokio::test]
+async fn lost_rights_at_the_first_byte_refuse_without_an_invoke() {
+    lose_rights_at(&BEFORE_WRITE, ExtensionOutcome::Refused).await;
+}
+
+#[tokio::test]
+async fn lost_rights_at_the_reply_check_give_an_unknown_result() {
+    lose_rights_at(&AFTER_REPLY, ExtensionOutcome::Unknown).await;
+}
+
+async fn lose_rights_at(gate: &Gate, expected: ExtensionOutcome) {
+    for replace in [false, true] {
+        let rig = approved().await;
+        install_probe(&rig).await;
+        let workers = crate::ext_worker::tests::built();
+        rig.kernel.queue().workers.set(workers).unwrap();
+        let ctx = rig.ctx();
+        let (reached, release) = gate.arm(rig.id);
+        let (mut sent, resume) = AFTER_WRITE.arm(rig.id);
+        resume.send(()).unwrap();
+        let mut call = Box::pin(rig.run(&ctx, probe_call()));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("did not reach the check: {result:?}"),
+        }
+        let _replacement = if replace {
+            Some(rig.kernel.deps.credentials.issue(rig.id))
+        } else {
+            rig.lower().await;
+            None
+        };
+        let lowering = rig.kernel.deps.credentials.cold_lowering().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(call.await, expected, "credential replaced: {replace}");
+        assert_eq!(
+            sent.try_recv().is_ok(),
+            expected == ExtensionOutcome::Unknown
+        );
+        drop(lowering);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn one_deadline_covers_start_invoke_and_reply() {
+    let rig = approved().await;
+    let mut calls = Calls::new();
+    calls.workers.pause_start = Some(rig.id);
+    let start = calls.paused(&rig, &DURING_START, expire_call).await;
+    assert_eq!(start, Err(WorkerError::Busy));
+    assert!(
+        calls
+            .dispatch
+            .0
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .stores
+            .is_empty()
+    );
+    let invoke = calls.paused(&rig, &BEFORE_WRITE, expire_call).await;
+    assert_eq!(invoke, Err(WorkerError::Busy));
+    calls.count(&rig, "1").await;
+    let reply = calls.paused(&rig, &AFTER_REPLY, expire_call).await;
+    assert_eq!(reply, Err(WorkerError::ReplyBusy));
+    calls.count(&rig, "3").await;
+    let sent = calls.paused(&rig, &AFTER_WRITE, expire_call).await;
+    assert_eq!(sent, Err(WorkerError::ReplyBusy));
+    calls.count(&rig, "5").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() {
     use tokio::time::{Duration, advance, pause, resume};
 
     let rig = approved().await;
     let calls = Calls::new();
     let mut ctx = rig.ctx();
-    ctx.meta.deadline_ms = Some(250);
+    ctx.meta.deadline_ms = Some(20_000);
     let call = rig.call(&ctx).await.unwrap();
     let occupied = calls.hold_notes().await;
     pause();
-    advance(Duration::from_millis(200)).await;
+    advance(Duration::from_secs(10)).await;
     let mut waiting = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, call));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
-    advance(Duration::from_millis(51)).await;
+    advance(Duration::from_secs(10)).await;
     drop(occupied);
     assert_eq!(
         futures::poll!(waiting.as_mut()),
@@ -1116,6 +2010,27 @@ async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() 
     rig.kernel.shutdown().await;
 }
 
+async fn pending_at_lock(
+    rig: &Fixture,
+    scope: Option<&Scope>,
+    mut check: std::pin::Pin<&mut impl Future<Output = Result<(), WorkerError>>>,
+) {
+    let (mut reached, _release) = ROOT_CHECKED.arm(rig.id);
+    std::future::poll_fn(|cx| {
+        if let Some(scope) = scope {
+            let _gate = scope.gate.lock();
+            assert!(check.as_mut().poll(cx).is_pending());
+        } else {
+            rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
+                assert!(check.as_mut().poll(cx).is_pending());
+            });
+        }
+        std::pin::Pin::new(&mut reached).poll(cx)
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
     let rig = approved().await;
@@ -1123,7 +2038,7 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1134,13 +2049,8 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
             finished: false,
         };
         let mut check = Box::pin(caller.run(|_| Poll::Ready(())));
-        let first = {
-            let _gate = scope.gate.lock();
-            let mut context = Context::from_waker(std::task::Waker::noop());
-            check.as_mut().poll(&mut context)
-        };
+        pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
         drop(leaving);
-        assert_eq!(first, Poll::Pending);
         rig.kernel.sessions.check_tool_locks_free(rig.id);
         if withdraw {
             rig.withdraw().await;
@@ -1166,21 +2076,15 @@ async fn busy_answer_when_a_caller_lock_outlasts_its_budget() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
-    pause();
     let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
     let mut check = Box::pin(caller.check_until(deadline));
-    let mut context = Context::from_waker(std::task::Waker::noop());
-    {
-        let _gate = scope.gate.lock();
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    }
-    rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    });
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
+    pending_at_lock(&rig, None, check.as_mut()).await;
+    pause();
     advance(crate::credentials::TOOL_BUSY_BUDGET).await;
     assert_eq!(check.await, Err(WorkerError::Busy));
     resume();
@@ -1194,17 +2098,13 @@ async fn busy_answer_when_authority_moves_while_waiting_for_the_scope() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
     let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
     let mut check = Box::pin(caller.check_until(deadline));
-    {
-        let _gate = scope.gate.lock();
-        let mut context = Context::from_waker(std::task::Waker::noop());
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    }
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
     let _binding = rig.lower_other_floor();
     assert_eq!(check.await, Err(WorkerError::Busy));
     rig.kernel.shutdown().await;
@@ -1219,19 +2119,15 @@ async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut check = Box::pin(caller.check_until(deadline));
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
     pause();
-    let budget = Duration::from_millis(250);
-    let mut check = Box::pin(caller.check_until(Instant::now() + budget));
-    {
-        let _gate = scope.gate.lock();
-        let mut context = Context::from_waker(std::task::Waker::noop());
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    }
-    advance(budget).await;
+    advance(deadline - Instant::now()).await;
     assert_eq!(check.await, Err(WorkerError::Busy));
     resume();
     rig.kernel.shutdown().await;
@@ -1317,6 +2213,9 @@ async fn an_idle_end_releases_the_store_before_the_next_call() {
     );
     release.send(()).unwrap();
     all_slots_return(&calls.workers).await;
+    rig.kernel.queue().backoff.set_remaining(1, 3600);
+    assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+    rig.kernel.queue().backoff.set_remaining(1, 0);
     calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;
 }
@@ -1371,6 +2270,11 @@ async fn a_waiter_gets_the_worker_end_reason_but_never_ran() {
         } else {
             assert_eq!(waiting.await, ended(false));
             reap.await;
+        }
+        if cause != End::Stopped {
+            rig.kernel.queue().backoff.set_remaining(1, 3600);
+            assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+            rig.kernel.queue().backoff.set_remaining(1, 0);
         }
     }
     rig.kernel.shutdown().await;
@@ -1583,7 +2487,7 @@ async fn the_second_worker_waits_for_the_compile_permit() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1624,6 +2528,8 @@ async fn a_free_second_slot_cannot_start_another_version_before_release() {
     rig.update_and_approve().await;
     let ctx = rig.ctx();
     let first = rig.call(&ctx).await.unwrap();
+    let approval = &first.scope.approval;
+    let attempt = calls.workers.attempt(&approval.id, &approval.digest);
     let mut next = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, first));
     tokio::select! {
         () = notice => {}
@@ -1636,6 +2542,7 @@ async fn a_free_second_slot_cannot_start_another_version_before_release() {
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         advance(Duration::from_secs(31)).await;
         assert_eq!(waiting.await, Err(WorkerError::Busy));
+        assert!(!rig.kernel.queue().backoff.blocked(&attempt));
         assert_eq!(spawned(&calls.workers), 1);
     }
     resume();
@@ -1674,11 +2581,47 @@ async fn a_busy_update_does_not_lose_its_place_to_another_extension() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn backoff_limits_restarts_per_approved_component() {
+    use std::time::Duration;
+
+    let history = queue::Backoff::default();
+    let key = |id: &str, digest: &str| Attempt {
+        id: id.into(),
+        digest: digest.into(),
+        failure: std::sync::OnceLock::new(),
+    };
+    let notes = key("notes", "one");
+    for milliseconds in [999, 1_999, 59_999, 59_999] {
+        history.failed(&notes);
+        assert!(!history.blocked(&key("notes", "two")));
+        assert!(!history.blocked(&key("other", "one")));
+        tokio::time::advance(Duration::from_millis(milliseconds)).await;
+        assert!(history.blocked(&notes));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!history.blocked(&notes));
+    }
+    history.clear(&notes);
+    history.failed(&notes);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!history.blocked(&notes));
+    history.failed(&notes);
+    for index in 0..63 {
+        history.failed(&key("other", &index.to_string()));
+    }
+    assert!(history.blocked(&notes));
+    history.failed(&key("other", "last"));
+    assert!(!history.blocked(&notes));
+}
+
 #[tokio::test]
-async fn a_failed_start_returns_its_reason_once_per_call() {
+async fn failed_starts_delay_only_the_failed_digest() {
+    use crate::ext_worker::tests::{all_slots_return, spawned};
+
     let rig = approved().await;
     let calls = Calls::new();
-    for attempts in 1..=2 {
+    let backoff = &rig.kernel.queue().backoff;
+    for (attempts, delay) in [(1, 1), (2, 2), (3, 60), (4, 60)] {
         let ctx = rig.ctx();
         let mut call = rig.call(&ctx).await.unwrap();
         call.component = Bytes::from_static(b"not a component");
@@ -1687,9 +2630,56 @@ async fn a_failed_start_returns_its_reason_once_per_call() {
             result,
             Err(WorkerError::Refused(json!({"error":"compile"})))
         );
-        crate::ext_worker::tests::all_slots_return(&calls.workers).await;
-        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), attempts);
+        all_slots_return(&calls.workers).await;
+        backoff.set_remaining(delay, 3600);
+        assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+        assert_eq!(spawned(&calls.workers), attempts);
+        if attempts < 4 {
+            backoff.set_remaining(delay, 0);
+        }
     }
+    rig.update_and_approve().await;
+    calls.count(&rig, "1").await;
+    assert_eq!(spawned(&calls.workers), 5);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_permission_refusal_does_not_delay_a_new_approval() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let approval = &call.scope.approval;
+    let attempt = calls.workers.attempt(&approval.id, &approval.digest);
+    let held = calls
+        .workers
+        .start_for(Some(&attempt), &call.component, None)
+        .await
+        .unwrap();
+    let log = rig.dir.path().join("start.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&log).unwrap())
+        .finish();
+    test_tempdir::keep_log_lines();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let blocked = "previous extension worker still holds its slot";
+    let start = calls.workers.invoke(&rig.kernel, &ctx, call);
+    tokio::pin!(start);
+    tokio::select! {
+        () = async {
+            while !fs::read_to_string(&log).unwrap().contains(blocked) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+        result = &mut start => panic!("start ended before the slot wait: {result:?}"),
+    }
+    rig.withdraw().await;
+    assert_eq!(start.await, denied(false));
+    assert!(!rig.kernel.queue().backoff.blocked(&attempt));
+    held.stop().await;
+    approve_again(&rig).await;
+    calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;
 }
 
@@ -1753,7 +2743,7 @@ async fn a_dropped_call_without_a_reply_ends_at_its_first_deadline_after_one_inv
     let rig = approved().await;
     let ctx = rig.ctx();
     let mut call = rig.call(&ctx).await.unwrap();
-    call.component = Bytes::from_static(b"x");
+    call.component = Bytes::from_static(include_bytes!("../../fleet-ext-host/fixtures/guest.wasm"));
     let (workers, sent) = silent_invoke(rig.id);
     let mut invoke = Box::pin(workers.invoke(&rig.kernel, &ctx, call));
     let observed = tokio::select! {
@@ -1785,14 +2775,158 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
             .unwrap();
         calls.workers.invoke(&rig.kernel, &ctx, call).await.unwrap()
     };
-    assert_eq!(invoke("error").await["output"]["tool"]["Err"], "2");
+    let error = invoke("error").await;
+    assert_eq!(error["output"]["tool"]["Err"], "2");
+    assert_eq!(
+        run::reply(error),
+        ExtensionOutcome::Result {
+            text: "2".into(),
+            is_error: true,
+            temporary: true
+        }
+    );
     calls.count(&rig, "3").await;
-    assert_eq!(invoke("trap").await["error"], "trap");
+    let trap = invoke("trap").await;
+    assert_eq!(trap["error"], "trap");
+    assert!(matches!(
+        run::reply(trap),
+        ExtensionOutcome::Result { is_error: true, .. }
+    ));
     calls.count(&rig, "1").await;
     calls.count(&other, "2").await;
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
     rig.kernel.shutdown().await;
     other.kernel.shutdown().await;
+}
+
+mod reply_mapping {
+    use super::*;
+    use crate::ext_scope::run::{failure, reply};
+    use fleet_protocol::response::ExtensionOutcome as Outcome;
+
+    #[test]
+    fn a_possible_invoke_never_returns_a_pre_call_failure() {
+        for cause in [
+            End::Stopped,
+            End::TimeLimit,
+            End::MemoryLimit,
+            End::Unsupervised,
+            End::WorkerEnded,
+            End::Protocol,
+        ] {
+            let ended = |may_have_run| {
+                failure(&WorkerError::Ended {
+                    cause,
+                    may_have_run,
+                })
+            };
+            assert_eq!(ended(false), Outcome::Unavailable);
+            assert_eq!(ended(true), Outcome::Unknown);
+        }
+        let denied = |may_have_run| failure(&WorkerError::Denied { may_have_run });
+        assert_eq!(denied(false), Outcome::Refused);
+        assert_eq!(denied(true), Outcome::Unknown);
+        assert_eq!(failure(&WorkerError::ReplyBusy), Outcome::ReplyBusy);
+        assert_eq!(failure(&WorkerError::Busy), Outcome::Busy);
+        assert_eq!(failure(&WorkerError::InvalidInput), Outcome::InvalidInput);
+        assert_eq!(failure(&WorkerError::EarlierWorker), Outcome::EarlierWorker);
+        assert_eq!(failure(&WorkerError::Start), Outcome::StartFailed);
+        assert_eq!(
+            failure(&WorkerError::Refused(json!({"error":"compile"}))),
+            Outcome::ComponentRefused
+        );
+    }
+
+    #[test]
+    fn only_component_errors_report_component_refusal() {
+        let refused = |code| failure(&WorkerError::Refused(json!({"error":code})));
+        for code in ["compile", "contract", "import", "instantiate", "capacity"] {
+            assert_eq!(refused(code), Outcome::ComponentRefused);
+        }
+        assert_eq!(refused("engine"), Outcome::StartFailed);
+        for code in [
+            "size", "digest", "protocol", "scope", "trap", "output", "unknown",
+        ] {
+            assert_eq!(refused(code), Outcome::Unavailable);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_worker_at_open_is_busy_until_a_store_closes() {
+        let first = approved().await;
+        let second = approved().await;
+        let calls = Calls::new();
+        calls.count(&first, "1").await;
+        let scope = |number: usize| json!({"session": number, "activation": u64::MAX});
+        {
+            let mut slot = calls.dispatch.0.lock().await;
+            let worker = &mut slot.as_mut().unwrap().worker;
+            for number in 1..fleet_protocol::extension::MAX_STORES {
+                let open = json!({"op": "open", "scope": scope(number)});
+                assert_eq!(worker.exchange(&open).await.unwrap()["ok"], true);
+            }
+        }
+        let error = calls.invoke(&second).await.unwrap_err();
+        assert_eq!(failure(&error), Outcome::Busy);
+        {
+            let mut slot = calls.dispatch.0.lock().await;
+            let worker = &mut slot.as_mut().unwrap().worker;
+            let close = json!({"op": "close", "scope": scope(1)});
+            assert_eq!(worker.exchange(&close).await.unwrap()["ok"], true);
+        }
+        calls.count(&second, "1").await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        first.kernel.shutdown().await;
+        second.kernel.shutdown().await;
+    }
+
+    #[test]
+    fn invoke_errors_never_claim_the_tool_did_not_run() {
+        for code in fleet_protocol::extension::ERRORS.split_whitespace() {
+            let result = reply(json!({"error":code}));
+            let text = match code {
+                "trap" => "Extension tool trapped.",
+                "output" => "Extension reply too large.",
+                _ => {
+                    assert_eq!(result, Outcome::Unknown, "{code}");
+                    continue;
+                }
+            };
+            let expected = Outcome::Result {
+                text: text.into(),
+                is_error: true,
+                temporary: true,
+            };
+            assert_eq!(result, expected);
+            assert_eq!(
+                reply(json!({"error":code,"message":"guest-marker","invalidated":true})),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn service_discards_an_invalid_result_and_replaces_an_oversized_reply() {
+    for output in [
+        json!(0),
+        json!({"tool":{"Ok":"a","Err":"b"}}),
+        json!({"panel":[]}),
+    ] {
+        assert_eq!(
+            run::reply(json!({"output":output,"invalidated":false})),
+            ExtensionOutcome::Unknown
+        );
+    }
+    let large = json!({"error":"output","invalidated":false,"message":"guest-marker"});
+    assert_eq!(
+        run::reply(large),
+        ExtensionOutcome::Result {
+            text: "Extension reply too large.".into(),
+            is_error: true,
+            temporary: true
+        }
+    );
 }
 
 #[tokio::test]
@@ -1826,7 +2960,7 @@ async fn a_second_session_waiting_for_the_same_start_gets_its_failure() {
 }
 
 #[tokio::test]
-async fn a_large_argument_starts_nothing() {
+async fn admission_limits_count_escaped_frame_bytes() {
     let rig = approved().await;
     let calls = Calls::new();
     let ctx = rig.ctx();
@@ -1837,8 +2971,9 @@ async fn a_large_argument_starts_nothing() {
         .await
         .unwrap();
     let result = calls.workers.invoke(&rig.kernel, &ctx, call).await;
-    assert_eq!(result, denied(false));
+    assert_eq!(result, Err(WorkerError::InvalidInput));
     assert!(calls.dispatch.0.lock().await.is_none());
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
     rig.kernel.shutdown().await;
 }
 
@@ -2292,18 +3427,20 @@ async fn the_complete_root_must_match() {
 #[tokio::test]
 async fn only_a_person_can_select_an_explicit_extension_target() {
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     let agent = rig.ctx();
+    let mixed = RequestCtx {
+        tool_credential_generation: agent.tool_credential_generation,
+        ..person.clone()
+    };
+    assert!(refused(rig.selected(&mixed, Some(rig.id)).await));
     assert!(matches!(
-        rig.kernel.extension_target(&person, None),
+        rig.kernel.extension_target(&person, None).await,
         Err(ExtensionOutcome::MissingSession)
     ));
     for id in [rig.id, SessionId::new()] {
         assert!(matches!(
-            rig.kernel.extension_target(&agent, Some(id)),
+            rig.kernel.extension_target(&agent, Some(id)).await,
             Err(ExtensionOutcome::SessionOverride)
         ));
     }
@@ -2346,10 +3483,7 @@ async fn only_a_person_can_select_an_explicit_extension_target() {
 #[tokio::test]
 async fn a_second_binding_blocks_both_callers_before_start() {
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     let agent = rig.ctx();
     let chosen = rig.selected(&person, Some(rig.id)).await.unwrap();
     let own = rig.call(&agent).await.unwrap();
@@ -2371,12 +3505,15 @@ async fn a_second_binding_blocks_both_callers_before_start() {
 
 #[tokio::test]
 async fn a_person_cannot_follow_a_reopen_during_the_read() {
+    for gate in [&DURING_READ, &BEFORE_RECHECK] {
+        person_reopen(gate).await;
+    }
+}
+
+async fn person_reopen(gate: &Gate) {
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
-    let (reached, release) = BEFORE_RECHECK.arm(rig.id);
+    let person = person();
+    let (reached, release) = gate.arm(rig.id);
     let mut reading = Box::pin(rig.selected(&person, Some(rig.id)));
     tokio::select! {
         ready = reached => ready.unwrap(),
@@ -2402,10 +3539,7 @@ async fn admission_requires_claude_even_with_one_dedicated_process() {
     let first = rig.call(&ctx).await.unwrap();
     rig.kernel.sessions.change_list_kind(rig.id);
     assert!(refused(rig.call(&ctx).await));
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     assert!(refused(rig.selected(&person, Some(rig.id)).await));
     let calls = Calls::new();
     assert_eq!(
@@ -2431,10 +3565,7 @@ async fn only_the_verified_full_access_session_is_admitted() {
         if !refused(rig.call(&rig.ctx()).await) {
             missed.push(format!("{kind:?} {mode:?}"));
         }
-        let person = RequestCtx {
-            caller: Caller::Person,
-            ..RequestCtx::internal()
-        };
+        let person = person();
         if !refused(rig.selected(&person, Some(rig.id)).await) {
             missed.push(format!("person {kind:?} {mode:?}"));
         }

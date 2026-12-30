@@ -113,6 +113,7 @@ use fleet_harness::{
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::{self, Acceptance, GenerationId, InputTarget, steer};
 use fleet_store::{HistoryMarkerOwner, HistoryWriteFailure, TurnRecord, WriteCmd};
+use futures::FutureExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -129,6 +130,7 @@ use super::usage::UsageWatch;
 
 const DELIVERY_UNKNOWN: &str =
     "The previous turn's delivery is unknown. It will not be sent again automatically.";
+const HELD_UNKNOWN: &str = "This message may have arrived. Fleet does not send it again.";
 const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
@@ -161,7 +163,6 @@ const CALL_MARGIN: Duration = Duration::from_secs(3);
 /// dropped and reported as a timeout.
 const CALL_TIMEOUT: Duration = HANDLE_CALL_BUDGET.saturating_add(CALL_MARGIN);
 const STEER_WRITE_BUDGET: Duration = Duration::from_secs(5);
-const STEER_ECHO_BUDGET: Duration = Duration::from_secs(15);
 pub(crate) const REPORT_STEER_BUDGET: Duration = Duration::from_secs(45);
 const MODEL_CHECK_UNRECORDED: &str =
     "the last model check has no recorded outcome: choose a model or effort";
@@ -298,7 +299,7 @@ pub(super) enum ClosePolicy {
 
 /// Start a turn.
 pub(super) struct StartTurnCmd {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
     pub(super) hold_policy: HoldPolicy,
@@ -437,6 +438,8 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    /// The store did not reserve the steer.
+    Refused,
     ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
@@ -444,7 +447,6 @@ pub(crate) enum ReportSteerOutcome {
 struct PendingReportSteer {
     identity: steer::Identity,
     acceptance: Acceptance,
-    deadline: Option<Instant>,
     reply: Reply<ReportSteerOutcome>,
 }
 
@@ -507,6 +509,7 @@ pub(super) enum Command {
     Compact(Box<CompactCmd>),
     Steer(Box<SteerCmd>),
     ReportSteer(Box<ReportSteerCmd>),
+    #[cfg(test)]
     EndReportWait(Box<EndReportWaitCmd>),
     ReleaseWaitInstall(Reply<()>),
     ExpireWait(Box<ExpireWait>),
@@ -561,6 +564,7 @@ pub(super) enum Command {
 const _: () = assert!(std::mem::size_of::<Command>() <= 32);
 
 /// [`Command::EndReportWait`].
+#[cfg(test)]
 pub(super) struct EndReportWaitCmd {
     pub(super) turn: TurnId,
     pub(super) claim: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -656,6 +660,7 @@ impl Emitter {
 
     /// Persist the row and timestamped history atomically, then publish both.
     /// Every state path (including cold stop and crash recovery) uses this.
+    /// Every new end here calls `close_mail`; see `each_end_of_a_session_tells_who_wrote_to_it`.
     pub(super) async fn state(
         &mut self,
         store: &fleet_store::Store,
@@ -875,7 +880,7 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -905,6 +910,7 @@ pub(super) struct FirstTurn {
 
 /// Hand-off from the opener to the new actor.
 pub(super) struct Startup {
+    pub(super) creation: Option<Creation>,
     /// Notices to emit before anything else.
     pub(super) notices: Vec<Notice>,
     pub(super) first_turn: Option<FirstTurn>,
@@ -919,12 +925,38 @@ pub(super) struct Startup {
     pub(super) existing_acp: Option<Arc<super::acp::ExistingOpen>>,
 }
 
+/// What the sender of a create's initial prompt reads: a certain refusal, or an unknown result.
+pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
+    let why = &error.message;
+    if error.not_sent {
+        return format!("the initial prompt was not started: {why}");
+    }
+    // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
+    let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
+    format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
+}
+
+/// What a new session decides while it is `Starting`: its actor reads no command, so input waits.
+#[derive(Clone, Copy)]
+pub(super) struct Creation {
+    /// The source of a fork that a person asked for.
+    pub(super) source: Option<SessionId>,
+    /// A fork with the history follows its source. One without it is refused.
+    pub(super) history: bool,
+    /// The strictest mode that the agent offers: for a fork that has not decided its mode.
+    pub(super) strictest: PermissionMode,
+    /// No first turn comes, so no end of a turn asks the queue.
+    pub(super) wake: bool,
+}
+
 /// The notice of a create's initial prompt that did not start.
-pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
+pub(super) fn initial_prompt_failed(error: &ServiceError, prompt: &TurnInput) -> Notice {
+    use crate::broker::whole_text;
+    let (said, text) = (initial_prompt_error(error), whole_text(prompt));
     Notice {
         severity: Severity::Warning,
         code: "initial_prompt_failed".into(),
-        message: format!("the initial prompt was not started: {}", error.message),
+        message: format!("{said}\n\n{text}"),
         limit: None,
         compaction: None,
     }
@@ -932,7 +964,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
-    send: Option<super::OwnedSend>,
+    send: Option<super::Waits>,
     commit_check: Option<crate::reach::CommitCheck>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
@@ -1468,8 +1500,10 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
-    held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
+    held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     accepted_start: Option<(TurnId, bool)>,
+    /// Why the agent never got the saved input of the present start.
+    refused_input: Option<ServiceError>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1634,6 +1668,8 @@ pub(super) struct Actor {
     closing_ancestor: bool,
     /// A turn ended while the close was in progress.
     cut_turn: bool,
+    /// The end of a turn that the agent started itself, until the hooks know it.
+    own_end: Option<super::hooks::Answer>,
     /// The answer of the running turn, handed to the hooks when it ends:
     /// the plan it proposed, else its last non-empty assistant message.
     final_message: Option<ItemId>,
@@ -1787,8 +1823,9 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
-            held_sent: std::collections::HashMap::new(),
+            held_text: std::collections::HashMap::new(),
             accepted_start: None,
+            refused_input: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -1871,6 +1908,7 @@ impl Actor {
             closing: None,
             closing_ancestor: false,
             cut_turn: false,
+            own_end: None,
             final_message: None,
             limit_hit: None,
             retry_hint: None,
@@ -1912,6 +1950,8 @@ impl Actor {
     pub(super) async fn run(mut self: Box<Self>) {
         Box::pin(self.begin()).await;
         while !self.finished {
+            // Also after a refused close.
+            self.tell_own_end(self.closing.is_none());
             // Questions are asked and settled on many paths; recount before
             // each message (so also after `begin`, a fault stop and a queued
             // compaction), and publish the row only when the set moved. The
@@ -1948,9 +1988,6 @@ impl Actor {
                         grace.at = Instant::now() + Duration::from_secs(1);
                     }
                 }
-                () = sleep_until_opt(self.report_steer.as_ref().and_then(|steer| steer.deadline)) => {
-                    Box::pin(self.finish_report_steer(false)).await;
-                }
                 () = sleep_until_opt(self.model_report_retry.as_ref().map(|retry| retry.at)) => {
                     if let Some(retry) = self.model_report_retry.take()
                         && self.stream.current_model_revision(retry.revision)
@@ -1982,7 +2019,9 @@ impl Actor {
                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
                 () = sleep_until_opt(exit_deadline) => {
                     tracing::warn!(session = %self.id, "harness did not report exit after close");
-                    Box::pin(self.finish_exit(Some("harness did not confirm exit after close".into()), false, true)).await;
+                    let gone = Box::pin(self.program_is_gone()).await;
+                    let error = (!gone).then(|| "harness did not confirm exit after close".into());
+                    Box::pin(self.finish_exit(error, gone, !gone)).await;
                 }
             }
         }
@@ -1992,6 +2031,16 @@ impl Actor {
         #[cfg(test)]
         self.env.after_actor_mailbox_close.pause(self.id).await;
         Box::pin(self.finish_teardown()).await;
+    }
+
+    /// The report of an end can be lost. The end of the program is proof too.
+    async fn program_is_gone(&self) -> bool {
+        let pid = self.live.handle.os_pid();
+        let Some(program) = pid.and_then(|pid| self.live.bound_harness_process(pid)) else {
+            return false;
+        };
+        crate::broker::look_at_process(program.pid, program.start_time).await
+            == fleet_proc::ProcessLook::Gone
     }
 
     async fn finish_teardown(&mut self) {
@@ -2194,6 +2243,24 @@ impl Actor {
                 }
             }
         }
+        if let Some(creation) = startup.creation {
+            let (env, id) = (Arc::clone(&self.env), self.id);
+            let stopped = ServiceError::conflict("the fork was stopped while it started");
+            let refused = tokio::select! {
+                biased;
+                refused = Box::pin(self.follow_source(creation)) => refused,
+                () = env.stop_waits(id) => Some((stopped.clone(), creation.strictest)),
+            };
+            // Also a stop that came after the last look.
+            let stop = env.stop_waits(id).now_or_never().and(creation.source);
+            let refused = stop.map(|_| (stopped, creation.strictest)).or(refused);
+            if let Some((error, mode)) = refused {
+                return Box::pin(self.refuse_fork(error, mode, startup.ready)).await;
+            }
+            if self.finished {
+                return;
+            }
+        }
         self.transition(SessionState::Idle, None, true).await;
         if startup.history_checkpoint
             && !self.history_failed
@@ -2284,6 +2351,8 @@ impl Actor {
                         ..
                     })
                 );
+                let unsent =
+                    matches!(&started, Err(failed) if failed.outcome != StartOutcome::Ambiguous);
                 let result = started.map_err(|error| {
                     if retry.retry_busy
                         && error.outcome != StartOutcome::Ambiguous
@@ -2311,10 +2380,12 @@ impl Actor {
                 }
                 if announce
                     && !reopen
-                    && let Err(e) = &result
+                    && let Err(mut e) = result.clone()
                 {
+                    // `into_service` above drops the class for a delegate.
+                    e.not_sent |= unsent;
                     self.emitter.emit(EventKind::Notice {
-                        notice: initial_prompt_failed(e),
+                        notice: initial_prompt_failed(&e, &retry.preflight_input),
                     });
                 }
                 if reopen {
@@ -2326,6 +2397,54 @@ impl Actor {
             None => Ok(()),
         };
         let _ = startup.ready.send(first);
+        if startup.creation.is_some_and(|creation| creation.wake)
+            && !self.removal_requested()
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.may_start_again(self.id);
+        }
+    }
+
+    /// Lowers a fork whose source is lower now. `Some` = the fork is refused, and its mode.
+    async fn follow_source(&mut self, new: Creation) -> Option<(ServiceError, PermissionMode)> {
+        let source = new.source?;
+        let own = self.live.row.lock().permission_mode;
+        let error = self.env.check_fork_mode(source, own).await.err()?;
+        let read = self.env.source_mode(source).await;
+        let mode = *read.as_ref().unwrap_or(&new.strictest);
+        let mode = std::cmp::min_by_key(mode, own, |mode| mode.rank());
+        let patch = RowPatch {
+            permission_mode: Some(mode),
+            ..RowPatch::default()
+        };
+        let follows = self.edit(&patch, None).await.is_ok() && new.history && read.is_ok();
+        (!follows).then_some((error, mode))
+    }
+
+    /// Ends the agent, also when the caller went away. The row gets `mode`, and none to go back to.
+    async fn refuse_fork(
+        &mut self,
+        mut error: ServiceError,
+        mode: PermissionMode,
+        ready: oneshot::Sender<Result<(), FirstTurnFailed>>,
+    ) {
+        self.live.row.lock().set_permission_mode(mode);
+        self.live.row.lock().mode_before_plan = None;
+        let (id, (reply, ended)) = (self.id, oneshot::channel());
+        self.close(CloseMode::Stop, ClosePolicy::Stop, reply, None, None)
+            .await;
+        if self.closing.is_none() && !self.finished {
+            self.failed = Some("the agent could not be stopped".into());
+            self.on_exited(None, false).await;
+        }
+        // The answer to the close comes after this actor ended.
+        tokio::spawn(async move {
+            if let Ok(Err(why)) = ended.await {
+                let why = why.into_service(id).message;
+                error.message = format!("{}; session {id} did not stop: {why}", error.message);
+            }
+            let _ = ready.send(Err(FirstTurnFailed::Error(error)));
+        });
     }
 
     /// Final bookkeeping. Order matters: leave the index, then give the permit
@@ -2485,6 +2604,7 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Steer(c) => {
+                    drop(c.input);
                     let error = CallError::Gone.into_service(self.id).not_sent();
                     let _ = c.reply.send(Err(error.into()));
                 }
@@ -2508,6 +2628,7 @@ impl Actor {
                 Command::Close(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
+                #[cfg(test)]
                 Command::EndReportWait(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
@@ -2609,16 +2730,21 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::Steer(c) => {
+                let refuse = |input, error| {
+                    drop(input);
+                    Err(error)
+                };
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
+                        drop(c.input);
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
                             Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
-                            Err(error) => Err(error),
+                            Err(error) => refuse(c.input, error),
                         },
-                        Err(error) => Err(error),
+                        Err(error) => refuse(c.input, error),
                     },
                     _ => self.steer(c.input, &c.provenance, c.guard).await,
                 };
@@ -2630,6 +2756,7 @@ impl Actor {
                 let _ = c.reply.send(result);
             }
             Command::ReportSteer(c) => Box::pin(self.submit_report_steer(*c)).await,
+            #[cfg(test)]
             Command::EndReportWait(c) => {
                 let EndReportWaitCmd { turn, claim, reply } = *c;
                 if self.has_turn(turn) && claim() {
@@ -2814,7 +2941,10 @@ impl Actor {
                 }
             }
             Command::ReleaseWaitInstall(reply) => {
+                // An open wait holds the session for a newer turn: this release is late.
+                let life = self.live.writer_life;
                 if self.turn.is_none()
+                    && !(self.env.hooks()).is_some_and(|hook| hook.holds_followup(self.id, life))
                     && std::mem::take(&mut self.background_followup)
                     && self.background_grace.is_none()
                 {
@@ -3558,6 +3688,7 @@ impl Actor {
         let mut ended_unsent = false;
         let mut known_unsent = true;
         let result = if let Err(error) = explicit_steer_preflight {
+            drop(input);
             Err(error)
         } else if steering {
             if let Some(active) = self
@@ -3574,11 +3705,13 @@ impl Actor {
                     })
                     .map(|()| active)
             } else {
+                drop(input);
                 Err(ServiceError::conflict("no turn is running to steer")
                     .not_sent()
                     .into())
             }
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
+            drop(input);
             let closed = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed));
             Err(if scheduled && closed {
                 self.scheduled_close_before_dispatch()
@@ -4028,9 +4161,19 @@ impl Actor {
         additions: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
-        let result = self
+        let waits = additions.send.is_some();
+        let mut result = self
             .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
             .await;
+        if let Some(error) = self.refused_input.take().filter(|_| waits) {
+            // The sender can use its key again.
+            let free = WriteCmd::RefusePersonStart(self.id, turn);
+            let _ = self.env.store().write(free).await;
+            if let Some(hooks) = self.env.hooks() {
+                hooks.start_refused(turn);
+            }
+            result = Err(error.not_sent().into());
+        }
         if self.held_start.is_none()
             && self
                 .held_input
@@ -4490,6 +4633,7 @@ impl Actor {
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
         let restart_continuation = restart.at;
+        let key = send.as_ref().and_then(|sender| sender.0.as_ref());
         let scheduled = matches!(
             dispatch,
             Dispatch::Turn {
@@ -4766,7 +4910,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
-                send: send.as_ref().map(|owned| owned.0.clone()),
+                send: key.map(|owned| owned.0.clone()),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -4877,7 +5021,7 @@ impl Actor {
                     }
                     committed_input = Some(input.clone());
                 }
-                owner.confirm_start |= send.is_some();
+                owner.confirm_start |= key.is_some();
                 self.owned_turn = Some(Box::new(owner));
                 self.background_grace = None;
                 if delegated
@@ -5170,7 +5314,7 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.flush_items().await;
                 self.held_start.take();
@@ -5225,6 +5369,11 @@ impl Actor {
                     });
                 }
                 if !pending || self.finished {
+                    // The exit settles a charged turn. Its sender still reads that nothing went.
+                    // An exit ends a start that the agent never showed, too.
+                    let seen = !pending && self.live.handle.history_turn_started(turn);
+                    let unsent = !seen && outcome == StartOutcome::Refused;
+                    self.refused_input = unsent.then(|| error.into());
                     return Ok(());
                 }
                 if held && recheck && !retried_refusal {
@@ -5389,6 +5538,7 @@ impl Actor {
 
     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
         let writer_owned = self.owns_committed_turn(turn);
+        self.refused_input = Some(error.clone());
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,
@@ -5465,7 +5615,7 @@ impl Actor {
                 return if known && reaped && self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
                 } else {
-                    Err(ServiceError::conflict(MANAGED_RESTART).into())
+                    Err(resolve_restart_required(false, MANAGED_RESTART))
                 };
             }
             super::plugins::Prepared::RestartRequired { notices, reason } => {
@@ -5579,7 +5729,7 @@ impl Actor {
         } else {
             "This session cannot resume. Stop it and start a new session."
         };
-        ServiceError::conflict(format!("The loaded plugin set is unknown. {action}")).into()
+        resolve_restart_required(false, format!("The loaded plugin set is unknown. {action}"))
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -5590,11 +5740,12 @@ impl Actor {
     }
 }
 
-fn resolve_restart_required(can_restart: bool, reason: &'static str) -> CallError {
+fn resolve_restart_required(can_restart: bool, reason: impl Into<String>) -> CallError {
     if can_restart {
         CallError::Reopen
     } else {
-        ServiceError::conflict(reason).into()
+        let refused = ServiceError::conflict(reason);
+        refused.unsent(UnsentCause::SettingsRefused).into()
     }
 }
 
@@ -5783,6 +5934,7 @@ impl Actor {
                 mode_name(applied.mode),
                 mode_name(wanted.mode)
             ))
+            .unsent(UnsentCause::SettingsRefused)
             .into());
         }
         Ok(true)
@@ -5806,7 +5958,7 @@ impl Actor {
         if wanted.speed != applied.speed {
             return Err(ServiceError::conflict(format!(
                 "the speed needs the selected model, which cannot be applied because the agent {blocker}; stop and resume the session"
-            )).into());
+            )).unsent(UnsentCause::SettingsRefused).into());
         }
         // A harness that confirms its model must not run a prompt on a model
         // the row no longer names: the send is refused, with the reason.
@@ -5815,6 +5967,7 @@ impl Actor {
                 "the new model or reasoning effort needs a restart of the agent, which {blocker}; \
                  nothing was sent: choose a model, or stop and resume the session"
             ))
+            .unsent(UnsentCause::SettingsRefused)
             .into());
         }
         if self.settings_deferred.as_ref() != Some(wanted) {
@@ -6349,37 +6502,27 @@ impl Actor {
                     self.live.handle.steer_report(request.turn, steer, sent),
                 )
                 .await;
-                let verdict = match result {
-                    Ok(Err(_)) => not_submitted,
-                    Err(_) if request.method == steer::Method::NativeWait => {
-                        steer::Verdict::Unresolved
-                    }
-                    _ => {
-                        self.report_steer = Some(Box::new(PendingReportSteer {
-                            identity,
-                            acceptance: Acceptance {
-                                parent: self.id,
-                                target: InputTarget {
-                                    turn: request.turn,
-                                    steer: Some(identity.steer),
-                                },
-                                input: request.input,
-                                reports: request.reports,
+                if !matches!(result, Ok(Err(_))) {
+                    self.report_steer = Some(Box::new(PendingReportSteer {
+                        identity,
+                        acceptance: Acceptance {
+                            parent: self.id,
+                            target: InputTarget {
+                                turn: request.turn,
+                                steer: Some(identity.steer),
                             },
-                            deadline: (request.method == steer::Method::NativeWait)
-                                .then(|| Instant::now() + STEER_ECHO_BUDGET),
-                            reply,
-                        }));
-                        return;
-                    }
-                };
+                            input: request.input,
+                            reports: request.reports,
+                        },
+                        reply,
+                    }));
+                    return;
+                }
                 self.forget_echo(echo);
-                verdict
+                not_submitted
             }
             Ok(Err(error)) if !matches!(error, fleet_store::StoreError::Closed) => {
-                let _ = reply.send(Ok(ReportSteerOutcome::Resolved(
-                    steer::Resolution::Released,
-                )));
+                let _ = reply.send(Ok(ReportSteerOutcome::Refused));
                 return;
             }
             _ => not_submitted,
@@ -6396,7 +6539,6 @@ impl Actor {
         if !self.has_turn(turn)
             || pending.identity.turn() != turn
             || pending.identity.steer != steer.as_uuid()
-            || pending.deadline.is_some_and(|end| Instant::now() >= end)
         {
             return;
         }
@@ -6407,7 +6549,6 @@ impl Actor {
             identity,
             acceptance,
             reply,
-            ..
         } = *pending;
         let reports = acceptance.reports.clone();
         let write = self.env.deps.store.write(steer_write(steer::Write::Echo {
@@ -6427,15 +6568,16 @@ impl Actor {
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
-    async fn finish_report_steer(&mut self, completed: bool) {
+    /// `ended`: the provider ended the turn, well or not. Its reports can go one more time then.
+    /// Else the session closes, or the turn can still run: they stay unresolved.
+    async fn finish_report_steer(&mut self, ended: bool) {
         if let Some(pending) = self.report_steer.take() {
-            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
-            let verdict = if retry {
+            let verdict = if ended {
                 steer::Verdict::CodexEndedWithoutEcho
             } else {
                 steer::Verdict::Unresolved
             };
-            if retry {
+            if ended {
                 let store = self.env.deps.store.clone();
                 let shutdown = self.env.deps.shutdown.clone();
                 let identity = pending.identity;
@@ -7608,7 +7750,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
-                send: None,
+                send: Some(super::Waits(None)),
                 commit_check: None,
                 riders: prepared.riders,
                 mail: None,
@@ -7956,6 +8098,9 @@ impl Actor {
                 // Kept: the daemon still ends this session (the drivers shut
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
+                if let Some(hooks) = self.env.hooks() {
+                    hooks.may_start_again(self.id);
+                }
                 let error = ServiceError::from(e);
                 if let Some(close) = self.live.acp_close.lock().take() {
                     close.result.send_replace(Some(Err(error.clone())));
@@ -10267,11 +10412,11 @@ impl Actor {
     async fn settle_held_start(&mut self, turn: TurnId) {
         match self.live.handle.start_verdict(turn) {
             StartVerdict::Taken => {
-                self.held_sent.remove(&turn);
+                self.held_text.remove(&turn);
             }
             StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
             StartVerdict::Unknown => {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.finish_held_input(false, None).await;
             }
@@ -10316,11 +10461,8 @@ impl Actor {
                     outcome,
                     usage,
                 });
-                if self.closing.is_none()
-                    && let Some(hooks) = self.env.hooks()
-                {
-                    hooks.provider_turn_ended(self.id, self.live.writer_life);
-                }
+                self.own_end = Some(None);
+                self.tell_own_end(self.closing.is_none());
                 return;
             }
         } else if self.provider_turn.is_some()
@@ -10350,15 +10492,15 @@ impl Actor {
             });
             return;
         }
-        if self
-            .report_steer
-            .as_ref()
-            .is_some_and(|pending| pending.identity.turn() == turn)
+        // A local end is no proof: the proof of the real end, or the exit, comes later.
+        if source != TurnEndSource::AdapterLocal
+            && self
+                .report_steer
+                .as_ref()
+                .is_some_and(|pending| pending.identity.turn() == turn)
         {
-            let completed = source == TurnEndSource::Provider
-                && outcome == TurnOutcome::Completed
-                && self.closing.is_none();
-            Box::pin(self.finish_report_steer(completed)).await;
+            let ended = source == TurnEndSource::Provider && self.closing.is_none();
+            Box::pin(self.finish_report_steer(ended)).await;
         }
         // The model the stopped turn ran on, before the turn closes (the
         // row's model may have changed since the turn started).
@@ -10681,6 +10823,9 @@ impl Actor {
                 tracing::warn!(%error, "could not mark lost jobs as told");
             }
         }
+        let limited = harness_limit.is_some() || routed_limit.is_some() || bare_429;
+        let limited = delegate && limited && matches!(outcome, TurnOutcome::Failed { .. });
+        self.live.limited.store(limited, Ordering::Release);
         if known && !compacting {
             if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
                 Box::pin(self.settle_held_start(turn)).await;
@@ -10768,11 +10913,11 @@ impl Actor {
             .turns_ended
             .fetch_add(1, Ordering::Relaxed);
         let final_message = self.final_message.take();
-        if provider_end
-            && self.closing.is_none()
-            && let Some(hooks) = self.env.hooks()
-        {
-            hooks.provider_turn_ended(self.id, self.live.writer_life);
+        if provider_end {
+            let completed = matches!(outcome, TurnOutcome::Completed);
+            let answer = final_message.filter(|_| completed);
+            self.own_end = Some(answer);
+            self.tell_own_end(self.closing.is_none());
         }
         if !provider_end
             && !defer_owned_end
@@ -11871,7 +12016,8 @@ impl Actor {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
         if self.report_steer.is_some() {
-            Box::pin(self.finish_report_steer(false)).await;
+            let ended = confirmed && self.closing.is_none();
+            Box::pin(self.finish_report_steer(ended)).await;
         }
         let _history = self.env.source_uses.invalidate(self.id).await;
         for item in self.stream.take_tool_approval_displays() {
@@ -11888,17 +12034,26 @@ impl Actor {
         // close is pending and deliberately does not drain actor commands.
         self.drain_route_notices(true).await;
         self.flush_account_transition().await;
-        let teardown_only = teardown_unconfirmed
-            && self.failed.is_none()
-            && self.closing.as_ref().is_some_and(|closing| {
-                closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
-            });
+        let parking = self.closing.as_ref().is_some_and(|closing| {
+            closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
+        });
+        let teardown_only = teardown_unconfirmed && self.failed.is_none() && parking;
         // Codex's shared process can retain a thread after an adapter error;
         // neither that nor a failed close is safe for a cold endpoint edit.
         // An archive failure with a retired process is a clean adapter exit:
         // keep the native id and park/stop resumably through the normal path.
-        let codex = self.live.row.lock().harness.kind == HarnessKind::Codex;
-        if (self.closing.is_some() || codex)
+        let kind = self.live.row.lock().harness.kind;
+        let codex = kind == HarnessKind::Codex;
+        // A park asks an ACP agent for no close, so an error that the adapter reports
+        // with the end is about the agent or the store: the park did not fail. An
+        // unconfirmed native close still fails; its words send the person to Stop.
+        let parked = parking
+            && kind == HarnessKind::Acp
+            && self.compaction_exit_received
+            && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));
+        if parked && let Some(error) = &error {
+            tracing::warn!(session = %self.id, %error, "the agent ended with an error during a park");
+        } else if (self.closing.is_some() || codex)
             && let Some(error) = &error
         {
             // A handoff park stores and publishes fixed words; the adapter's
@@ -12235,13 +12390,14 @@ impl Actor {
                 let record = row.interrupted.as_ref();
                 record.is_some_and(|record| record.mid_turn && record.continued)
             };
+            let turn_cut = open_turn.is_some() || self.cut_turn || owned.is_some();
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,
                 continued,
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,
-                turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),
+                turn_cut,
                 owned,
                 unused,
                 writer_life: self.live.writer_life,
@@ -12251,9 +12407,21 @@ impl Actor {
             {
                 hooks.uncharged_turn_released(self.id, turn, terminal == SessionState::Parked);
             }
+            self.tell_own_end(terminal == SessionState::Parked && !turn_cut);
         }
         if report_wait && confirmed {
             self.reg.unregister();
+        }
+    }
+
+    /// Gives the end of the agent's own turn to the broker, which then looks at all that waits.
+    /// During a close nothing can start, so it waits until the close is `over`.
+    fn tell_own_end(&mut self, over: bool) {
+        if over
+            && let Some(answer) = self.own_end.take()
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
         }
     }
 
@@ -12421,22 +12589,27 @@ impl Actor {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
         let mut selection_guard = None;
-        let mut copies_read = false;
+        let mut settled_selection = None;
+        let mut read_error = None;
         if idle && self.pending_copies {
             let service = &self.env.deps.plugins;
             selection_guard = Some(service.selection_lock().lock_owned().await);
             let selection = match self.env.store().flush().await {
-                Ok(()) => service.session_selection(self.id).await.ok(),
-                Err(_) => None,
+                Ok(()) => service.session_selection(self.id).await,
+                Err(error) => Err(ServiceError::from(error)),
             };
-            copies_read = selection.is_some();
-            if let Some(mut record) = selection.flatten() {
+            if let Ok(Some(mut record)) = selection {
                 let desired = &self.live.plugins.desired;
                 desired.fetch_max(record.generation, Ordering::AcqRel);
+                let mut changed = false;
                 for copy in &mut record.selection.extensions {
                     if let Some(project) = copy.stamp.pending_from.take() {
                         copy.stamp.inherited_from = Some(project);
+                        changed = true;
                     }
+                }
+                if changed {
+                    settled_selection = Some(record.clone());
                 }
                 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
                 self.live.scopes.retain(&record.selection);
@@ -12446,6 +12619,8 @@ impl Actor {
                     required: true,
                 };
                 cmd = WriteCmd::Batch(vec![cmd, settle]);
+            } else {
+                read_error = selection.err();
             }
         }
         let mut holds = Some((history, dispatch, compact));
@@ -12482,14 +12657,19 @@ impl Actor {
         } else {
             write.await
         };
-        drop(selection_guard);
         let acknowledged = result.is_ok();
+        if acknowledged && let Some(record) = settled_selection {
+            self.env.bus().publish(EventBody::SessionPlugins(
+                self.env.plugins_info_of(&snapshot, record),
+            ));
+        }
+        drop(selection_guard);
         if idle && self.pending_copies {
-            self.pending_copies = !(copies_read && acknowledged);
+            self.pending_copies = read_error.is_some() || !acknowledged;
             if self.pending_copies {
                 tracing::warn!(
                     session = %self.id,
-                    copies_read,
+                    error = read_error.as_ref().map(|error| error.message.as_str()),
                     "session approval copies stay pending until the next Idle"
                 );
             }
@@ -12689,6 +12869,9 @@ impl Actor {
                 ..
             }
         ) {
+            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
+                self.held_input_in_chat(turn);
+            }
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {
@@ -12734,7 +12917,7 @@ impl Actor {
         }
         let plan_turn = matches!(*self.live.turn_mode.lock(), Some(PermissionMode::Plan));
         let plan = is_proposed_plan(&item, plan_turn);
-        if plan || (!self.final_is_plan && is_answer_text(&item)) {
+        if item.parent.is_none() && (plan || (!self.final_is_plan && is_answer_text(&item))) {
             self.final_message = Some(item.id);
             self.final_is_plan |= plan;
         }

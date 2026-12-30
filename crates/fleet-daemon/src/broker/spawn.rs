@@ -298,7 +298,7 @@ impl Inner {
                 .floor
                 .unwrap_or(PermissionMode::Plan),
             processes,
-            senders: vec![parent.id],
+            senders: vec![(parent.id, String::new())],
             followups: Vec::new(),
         };
         self.ensure_tree(parent.root).await?;
@@ -1112,30 +1112,33 @@ impl Inner {
     /// Whether `parent` may still start a delegate at the planned mode: its
     /// authority recomputed now from the processes captured when it asked,
     /// never above what it had then.
-    async fn spawn_reach(
+    pub(super) async fn spawn_reach(
         &self,
         parent: SessionId,
         mode: PermissionMode,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<(), ToolError> {
-        let floor = self.reach.queued_sender_floor(parent, authority).await;
-        if mode.within(floor) {
+        let checked = self.reach.queued_sender_floor(parent, authority).await;
+        if mode.within(checked.unwrap_or(PermissionMode::Plan)) {
             return Ok(());
         }
         tracing::warn!(
             target: "fleet::audit",
             parent = %parent,
             planned = ?mode,
-            ?floor,
+            ?checked,
             "refused queued delegate launch outside its parent's reach"
         );
-        Err(ToolError::new(
+        let why = checked.map_or_else(
+            || "but Fleet could not check the parent or its process, so it was not started; start it again".to_owned(),
+            |floor| format!("more than you have now ({floor:?}), so it was not started; ask the person, or start one at your own level"),
+        );
+        let mut error = ToolError::new(
             "policy_blocked",
-            format!(
-                "the delegate was to start with permission_mode {mode:?}, more than you have now ({floor:?}), so it was not started; \
-                 ask the person, or start one at your own level",
-            ),
-        ))
+            format!("the delegate was to start with permission_mode {mode:?}, {why}"),
+        );
+        error.retryable = checked.is_none();
+        Err(error)
     }
 
     fn abandon_spawn(
@@ -1592,9 +1595,10 @@ impl Inner {
 
     /// Starts a queued follow-up turn on an existing delegate.
     ///
-    /// A conflict does not fail the delegate: it means the session is busy
-    /// with another turn (the follow-up then continues when that turn ends)
-    /// or is momentarily opening (retried).
+    /// A conflict means that the session is busy with another turn (the
+    /// follow-up is then held for the end of that turn) or is momentarily
+    /// opening (retried). It fails the delegate only if the tries are over, or
+    /// if the start of a new run is stored and cannot wait for the turn.
     pub(super) async fn run_resume(
         self: Arc<Self>,
         job: ResumeJob,
@@ -1608,6 +1612,7 @@ impl Inner {
             mut authority,
             restart,
         } = job;
+        let mail = authority.is_none() && text == super::notice::OPEN_TASK;
         // A follow-up that starts a new generation reads `queued` while it
         // waits for a live session; one that continues a run reads `running`.
         let (first, attempt) = {
@@ -1622,7 +1627,9 @@ impl Inner {
                 return;
             };
             let first = run.rec.status == DelegationStatus::Queued;
-            run.retry_sender = authority.clone().map(|auth| (from, auth));
+            let sender = authority.clone().map(|auth| (from, auth));
+            run.retry_sender = sender.or_else(|| run.retry_sender.take().filter(|_| mail));
+            run.mail_slot = mail.then_some(attempt.reservation);
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             self.publish_run_update(&mut st, child);
@@ -1717,6 +1724,9 @@ impl Inner {
                             return Err(ServiceError::conflict("capacity retry settings changed"));
                         }
                     }
+                    if mail && !inner.mail_may_start(child) {
+                        return Err(ServiceError::conflict("the message waits").not_sent());
+                    }
                     inner.check_resume_owner(attempt)
                 })
             });
@@ -1726,8 +1736,19 @@ impl Inner {
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
-                    } else {
-                        break Err(error);
+                    } else if !mail {
+                        // The agent runs a turn of its own, or this slot had a claim before.
+                        tokio::time::sleep(RESUME_RETRY_PAUSE).await;
+                        let mut st = self.state.lock();
+                        let Some(run) = st.runs.get_mut(&child).filter(|run| {
+                            attempt.owns(run)
+                                && error.message == "receiver_busy"
+                                && run.refused_claims < MAX_RESUME_CONFLICTS
+                        }) else {
+                            break Err(error);
+                        };
+                        run.refused_claims += 1;
+                        st.hold_accepted(child, from, &text, authority);
                     }
                     undo(&mut self.state.lock());
                     return;
@@ -1759,13 +1780,16 @@ impl Inner {
                         child,
                         TurnInput::text(text.clone())
                             .from_origin(fleet_core::handoff::InputOrigin::Requester)
-                            .with_source(fleet_core::source::SentSource::of(
-                                fleet_core::source::MessageSource::Parent { from: Some(from) },
-                            )),
+                            .with_source(fleet_core::source::SentSource::of(if mail {
+                                fleet_core::source::MessageSource::Agent { from: Some(from) }
+                            } else {
+                                fleet_core::source::MessageSource::Parent { from: Some(from) }
+                            })),
                         Provenance::Agent { from },
                         Some(guard),
                         dispatch_fence,
                         false,
+                        None,
                     )
                     .await
                     .map(|_| ())
@@ -1784,7 +1808,8 @@ impl Inner {
                 tracing::warn!(session = %child, %error, "could not restore the exact follow-up wait");
                 return;
             }
-            if retry_wait {
+            // A message that did not start its turn waits. It never ends the run.
+            if retry_wait || mail {
                 if let Some(retry) = &retry {
                     retry.cancel.cancel();
                 }
@@ -1861,9 +1886,8 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
-                        self.update_scoped_run(child, Some(attempt), |run| {
-                            run.retry_sender = authority.clone().map(|auth| (from, auth));
-                        });
+                        #[cfg(test)]
+                        self.gates.resume_taken.pause(child).await;
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
@@ -1872,7 +1896,7 @@ impl Inner {
                     continue;
                 }
                 Conflict::Reopening => {}
-                Conflict::Fail => break Err(e),
+                Conflict::Fail(words) => break Err(words.map_or(e, ServiceError::conflict)),
             }
             if !self.wait_resume_reopen(attempt, deadline).await {
                 return;
@@ -1951,14 +1975,24 @@ impl Inner {
         }
         if !self.closing() {
             let child = attempt.key.child;
-            let st = self.state.lock();
-            if st
-                .runs
-                .get(&child)
-                .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
-            {
+            let mut st = self.state.lock();
+            if st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
                 if let Some((_, authority)) = &st.runs[&child].retry_sender {
                     self.fail_unsent(child, &authority.followups);
+                }
+                if st.runs[&child].pending_end.is_some() {
+                    if st.runs[&child].owned_wait.is_some() {
+                        // That end ends a run that waits. A reopen keeps it when the slot is free.
+                        self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                        return true;
+                    }
+                    // A reopen drops the end of a new run, and the slot has no worker any more.
+                    let outcome = st.ends.get(&child).map_or_else(
+                        || Outcome::new(DelegationStatus::Stopped, Some("interrupted".into())),
+                        |end| Outcome::new(end.status, Some(end.reason.clone())).silent(end.silent),
+                    );
+                    self.settle_locked(st, child, outcome);
+                    return true;
                 }
                 self.settle_locked(
                     st,
@@ -2041,7 +2075,7 @@ impl Inner {
             }
             match read {
                 Ok(Ok(Some(row))) => return Ok(row),
-                Ok(Ok(None)) => return Err(Conflict::Fail),
+                Ok(Ok(None)) => return Err(Conflict::Fail(None)),
                 Ok(Err(_)) | Err(_) => {
                     if matches!(self.state.lock().away.get(&child), Some(Away::Reopening(_))) {
                         return Err(Conflict::Reopening);
@@ -2081,6 +2115,7 @@ impl Inner {
             Ok(row) => row,
             Err(outcome) => return outcome,
         };
+        let mut started = !matches!(self.read_generation_start(attempt.key).await, Ok(None));
         #[cfg(test)]
         self.gates.resume_conflict_read.pause(child).await;
         if self.resume_retry_expired(attempt, deadline) {
@@ -2135,24 +2170,22 @@ impl Inner {
                 if !row.state.is_busy() {
                     return Conflict::Retry(None);
                 }
+                // The start of a new run is in the store: only an end with this slot takes it back.
+                started &= run.observed_turn().is_none() && run.owned_wait.is_none();
                 let unused = not_sent
+                    && !started
                     && self.delivery.get().is_some()
-                    && run.wait_completion.is_none()
                     && run
                         .observed_turn()
-                        .is_some_and(|turn| turn.reservation != Some(attempt.reservation));
-                let root = run.rec.root;
+                        .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
                 st.hold_accepted(child, from, text, authority);
                 if let Some(run) = st.runs.get_mut(&child) {
                     run.rec.phase = DelegationPhase::Running;
                 }
                 self.publish_run_update(&mut st, child);
                 if unused {
-                    st.release_slot(child);
-                    let launched = self.pump(&mut st, root, self.limits().tree_concurrency_cap());
-                    self.publish_waits(&mut st);
-                    drop(st);
-                    self.launch(launched);
+                    // Nothing counts these refusals, so what waits in line goes first.
+                    self.launch(self.undo_wake_at(&mut st, child, attempt.reservation, false));
                     return Conflict::Done;
                 }
             }
@@ -2164,20 +2197,27 @@ impl Inner {
             return Conflict::Reopening;
         }
         match self.read_resume_receiver(attempt, deadline).await {
+            Ok(row) if row.state.is_busy() && started => {
+                return Conflict::Fail(Some(
+                    "busy in another turn; send the message again when the agent is idle",
+                ));
+            }
             Ok(row) if row.state.is_busy() => return Conflict::Done,
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
         let mut st = self.state.lock();
-        if !st
-            .runs
-            .get(&child)
-            .is_some_and(|run| attempt.can_send(run) && run.turn_life == life)
-        {
+        if !st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
             return Conflict::Done;
         }
-        st.take_followup(child)
-            .map_or(Conflict::Done, |held| Conflict::Retry(Some(Box::new(held))))
+        let Some(held) = st.take_followup(child) else {
+            return Conflict::Done;
+        };
+        // Under one lock with the text: the run can end before the next start.
+        if let Some(run) = st.runs.get_mut(&child) {
+            run.retry_sender = held.2.clone().map(|auth| (held.0, auth));
+        }
+        Conflict::Retry(Some(Box::new(held)))
     }
 
     /// Changes the record of an active delegation and persists it. A
@@ -2229,8 +2269,8 @@ enum Conflict {
     Reopening,
     /// Try again (with this text, if the hold grew).
     Retry(Option<Box<super::state::Followup>>),
-    /// Give up: the delegation fails.
-    Fail,
+    /// Give up: the delegation fails, with these words for the parent if there are any.
+    Fail(Option<&'static str>),
 }
 
 /// A failure to start a session, as the tool reports it.

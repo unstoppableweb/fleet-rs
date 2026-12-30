@@ -108,21 +108,20 @@ impl ProbedToolCaller<'_> {
     /// Recheck the credential and binding under the final lock, without waiting.
     pub(crate) fn try_with_authority<T>(
         &self,
-        mcp_epoch: Option<u64>,
+        full_access: bool,
         use_authority: impl FnOnce() -> Option<T>,
     ) -> Result<Option<T>, ToolBusy> {
         let inner = self.credentials.inner.try_lock().ok_or(ToolBusy)?;
         let Some(bound) = inner.processes.get(&self.root) else {
             return Ok(None);
         };
-        if let Some(epoch) = mcp_epoch
+        if full_access
             && (bound.len() != 1
                 || inner
                     .served_ever
                     .get(&self.root)
                     .is_none_or(|ids| ids.len() != 1)
-                || inner.floor(self.root) != Some(PermissionMode::FullAccess)
-                || !self.credentials.authority_settled(epoch))
+                || inner.floor(self.root) != Some(PermissionMode::FullAccess))
         {
             return Ok(None);
         }
@@ -300,6 +299,8 @@ const fn missing_start_liveness(exists: Option<bool>) -> Liveness {
 #[derive(Debug)]
 struct ProcessFloor {
     mode: PermissionMode,
+    /// Started this history. After a prune, a new binding starts another one.
+    first_binding: u64,
     last_binding: u64,
 }
 
@@ -533,6 +534,7 @@ impl Credentials {
             .entry(identity)
             .or_insert(ProcessFloor {
                 mode: floor,
+                first_binding: generation,
                 last_binding: generation,
             });
         sticky.last_binding = generation;
@@ -575,20 +577,28 @@ impl Credentials {
 
     /// Probes without the lock, then checks the binding generation again.
     /// Only a confirmed exit can remove a previously recorded generation.
+    /// A session that joins the same running process says nothing new about it.
     fn probed_process(
         &self,
         identity: ProcessIdentity,
     ) -> (parking_lot::MutexGuard<'_, Inner>, Liveness) {
         let binding = self.inner.lock().last_binding(identity);
-        let status = (self.probe)(identity);
+        let os = (self.probe)(identity);
         let mut inner = self.inner.lock();
-        match inner.last_binding(identity) {
-            None if binding.is_some() => return (inner, Liveness::Gone),
-            Some(current) if Some(current) != binding => return (inner, Liveness::Unknown),
-            _ => {}
-        }
+        let now = inner.process_floors.get(&identity);
+        let (status, reason) = match now.map(|floor| (floor.first_binding, floor.last_binding)) {
+            None if binding.is_some() => (Liveness::Gone, "gone"),
+            Some((first, _)) if os == Liveness::Current && Some(first) <= binding => (os, ""),
+            Some((first, _)) if Some(first) > binding => (Liveness::Unknown, "reused"),
+            Some((_, last)) if os == Liveness::Gone && Some(last) != binding => {
+                (Liveness::Unknown, "changed")
+            }
+            _ => (os, "no answer"),
+        };
         if status == Liveness::Gone {
             inner.prune(identity);
+        } else if status == Liveness::Unknown && now.is_some() {
+            tracing::warn!(target: "fleet::audit", reason, "could not check a process");
         }
         (inner, status)
     }
@@ -655,9 +665,12 @@ impl Credentials {
     /// confirmed current with a recorded history (fail closed: such a
     /// process is treated as its own approver, which is refused). One OS
     /// lookup, no history copied.
+    /// Below full access the process may answer nothing, so every session counts.
+    /// One lock for both: a session that just joined is in the floor, too.
     pub(crate) fn served_or_unknown(&self, identity: ProcessIdentity, session: SessionId) -> bool {
         let (inner, status) = self.probed_process(identity);
         status != Liveness::Current
+            || inner.floor(identity) != Some(PermissionMode::FullAccess)
             || inner
                 .served_ever
                 .get(&identity)
@@ -896,6 +909,7 @@ impl Credentials {
         self.with_bound_probe(retry, session, root, generation, check)
     }
 
+    /// Proves the target only. The caller must be verified first.
     pub(crate) fn with_bound_probe<T>(
         &self,
         retry: &mut ToolRetry,
@@ -1183,6 +1197,32 @@ mod tests {
         );
         assert_eq!(result.0, Liveness::Unknown);
         assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+    }
+
+    #[test]
+    fn only_a_restarted_history_makes_a_running_process_unknown() {
+        use Liveness::{Current, Gone};
+        use PermissionMode::{Ask, FullAccess, Plan};
+
+        let identity = current_process();
+        let registry = Credentials::new();
+        let bind = |mode| registry.register_process(identity, SessionId::new(), mode);
+        let floor = || registry.process_authority(identity).map(|(_, floor)| floor);
+        let parent = bind(FullAccess);
+        for joins in [FullAccess, Ask] {
+            let seen = during_probe(Current, floor, || drop(bind(joins)));
+            assert_eq!(seen, Some(joins));
+        }
+        drop(parent);
+
+        // The process ends and its ID is bound again: the Ask floor is lost.
+        let reuse = || {
+            super::DURING_LIVENESS.sync_scope(Box::new(|| Gone), || registry.sweep_exited());
+            drop(bind(FullAccess));
+        };
+        for os in [Current, Gone] {
+            assert_eq!(during_probe(os, floor, reuse), Some(Plan));
+        }
     }
 
     #[test]
@@ -1617,7 +1657,7 @@ mod tests {
         // Approvals ask the history without copying it.
         let stranger = SessionId::new();
         assert!(registry.served_or_unknown(identity, first));
-        assert!(!registry.served_or_unknown(identity, stranger));
+        assert!(registry.served_or_unknown(identity, stranger), "at ask");
 
         // Only a proven exit reclaims it, and that moves the authority
         // generation: a live guard that captured it now reads `plan`.
@@ -1684,7 +1724,7 @@ mod tests {
                     DropOlder => drop(binding.take()),
                     DropNewer => drop(newer.take()),
                 }
-                probed.try_with_authority(None, || {
+                probed.try_with_authority(false, || {
                     assert!(registry.inner.try_lock().is_none());
                     called = true;
                     Some(())

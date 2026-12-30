@@ -434,6 +434,7 @@ pub(crate) fn decode_extension<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 pub enum BackgroundAction {
     Start { argv: Vec<String> },
     Get { id: String },
+    List,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,7 +460,7 @@ impl std::fmt::Debug for BackgroundCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RequestBody {
-    /// Answered with `BackgroundJob`.
+    /// Answered with `BackgroundJob` or `BackgroundJobs` for a list.
     BackgroundJob {
         session: SessionId,
         action: BackgroundAction,
@@ -1448,8 +1449,9 @@ pub enum RequestBody {
     /// uploads the session holds unsent (at most `MAX_STAGED_PER_SESSION`),
     /// stores the bytes in the session's attachment folder and answers with
     /// `AttachmentStaged`: the path to name in `TurnInput::attachments` and
-    /// what clients show. An upload that is never sent is removed when the
-    /// session stops, or after a day. Manifest-gated (`stage_attachment`).
+    /// what clients show. An upload that is never sent stays for a day, also
+    /// when the session stops; `DiscardStagedUploads` removes it at once.
+    /// Manifest-gated (`stage_attachment`).
     StageAttachment {
         /// The session the message is for.
         session: SessionId,
