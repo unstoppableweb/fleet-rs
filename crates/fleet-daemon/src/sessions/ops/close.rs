@@ -227,6 +227,8 @@ impl Env {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(self);
+            // From here on it can wait for a job, or ask the agent again.
+            stopping.accepted.cancel();
         }
         // A dispatch repair does not park a failed session that was stopped.
         if mode == CloseMode::Stop && matches!(session.state, SessionState::Failed { .. }) {
@@ -248,10 +250,6 @@ impl Env {
                         ServiceError::unavailable("ACP close recovery check timed out")
                     })??
             {
-                // This asks the agent again, which can take long.
-                if let Some(stopping) = tree_stop {
-                    stopping.accepted.cancel();
-                }
                 let closed = self.retry_cold_acp_close(session, key, record).await;
                 // Also a close that fails can store the end of the session.
                 let told = self.load(id).await.map(|row| self.cold_end(row, ancestor));

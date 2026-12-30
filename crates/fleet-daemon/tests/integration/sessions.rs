@@ -380,7 +380,25 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
         assert_eq!(supervisor.live_count(), 1);
         let get = BackgroundAction::Get { id: job.id.clone() };
         if end == "stop" {
-            sessions.stop(session).await.unwrap();
+            // The end of the job is held. The delegate of its session does not wait for it.
+            let below = create_req(cwd.path(), None, None);
+            let below = sessions.create_child(&ctx, session, below).await;
+            let below = below.unwrap().id;
+            let (held, go) = sessions.close_pauses().job_inspection.arm(session);
+            let stop = async {
+                held.await.unwrap();
+                let ended = async {
+                    wait_for("the delegate to end", async || {
+                        let state = sessions.get(below).await.unwrap().state;
+                        (state == SessionState::Stopped).then_some(())
+                    })
+                    .await;
+                    go.send(()).unwrap();
+                };
+                let stop = Box::pin(sessions.stop_scoped(session, StopScope::Tree));
+                tokio::join!(stop, ended).0.unwrap();
+            };
+            let _ = tokio::join!(call(get.clone()), stop);
         } else if end == "revoke" {
             let mode = Some(Ask);
             sessions
@@ -21826,11 +21844,13 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
 }
 
 /// The close of the named session has no end. Its delegates close beside it, all at once, and one
-/// that starts in that time ends after it. The caller has no more time, or it joins a plain stop
-/// and leaves.
+/// that starts in that time ends after it. The caller has no more time, it leaves while it joins a
+/// plain stop, or a harness drops the call.
 #[tokio::test]
 async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
-    for leaves in [false, true] {
+    use fleet_protocol::ProtoError;
+
+    for way in ["no time", "leaves", "dropped"] {
         let (gate, below) = (Arc::new(Gate::new()), Arc::new(Gate::new()));
         let driver = |gate: &Arc<Gate>, kind| ProbeDriver {
             probe: Arc::new(Probe {
@@ -21844,7 +21864,7 @@ async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
         let drivers = DriverRegistry::new().with(Arc::new(driver(&gate, HarnessKind::Acp)));
         let drivers = drivers.with(Arc::new(driver(&below, HarnessKind::Fake)));
         let rig = rig_with(limits(20, 20), drivers).await;
-        let (sessions, mut ctx) = (&rig.kernel.sessions, hold_person());
+        let (sessions, ctx) = (&rig.kernel.sessions, hold_person());
         let mut req = rig.req(Some("synthetic"), None);
         req.harness.kind = HarnessKind::Acp;
         let id = sessions.create(&ctx, req).await.unwrap().id;
@@ -21859,17 +21879,35 @@ async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
         for _ in 0..17 {
             first = start().await;
         }
-        let (kernel, other) = (rig.kernel.clone(), rig.kernel.clone());
-        if leaves {
-            tokio::spawn(async move { other.sessions.stop(id).await });
-            gate.wait().await;
-        } else {
-            ctx.meta.deadline_ms = Some(25_000);
-        }
-        let scope = StopScope::Tree;
+        let (kernel, scope, left) = (rig.kernel.clone(), StopScope::Tree, ctx.cancel.clone());
         let body = RequestBody::StopSession { id, scope };
-        let start_at = tokio::time::Instant::now();
-        let stop = tokio::spawn(async move { kernel.handle(&ctx, body).await });
+        let client = hold_client(&rig, false).await;
+        let mut stop: tokio::task::JoinHandle<Result<(), ProtoError>> = match way {
+            "no time" => {
+                let mut meta = hold_person().meta;
+                meta.deadline_ms = Some(25_000);
+                let client = client.with_timeout(Some(Duration::from_secs(30)));
+                tokio::spawn(async move {
+                    match client.request_with(meta, body).await {
+                        Err(fleet_client::ClientError::Daemon(error)) => Err(error),
+                        other => panic!("{other:?}"),
+                    }
+                })
+            }
+            "leaves" => {
+                let other = rig.kernel.clone();
+                tokio::spawn(async move { other.sessions.stop(id).await });
+                gate.wait().await;
+                tokio::spawn(async move {
+                    let answer = kernel.handle(&ctx, body).await;
+                    answer.map(drop).map_err(ProtoError::from)
+                })
+            }
+            _ => tokio::spawn(async move {
+                let answer = kernel.sessions.stop_scoped(id, scope).await;
+                answer.map_err(ProtoError::from)
+            }),
+        };
         let all = tokio::time::timeout(WAIT, below.entered.acquire_many(17)).await;
         all.expect("each close begins").unwrap().forget();
         // At the same time: with fewer places, the last one begins only after another has ended.
@@ -21877,34 +21915,48 @@ async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
         below.release.add_permits(18);
         rig.wait_state(first, "stopped", stopped).await;
         let late = start().await;
-        if leaves {
-            stop.abort();
-        } else {
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(24).saturating_sub(start_at.elapsed())).await;
-            tokio::time::resume();
-            // Before the time of the caller ends, which is after 25 s.
-            let reply = tokio::time::timeout_at(start_at + Duration::from_millis(24_900), stop);
-            let reply = reply.await.unwrap().unwrap();
-            let error = fleet_protocol::ProtoError::from(reply.unwrap_err());
-            assert_eq!(error.code, ErrorCode::Timeout);
-            assert!(error.message.starts_with("Fleet still stops the tree. "));
-            let answer = fleet_mcp::FleetMcp::test_error_reply(error);
-            assert_eq!(answer.is_error, Some(true));
+        match way {
+            "no time" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(25)).await;
+                tokio::time::resume();
+                let answer = tokio::time::timeout(WAIT, &mut stop).await.unwrap();
+                let error = answer.unwrap().unwrap_err();
+                assert_eq!(error.code, ErrorCode::Timeout);
+                let text = "Fleet still stops the tree. Stop it again to read the result.";
+                assert_eq!(error.message, text);
+                let answer = fleet_mcp::FleetMcp::test_error_reply(error);
+                assert_eq!(answer.is_error, Some(true));
+            }
+            "leaves" => left.cancel(),
+            _ => {
+                stop.abort();
+                assert!((&mut stop).await.unwrap_err().is_cancelled());
+            }
         }
         assert_eq!(rig.state(late).await, SessionState::Idle);
         gate.release.add_permits(1);
+        if way == "leaves" {
+            stop.await.unwrap().unwrap();
+        }
         rig.wait_state(late, "stopped", stopped).await;
         rig.wait_state(id, "stopped", stopped).await;
         rig.kernel.shutdown().await;
     }
 }
 
-/// The CLI and the app set no time limit. They wait for the result, however long the stop takes.
+/// A client that sends no time limit gets the result, however long the stop of the tree takes.
 #[tokio::test]
 async fn a_tree_stop_without_a_time_limit_is_answered_at_its_end() {
-    let rig = rig_with(limits(8, 4), probe_registry(&Arc::default(), true)).await;
-    let (id, ctx) = (rig.create(None, None).await.id, hold_person());
+    let probe = Arc::new(Probe {
+        acp: true,
+        ..Probe::default()
+    });
+    let rig = rig_with(limits(8, 4), probe_registry(&probe, true)).await;
+    let mut req = rig.req(Some("synthetic"), None);
+    req.harness.kind = HarnessKind::Acp;
+    let ctx = hold_person();
+    let id = rig.kernel.sessions.create(&ctx, req).await.unwrap().id;
     let (held, go) = rig.kernel.sessions.close_pauses().tree_stop.arm(id);
     let scope = StopScope::Tree;
     let body = RequestBody::StopSession { id, scope };

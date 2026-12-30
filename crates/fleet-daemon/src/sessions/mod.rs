@@ -1962,7 +1962,13 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id, None).await,
+            // In a task of its own: a harness can drop the call of its tool.
+            StopScope::Tree => {
+                let env = Arc::clone(&self.env);
+                let stop = tokio::spawn(async move { env.stop_tree(id, None).await });
+                let stopped = stop.await;
+                stopped.map_err(|_| ServiceError::internal("tree stop task failed"))?
+            }
         }
     }
 
@@ -1974,6 +1980,10 @@ impl SessionManager {
         mode: fleet_harness::CloseMode,
         admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
+        if scope == StopScope::Tree {
+            // No time limit here: `run_request` answers at the limit, and its work goes on.
+            return self.env.stop_tree(id, admission).await;
+        }
         let start = tokio::time::Instant::now();
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
@@ -1997,22 +2007,9 @@ impl SessionManager {
                     )
                     .await
                     .map(drop),
-                fleet_harness::CloseMode::Stop => match scope {
-                    StopScope::Session => self.env.stop_with_admission(id, admission).await,
-                    StopScope::Tree => self.env.stop_tree(id, admission).await,
-                },
+                fleet_harness::CloseMode::Stop => self.env.stop_with_admission(id, admission).await,
             }
         };
-        if mode == fleet_harness::CloseMode::Stop && scope == StopScope::Tree {
-            // The stop goes on by itself. A caller that sets no limit waits for the result.
-            if ctx.meta.deadline_ms.is_none() {
-                return close.await;
-            }
-            let answer = tokio::time::timeout_at(start + limit - reply_margin, close).await;
-            let text = "Fleet still stops the tree. Stop it again to read the result.";
-            let late = |_| ServiceError::new(fleet_protocol::ErrorCode::Timeout, text);
-            return answer.map_err(late)?;
-        }
         let acp = match self.env.index.live(id) {
             Some(live) => live.row.lock().harness.kind == HarnessKind::Acp,
             None => tokio::time::timeout_at(deadline, self.env.load(id))
@@ -2570,11 +2567,6 @@ impl SessionManager {
 
     pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
         self.env.index.live(id).map(|live| live.shown_row())
-    }
-
-    /// Whether the live session `id` closes now.
-    pub(crate) fn is_closing(&self, id: SessionId) -> bool {
-        (self.env.index.live(id)).is_some_and(|live| live.phase() == index::Phase::Closing)
     }
 
     /// Whether no turn runs in the live session `id` and no input is on its way to it.

@@ -11418,12 +11418,27 @@ async fn assert_person_releases_stale_owner(provider: bool) {
 
         ctx.caller = crate::ctx::Caller::Person;
         ctx.conn = 91;
-        for _ in 0..2 {
-            assert!(matches!(
-                rig.kernel.handle(&ctx, stop()).await.unwrap(),
-                ResponseBody::Ok
-            ));
-        }
+        // The first stop is one of the tree. The time of its caller ends before the walk does.
+        ctx.meta.deadline_ms = Some(2_000);
+        let (held, go) = rig.kernel.sessions.close_pauses().tree_stop.arm(session);
+        let tree = RequestBody::StopSession {
+            id: session,
+            scope: StopScope::Tree,
+        };
+        let first = Box::pin(rig.kernel.handle(&ctx, tree));
+        let late = async {
+            held.await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tokio::time::resume();
+            go.send(()).unwrap();
+        };
+        tokio::join!(first, late).0.unwrap();
+        assert_eq!(snapshot().await.unwrap().unwrap().phase, OwnerPhase::Idle);
+        assert!(matches!(
+            rig.kernel.handle(&ctx, stop()).await.unwrap(),
+            ResponseBody::Ok
+        ));
         let released = snapshot().await.unwrap().unwrap();
         assert_eq!(released.phase, OwnerPhase::Idle);
         assert!(
@@ -32700,6 +32715,41 @@ async fn a_refused_stop_that_takes_the_last_message_ends_the_run() {
     rig.kernel.shutdown().await;
 }
 
+/// The close of the named session begins, and then its harness refuses it. A follow-up comes before
+/// the walk announces its first list. It stays in line, and only its answer ends the run.
+#[tokio::test]
+async fn a_tree_stop_leaves_a_follow_up_that_comes_after_the_refusal() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let (root, inner) = (rig.root().await, rig.inner());
+    let child = rig.idle_waiting_delegate(root).await;
+    let slots = |n| inner.state.lock().trees.get_mut(&root).unwrap().running = n;
+    slots(u32::MAX);
+    *refusal.lock() = Some(child);
+    let (closing, refuse) = rig.probe.close_without_exit.arm(child);
+    let sessions = Arc::clone(&rig.kernel.sessions);
+    let (begun, walk) = sessions.close_pauses().tree_accepted.arm(child);
+    let stop = tokio::spawn(async move { sessions.stop_scoped(child, StopScope::Tree).await });
+    mail_step("the close", closing).await.unwrap();
+    mail_step("the walk", begun).await.unwrap();
+    refuse.send(()).unwrap();
+    // Its actor answers only after the refusal.
+    rig.actor_idle(child).await;
+    follow_up(&rig, root, child, "goes on").await;
+    let place = || inner.state.lock().queue_position(root, child);
+    assert_eq!(place(), Some(1));
+    walk.send(()).unwrap();
+    let error = stop.await.unwrap().unwrap_err().message;
+    assert!(error.contains("close not accepted"), "{error}");
+    assert_eq!(place(), Some(1));
+    slots(0);
+    let granted = inner.pump(&mut inner.state.lock(), root, 1);
+    inner.launch(granted);
+    assert_one_result(&rig, root, child, "echo: goes on").await;
+    rig.kernel.shutdown().await;
+}
+
 /// A delegate below the named session refuses its close. Its last delegate ends in silence while a
 /// message is in line. The next round of the same stop takes the message, and the run ends.
 #[tokio::test]
@@ -32762,11 +32812,11 @@ async fn a_tree_stop_that_takes_the_last_message_does_not_end_a_run_before_its_s
 }
 
 /// A person stops an idle delegate that waits for its own one. In each order of the two ends its
-/// run ends once, with its session, and its parent hears it once. After a refusal, or a park in
-/// which the last delegate ends in silence, the wait is over.
+/// run ends once, with its session, and its parent hears it once. "cold": it is parked before.
+/// After a refusal, or a park or an edit in which the last delegate ends in silence, the wait is over.
 #[tokio::test]
 async fn a_tree_stop_ends_the_run_of_a_waiting_delegate_once() {
-    for case in ["below first", "named first", "refused", "parked"] {
+    for case in ["below", "named", "refused", "parked", "cold", "edited"] {
         mail_step(case, Box::pin(waiting_delegate_ends_once(case))).await;
     }
 }
@@ -32779,14 +32829,25 @@ async fn waiting_delegate_ends_once(case: &str) {
     let page = rig.kernel.broker.list(child, PageRequest::default()).await;
     let below = page.unwrap().items[0].child;
     let mut want = (DelegationStatus::Stopped, "finished: stopped (stopped)");
-    if ["refused", "parked"].contains(&case) {
+    if ["refused", "parked", "edited"].contains(&case) {
         want = (DelegationStatus::Completed, "finished: completed");
         *refusal.lock() = (case == "refused").then_some(child);
     }
-    let ends = [(below, child), (child, below)][usize::from(case == "named first")];
-    let (closing, close) = rig.probe.close_without_exit.arm(ends.1);
+    let ends = [(below, child), (child, below)][usize::from(case == "named")];
     let (sessions, inner) = (&rig.kernel.sessions, rig.inner());
+    if ["cold", "edited"].contains(&case) {
+        sessions.park(child).await.unwrap();
+    }
+    let (closing, close) = match case {
+        "cold" => sessions.close_pauses().close_accepted.arm(child),
+        "edited" => crate::sessions::BEFORE_RESTORE_APPLY.arm(child),
+        _ => rig.probe.close_without_exit.arm(ends.1),
+    };
     let stop = Box::pin(async {
+        if case == "edited" {
+            let edit = sessions.update(child, Some("Renamed".into()), None, None);
+            return edit.await.map(drop);
+        }
         if case == "parked" {
             return sessions.park(child).await;
         }
@@ -32794,7 +32855,7 @@ async fn waiting_delegate_ends_once(case: &str) {
     });
     let meanwhile = async {
         closing.await.unwrap();
-        if case == "parked" {
+        if ["parked", "edited"].contains(&case) {
             // The end of a tree stop from above, which does not reach the child.
             (inner.state.lock()).note_intent(below, "ancestor_stopped", true);
             sessions.stop(below).await.unwrap();

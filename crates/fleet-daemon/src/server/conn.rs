@@ -1181,6 +1181,7 @@ async fn run_request(
             ..
         }
     );
+    let tree = matches!(&body, RequestBody::StopSession { scope, .. } if !scope.is_session());
     let receipt = (deadline.is_some() && one_session)
         .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
@@ -1221,10 +1222,11 @@ async fn run_request(
                         if observing || listing {
                             ctx.cancel.cancel();
                         }
-                        let mut error = ProtoError::new(
-                            fleet_protocol::ErrorCode::Timeout,
-                            format!("deadline of {} ms exceeded", limit.as_millis()),
-                        );
+                        let mut text = format!("deadline of {} ms exceeded", limit.as_millis());
+                        if tree {
+                            text = "Fleet still stops the tree. Stop it again to read the result.".into();
+                        }
+                        let mut error = ProtoError::new(fleet_protocol::ErrorCode::Timeout, text);
                         error.stop_accepted = receipt.is_some_and(|flag| flag.load(Ordering::Acquire));
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
                         if listing {

@@ -1142,8 +1142,8 @@ impl Inner {
             || Self::open_work(st, parent, None).1
             || st.intents.contains_key(&parent)
             || st.away.contains_key(&parent)
-            // Its own end settles the run. A refused close and the end of a park come here again.
-            || self.sessions.is_closing(parent)
+            // It opens or closes. Its own end settles the run, and each other way out asks again.
+            || self.sessions.activity(parent) == Activity::Settling
         {
             return;
         }

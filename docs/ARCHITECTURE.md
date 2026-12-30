@@ -521,11 +521,12 @@ daemon restart without a persisted counter or deleted-child records.
     sets `stop_accepted` on `Timeout` only for a request that started or joined
     a Stop, and only when the harness has accepted the close or has already ended.
     MCP reports `Stopping` (`in_progress`) only with that receipt.
-    A tree Stop never sets it. It runs in a task of its own, so its time limit
-    ends only the answer: an error which says that Fleet still stops the tree.
-    The same holds when its caller leaves. A client without a time limit (the
-    app, the CLI) waits for the result. A second Stop joins and gives the result.
-    A shutdown of the daemon ends the task.
+    A tree Stop never sets it. The time limit of its request ends only the
+    answer: an error which says that Fleet still stops the tree. The same holds
+    when its caller leaves, or when a harness drops the call of its tool. A client
+    that sends no time limit waits for the result: the app without an end, the CLI
+    for 10 minutes. A second tree Stop walks the tree again, joins each close that
+    still runs, and gives its own result. A shutdown of the daemon ends the walk.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,
@@ -10754,7 +10755,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   interrupt each live one, so a refusal changes nothing. The named session is asked
   first. When its close begins, the sessions below it close beside it, at most 256 at a
   time as in a shutdown, so none of them waits for a slow one. The tree is read again
-  after the end of the named session, which can start nothing more then. A delegate
+  after the end of the named session, which can start nothing more then. Until then the
+  named session can still refuse, so what waits for it stays in line. A delegate
   whose close runs ends its run with its session, not with the last of its own
   delegates. When the named session does
   not close for another reason, the sessions below it are stopped all the same. From

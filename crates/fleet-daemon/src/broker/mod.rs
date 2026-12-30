@@ -1054,7 +1054,7 @@ impl SessionHooks for Hooks {
 
     fn claim_released(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            inner.ask_hour(&mut inner.state.lock(), session);
+            inner.reconcile_parent_wait_locked(&mut inner.state.lock(), session);
         }
     }
 

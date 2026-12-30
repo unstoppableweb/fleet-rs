@@ -12,7 +12,7 @@
 //!   begins, its descendants close beside it, at most [`SHUTDOWN_PARALLELISM`] at
 //!   once: no close waits for a slow one. They are stopped also when the named
 //!   session does not close, unless the caller may not stop it;
-//! - a stop runs in a task of its own: when the time of its caller ends, or the
+//! - a stop has no time limit of its own. When the time of its caller ends, or the
 //!   caller leaves, only the answer ends;
 //! - a descendant is told why before it goes: a stopped one gets an
 //!   `ancestor_stopped` notice, an interrupted one `ancestor_interrupted`;
@@ -54,7 +54,7 @@ pub(super) struct TreeStop {
     pub(super) accepted: CancellationToken,
     tree: SessionId,
     ids: Vec<SessionId>,
-    /// The named session, when it did not close: only the starts below it end.
+    /// The named session, until it has closed: only the starts below it end.
     stays: Option<SessionId>,
 }
 
@@ -136,26 +136,13 @@ impl Env {
         Ok(Some(auth))
     }
 
-    /// Stops `root` and every descendant (`scope: Tree`), also when the caller leaves.
+    /// Stops `root` and every descendant (`scope: Tree`).
     pub(super) async fn stop_tree(
         self: &Arc<Self>,
         root: SessionId,
         admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
-        let env = Arc::clone(self);
-        let admission = admission.map(|(reach, caller)| (reach.clone(), caller.clone()));
-        let stop = async move { env.stop_whole_tree(root, admission).await };
-        let stopped = tokio::spawn(stop).await;
-        stopped.map_err(|_| ServiceError::internal("tree stop task failed"))?
-    }
-
-    async fn stop_whole_tree(
-        self: &Arc<Self>,
-        root: SessionId,
-        admission: Option<(Reach, Caller)>,
-    ) -> ServiceResult<()> {
         self.check_open()?;
-        let admission = admission.as_ref().map(|own| (&own.0, &own.1));
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
@@ -175,6 +162,8 @@ impl Env {
             ended = &mut closed => Some(ended.err()),
             () = stopping.accepted.cancelled() => None,
         };
+        #[cfg(feature = "test-support")]
+        self.close_pauses.tree_accepted.pause(root).await;
         let mut closing = refused.is_none().then_some(closed);
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<(SessionId, ServiceError)> = Vec::new();
@@ -191,7 +180,9 @@ impl Env {
         for round in 0..=MAX_ROUNDS {
             // In this order a start that is too early to be ended here has a row below.
             let mut found = TreeStop::new(tree, root, &nodes);
-            found.stays = failures.iter().map(|(id, _)| *id).find(|id| *id == root);
+            // Until the root has closed it can still refuse: what waits for it stays.
+            let stays = closing.is_some() || failures.iter().any(|(id, _)| *id == root);
+            found.stays = stays.then_some(root);
             found.announce(self);
             // It can take the last message that held the run of a session that refused. No close
             // of that session comes after it.
