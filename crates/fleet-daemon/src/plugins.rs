@@ -696,7 +696,8 @@ impl PluginService {
     }
 
     /// Removes a plugin from the catalog and scrubs it from every stored
-    /// selection.
+    /// selection. An unreadable entry does not say which files it owns, so
+    /// its stored root, pin and import folder stay.
     pub async fn remove(self: &Arc<Self>, name: &str) -> ServiceResult<CatalogChange> {
         let service = self.clone();
         let name = name.to_owned();
@@ -707,12 +708,22 @@ impl PluginService {
 
     async fn remove_inner(&self, name: &str) -> ServiceResult<CatalogChange> {
         let _guard = self.catalog_lock.lock().await;
-        let entry = self.get(name).await?;
-        if entry.builtin {
+        let key = name.to_owned();
+        let entry = match readable(self.db.read(move |conn| get(conn, &key)).await)? {
+            Some(None) => return Err(ServiceError::not_found(format!("plugin `{name}`"))),
+            entry => entry.flatten(),
+        };
+        if entry.as_ref().map_or(name == builtin::NAME, |e| e.builtin) {
             return Err(ServiceError::invalid(
                 "built-in fleet-tools ships with fleetd; disable it in the session or project selection instead",
             ));
         }
+        let Some(entry) = entry else {
+            let change = self.publish_catalog_change(name, None, true).await?;
+            tracing::warn!(plugin = %name, "removed an unreadable catalog entry; its files stay");
+            self.catalogs.announce(Catalog::Plugins);
+            return Ok(change);
+        };
         let home = self.home.clone();
         let key = name.to_owned();
         let (entry, retired) = tokio::task::spawn_blocking(move || {
@@ -2831,7 +2842,8 @@ fn ensure_replaceable(entry: &PluginEntry) -> ServiceResult<()> {
 pub(crate) fn unreadable_entry(name: &str) -> ServiceError {
     ServiceError::invalid(format!(
         "the catalog entry of plugin `{name}` is unreadable, and Fleet does not replace it; \
-         switch the plugin off for the project or the session"
+         switch the plugin off for the project or the session, \
+         or ask the person to run `fleet plugin rm {name}`"
     ))
 }
 

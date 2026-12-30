@@ -1129,6 +1129,10 @@ pub(crate) mod tests {
         .map(ImportItemId::new);
         env.assert_conflict(&ids, &["is unreadable"], &["remove", "move it"])
             .await;
+        let removed = env.kernel.deps.plugins.remove("canopy-mcp-search").await;
+        removed.unwrap();
+        let ledger = "imports/canopy/canopy-mcp-search/import.json";
+        assert!(env.home.join(ledger).is_file());
     }
 
     pub(crate) fn write_sample_canopy(root: &Path, server_ids: &[(&str, &str)]) {
