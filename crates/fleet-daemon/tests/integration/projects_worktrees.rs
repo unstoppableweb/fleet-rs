@@ -3732,14 +3732,25 @@ async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listin
 
     let (kernel, paths, _tmp) = restart(env).await?;
     let service = &kernel.worktrees;
+    tokio::time::pause();
     let name = service.indexed_admin(other.id).await?;
     assert_eq!(name.as_deref(), sibling.file_name().unwrap().to_str());
     assert_eq!(service.indexed_admin(wt.id).await?, None);
     assert_eq!(service.get(wt.id).await?.state, WorktreeState::Ready);
 
+    let started = Instant::now();
+    while service.status(wt.id).is_none() {
+        assert!(started.elapsed() < WAIT, "initial scan");
+        tokio::task::yield_now().await;
+    }
     std::fs::rename(admin.join("gitdir"), paths.home.join("blocked"))?;
     std::fs::rename(stale.join("gitdir"), admin.join("gitdir"))?;
-    service.catch_up_project(project.id).await;
+    let mut pass = std::pin::pin!(service.catch_up_project(project.id));
+    while futures::poll!(&mut pass).is_pending() {
+        assert!(started.elapsed() < WAIT, "project catch-up");
+        tokio::task::yield_now().await;
+    }
+    assert!(service.indexed_admin(wt.id).await?.is_some());
     assert!(service.observe_checkout(wt.id, || {}).await);
     Ok(())
 }
@@ -3809,32 +3820,30 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     service.change_admin(other.id, None);
     service.catch_up_project(project.id).await;
     assert!(service.observe_checkout(other.id, || {}).await);
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
     assert_eq!(service.get(wt.id).await?.state, WorktreeState::Ready);
-    std::fs::rename(&backlink, paths.home.join("blocked"))?;
-    std::fs::rename(&saved, &backlink)?;
 
     let dotgit = wt.path.join(".git");
     let forward = std::fs::read(&dotgit)?;
     std::fs::write(&dotgit, std::fs::read(foreign.path.join(".git"))?)?;
+    std::fs::rename(&backlink, paths.home.join("blocked"))?;
+    std::fs::rename(&saved, &backlink)?;
     service.catch_up_project(project.id).await;
-    std::fs::write(&dotgit, forward)?;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
 
     std::fs::rename(&backlink, &saved)?;
+    std::fs::write(&dotgit, forward)?;
     service.catch_up_project(project.id).await;
-    std::fs::rename(saved, &backlink)?;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
 
-    let original = std::fs::read(&backlink)?;
     std::fs::write(&backlink, format!("{}/.git\n", other.path.display()))?;
     service.catch_up_project(project.id).await;
-    std::fs::write(&backlink, original)?;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
 
     service.change_admin(other.id, Some(&name));
+    std::fs::rename(saved, &backlink)?;
     service.catch_up_project(project.id).await;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
     service.change_admin(other.id, None);
     // A pass leaves out a row that changes meanwhile. A late scan does that here:
     // it finds the branch of `wt` again, after one that saw the other `.git`.
@@ -3873,8 +3882,6 @@ async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
     let admin = PathBuf::from(git(&other.path, &["rev-parse", "--absolute-git-dir"])?);
     let backlink = admin.join("gitdir");
     let saved = admin.join("saved");
-    std::fs::rename(&backlink, &saved)?;
-    std::fs::create_dir(&backlink)?;
     // The stream is up, but nothing proved it: it never delivers here.
     fake(&env.paths).set_dead(true);
     let (kernel, _paths, _tmp) = restart(env).await?;
@@ -3896,8 +3903,10 @@ async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
         is_status_for(wt.id, |s| s.staged == 1),
     )
     .await?;
+    assert!(kernel.worktrees.observe_checkout(other.id, || {}).await);
+    std::fs::rename(&backlink, &saved)?;
+    kernel.worktrees.change_admin(other.id, None);
     assert!(!kernel.worktrees.observe_checkout(other.id, || {}).await);
-    std::fs::rename(&backlink, admin.join("blocked"))?;
     std::fs::rename(saved, backlink)?;
     eventually("sweep restores the registration", || async {
         kernel.worktrees.observe_checkout(other.id, || {}).await
