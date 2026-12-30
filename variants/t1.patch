@@ -1,0 +1,336 @@
+diff --git a/crates/fleet-daemon/src/broker/catalog.rs b/crates/fleet-daemon/src/broker/catalog.rs
+index a8588f5cb..4780b640c 100644
+--- a/crates/fleet-daemon/src/broker/catalog.rs
++++ b/crates/fleet-daemon/src/broker/catalog.rs
+@@ -232,7 +232,7 @@ own or reported background work. A queued one says what it waits for (`waiting_o
+ `max_live_sessions`, a free session of the daemon) and its `queue_position` (`queue_position_over` when \
+ it is more than 1000 back); it starts by itself. `notice_overdue` on a delegate's row means it is \
+ still owed a completion notice from one of its own delegates and can read that result with \
+-`fleet_delegate_output`. `no_sign_of_work` says that it has shown none for hours and that Fleet sees no reason. Use `under` to list a delegate's own delegates, and `status: active` to see only unfinished work. \
++`fleet_delegate_output`. Use `under` to list a delegate's own delegates, and `status: active` to see only unfinished work. \
+ Use `status: delivery` to inspect exact child generations, including unread and accepted reports, \
+ unknown or unresolved deliveries, requests that need to be made again, and storage errors. \
+ For reports omitted from a notice, pair the returned child and generation with `fleet_delegate_output`. \
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 51d1c072f..a7d775f48 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1413,9 +1413,8 @@ impl Broker {
+     ) -> ServiceResult<Page<fleet_protocol::DelegationRow>> {
+         let page = self.list(parent, page).await?;
+         let overdue = self.inner.overdue_receivers(&page.items).await;
+-        let mut silent = self.inner.silent_lines(&page.items);
+         Ok(page.map_items(|delegation| fleet_protocol::DelegationRow {
+-            no_sign_of_work: silent.remove(&delegation.child),
++            no_sign_of_work: None,
+             notice_overdue: overdue
+                 .contains(&delegation.child)
+                 .then(|| read::NOTICE_OVERDUE.to_owned()),
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 415fedcdc..8d4a74f94 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -218,8 +218,8 @@ fn line(e: &NoticeEntry) -> String {
+ fn remaining(kids: u32) -> String {
+     match kids {
+         0 => "(none of your delegates is still running)".to_owned(),
+-        1 => "(1 of your delegates is still running; its notice comes when it ends)".to_owned(),
+-        n => format!("({n} of your delegates are still running; each notice comes when it ends)"),
++        1 => "(1 of your delegates is still running; its notice will come)".to_owned(),
++        n => format!("({n} of your delegates are still running; their notices will come)"),
+     }
+ }
+ 
+diff --git a/crates/fleet-daemon/src/broker/read.rs b/crates/fleet-daemon/src/broker/read.rs
+index 8271d9608..c908b806a 100644
+--- a/crates/fleet-daemon/src/broker/read.rs
++++ b/crates/fleet-daemon/src/broker/read.rs
+@@ -351,7 +351,6 @@ impl Inner {
+             self.gates.overdue.pause(row.child).await;
+         }
+         let overdue = self.overdue_receivers(&page.items).await;
+-        let silent = self.silent_lines(&page.items);
+         // Where each waiting delegate is in line: its tree's queue, or the
+         // daemon's queue for a live session (a ticket, placed below without
+         // the broker's lock).
+@@ -392,9 +391,6 @@ impl Inner {
+                 if overdue.contains(&d.child) {
+                     row["notice_overdue"] = json!(NOTICE_OVERDUE);
+                 }
+-                if let Some(line) = silent.get(&d.child) {
+-                    row["no_sign_of_work"] = json!(line);
+-                }
+                 row
+             })
+             .collect();
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 0c209fc9e..60f2063bf 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -7,7 +7,7 @@
+ //! run `settling` so that no other path settles it in between.
+ //! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
+ 
+-use std::collections::{HashMap, HashSet};
++use std::collections::HashSet;
+ use std::ops::Bound::{Excluded, Unbounded};
+ use std::sync::{Arc, Weak};
+ use std::time::Duration;
+@@ -85,9 +85,6 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
+ /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
+ const LOOK_EVERY: Duration = Duration::from_mins(5);
+ const STUCK_LOOKS: u8 = 3;
+-/// After this many looks with no sign of work, 4 hours, the parent of a run is told. A turn that
+-/// starts or ends, an approval and output in a turn are signs (`last_active_at`).
+-const SILENT_LOOKS: u8 = 48;
+ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
+ const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
+ const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
+@@ -180,16 +177,6 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
+     }
+ }
+ 
+-/// The line about a silent run. It is true in a turn, in a wait and for a parked session.
+-fn silent_line(rec: &Delegation) -> String {
+-    let (child, title) = (rec.child, &rec.description);
+-    format!(
+-        "Delegate {child} ({title}) has shown no sign of work for 4 hours. Fleet does not see \
+-         what it waits for: a long command, a timer or a person can be the reason. Look at its \
+-         transcript, then wait, write to it or stop it."
+-    )
+-}
+-
+ /// Looks at all runs until Fleet stops. An event can be lost, so no event starts a look.
+ pub(super) async fn watch_runs(inner: Weak<Inner>, shutdown: CancellationToken) {
+     let mut looks = tokio::time::interval(LOOK_EVERY);
+@@ -997,11 +984,10 @@ impl Inner {
+         }
+     }
+ 
+-    /// Adds a line to the reports for `to`. `lost`: it is only advice, about a lost message or a
+-    /// silent run. Such lines start one turn at most, and none in an open run.
++    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
+     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+         let mut st = self.state.lock();
+-        // In a run, a turn for advice would take the place of the delegate's answer, or fail it.
++        // In a run, a turn for a lost message would take the place of the delegate's answer.
+         let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
+         if skip || self.delivery.get().is_none() {
+             return;
+@@ -1121,15 +1107,11 @@ impl Inner {
+         });
+     }
+ 
+-    fn own_work(row: Option<&Session>) -> bool {
+-        row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0)
+-    }
+-
+     /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
+     /// look after an own turn asks for both, and for `waking_mail`. A normal end and
+     /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
+     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
+-        let own = Self::own_work(row);
++        let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
+         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
+         let others = st.fresh_scans.contains_key(&parent)
+             || st
+@@ -1795,9 +1777,6 @@ impl Inner {
+     pub(super) async fn look_at_runs(self: &Arc<Self>) {
+         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
+         for child in runs {
+-            if let Some((parent, line)) = self.look_for_silence(child) {
+-                self.told(parent, line, true);
+-            }
+             if let Some(seen) = self.look(child) {
+                 let inner = Arc::clone(self);
+                 tokio::spawn(async move {
+@@ -1821,45 +1800,6 @@ impl Inner {
+         seen.filter(|_| looks == STUCK_LOOKS)
+     }
+ 
+-    /// Gives the parent and its line, one time for each run. Ends nothing.
+-    fn look_for_silence(&self, child: SessionId) -> Option<(SessionId, String)> {
+-        let mut st = self.state.lock();
+-        let row = self.sessions.live_row(child);
+-        let own = Self::own_work(row.as_ref());
+-        let run = st.runs.get(&child)?;
+-        let waits = run.retry_wait.is_some() || run.rec.waiting_on.is_some();
+-        // A report behind a turn is no reason for the turn. A run that did not start has none.
+-        let reason = match row.as_ref().map(|row| &row.state) {
+-            _ if own || run.rec.status == DelegationStatus::Queued => true,
+-            Some(SessionState::AwaitingApproval { .. }) => true,
+-            Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
+-            _ => waits || Self::open_work(&st, child, None).1,
+-        };
+-        let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+-        let run = st.runs.get_mut(&child)?;
+-        let (was, looks, told) = &mut run.silence;
+-        let same = seen.is_some() && *was == seen;
+-        (*was, *looks) = (seen, if same { looks.saturating_add(1) } else { 0 });
+-        let tells = *looks == SILENT_LOOKS && *told != run.rec.generation;
+-        tells.then(|| {
+-            *told = run.rec.generation;
+-            (run.rec.parent, silent_line(&run.rec))
+-        })
+-    }
+-
+-    /// The lines of the runs in `rows` that still show no sign of work.
+-    pub(super) fn silent_lines(&self, rows: &[Delegation]) -> HashMap<SessionId, String> {
+-        let st = self.state.lock();
+-        let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+-        let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+-        let silent = runs.filter(|run| {
+-            run.silence.1 >= SILENT_LOOKS
+-                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
+-        });
+-        let line = |run: &super::state::Run| (run.rec.child, silent_line(&run.rec));
+-        silent.map(line).collect()
+-    }
+-
+     /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes
+     /// first. Without a proof the run stays.
+     async fn end_stuck(self: &Arc<Self>, child: SessionId, seen: Seen) {
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 3a736893d..54f54ce2c 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -426,8 +426,7 @@ pub(crate) struct Run {
+     pub(super) works: Guard,
+     /// What the last looks saw while nothing worked on the run, and how many saw the same.
+     pub(super) stuck: (Option<Seen>, u8),
+-    /// The generation and the last sign of work while Fleet knows no reason for a silence, how many looks
+-    /// saw the same, and the generation that the parent was told of.
++    #[cfg(test)]
+     pub(super) silence: (Option<(u32, Option<Timestamp>)>, u8, u32),
+     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
+     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
+@@ -578,6 +577,7 @@ impl Run {
+             background_epoch: 0,
+             works: Guard::default(),
+             stuck: (None, 0),
++            #[cfg(test)]
+             silence: (None, 0, 0),
+             dropped_reports: HashMap::new(),
+         }
+@@ -870,7 +870,8 @@ pub(crate) struct NoticeEntry {
+     pub(crate) busy_steer_at: Option<Instant>,
+     /// Whether it may be a notice turn of its own (see [`Hold`]).
+     pub(crate) hold: Hold,
+-    /// A line of Fleet's own, not a report: the store does not have it. True: it is only advice.
++    /// A line of Fleet's own, not a report: the store does not have it. True: it is about a lost
++    /// message.
+     pub(super) told: Option<(String, bool)>,
+ }
+ 
+@@ -926,7 +927,7 @@ pub(crate) enum Hold {
+     /// restart): it waits for the person's next turn, or rides along with
+     /// news.
+     ForPerson,
+-    /// A line of advice: news if the tab may take it (see [`State::line_may_wake`]).
++    /// A line about a lost message: news if the tab may take it (see [`State::line_may_wake`]).
+     Lost,
+     /// A restart cut it: news if recovery gave up on it, else as [`Hold::ForPerson`].
+     UntilRecovered,
+diff --git a/crates/fleet-protocol/tests/common/mod.rs b/crates/fleet-protocol/tests/common/mod.rs
+index 775208ec2..3254d4ad4 100644
+--- a/crates/fleet-protocol/tests/common/mod.rs
++++ b/crates/fleet-protocol/tests/common/mod.rs
+@@ -1556,7 +1556,6 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
+         ResponseBody::Delegations(Page::last(vec![fleet_protocol::DelegationRow {
+             delegation: delegation(),
+             notice_overdue: Some("OVERDUE".into()),
+-            no_sign_of_work: Some("silent".into()),
+         }])),
+         ResponseBody::Blob(BlobChunk {
+             text: "tool output".into(),
+diff --git a/crates/fleet-protocol/tests/integration/snapshots/integration__wire__responses.snap b/crates/fleet-protocol/tests/integration/snapshots/integration__wire__responses.snap
+index 79438f23d..9b2b8c77a 100644
+--- a/crates/fleet-protocol/tests/integration/snapshots/integration__wire__responses.snap
++++ b/crates/fleet-protocol/tests/integration/snapshots/integration__wire__responses.snap
+@@ -20,7 +20,7 @@ expression: "lines.join(\"\\n\")"
+ {"type":"response","data":{"id":14,"result":{"ok":{"type":"turn_started","data":{"turn":"turn_0000000000000000000000040g"}}}}}
+ {"type":"response","data":{"id":15,"result":{"ok":{"type":"compact_started","data":{"turn":"turn_0000000000000000000000040g","queued":true,"own_session":true}}}}}
+ {"type":"response","data":{"id":16,"result":{"ok":{"type":"session_opened","data":{"session":{"id":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":0,"project_id":"prj_00000000000000000000000104","worktree_id":"wt_00000000000000000000000208","cwd":"/fleet/worktrees/fern-a1b2","harness":{"kind":"claude"},"model":"sonnet","reasoning_effort":"high","speed":"normal","permission_mode":"ask","title":"fix the bug","labels":{},"state":{"state":"running","turn":"turn_0000000000000000000000040g"},"native":{},"created_at":1700000000000,"last_active_at":1700000000000,"tab_order":3,"hidden":true,"pinned":true},"items":[{"id":"item_0000000000000000000000050k","turn":"turn_0000000000000000000000040g","body":{"type":"message","role":"assistant","content":[{"type":"text","text":"hello"}]}}],"before":"41","sub":5,"cursor":{"epoch":3,"seq":77},"event_seq":1700000000000042,"pending_approvals":[{"id":"req_0000000000000000000000060o","turn":"turn_0000000000000000000000040g","subject":{"kind":"tool","name":"Bash","tool_kind":"execute","title":"ls","input":{"command":"ls"}},"options":[{"id":"allow","label":"Allow","effect":"allow_once"}]}],"capabilities":{"steer_mid_turn":false,"interrupt":true,"resume":false,"fork":false,"compact":false,"compact_instructions":false,"native_subagents":false,"in_band_tools":true,"mcp_stdio":false,"mcp_http":false,"plan_updates":false,"model_select":false,"reasoning_effort":false,"speed":false,"plugins":false,"endpoint_routing":false,"attachments":false,"image_input":false,"system_prompt":false,"usage":"none","permission_modes":[],"sessions_per_process":0,"account_plan":{"name":"Plan Tier","id":"tier-id"}},"commands":{"session":"ses_0000000000000000000000030c","project":"prj_00000000000000000000000104","rev":12,"loaded":true,"syntax":"dollar","commands":[{"name":"review","description":"Review the diff","argument_hint":"<pr>","kind":"skill"},{"name":"ud-perf:memory-audit","kind":"command"}]}}}}}}
+-{"type":"response","data":{"id":17,"result":{"ok":{"type":"delegations","data":{"items":[{"child":"ses_00000000000000000000000914","parent":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":1,"generation":2,"status":"completed","description":"audit the parser","created_at":1700000000000,"updated_at":1700000000000,"project":"prj_00000000000000000000000104","phase":"idle","tool_item":"item_0000000000000000000000050k","results":[{"generation":1,"status":"completed","item":"item_0000000000000000000000050k","excerpt":"found two issues","finished_at":1700000000000}],"notified":false,"notice_overdue":"OVERDUE","no_sign_of_work":"silent"}]}}}}}
++{"type":"response","data":{"id":17,"result":{"ok":{"type":"delegations","data":{"items":[{"child":"ses_00000000000000000000000914","parent":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":1,"generation":2,"status":"completed","description":"audit the parser","created_at":1700000000000,"updated_at":1700000000000,"project":"prj_00000000000000000000000104","phase":"idle","tool_item":"item_0000000000000000000000050k","results":[{"generation":1,"status":"completed","item":"item_0000000000000000000000050k","excerpt":"found two issues","finished_at":1700000000000}],"notified":false,"notice_overdue":"OVERDUE"}]}}}}}
+ {"type":"response","data":{"id":18,"result":{"ok":{"type":"blob","data":{"text":"tool output","offset":0,"total":100000,"next":11}}}}}
+ {"type":"response","data":{"id":19,"result":{"ok":{"type":"session_detail","data":{"session":{"id":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":0,"project_id":"prj_00000000000000000000000104","worktree_id":"wt_00000000000000000000000208","cwd":"/fleet/worktrees/fern-a1b2","harness":{"kind":"claude"},"model":"sonnet","reasoning_effort":"high","speed":"normal","permission_mode":"ask","title":"fix the bug","labels":{},"state":{"state":"running","turn":"turn_0000000000000000000000040g"},"native":{},"created_at":1700000000000,"last_active_at":1700000000000,"tab_order":3,"hidden":true,"pinned":true},"pending_approvals":[{"id":"req_0000000000000000000000060o","turn":"turn_0000000000000000000000040g","subject":{"kind":"tool","name":"Bash","tool_kind":"execute","title":"ls","input":{"command":"ls"}},"options":[{"id":"allow","label":"Allow","effect":"allow_once"}]}],"capabilities":{"steer_mid_turn":false,"interrupt":false,"resume":false,"fork":false,"compact":false,"compact_instructions":false,"native_subagents":false,"in_band_tools":false,"mcp_stdio":false,"mcp_http":false,"plan_updates":false,"model_select":false,"reasoning_effort":false,"speed":false,"plugins":false,"endpoint_routing":false,"attachments":false,"image_input":false,"system_prompt":false,"usage":"none","permission_modes":[],"sessions_per_process":0},"plugins":{"session":"ses_0000000000000000000000030c","project":"prj_00000000000000000000000104","selection":{"enabled":["ud-perf"],"disabled_skills":[{"plugin":"ud-perf","skill":"memory-audit"}]},"generation":3,"pending":true,"supported":true},"last_turn_user_item":"item_0000000000000000000000050k","running_turn_user_item":"item_0000000000000000000000050o"}}}}}
+ {"type":"response","data":{"id":20,"result":{"ok":{"type":"plugins","data":[{"name":"ud-perf","version":"1.2.0","description":"Performance helpers","source":{"kind":"path","path":"/src/agent-plugins/plugins/ud-perf"},"root":"abababababababababababababababababababababababababababababababab","layouts":["source"],"inventory":{"skills":[{"name":"react-memory-patterns","description":"Find leaks"}],"commands":[{"name":"memory-audit"}],"agents":[],"mcp_servers":[{"name":"perf-mcp","transport":"stdio"}],"hooks":0},"warnings":["a warning"],"added_at":1700000000000}]}}}}
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 6a4a44d02..d15035221 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1673,7 +1673,7 @@ async fn delegates(ctx: &Ctx, client: &Client, parent: SessionId) -> Result<()>
+     }
+     table.print("no delegates (an agent starts them with the fleet_delegate tool)")?;
+     for row in &delegations {
+-        for diagnostic in row.notice_overdue.iter().chain(&row.no_sign_of_work) {
++        if let Some(diagnostic) = &row.notice_overdue {
+             line(&format!("{} {diagnostic}", row.delegation.child))?;
+         }
+     }
+@@ -1869,7 +1869,7 @@ fn print_tree(nodes: &[TreeNode], prefix: &str) -> std::io::Result<()> {
+                 .map_or_else(String::new, |r| format!(" ({r})")),
+         ))?;
+         let next = format!("{prefix}{}", if last { "   " } else { "│  " });
+-        for diagnostic in (node.row.notice_overdue.iter()).chain(&node.row.no_sign_of_work) {
++        if let Some(diagnostic) = &node.row.notice_overdue {
+             line(&format!("{next}{diagnostic}"))?;
+         }
+         for task in render::background_lines(&node.background) {
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 8e757d2a2..ff64f3ac2 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10935,20 +10935,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     again by itself. The session stays as it is, so its chat takes messages again. Each
+     act, and each try without a proof, writes one log line `stuck run` with the session,
+     the state, the count of looks and the proof, and with no text.
+-  - *A run that shows no sign of work.* The same looks count for each run how often they
+-    saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
+-    starts or ends, an approval, or output in a turn. A notice of the agent program outside a
+-    turn is none. At 48 equal looks, 4 hours, the line stands as `no_sign_of_work` on the row
+-    of the delegate, until a sign comes. The direct parent is told one time for each run, if it
+-    has no open run. That line is only advice, so it follows the rule for lines about lost
+-    messages: a tab gets one turn for it if nothing waits for the person, and a delegate with
+-    an open run gets nothing. A turn could take the place of its answer or end its run as
+-    failed. Fleet ends nothing. A run with a reason that Fleet knows is not told: open work
+-    (`open_work`), an approval, a retry, a place in line, or a run that did not start yet. In a
+-    turn, only an approval, a listed job, a question and an active delegate are a reason: a
+-    report waits behind the turn. Fleet does not know a long command, an own timer, a scheduled
+-    send, or that a person parked the session, so the line names what can be the reason. After
+-    a restart of Fleet the count starts again.
+   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
+     retry hint or a Codex capacity hint. It allows up to five
+     retries. A new turn from the person in the delegate session ends the wait.
+diff --git a/skills/fleet-cli/SKILL.md b/skills/fleet-cli/SKILL.md
+index 987282968..012b7c580 100644
+--- a/skills/fleet-cli/SKILL.md
++++ b/skills/fleet-cli/SKILL.md
+@@ -2172,9 +2172,6 @@ This view does not accept reports or change their wakes. A separate
+ the delegate on that row is still owed a completion notice from one of its own
+ children. The receiving delegate can read the child's result with
+ `fleet_delegate_output`. The diagnostic does not change the run or queue place.
+-A line `has shown no sign of work for 4 hours` (optional `no_sign_of_work` in `--json`) names a
+-delegate for which Fleet sees no reason. A sign is a turn that starts or ends, an approval, or
+-output in a turn. It can still work. The line goes away with the next sign.
+ A delegate with status `running` and phase `idle` is waiting on delegates of its
+ own or its harness's background tasks. For reported background work, a completed
+ turn keeps the same generation running and delays the completion notice until a
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index abb9cd278..176be146a 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -221,11 +221,7 @@ reported background work, or a retry. An optional `notice_overdue` diagnostic is
+ delegate's row: that delegate is still owed a completion notice from one of its
+ own children. The receiving delegate can read the child's result with
+ `fleet_delegate_output`. This does not mark the report read or change the
+-delegate's status or queue place. An optional `no_sign_of_work` says that the delegate has shown none
+-for 4 hours (no turn started or ended, no approval, no output in a turn) and that Fleet sees no
+-reason. A top-level session also gets this line, one time for each run. A delegate that waits does
+-not: it finds the line only here. Fleet ends nothing: look at the transcript, then wait, write to
+-the delegate or stop it. A queued one (status or
++delegate's status or queue place. A queued one (status or
+ phase `queued`) carries `waiting_on`: `max_tree_concurrency` (a slot of your tree) or
+ `max_live_sessions` (a free session of the daemon), and its `queue_position`
+ (far back in the daemon's queue, `queue_position_over: 1000` instead). The tools
