@@ -31,6 +31,10 @@ pub struct TokenUsage {
     pub context_tokens: Option<u64>,
     /// Context capacity. This is not an additive counter.
     pub context_window: Option<u64>,
+    /// One report per model when several models contributed to one turn.
+    /// Empty otherwise, and always empty in a session total.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<TokenUsage>,
 }
 
 impl TokenUsage {

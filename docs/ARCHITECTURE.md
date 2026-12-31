@@ -2564,9 +2564,11 @@ unknown. Conversation reset establishes zero. Unexplained counter regressions
 remain unknown. Process-local result indices reject duplicate delivery. Late results from
 abandoned Claude turns persist the baseline without ending another turn. These
 native estimates exclude helper calls outside the query pipeline. Mixed models
-remain unknown. Effort is the selected main-loop effort when the reported model
+remain unknown; `models` then holds one report per model of the turn, never in
+a total. Effort is the selected main-loop effort when the reported model
 matches the selected model. The `initialize` answer of the running process gives the
-full name of a model that is selected by a short name, or by none. Codex computes per-turn differences from
+full name of a model that is selected by a short name, or by none. When an endpoint
+renames the selected model, the session actor compares the name that Fleet sent. Codex computes per-turn differences from
 native cumulative counters. It suppresses duplicate snapshots, rejects stale
 turn reports while advancing the cumulative baseline, and uses the latest response after a native counter reset or on
 the first report after resume. Its session actor captures resolved model and
@@ -2579,7 +2581,6 @@ Unacknowledged model or effort changes make both attribution fields unknown.
 After an unsuccessful setting request, including a selection during session
 open, attribution stays unknown until the session restarts and obtains
 authoritative settings.
-When an endpoint renames the selected model, the session actor compares the name that Fleet sent.
 It reads prompt-response usage and retains context size from `usage_update`. A context-only update does not imply measured zero tokens.
 ACP output remains the native output count, even when thought usage is absent.
 
