@@ -587,6 +587,8 @@ pub(super) struct CloseCmd {
 pub(super) struct ParkGuard {
     pub(super) reach: Option<crate::reach::SendGuard>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    /// The activity that the scan saw when Fleet itself chose the session.
+    pub(super) chosen: Option<i64>,
 }
 
 /// [`Command::HandoffPark`].
@@ -7996,7 +7998,8 @@ impl Actor {
                 if let Some(fence) = fence {
                     fence.check_current().map_err(superseded)?;
                 }
-                self.env.index.begin_close(&self.live, check_jobs)
+                let chosen = park_guard.and_then(|park| park.chosen);
+                self.env.index.begin_close(&self.live, check_jobs, chosen)
             })
         });
         if let Err(error) = closing {
