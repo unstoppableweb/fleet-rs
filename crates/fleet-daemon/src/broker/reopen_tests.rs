@@ -26952,7 +26952,11 @@ async fn lose_a_first_message(way: &str) {
         "worktree": rig.worktree, "initial_prompt": input,
     });
     let request: CreateSession = serde_json::from_value(request).unwrap();
-    let ctx = RequestCtx::internal();
+    let mut ctx = RequestCtx::internal();
+    ctx.meta.idempotency_key = (way == "a time limit").then(|| "lost".into());
+    let body = RequestBody::CreateSessionWithTurn(request);
+    let send = || Box::pin(rig.kernel.handle(&ctx, body.clone()));
+    let (mut first, before) = (None, sessions.counters().total);
     let (hangs, stops) = (way.ends_with("it hangs"), way == "a Fleet stop");
     let restarts = hangs || stops || ["a second open", "a time limit", "an exit"].contains(&way);
     if restarts {
@@ -26968,7 +26972,8 @@ async fn lose_a_first_message(way: &str) {
             let out = out.await;
             out.is_error.then_some(out.text)
         } else {
-            let made = Box::pin(sessions.create(&ctx, request)).await;
+            let made = send().await;
+            first = made.as_ref().ok().cloned();
             made.err().map(|error| error.message)
         }
     });
@@ -27039,6 +27044,18 @@ async fn lose_a_first_message(way: &str) {
     let both = Box::pin(async { tokio::join!(create, lose) });
     let both = tokio::time::timeout(Duration::from_mins(5), both).await;
     let (error, (id, _held, store, stop)) = both.expect("the create answers");
+    if way == "a time limit" {
+        let again = mail_step("the repeat", send()).await.unwrap();
+        let [first, again] = [first.unwrap(), again].map(|made| match made {
+            ResponseBody::SessionCreated(made) => (made.session.id, made.initial_turn),
+            other => panic!("no receipt: {other:?}"),
+        });
+        assert_eq!(again, first, "another session or error");
+        let why = "the initial prompt was not started: timed out opening the harness";
+        let error = again.1.unwrap().unwrap_err().message;
+        assert_eq!((again.0, error.as_str()), (id, why));
+        assert_eq!(sessions.counters().total, before + 1, "a second session");
+    }
     if let Some((store, start)) = store {
         tokio::time::resume();
         assert!(start.elapsed() < Duration::from_secs(9), "{way}: too late");

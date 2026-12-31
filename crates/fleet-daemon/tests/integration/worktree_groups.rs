@@ -10,6 +10,7 @@ use crate::test_tempdir as tempfile;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +36,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WAIT: Duration = super::common::EVENT_WAIT;
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let output = Command::new("git")
+    let output = crate::git_cmd()
         .args([
             "-c",
             "user.name=test",
@@ -45,15 +46,9 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -112,8 +107,17 @@ impl Env {
     }
 
     async fn with_git_bin(git_bin: Option<PathBuf>) -> TestResult<Self> {
+        #[cfg(unix)]
         let tmp = tempfile::tempdir_in("/tmp")?;
+        #[cfg(windows)]
+        let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = root
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .map_or(root.clone(), PathBuf::from);
         let repo = root.join("source").join("repo");
         make_repo(&repo)?;
         let wt_a = root.join("source").join("repo-a");
@@ -1199,6 +1203,8 @@ async fn detach_leaves_non_retained_group_and_persists_removal_across_restart() 
     Ok(())
 }
 
+// Worktree reuse returns Unsupported on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn reuse_retires_grouped_worktree_and_new_row_is_ungrouped_after_restart() -> TestResult {
     let mut env = Env::new().await?;
@@ -1429,7 +1435,24 @@ async fn interrupted_grouped_create_recovery_leaves_group() -> TestResult {
     fleet_store::Store::open(&env.paths.db, fleet_store::StoreConfig::default())?
         .write(fleet_store::WriteCmd::UpsertWorktree(creating.clone()))
         .await?;
-    std::fs::remove_dir_all(&creating.path)?;
+    // Retry transient Windows sharing violation (error 32) for at most 5s while
+    // post-shutdown git status exits; fail immediately on any other error.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::remove_dir_all(&creating.path) {
+            Ok(()) => break,
+            Err(err) if cfg!(windows) && err.raw_os_error() == Some(32) => {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(err.into());
+                };
+                tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+                if std::time::Instant::now() >= deadline {
+                    return Err(err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     env.kernel = open(&env.paths, env.git_bin.clone()).await?;
     let deadline = tokio::time::Instant::now() + WAIT;
     let recovered = loop {
@@ -2012,22 +2035,21 @@ async fn bulk_ungroup_during_create_survives_full_row_completion_and_restart() -
     Ok(())
 }
 
-#[cfg(unix)]
 mod socket_support {
     use std::collections::VecDeque;
 
+    use crate::ipc::{IpcStream, connect_paths};
     use fleet_protocol::{
         Auth, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, Hello, Proof,
         ProtocolRange, Request, ResponseBody, ServerMessage, auth_proof,
     };
     use futures::{SinkExt as _, StreamExt as _};
-    use tokio::net::UnixStream;
     use tokio_util::codec::Framed;
 
     use super::{Duration, EventBody, RequestBody, SubscriptionFilter, TestResult, WAIT};
 
     pub(super) struct Client {
-        io: Framed<UnixStream, ClientCodec>,
+        io: Framed<IpcStream, ClientCodec>,
         next_id: u64,
         pending: VecDeque<ServerMessage>,
     }
@@ -2037,7 +2059,7 @@ mod socket_support {
             paths: &super::Paths,
             worktree_groups: bool,
         ) -> TestResult<Self> {
-            let stream = UnixStream::connect(&paths.socket).await?;
+            let stream = connect_paths(paths).await?;
             let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
             let features = if worktree_groups {
                 vec![fleet_protocol::handshake::feature::WORKTREE_GROUPS.into()]
@@ -2161,7 +2183,7 @@ mod socket_support {
         }
     }
 
-    async fn read_raw(io: &mut Framed<UnixStream, ClientCodec>) -> TestResult<ServerMessage> {
+    async fn read_raw(io: &mut Framed<IpcStream, ClientCodec>) -> TestResult<ServerMessage> {
         let next = tokio::time::timeout(WAIT, io.next())
             .await
             .map_err(|_| "timed out waiting for the server")?;
@@ -2201,7 +2223,6 @@ mod socket_support {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn socket_replay_gates_group_events_and_filters_by_project_scope() -> TestResult {
     use fleet_daemon::server::{Server, ServerOptions};

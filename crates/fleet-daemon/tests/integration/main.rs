@@ -4,8 +4,6 @@
 // Uses Unix shell and GitLog test helpers.
 #[cfg(unix)]
 mod attach;
-// Uses Unix file-mode and symlink test helpers.
-#[cfg(unix)]
 mod attachments;
 mod branch_follow;
 // Uses Unix process and socket test helpers.
@@ -27,8 +25,6 @@ mod diff_stats;
 // Uses Unix shell and socket test helpers.
 #[cfg(unix)]
 mod endpoints;
-// Uses Unix permission and shell test helpers.
-#[cfg(unix)]
 mod github;
 // Uses Unix shell and process test helpers.
 #[cfg(unix)]
@@ -88,9 +84,30 @@ mod turn_outcomes;
 #[path = "../common/wait.rs"]
 mod wait;
 mod waits;
-// Uses Unix shell and /tmp test helpers.
-#[cfg(unix)]
 mod worktree_groups;
 mod worktree_labels;
 
 use ::tempfile as test_tempdir;
+
+pub(crate) fn git_cmd() -> std::process::Command {
+    let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd.args(["-c", &format!("core.hooksPath={null}")])
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}

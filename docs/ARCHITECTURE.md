@@ -2027,10 +2027,11 @@ daemon restart without a persisted counter or deleted-child records.
     is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
     and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
-    is stored. It waits for that for 5 seconds at most, and the write goes on. In two cases the
+    is stored. It waits for that for 5 seconds at most, and the write goes on. In three cases the
     wait has no limit. After a turn that the agent refused, or did not answer clearly, the actor
-    writes the notice, after its other records. And Fleet can stop at the moment in which the
-    create asks for the restart. If the agent did not open and the notice is stored in that
+    writes the notice, after its other records. Fleet can stop at the moment in which the
+    create asks for the restart. And a create with a request key writes its result to the store
+    before it answers. If the agent did not open and the notice is stored in that
     time, the error names the session and the command that shows its chat. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
@@ -12776,6 +12777,7 @@ To limit repeated starts, the daemon keeps the last 64 distinct extension ID
 and approved digest pairs that failed. Count a failed launch, upload or compile
 or an unexpected worker end once, even if the worker was idle. Do not count
 permission refusals, a busy pool, normal stops or daemon shutdown.
+Count a worker end when the daemon stops a worker for refusing to close a store.
 A healthy planned idle stop is a normal stop and never counts as a failure for this delay.
 After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,
