@@ -1075,6 +1075,17 @@ mod tests {
             &[row(r"\\?\Z:\no\such\Case"), row(r"\\?\Z:\no\such\case")],
         );
         assert_eq!(row_collided.get(&case_key), Some(&None));
+        let expect_case = Some(&Some("case".into()));
+        let stale = vec![
+            ("case-stale".into(), PathBuf::from("Z:/no/such/Case")),
+            ("case".into(), PathBuf::from(r"\\?\Z:\no\such\case")),
+        ];
+        let rev: Vec<_> = stale.iter().cloned().rev().collect();
+        assert_eq!(index_admins(stale, &[]).get(&case_key), expect_case);
+        assert_eq!(index_admins(rev, &[]).get(&case_key), expect_case);
+        let same = [row(r"\\?\Z:\no\such\case"), row(r"\\?\Z:\no\such\case")];
+        let one = vec![("case".into(), PathBuf::from("Z:/no/such/case"))];
+        assert_eq!(index_admins(one, &same).get(&case_key), expect_case);
     }
 
     #[cfg(windows)]

@@ -49,42 +49,54 @@ pub(super) type AdminMap = HashMap<PathBuf, Option<CompactString>>;
 pub(super) fn admin_path_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
-
 #[cfg(windows)]
 pub(super) fn admin_path_key(path: &Path) -> PathBuf {
-    // Lexical lookup key only (never opened); on a case-sensitive folder, two
-    // distinct names can fold into one key and are treated as unknown (`None`).
-    let mut normalized =
-        fleet_core::file_uri::strip_verbatim(&path.to_string_lossy().replace('/', "\\"));
-    let root_len = match normalized.as_bytes() {
+    // Lexical lookup key only (never opened); case-sensitive collisions stay unknown.
+    let mut key = fleet_core::file_uri::strip_verbatim(&path.to_string_lossy().replace('/', "\\"));
+    let root_len = match key.as_bytes() {
         [b'\\', b'\\', ..] => 2,
         [b'A'..=b'Z' | b'a'..=b'z', b':', ..] => 3,
         _ => 1,
     };
-    while normalized.len() > root_len && normalized.ends_with('\\') {
-        normalized.pop();
+    while key.len() > root_len && key.ends_with('\\') {
+        key.pop();
     }
-    PathBuf::from(normalized.to_lowercase())
+    PathBuf::from(key.to_lowercase())
 }
-
+#[cfg(not(windows))]
+pub(super) fn index_admins(list: Vec<(CompactString, PathBuf)>, _rows: &[Worktree]) -> AdminMap {
+    list.into_iter().map(|(n, p)| (p, Some(n))).collect()
+}
+#[cfg(windows)]
 pub(super) fn index_admins(list: Vec<(CompactString, PathBuf)>, rows: &[Worktree]) -> AdminMap {
     let mut map = AdminMap::with_capacity(list.len());
     for (name, path) in list {
         insert_admin(&mut map, &path, name);
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     for row in rows.iter().filter(|row| row.origin.is_owned()) {
         let key = admin_path_key(&row.path);
-        if !seen.insert(key.clone()) {
+        if let Some(prev) = seen.insert(key.clone(), &row.path)
+            && prev != &row.path
+        {
             map.insert(key, None);
         }
     }
     map
 }
-
+#[cfg(not(windows))]
 fn insert_admin(map: &mut AdminMap, path: &Path, name: CompactString) {
+    map.insert(path.to_path_buf(), Some(name));
+}
+#[cfg(windows)]
+fn insert_admin(map: &mut AdminMap, path: &Path, name: CompactString) {
+    let exact = |n: &str| path.file_name().is_some_and(|b| b.eq_ignore_ascii_case(n));
     map.entry(admin_path_key(path))
-        .and_modify(|slot| *slot = None)
+        .and_modify(|slot| match slot {
+            Some(prev) if exact(prev) && !exact(&name) => {}
+            Some(prev) if !exact(prev) && exact(&name) => prev.clone_from(&name),
+            _ => *slot = None,
+        })
         .or_insert(Some(name));
 }
 
