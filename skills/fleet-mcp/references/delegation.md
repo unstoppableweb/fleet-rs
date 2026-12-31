@@ -339,10 +339,10 @@ closed tab, or a forced removal, a reuse or a detach of its worktree, your trans
 a session that ended or was closed, or whose worktree is gone, takes no message.
 `delivery_unknown`: the recipient may have it, so do not repeat it blindly. A normal stop of Fleet ends all mail that waits: you get one notice
 for each of the two answers, with a line for each message, and no turn starts for it. After a restart,
-look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
-for all its notices, and mail that goes in front of another text is lost without one if the agent refuses
-that turn. No notice is no proof of a delivery.
+look at your transcript. Not every loss has a notice: a crash of Fleet has none, and a stop has one second
+for all its notices. No notice is no proof of a delivery.
 `started_turn` can still fail: Codex can refuse the turn a moment later. Then you get `held_turn_not_sent`.
+The same holds for mail that went in front of another text.
 A message that you steered into a running turn (`steered`, or `fleet_session_steer`) has the same two
 notices when the recipient did not take it, or did not confirm it. Fleet does not send it again.
 

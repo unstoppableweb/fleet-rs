@@ -26346,22 +26346,28 @@ async fn a_queued_text_refused_after_the_yes_is_in_the_chat() {
 }
 
 /// The same for waiting mail, for a message to an idle session, and for a text of the person that
-/// has mail in front of it. A turn that ran and failed later has no notice.
+/// has mail in front of it: each session that sent such mail hears it, too. A turn that ran and
+/// failed later has no notice.
 #[tokio::test]
 async fn a_start_refused_after_the_yes_is_told_one_time() {
+    const WORKS: &str = "DROP TRIGGER IF EXISTS no_verdict";
     const NO_VERDICT: &str = "CREATE TRIGGER no_verdict
         BEFORE UPDATE ON broker_delivery_turn_owners WHEN OLD.phase = 'submitting' AND NEW.phase = 'running'
         BEGIN SELECT RAISE(ABORT, 'no verdict'); END;";
     let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
     rig.probe.refused_start.get_or_init(Arc::default);
     rig.probe.no_fork.store(true, Ordering::Relaxed);
-    let sender = Box::pin(rig.root()).await;
+    let (sender, other) = (Box::pin(rig.root()).await, Box::pin(rig.root()).await);
     let codes = ["held_turn_not_sent", "delivery_unknown"];
-    for case in 0..9 {
+    let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    for case in 0..10 {
         let way = ["mail", "direct", "person", "!fail late", "error"][case / 2];
-        let early = case % 2 == 1;
+        // The last one has no verdict: the session ends before the turn shows.
+        let (early, unknown) = (case % 2 == 1, case == 9);
+        let way = if unknown { "unknown" } else { way };
         eprintln!("{way}, early {early}");
-        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let agent = format!("fake:dispatch_gate=1,local_ack={}", u8::from(unknown));
+        let root = Box::pin(rig.root_with(&agent)).await;
         let kernel = Arc::clone(&rig.kernel);
         let sent = if way == "direct" {
             let host = kernel.broker.tool_host(sender);
@@ -26370,8 +26376,17 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
                 let ctx = ToolCallCtx::default();
                 !host.call(ctx, "fleet_send_message", args).await.is_error
             })
-        } else if way == "person" || way == "error" {
-            queue_peer_mail(&rig, root, "a rider");
+        } else if way == "person" || case > 6 {
+            // Also a turn that ran: its riders have no notice.
+            guarded_mail(&rig, root, sender, "rider");
+            guarded_mail(&rig, root, other, "rider");
+            if way == "person" {
+                // The sender may not reach the session any more: the claim tells that itself.
+                guarded_mail(&rig, root, sender, "outside");
+                let mut st = rig.inner().state.lock();
+                let head = &mut st.mail.get_mut(&root).unwrap()[0];
+                head.authority.as_mut().unwrap().floor = PermissionMode::Plan;
+            }
             tokio::spawn(async move {
                 let (ctx, input) = (RequestCtx::internal(), TurnInput::text(way));
                 kernel.sessions.send_turn(&ctx, root, input).await.is_ok()
@@ -26385,15 +26400,19 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
         let (ran, error) = (way == "!fail late", way == "error");
         if error {
             // The start went out, but its sender reads an error: the store did not take the verdict.
-            let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
             db.execute_batch(NO_VERDICT).unwrap();
         }
         if ran {
             // The agent has it, and its turn fails later.
             attempt.reply.send(Ok(())).unwrap();
             rig.turn_ended(root, attempt.turn).await;
+        } else if unknown {
+            attempt.reply.send(Ok(())).unwrap();
+            Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
         } else {
-            let given = || sent.is_finished() && mail_queue(&rig, root).is_empty();
+            // Before the refusal and its notices, the store works again.
+            let works = || db.execute_batch(WORKS).is_ok();
+            let given = || sent.is_finished() && mail_queue(&rig, root).is_empty() && works();
             Box::pin(refuse_start(&rig, attempt, early, given)).await;
         }
         assert_eq!(sent.await.unwrap(), !error, "{way}");
@@ -26404,12 +26423,16 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
             assert_eq!(told[0].1.split_once("\n\n").unwrap().1, "person");
         }
     }
-    let told = Box::pin(all_mail_notices(&rig, sender)).await;
-    let lost = ["(mail)", "(mail)", "(direct)", "(direct)"];
-    assert_eq!(told.len(), lost.len(), "{told:?}");
-    for ((code, line), words) in told.iter().zip(lost) {
-        assert_eq!(code, "held_turn_not_sent");
-        assert!(line.contains(words), "{line}");
+    let own = "direct direct mail mail outside outside rider rider rider";
+    for (from, lost) in [(sender, own), (other, "rider rider rider")] {
+        let told = Box::pin(all_mail_notices(&rig, from)).await;
+        for (code, want) in codes.into_iter().zip([lost, "rider"]) {
+            let lines = told.iter().filter(|(is, _)| is == code);
+            let words = lines.filter_map(|(_, line)| line.split(['(', ')']).nth(1));
+            let mut words: Vec<_> = words.collect();
+            words.sort_unstable();
+            assert_eq!(words.join(" "), want, "{code}: {told:?}");
+        }
     }
     assert!(attempts.try_recv().is_err(), "a message went again");
     Box::pin(rig.kernel.shutdown()).await;

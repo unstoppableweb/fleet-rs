@@ -1505,6 +1505,8 @@ pub(super) struct Actor {
     held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     open_steers: Vec<held_input::OpenSteer>,
     accepted_start: Option<(TurnId, bool)>,
+    /// Set together with `accepted_start`: tells who has mail in front of that start.
+    riders: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
     prior_last_turn: Option<LastTurn>,
@@ -1829,6 +1831,7 @@ impl Actor {
             held_text: std::collections::HashMap::new(),
             open_steers: Vec::new(),
             accepted_start: None,
+            riders: None,
             refused_input: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
@@ -5240,6 +5243,7 @@ impl Actor {
                             crate::broker::MailVerdict::Sent,
                         ));
                     }
+                    self.riders = legacy_claim.as_ref().and_then(|claim| claim.riders());
                     if let Some(claim) = legacy_claim {
                         claim.commit();
                     }

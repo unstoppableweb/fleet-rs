@@ -2564,6 +2564,17 @@ impl TurnClaim for Claim {
         })
     }
 
+    fn riders(&self) -> Option<Box<dyn FnOnce(bool) + Send + Sync>> {
+        let (inner, to) = (Arc::clone(&self.inner), self.session);
+        let mut mail = self.mail.clone();
+        // `release` tells the mail that the last check refused.
+        mail.retain(|(_, refused)| !refused.load(Ordering::Relaxed));
+        Some(Box::new(move |may_have| {
+            let all = mail.into_iter().map(|(mail, _)| (mail, may_have));
+            inner.tell_senders(to, all.collect(), REFUSED);
+        }))
+    }
+
     fn commit(mut self: Box<Self>) {
         self.release(ClaimDisposition::Consumed);
     }
