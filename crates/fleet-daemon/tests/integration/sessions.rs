@@ -6518,11 +6518,14 @@ async fn a_lost_held_message_is_whole_in_the_chat_once() {
         let notice = wait_for("the notice", || async {
             let mut items = rig.items(session).await.into_iter();
             items.find_map(|item| match item.body {
-                ItemBody::Notice(notice) if item.turn == Some(turn) => Some(notice),
+                ItemBody::Notice(notice) if item.turn == Some(turn) => Some((notice, item.source)),
                 _ => None,
             })
         })
         .await;
+        let (notice, sender) = notice;
+        // One that never went out has none: the app holds no message.
+        assert_eq!(sender.is_some(), case != "canceled", "{case}");
         let end = match case {
             "shown" => format!(
                 "may have arrived. Fleet does not send it again. It begins: {}",
@@ -26364,6 +26367,21 @@ async fn an_unproved_message_keeps_its_sender() {
             }
         }
         opens_with_senders(&rig, id, text).await;
+        if text == "again" {
+            // An agent cannot name a sender: its notice has none.
+            let item = serde_json::json!({"id": TurnId::new(), "source": {"via": "gui"}, "body":
+                {"type": "notice", "severity": "warning", "code": "last", "message": ""}});
+            let item = serde_json::from_value(item).unwrap();
+            sink.emit(EventKind::ItemUpserted { item }).await.unwrap();
+            wait_for("the notices with their senders", || async {
+                let mut items = rig.items(id).await;
+                items.retain(|item| matches!(item.body, ItemBody::Notice(_)));
+                let senders = items.into_iter().map(|item| item.source);
+                let want = app_and_cli().into_iter().chain([None]);
+                senders.eq(want).then_some(())
+            })
+            .await;
+        }
         rig.kernel.shutdown().await;
         let drivers = probe_registry(&Arc::default(), true);
         rig.kernel = open_kernel(rig.home.path(), limits(4, 4), drivers).await;

@@ -258,8 +258,9 @@ pub struct Item {
     /// the item body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<Timestamp>,
-    /// Who sent a user message, filled in by the daemon on everything it sends
-    /// (live upserts and transcript pages). `None` for every other item, for a
+    /// Who sent a user message, or the lost message that a notice tells of.
+    /// Filled in by the daemon on everything it sends (live upserts and
+    /// transcript pages). `None` for every other item, for a
     /// user item fleet did not send, for records from before fleet kept a
     /// source, and for harness adapters. Stored with the item, for display
     /// only: it does not prove that the agent took the message, and nothing
