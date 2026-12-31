@@ -19843,16 +19843,17 @@ async fn approval_answer(answer: &str, limit: &str) {
         assert_eq!(after.permission_mode, row.permission_mode, "{answer}");
         assert_eq!(sessions.is_live(id), !kept, "{answer}, {limit}: opened");
         let launched = rig.probe.next_pid.lock().is_none();
-        assert!(
-            !(kept && launched && limit == "falls"),
-            "{answer}: launched"
-        );
+        assert!(!launched || limit == "ends" || !kept, "{answer}: launched");
     } else if kept {
-        rig.wait_state(id, &SessionState::Idle).await;
         let sent = if text { "No." } else { IMPLEMENT_PROMPT };
-        let texts = rig.user_texts(id).await;
-        let times = texts.iter().filter(|said| *said == sent).count();
-        assert_eq!(times, 1, "{answer}, {limit}: {texts:?}");
+        // The chat gets the text a moment after the answer.
+        let times = async || {
+            let texts = rig.user_texts(id).await;
+            texts.iter().filter(|said| *said == sent).count()
+        };
+        wait_for("the text", || async { (times().await > 0).then_some(()) }).await;
+        rig.wait_state(id, &SessionState::Idle).await;
+        assert_eq!(times().await, 1, "{answer}, {limit}");
         // The harness of a handoff has no agent name here.
         let agent = sessions.get(id).await.unwrap().harness.agent;
         assert_eq!(agent.is_none(), answer.ends_with("new"), "{answer}");
