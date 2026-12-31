@@ -10540,7 +10540,9 @@ impl Actor {
         {
             // A missing native model can mean several pipeline models. Keep
             // that ambiguity instead of relabeling consumption as one model.
-            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == active.model {
+            // A helper, a fallback or a refused change ran another model: no effort.
+            let set = self.live.handle.resolved_model(active.model.as_deref());
+            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == set {
                 tokens.effort.clone_from(&active.effort);
             }
         }

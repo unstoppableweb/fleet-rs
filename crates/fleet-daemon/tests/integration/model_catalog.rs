@@ -53,6 +53,14 @@ while IFS= read -r line; do
       id=${line#*\"request_id\":\"}
       id=${id%%\"*}
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Use the default model","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus","description":"Opus 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet","description":"Efficient for routine tasks","supportsEffort":true,"supportedEffortLevels":["low","medium","high"]},{"value":"haiku","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku","description":"Fastest for quick answers"}]}}}\n' "$id" ;;
+    *'"type":"user"'*)
+      # A whole turn on the model the prompt names, `+helper` with a second one.
+      ran=${line#*ran=}
+      ran=${ran%%;*}
+      helper=
+      case "$line" in *+helper*) helper=',"claude-haiku-4-5-20251001":{"inputTokens":1,"outputTokens":1}' ;; esac
+      printf '{"type":"system","subtype":"init","model":"%s"}\n' "$ran"
+      printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","modelUsage":{"%s":{"inputTokens":2,"outputTokens":3}%s}}\n' "$ran" "$helper" ;;
   esac
 done
 "#;
@@ -208,6 +216,97 @@ async fn the_learned_claude_models_survive_a_daemon_restart() {
     assert_eq!(after[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
     assert!(after[0].is_default);
     second.shutdown().await;
+}
+
+/// Runs one turn in a session set to `model` with effort `high`, for each
+/// `(model, prompt)`, and gives the model and the effort its usage says.
+async fn turn_attribution(turns: &[(Option<&str>, &str)]) -> Vec<(Option<String>, Option<String>)> {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cwd = root.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let kernel = open(&Paths::new(root.join("fleet")), stand_in(&root)).await;
+    let ctx = RequestCtx::internal();
+    let mut seen = Vec::new();
+    for (model, prompt) in turns {
+        let request = CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
+            speed: None,
+            mcp_servers: None,
+            harness: HarnessRef::new(HarnessKind::Claude),
+            worktree: None,
+            cwd: Some(cwd.clone()),
+            model: model.map(Into::into),
+            reasoning_effort: Some("high".into()),
+            permission_mode: None,
+            endpoint: None,
+            title: None,
+            no_endpoint: false,
+            plugins: None,
+            disabled_skills: Vec::new(),
+            initial_prompt: None,
+        };
+        let session = kernel.sessions.create(&ctx, request).await.unwrap().id;
+        let input = fleet_core::event::TurnInput::text(*prompt);
+        let turn = kernel
+            .sessions
+            .send_turn(&ctx, session, input)
+            .await
+            .unwrap();
+        wait::turn_ended(&kernel, session, turn).await;
+        let page = fleet_protocol::PageRequest::default();
+        let mut usage = kernel.sessions.usage(session, page).await.unwrap();
+        let tokens = usage
+            .turns
+            .items
+            .remove(0)
+            .usage
+            .expect("the turn has a usage");
+        seen.push((tokens.model.map(Into::into), tokens.effort.map(Into::into)));
+    }
+    kernel.shutdown().await;
+    seen
+}
+
+fn said(model: Option<&str>, effort: Option<&str>) -> (Option<String>, Option<String>) {
+    (model.map(Into::into), effort.map(Into::into))
+}
+
+/// Claude reports the full name of the model, whatever name the session is set by.
+#[tokio::test]
+async fn a_turn_on_the_model_of_its_session_says_the_effort() {
+    let seen = Box::pin(turn_attribution(&[
+        (Some("claude-opus-5-5"), "ran=claude-opus-5-5;"),
+        (Some("opus"), "ran=claude-opus-5-5;"),
+        (Some("sonnet"), "ran=claude-sonnet-5-5;"),
+        (Some("opus[1m]"), "ran=claude-opus-5-5;"),
+        (None, "ran=claude-opus-5-5;"),
+    ]))
+    .await;
+    let opus = said(Some("claude-opus-5-5"), Some("high"));
+    let sonnet = said(Some("claude-sonnet-5-5"), Some("high"));
+    assert_eq!(
+        seen,
+        [opus.clone(), opus.clone(), sonnet, opus.clone(), opus]
+    );
+}
+
+/// A fallback, a refused model change or a second model: no effort is right.
+#[tokio::test]
+async fn a_turn_on_another_model_than_its_session_says_no_effort() {
+    let seen = Box::pin(turn_attribution(&[
+        (Some("opus"), "ran=claude-sonnet-5-5;"),
+        (Some("claude-opus-5-5"), "ran=claude-sonnet-5-5;"),
+        (None, "ran=claude-sonnet-5-5;"),
+        (Some("opus"), "ran=claude-opus-5-5;+helper"),
+    ]))
+    .await;
+    let sonnet = said(Some("claude-sonnet-5-5"), None);
+    assert_eq!(
+        seen,
+        [sonnet.clone(), sonnet.clone(), sonnet, said(None, None)]
+    );
 }
 
 #[tokio::test]

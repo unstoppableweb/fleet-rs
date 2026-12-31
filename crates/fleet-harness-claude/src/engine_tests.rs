@@ -2325,6 +2325,34 @@ async fn the_initialize_answer_feeds_the_model_cache() {
 }
 
 #[tokio::test]
+async fn a_model_setting_has_the_name_that_usage_reports_use() {
+    let mut rig = rig(RigOptions::default());
+    let (request, open) = begin_append_initialize(&mut rig).await;
+    let models = json!({"models": [
+        {"value": "default", "resolvedModel": "claude-opus-5-5[1m]"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-5"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5"},
+        {"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-4-6[1m]"}
+    ]});
+    rig.cli.ack(&request, models).await;
+    open.await.unwrap().unwrap();
+    for (set, reported) in [
+        // The full name ends with a context size.
+        (None, "claude-opus-5-5"),
+        // The list has no entry with the context size.
+        (Some("opus[1m]"), "claude-opus-5-5"),
+        // It has one, for another version than the plain name.
+        (Some("sonnet[1m]"), "claude-sonnet-4-6"),
+        (Some("sonnet"), "claude-sonnet-5-5"),
+        // Not in the list.
+        (Some("claude-fable-5-1[1m]"), "claude-fable-5-1"),
+    ] {
+        let name = rig.session.resolved_model(set);
+        assert_eq!(name.as_deref(), Some(reported), "{set:?}");
+    }
+}
+
+#[tokio::test]
 async fn the_first_prompt_reaches_the_transcript_before_native_init() {
     let mut rig = rig(RigOptions::default());
     let (request, open) = begin_append_initialize(&mut rig).await;

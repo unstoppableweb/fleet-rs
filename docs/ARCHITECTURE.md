@@ -2531,7 +2531,8 @@ remain unknown. Process-local result indices reject duplicate delivery. Late res
 abandoned Claude turns persist the baseline without ending another turn. These
 native estimates exclude helper calls outside the query pipeline. Mixed models
 remain unknown. Effort is the selected main-loop effort when the reported model
-matches the selected model. Codex computes per-turn differences from
+matches the selected model. The `initialize` answer of the running process gives the
+full name of a model that is selected by a short name, or by none. Codex computes per-turn differences from
 native cumulative counters. It suppresses duplicate snapshots, rejects stale
 turn reports while advancing the cumulative baseline, and uses the latest response after a native counter reset or on
 the first report after resume. Its session actor captures resolved model and
