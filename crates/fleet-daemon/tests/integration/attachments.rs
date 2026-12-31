@@ -544,6 +544,34 @@ async fn promotion_uses_the_selected_entry() {
     assert_eq!(retained, [b"other"]);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn promotion_uses_the_selected_entry() {
+    let (root, id) = (TempDir::new().unwrap(), SessionId::new());
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    store.set_claim_hook(|p, iso| {
+        if !iso {
+            std::fs::rename(p, p.with_extension("saved")).unwrap();
+            write_private(p, b"other");
+        }
+    });
+    let up = store.stage(id, "note".into(), b"first".into());
+    let up = up.await.unwrap().path;
+    let req = TurnInput::text("note").with_attachments([AttachmentRequest::new(&up)]);
+    let err = store.resolve(id, req).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read(up.with_extension("saved")).unwrap(), b"first");
+    assert_eq!(std::fs::read(&up).unwrap(), b"other");
+    let dir = store.session_dir(id);
+    assert!(!dir.join("note").exists());
+    for e in std::fs::read_dir(dir.join(".operations")).unwrap() {
+        let p = e.unwrap().path();
+        let (ext, name) = (p.extension(), p.file_name().unwrap().to_string_lossy());
+        assert!(ext.is_some_and(|x| x.eq_ignore_ascii_case("json")));
+        assert!(name.starts_with(".fleet-op-"));
+    }
+}
+
 #[tokio::test]
 async fn promotion_preserves_occupied_entries() {
     let root = TempDir::new().unwrap();
@@ -968,6 +996,37 @@ async fn cleanup_keeps_the_later_entry() {
     assert_eq!(std::fs::read(note).unwrap(), [2]);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn cleanup_keeps_the_later_entry() {
+    fn swap_on(p: &Path, c: bool, want: bool) {
+        if c == want && p.is_file() {
+            std::fs::rename(p, p.with_file_name("prior")).unwrap();
+            write_private(p, &[2]);
+        }
+    }
+    let hooks: [fn(&Path, bool); 2] = [|p, c| swap_on(p, c, false), |p, c| swap_on(p, c, true)];
+    for hook in hooks {
+        let (root, id) = (TempDir::new().unwrap(), SessionId::new());
+        let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+        let note = staged_file(&store, id, "note", 1).await;
+        mark_old(&note);
+        store.set_claim_hook(hook);
+        store.sweep_for_test(None, |_| true).await;
+        let att = store.session_dir(id).parent().unwrap().to_owned();
+        assert_eq!(std::fs::read(att.join("prior")).unwrap(), [1]);
+        let mut claims = Vec::new();
+        for e in std::fs::read_dir(&att).unwrap() {
+            let e = e.unwrap();
+            if e.file_name().to_string_lossy().starts_with(".claim-") {
+                claims.push(std::fs::read(e.path()).unwrap());
+            }
+        }
+        assert_eq!(claims, [vec![2]]);
+        assert!(!note.exists());
+    }
+}
+
 #[tokio::test]
 async fn cleanup_keeps_other_names() {
     let root = TempDir::new().unwrap();
@@ -1077,18 +1136,73 @@ async fn a_folder_that_goes_takes_no_send() {
     assert!(!note.exists() && LOCKED.load(Ordering::Relaxed));
 }
 
-// Windows pins the open directory handle without FILE_SHARE_DELETE during the sweep.
+// Tests Unix mid-gone swap; Windows twin swaps at claim after child handles close.
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_session_snapshot() {
     check_cleanup_snapshot(false).await;
 }
 
-// Windows pins the open directory handle without FILE_SHARE_DELETE during the sweep.
+// Tests Unix mid-gone swap; Windows twin swaps at claim after child handles close.
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_root_snapshot() {
     check_cleanup_snapshot(true).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cleanup_contract_session_snapshot() {
+    check_cleanup_snapshot(false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cleanup_contract_root_snapshot() {
+    check_cleanup_snapshot(true).await;
+}
+
+#[cfg(windows)]
+async fn check_cleanup_snapshot(r: bool) {
+    fn swap(p: &Path, iso: bool, root: bool) {
+        if !iso && p.is_dir() {
+            let tgt = if root { p.parent().unwrap() } else { p };
+            let stg = p.join("staged");
+            let leaf = std::fs::read_dir(&stg).unwrap().next().unwrap().unwrap();
+            std::fs::rename(tgt, tgt.with_file_name("previous")).unwrap();
+            fleet_core::win_ipc_acl::create_missing_private_dirs(&stg).unwrap();
+            write_private(&stg.join(leaf.file_name()), &[3]);
+        }
+    }
+    let (root, held, id) = (TempDir::new().unwrap(), SessionId::new(), SessionId::new());
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let mut wait = staged_file(&store, held, "open", 1).await;
+    let note = staged_file(&store, id, "note", 2).await;
+    let mut obs = store.session_dir(id).canonicalize().unwrap();
+    if r {
+        assert!(obs.pop());
+    }
+    let saved = obs.with_file_name("previous");
+    let orig = saved.join(note.strip_prefix(&obs).unwrap());
+    if r {
+        wait = saved.join(wait.strip_prefix(&obs).unwrap());
+    }
+    let hooks: [fn(&Path, bool); 2] = [|p, i| swap(p, i, false), |p, i| swap(p, i, true)];
+    store.set_claim_hook(hooks[usize::from(r)]);
+    let keep = move |cand| {
+        assert_eq!(cand, id);
+        assert!(std::fs::rename(&obs, &saved).is_err());
+        false
+    };
+    assert_eq!(store.sweep_for_test(Some(held), keep).await, 0);
+    assert_eq!(std::fs::read(&note).unwrap(), [3]);
+    assert_eq!(std::fs::read(orig).unwrap(), [2]);
+    assert_eq!(std::fs::read(wait).unwrap(), [1]);
+    if !r {
+        store.set_claim_hook(|_, _| {});
+        assert_eq!(store.sweep_for_test(Some(held), |_| false).await, 1);
+        assert!(!note.exists());
+    }
 }
 
 #[cfg(unix)]
