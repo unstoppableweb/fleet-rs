@@ -661,10 +661,8 @@ Destructive (confirm with the user first):
   before the reset. When Fleet cannot find out in 10 seconds which programs work in it, the reuse
   is refused and nothing is reset or deleted, but programs can have got TERM or KILL. Try again
   later with `worktree`. `force` does not help. When the folder was replaced meanwhile, the reuse is
-  refused, too: look at the folder first. On Windows, reuse detects active or unverifiable same-user
-  checkout holders,
-  reports each PID and executable image name, and returns conflict without terminating
-  processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
+  refused, too: look at the folder first. On Windows, worktree reuse returns `unsupported`.
+  A named checkout must be recycled and unchanged since, and no file that Git ignores
   may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
   `worktree` it takes the most recently recycled one. `force` without `worktree` is refused for everybody,
   also for the person: the answer names the folder that it would have taken. Requires the `worktree.reuse` daemon

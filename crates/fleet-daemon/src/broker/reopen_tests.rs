@@ -6281,6 +6281,50 @@ async fn the_worktree_goes(way: &str) {
         wait_for("the recovery", async || waits().then_some(())).await;
         guarded_mail(&rig, to, sender, "held note");
         drop(order);
+    } else if cfg!(windows) && way == "reuse" {
+        use crate::worktrees::{ReuseRequest, creation_origin};
+        use fleet_store::{WriteCmd, delegations::count_in_tree};
+        const MSG: &str = "Fleet can't reuse a worktree on Windows yet. Create a new one.";
+        const UNSUP: fleet_protocol::ErrorCode = fleet_protocol::ErrorCode::Unsupported;
+        Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
+        assert!(!send_removal_mail(&rig, sender, to).await.is_error);
+        let (store, now) = (&rig.kernel.deps.store, Timestamp::now());
+        let op = serde_json::from_value(json!({"id": fleet_core::OperationId::new(),
+            "kind": "worktree.reuse", "idempotency_key": "worktree.reuse:k1",
+            "state": "succeeded", "data": {"worktree": id}, "created_at": now, "updated_at": now}))
+        .unwrap();
+        store.write(WriteCmd::UpsertOperation(op)).await.unwrap();
+        let mut keyed = ctx.clone();
+        keyed.meta.idempotency_key = Some("k1".into());
+        for (c, force) in [(&ctx, false), (&ctx, true), (&keyed, false)] {
+            let p = json!({"project": project, "worktree": id, "force": force});
+            let r = serde_json::from_value(json!({"method": "reuse_worktree", "params": p}));
+            let e = Box::pin(rig.kernel.handle(c, r.unwrap())).await;
+            let e = e.unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), (UNSUP, MSG));
+        }
+        let args = json!({"prompt": "work", "worktree": "reuse"});
+        let (is_err, out) = Box::pin(call_tool(&rig, sender, "fleet_delegate", args)).await;
+        let e = &out["error"];
+        assert!(is_err && e["code"] == "capability_unavailable" && e["message"] == MSG);
+        let n = store.read(move |c| count_in_tree(c, sender)).await.unwrap();
+        let req = ReuseRequest {
+            project,
+            worktree: Some(id),
+            base_ref: None,
+            branch: None,
+            label: None,
+            create_if_none: false,
+            force: false,
+        };
+        let org = creation_origin(&ctx, fleet_core::model::CreationKind::Reuse);
+        let err = worktrees.reuse(&ctx, org, req).await.unwrap_err();
+        assert_eq!((err.code, err.message.as_str()), (UNSUP, MSG));
+        assert!(worktrees.get(id).await.unwrap().recyclable_since.is_some());
+        assert_eq!((n, mail_queue(&rig, to).len()), (0, 1));
+        assert_eq!(Box::pin(all_mail_notices(&rig, sender)).await, Vec::new());
+        Box::pin(rig.kernel.shutdown()).await;
+        return;
     } else if way == "reuse" {
         Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
         assert!(!send_removal_mail(&rig, sender, to).await.is_error);

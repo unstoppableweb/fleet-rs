@@ -2382,6 +2382,7 @@ impl Kernel {
                 create_if_none,
                 force,
             } => {
+                crate::worktrees::check_reuse_supported()?;
                 if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
                     Ok(S::Worktree(entry))
                 } else {
@@ -3620,6 +3621,7 @@ impl Kernel {
         req: crate::worktrees::ReuseRequest,
         admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
+        crate::worktrees::check_reuse_supported()?;
         if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
             return Ok(entry);
         }
