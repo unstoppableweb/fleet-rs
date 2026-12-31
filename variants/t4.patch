@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 015d43c38..50832bfbf 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -6144,7 +6144,7 @@ impl Actor {
+         self.last_input_n = now.max(self.last_input_n + 1);
+         // Kept from here, not from the proof: an item can come again when its record is gone.
+         // Also under the id that the notice of a lost start has (`held_input_notice`).
+-        let start = (kind == EchoKind::Start).then(|| ItemId::from_uuid(turn.as_uuid()));
++        let start = None::<ItemId>;
+         let ids = [Some(record.echo), start].into_iter().flatten();
+         let sources = ids.filter_map(|id| Some((id, record.source.clone()?)));
+         self.recent_sources.extend(sources);

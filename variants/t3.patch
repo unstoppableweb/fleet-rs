@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 015d43c38..54eb61a1e 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -6147,7 +6147,7 @@ impl Actor {
+         let start = (kind == EchoKind::Start).then(|| ItemId::from_uuid(turn.as_uuid()));
+         let ids = [Some(record.echo), start].into_iter().flatten();
+         let sources = ids.filter_map(|id| Some((id, record.source.clone()?)));
+-        self.recent_sources.extend(sources);
++        self.recent_sources.extend(sources.take(0));
+         let over = self.recent_sources.len().saturating_sub(MAX_RECENT_SOURCES);
+         self.recent_sources.drain(..over);
+         self.echoes_owed.push(Owed {

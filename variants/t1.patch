@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/items.rs b/crates/fleet-store/src/items.rs
+index 53fd23af8..7e0d5cb65 100644
+--- a/crates/fleet-store/src/items.rs
++++ b/crates/fleet-store/src/items.rs
+@@ -85,7 +85,7 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<ItemRow> {
+     item.order = Some(seq);
+     item.created_at = row.get::<_, Option<i64>>(3)?.map(Timestamp);
+     // The record is the proved one. Until it is stored, and if it never is, the item has its own.
+-    item.source = record_source(row)?.or(item.source);
++    item.source = record_source(row)?;
+     Ok(ItemRow {
+         seq,
+         item,
