@@ -574,6 +574,12 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn leave_line(&self, key: (SessionId, &'static str), line: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.left_mail.lock().entry(key).or_default().push(line);
+        }
+    }
+
     fn has_recovered_charge(&self, session: SessionId) -> bool {
         self.0
             .upgrade()

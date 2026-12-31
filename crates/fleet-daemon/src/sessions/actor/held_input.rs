@@ -426,7 +426,11 @@ impl Actor {
                 let told = format!("Message to {}{on} ({words}): {end}", self.id);
                 let notice = super::super::plugins::notice(Severity::Warning, code, told);
                 let env = Arc::clone(&self.env);
-                tokio::spawn(async move { env.post_notice(from, notice).await });
+                // At a stop the chat of the sender closes, too, and takes no notice.
+                match env.hooks().filter(|_| env.is_closing()) {
+                    Some(hooks) => hooks.leave_line((from, code), notice.message),
+                    None => _ = tokio::spawn(async move { env.post_notice(from, notice).await }),
+                }
             }
             Some(HeldText::Whole(text, files, _)) => {
                 message = format!("{message}\n{}", lost_text(&text, files));

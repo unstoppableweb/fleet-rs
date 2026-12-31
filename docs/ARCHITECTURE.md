@@ -1989,6 +1989,8 @@ daemon restart without a persisted counter or deleted-child records.
     later. The text is one for each session, outside the pool of held messages, at
     most as large as one input, until the chat shows it or the turn ends. A run of a
     delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
+    At a normal stop, the line for a session that sent a start, a steer or a held message goes
+    the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
     and it is never shown as a part of that text.
 - **Delegation** — parent/child link + run record, keyed by the child's

@@ -332,6 +332,9 @@ pub trait SessionHooks: Send + Sync + 'static {
     /// The agent of `parent` is to read `text` about its delegate, also in a run of its own.
     fn told_of_delegate(&self, _parent: SessionId, _text: String) {}
 
+    /// Fleet stops: the chat of the sender gets `line` when the chats have closed.
+    fn leave_line(&self, _sender_and_code: (SessionId, &'static str), _line: String) {}
+
     fn has_recovered_charge(&self, _session: SessionId) -> bool {
         false
     }
