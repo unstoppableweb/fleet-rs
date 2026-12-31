@@ -1,0 +1,20 @@
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -1452,6 +1452,8 @@
+     }
+     if prestart {
+         legacy::require_current_pending(conn, record)?;
++        let held_on_shutdown = record.reason.as_deref() == Some("daemon_restarted")
++            && ownership::followup::held(conn, record.child, Uuid::max())?.first().is_some();
+         let changed = conn.prepare_cached(
+             "INSERT INTO broker_delivery_generations
+               (parent_id, child_id, generation, state, data, operation, requested_report, receipt_report, report)
+@@ -1464,7 +1466,7 @@
+                                  AND disposition = 'storage_error')",
+         )?.execute(params![
+             record.parent.as_bytes(), record.child.as_bytes(), record.generation, data,
+-            operation, report, report && session_visibility(conn, record.parent)?.is_some(),
++            operation, report, report && !held_on_shutdown && session_visibility(conn, record.parent)?.is_some(),
+         ])?;
+         if changed == 1 {
+             return Ok(true);
