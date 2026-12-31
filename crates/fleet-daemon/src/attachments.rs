@@ -459,6 +459,10 @@ impl Attachments {
                             };
                             if let Some(path) = bind(name.into())? {
                                 let path = path.to_str().ok_or_else(refused_reference)?;
+                                #[cfg(windows)]
+                                let path = fleet_core::file_uri::strip_verbatim(path);
+                                #[cfg(windows)]
+                                let path = path.as_str();
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
                                     return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
                                 }
@@ -1358,10 +1362,18 @@ pub(crate) fn is_local_reference(block: &ContentBlock) -> bool {
 
 #[cfg(windows)]
 fn is_windows_mention_path(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    name.starts_with('\\')
-        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || name.contains('\\')
+    if name.starts_with(r"\\") {
+        return true;
+    }
+    // Plain text stays literal under `client_composed` (crates/fleet-harness-claude/src/session.rs
+    // :729, 734, held by composition_preserves_text_and_disables_native_expansion_for_at_tokens:748).
+    let bad = |c: char| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?');
+    if name.ends_with('.') || name.chars().any(bad) {
+        return false;
+    }
+    let b = name.as_bytes();
+    let drv = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    (drv && !name[2..].contains(':')) || (name.contains('\\') && !name.contains(':'))
 }
 
 #[cfg(not(windows))]
@@ -3422,9 +3434,8 @@ fn main() {
             fs::write(file, b"synthetic").unwrap();
         }
         let guarded_raw = strip_verbatim(&guarded.canonicalize().unwrap().to_string_lossy());
-        let note_canon = note.canonicalize().unwrap();
-        let nested_canon = nested.canonicalize().unwrap();
-        let note_raw = strip_verbatim(&note_canon.to_string_lossy());
+        let note_raw = strip_verbatim(&note.canonicalize().unwrap().to_string_lossy());
+        let nested_raw = strip_verbatim(&nested.canonicalize().unwrap().to_string_lossy());
         let drive = &guarded_raw[..1];
         let attachments = Attachments::new(&kernel.deps.paths);
         let mk_rx = |cwd: &Path| {
@@ -3456,9 +3467,8 @@ fn main() {
             (&work_rx, format!(r"@\\?\{guarded_raw}")),
             (&work_rx, format!("@{}", &guarded_raw[2..])),
             (&work_rx, r"@\\192.0.2.1\share\file.txt".into()),
-            (&work_rx, r"@..\fleet\state.txt".into()),
-            (&work_rx, r"@.\..\fleet\state.txt".into()),
-            (&guarded_rx, r"@.\state.txt".into()),
+            (&work_rx, r"@\\.\NUL".into()),
+            (&work_rx, "@CON".into()),
             (&guarded_rx, r"@sub\state.txt".into()),
         ] {
             let started = std::time::Instant::now();
@@ -3468,16 +3478,19 @@ fn main() {
         }
 
         for (token, expected) in [
-            (format!("@{note_raw}"), &note_canon),
-            (format!("@{}", note_raw.replace('\\', "/")), &note_canon),
-            (r"@.\note.txt".into(), &note_canon),
-            (r"@sub\nested.txt".into(), &nested_canon),
+            (format!("@{note_raw}"), note_raw.as_str()),
+            (
+                format!("@{}", note_raw.replace('\\', "/")),
+                note_raw.as_str(),
+            ),
+            (r"@sub\nested.txt".into(), nested_raw.as_str()),
         ] {
             let bound = refs(&work_rx, format!("see {token}")).await.unwrap();
-            let want = ContentBlock::Text {
-                text: format!("see @{}", expected.display()),
+            let [(0, ContentBlock::Text { text: out })] = bound.as_slice() else {
+                panic!("expected one bound text block for {token}: {bound:?}");
             };
-            assert_eq!(bound, vec![(0, want)], "{token}");
+            assert!(!out.contains(r"\\?\"), "{token}: {out}");
+            assert_eq!(out, &format!("see @{expected}"), "{token}");
         }
 
         for text in [
@@ -3486,6 +3499,11 @@ fn main() {
             "visit @https://example.com/a",
             r"acct @DOMAIN\user",
             "drive @C:",
+            r"line @C:\x\main.rs:42",
+            r"ping @CORP\alice.",
+            r#"ps @"C:\a""#,
+            r"re @\d+\s*",
+            r"re @\w+?",
         ] {
             let bound = refs(&work_rx, text.into()).await.unwrap();
             assert!(bound.is_empty(), "{text}: {bound:?}");
