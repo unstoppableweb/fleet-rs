@@ -10842,7 +10842,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
   A stop by `fleet session stop` first compares an agent that asks for it with the session.
-  The stop of an own delegate does not: the parent started this work, and a stop only takes
+  `fleet_delegate_stop` does not: the parent started this work, and a stop only takes
   something away. The comparison is
   with the mode that a live harness runs, else with the mode that the row shows. Such a
   tree stop compares each session of the tree before the first one changes, a tree
