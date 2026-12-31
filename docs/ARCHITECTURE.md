@@ -10654,14 +10654,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   After an unknown result Fleet does not send it again, also not
   under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
   of the sender reads the same text (see "Fleet's own lines"). The notice is
-  posted once, without a second try. If its write fails and the sender is a
+  posted once, without a second try, but at a stop a failed one comes again: in a
+  rare case the sender reads the same line two times. If its write fails and the sender is a
   delegate with an open run, only the log has a line. Queued mail is
   in memory only, and no start sends it again. At a normal stop, what still
   waits ends when the chats have closed (`tell_left_mail`), and the claim decides
   as at each other end. A sender gets one notice for each code, with a line for
   each message. These notices and those of the person's queued texts share one
   wait of 1 s. If that is too short, the log counts these notices, and how many
-  of them are not begun. After a crash there is no notice.
+  of them are not begun. A notice that a closing chat refuses while Fleet stops comes back
+  into this list (`Inner::leave_line`), and a post waits while another notice holds the chat.
+  Lost are the lines for a chat that opens or does not close in the limit of the stop, and those
+  that come after the list was read. After a crash there is no notice.
   So `fleet_send_message` looks at the shutdown mark
   (`Kernel::shutdown`) again under the lock of the queue. When it sees the mark,
   it queues nothing, and refuses the message with a retryable error that says

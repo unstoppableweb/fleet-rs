@@ -26213,6 +26213,8 @@ async fn a_stop_shows_a_queued_text_whose_chat_is_opening() {
             .await
     });
     mail_step("the chat opens", opening).await.unwrap();
+    lose_now(&rig, child, "a message");
+    tokio::spawn(async {}).await.unwrap();
     let kernel = Arc::clone(&rig.kernel);
     let stop = tokio::spawn(async move { kernel.shutdown().await });
     wait_for("the stop cancels its token", async || {
@@ -26224,6 +26226,8 @@ async fn a_stop_shows_a_queued_text_whose_chat_is_opening() {
     let broker = &rig.kernel.broker;
     let ready = futures::poll!(std::pin::pin!(broker.save_unsent(false))).is_ready();
     assert!(ready, "an opening chat costs nothing before the close");
+    // The notice of a lost message does not wait for the chat: the end of the stop writes it.
+    assert_eq!(rig.inner().left_mail.lock().len(), 1);
     open.send(()).unwrap();
     let _ = resume.await.unwrap();
     stop.await.unwrap();
@@ -26233,6 +26237,8 @@ async fn a_stop_shows_a_queued_text_whose_chat_is_opening() {
         told[0].ends_with("Reason: Fleet stopped\n\nrefused"),
         "{told:?}"
     );
+    let told = stored_notices(&rig, child, &["held_turn_not_sent"]).await;
+    assert_eq!(told.len(), 1, "{told:?}");
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -39130,6 +39136,46 @@ async fn a_stop_tells_the_sender_of_a_start_without_a_proof() {
         assert!(attempts.try_recv().is_err(), "the message went again");
         Box::pin(rig.kernel.shutdown()).await;
     }
+}
+
+/// A message of `from` is lost: its notice begins now, or at a stop waits in the list.
+fn lose_now(rig: &Rig, from: SessionId, text: &str) {
+    let (inner, to) = (rig.inner(), SessionId::new());
+    guarded_mail(rig, to, from, text);
+    inner.close_mail(&mut inner.state.lock(), to, false);
+}
+
+/// Another notice holds the closed chat of the sender when Fleet stops. The notice that waits for the
+/// chat comes after it, and so does the one of the stop.
+#[tokio::test]
+async fn a_notice_at_a_stop_comes_after_the_one_that_holds_the_chat() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (sender, codes) = (rig.root().await, ["held_turn_not_sent"]);
+    rig.kernel.sessions.park(sender).await.unwrap();
+    // Without a stop, a notice for a deleted session ends, and nothing tries again.
+    let tasks = Arc::strong_count(rig.inner());
+    lose_now(&rig, SessionId::new(), "deleted");
+    let over = async || (Arc::strong_count(rig.inner()) <= tasks).then_some(());
+    wait_for("the end of the lost notice", over).await;
+
+    let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    lose_now(&rig, sender, "holds the chat");
+    let held = async || rig.kernel.sessions.has_slot(sender).then_some(());
+    wait_for("the first notice", held).await;
+    lose_now(&rig, sender, "waits");
+    // This runtime has one thread: the notice waits before this task ends.
+    tokio::spawn(async {}).await.unwrap();
+    rig.kernel.deps.shutdown.cancel();
+    lose_now(&rig, sender, "at the stop");
+    let now = tokio::time::Instant::now();
+    rig.inner().tell_left_mail(now).await;
+    tokio::spawn(async {}).await.unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    let all = async || stored_notices(&rig, sender, &codes).await.get(2).cloned();
+    wait_for("all three notices", all).await;
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// The user texts of `id` once one has `text`, which must be there one time.
