@@ -2053,6 +2053,7 @@ impl Kernel {
         // One read guard: a second one, taken behind a waiting recheck
         // writer, would deadlock on this fair lock.
         let leftovers = self.leftovers_snapshot();
+        let codex_threads = self.drivers.iter().find_map(|d| d.thread_problem());
         Ok(DaemonStatus {
             daemon: self.info.clone(),
             epoch: self.deps.bus.epoch(),
@@ -2102,6 +2103,7 @@ impl Kernel {
             earlier_children_total: leftovers.total,
             outside_callers_limited: leftovers.may_be_alive,
             earlier_registry_problem: leftovers.registry_problem,
+            codex_threads_problem: codex_threads.as_deref().map(bounded_text),
             agent_build_error: match &self.deps.config.agent_build {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
@@ -2342,7 +2344,7 @@ impl Kernel {
                 // covers ones that are only queued or opening.
                 if self.sessions.live_in_project(id) {
                     return Err(ServiceError::conflict(
-                        "sessions are live in this project; stop them first",
+                        "sessions are live in this project; end them when their work is finished, or let the person decide",
                     ));
                 }
                 self.projects.remove_as(id, force, &ctx.caller).await?;
@@ -2387,6 +2389,7 @@ impl Kernel {
                 create_if_none,
                 force,
             } => {
+                crate::worktrees::check_reuse_supported()?;
                 if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
                     Ok(S::Worktree(entry))
                 } else {
@@ -3231,8 +3234,9 @@ impl Kernel {
                     .await;
                 Ok(S::Plugin(entry))
             }
-            R::RemovePlugin { name } => {
-                let change = self.deps.plugins.remove(&name).await?;
+            R::RemovePlugin { name, delete_lists } => {
+                let plugins = &self.deps.plugins;
+                let change = plugins.remove_with_lists(&name, delete_lists).await?;
                 self.sessions
                     .plugins_catalog_changed(change.affected_sessions)
                     .await;
@@ -3624,6 +3628,7 @@ impl Kernel {
         req: crate::worktrees::ReuseRequest,
         admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
+        crate::worktrees::check_reuse_supported()?;
         if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
             return Ok(entry);
         }

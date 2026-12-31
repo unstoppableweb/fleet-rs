@@ -869,6 +869,7 @@ fn waiting(parent: &Session, child: SessionId, title: &str, wait: DelegationWait
         results: Vec::new(),
         notified: true,
         waiting_on: Some(wait),
+        silent: false,
     }
 }
 
@@ -880,12 +881,13 @@ fn deliver(app: &mut HeadlessApp, bodies: Vec<EventBody>) {
 }
 
 /// Renders the queued-delegate shots into `dir` and checks the rows on the
-/// way (through the real event path): `sidebar-queued-{rows,started}-{dark,light}.png`;
-/// returns the paths.
+/// way (through the real event path): `sidebar-queued-{rows,started}-{dark,light}.png`,
+/// then `sidebar-silent-{open,closed}-{dark,light}.png`; returns the paths.
 ///
 /// A working root has a working delegate, two delegations waiting for
 /// admission with no session yet (one for a live session, one for a slot of
 /// its tree) and a parked delegate whose follow-up waits for a live session.
+/// Last, the working and the parked delegate show no sign of work for hours.
 ///
 /// # Errors
 ///
@@ -901,7 +903,7 @@ pub fn render_queued_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     };
     let claude = || harness(HarnessKind::Claude, None);
     let root = fleet.add(None, "Refactor the auth module", claude(), running());
-    fleet.add(Some(root), "Map the call sites", claude(), running());
+    let map = fleet.add(Some(root), "Map the call sites", claude(), running());
     let parked = fleet.add(
         Some(root),
         "Bump the lockfile",
@@ -1019,7 +1021,70 @@ pub fn render_queued_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         "an admitted delegate's session row replaces its queued row",
     )?;
     shots(&mut app, dir, "queued-started", &mut out)?;
+
+    // 3. The working and the parked delegate show no sign of work: each row
+    //    has the mark, then the closed row that hides one.
+    let silent = |child, title| {
+        let mut record = waiting(&root_row, child, title, DelegationWait::Other);
+        record.waiting_on = None;
+        record.status = DelegationStatus::Running;
+        record.phase = DelegationPhase::Idle;
+        record.silent = true;
+        EventBody::DelegationUpserted(record)
+    };
+    let events = vec![
+        silent(map, "Map the call sites"),
+        silent(parked, "Bump the lockfile"),
+    ];
+    deliver(&mut app, events);
+    let (top, group) = (NodeKey::Session(root), NodeKey::IdleGroup(root));
+    let (busy, idle) = (NodeKey::Session(map), NodeKey::Session(parked));
+    let marked = |app: &mut HeadlessApp, rows: &[NodeKey], bare: &[NodeKey]| -> Result<()> {
+        for &key in rows {
+            silence_tip(app, key)?.with_context(|| format!("no mark on {key:?}"))?;
+        }
+        for &key in bare {
+            let none = silence_tip(app, key)?.is_none();
+            expect(none, &format!("{key:?} has a mark"))?;
+        }
+        Ok(())
+    };
+    marked(&mut app, &[busy, idle], &[top, group])?;
+    let x = silence_tip(&mut app, busy)?.context("no mark")?;
+    let y = app.mark_row_y(busy)?;
+    app.rich_tip_at(x, y);
+    let path = dir.join("sidebar-tip-silent-dark.png");
+    app.screenshot(&path)?;
+    out.push(path);
+    app.rich_tip_at(TIP_AWAY.0, TIP_AWAY.1);
+    shots(&mut app, dir, "silent-open", &mut out)?;
+    toggle(&mut app, group);
+    app.settle();
+    marked(&mut app, &[busy, group], &[top])?;
+    shots(&mut app, dir, "silent-closed", &mut out)?;
+    toggle(&mut app, top);
+    app.settle();
+    marked(&mut app, &[top], &[])?;
     Ok(out)
+}
+
+/// A pointer position on the detail page, away from every row.
+const TIP_AWAY: (f32, f32) = (760.0, 320.0);
+
+/// Where the pointer shows the `No sign of work` tooltip on `key`'s row, if it
+/// has the mark. Sweeps the marks at the row's right.
+fn silence_tip(app: &mut HeadlessApp, key: NodeKey) -> Result<Option<f32>> {
+    let y = app.mark_row_y(key)?;
+    let mut x = 377.0;
+    while x > 200.0 {
+        if let Some(tip) = app.rich_tip_at(x, y)
+            && tip.title().map(AsRef::as_ref) == Some("No sign of work")
+        {
+            return Ok(Some(x));
+        }
+        x -= 3.0;
+    }
+    Ok(None)
 }
 
 /// The `Queued` tooltip of `key`'s row: where the pointer showed it, and the

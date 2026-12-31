@@ -17,6 +17,7 @@ use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
 use crate::background::BackgroundTask;
+use crate::event::ContentBlock;
 use crate::ids::ItemId;
 use crate::model::{HarnessKind, HarnessRef, NativeRef};
 use crate::time::Timestamp;
@@ -417,6 +418,34 @@ impl InputOrigin {
     }
 }
 
+/// Heads the delegate reports that fleet puts in front of another input.
+/// Stored transcripts hold both marks: after a new wording, find these, too.
+pub const HELD_NOTICE_MARK: &str = "[delegate update]";
+/// Starts the header of an agent message; the sender's id and `]` follow.
+pub const MAIL_MARK: &str = "[message from agent session ";
+/// The note fleet adds, as one last text block, to every input it sends a
+/// session in Focus Mode. It never enters the send record.
+pub const FOCUS_NOTE: &str = "<fleet-focus>Focus Mode is on: the person sees only fleet_send_focused_response. Use it for anything that needs their attention and for replies they asked for.</fleet-focus>";
+
+/// Splits a user message into the text of the reports and agent messages that
+/// fleet put in front of it, and the message itself. A person sends one text
+/// block, so a marked block is fleet's only when another text follows it:
+/// files and the Focus Mode note do not count, they also follow a typed mark.
+#[must_use]
+pub fn split_held(mut content: &[ContentBlock]) -> (String, &[ContentBlock]) {
+    let mut held = String::new();
+    while let [ContentBlock::Text { text }, rest @ ..] = content
+        && rest
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text != FOCUS_NOTE))
+        && (text.starts_with(HELD_NOTICE_MARK) || text.starts_with(MAIL_MARK))
+    {
+        held.push_str(text);
+        content = rest;
+    }
+    (held, content)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSettings {
     pub mode: Option<CompactString>,
@@ -689,6 +718,14 @@ fn clipped(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::background::BackgroundKind;
+
+    #[test]
+    fn a_typed_mark_before_the_focus_note_stays_the_persons() {
+        for mark in [HELD_NOTICE_MARK, MAIL_MARK] {
+            let blocks = [mark, FOCUS_NOTE].map(|text| ContentBlock::Text { text: text.into() });
+            assert_eq!(split_held(&blocks), (String::new(), &blocks[..]));
+        }
+    }
 
     /// Consent is by token alone: two tasks with the same harness id and the
     /// same start time are told apart by the token the daemon gave each.

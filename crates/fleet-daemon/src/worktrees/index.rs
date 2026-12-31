@@ -185,6 +185,7 @@ impl ProjectGroups {
 /// the duration of a lookup or an in-place update, never across `.await`.
 #[derive(Debug, Default)]
 pub(super) struct Index {
+    pub(super) admin_changed: std::sync::Arc<tokio::sync::Notify>,
     by_id: HashMap<WorktreeId, Entry>,
     projects: HashMap<ProjectId, ProjectIdx>,
     groups: HashMap<ProjectId, ProjectGroups>,
@@ -666,6 +667,7 @@ impl Index {
             project.by_admin.insert(name.clone(), id);
         }
         entry.admin = admin;
+        self.admin_changed.notify_waiters();
     }
 
     /// Drops a worktree. Returns whether its project has no *owned*
@@ -673,6 +675,7 @@ impl Index {
     pub(super) fn remove(&mut self, id: WorktreeId) -> Option<(Entry, bool)> {
         self.clear_diff_dependency(id);
         let entry = self.by_id.remove(&id)?;
+        self.admin_changed.notify_waiters();
         self.set_worktree_group(entry.row.project_id, id, None);
         if entry.row.origin == WorktreeOrigin::Owned {
             self.owned_paths.remove(&entry.row.path);

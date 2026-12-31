@@ -232,7 +232,21 @@ pub(super) async fn open_session(
         (direct.is_some() || launch.is_some()).then(|| Arc::clone(&p.env.deps.plugins));
     let store =
         (existing.is_some() || launch.is_some() || direct.is_some()).then(|| p.env.store().clone());
+    // A second open has a notice of its caller, and a delegate has its report.
+    let new = p.is_new && p.session.parent.is_none();
+    let first = p.first_turn.as_ref().filter(|_| new);
+    let prompt = first.map(|turn| (Arc::clone(&p.env), turn.preflight_input.clone()));
     let result = Box::pin(open_session_inner(p, launch_guard, direct.clone())).await;
+    if let Some(((env, prompt), error)) = prompt.zip(result.as_ref().err().cloned()) {
+        // No actor came up, so the agent never got it.
+        let notice = initial_prompt_failed(&error.not_sent(), &prompt);
+        let tell = tokio::spawn(async move { env.post_notice(id, notice).await });
+        // If the store hangs, the sender reads the error first, and the write goes on.
+        let told = tokio::time::timeout(Duration::from_secs(5), tell).await;
+        if !matches!(told, Ok(Ok(Ok(())))) {
+            tracing::warn!(session = %id, ?told, "a lost first prompt is not in the chat yet");
+        }
+    }
     if let Some(store) = store {
         let direct_attempt = direct.and_then(|attempt| attempt.lock().take());
         let released = if let Some(existing) = existing {

@@ -41,7 +41,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
-use fleet_core::handoff::InputOrigin;
+use fleet_core::handoff::{HELD_NOTICE_MARK, InputOrigin, MAIL_MARK};
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
@@ -77,11 +77,6 @@ const RESUME_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Failed resumes after which the delegation fails.
 pub(super) const MAX_RESUME_RETRIES: u32 = 8;
 const RECEIVER_READ_BUDGET: Duration = Duration::from_secs(5);
-
-/// Heads the completion notices that ride in front of a turn somebody else
-/// started (see [`Inner::prepare_turn`]), like `mail_text`'s header does for
-/// an agent message. A notice that is a turn of its own needs none.
-const HELD_NOTICE_MARK: &str = "[delegate update]";
 
 /// Ends the turn that a message starts in the open run of a delegate.
 pub(super) const OPEN_TASK: &str = "Your own task is still open; the last thing you say goes to the agent that waits for you, so repeat its result if you have one already.";
@@ -710,6 +705,7 @@ impl Inner {
             let mut redo = false;
             if let Some(n) = st.notices_in(parent, life) {
                 n.delivering = false;
+                n.park_lines.clear();
                 redo = std::mem::take(&mut n.redo);
                 n.waiting_for_busy_steer = outcome == Delivery::BusyCodex;
                 redo |= matches!(outcome, Delivery::BusyCodex | Delivery::BeforeWindow);
@@ -1034,6 +1030,8 @@ impl Inner {
                         n.hold_all();
                     }
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                    let lines = entries.iter().filter(|e| e.told.is_some());
+                    n.park_lines = lines.cloned().collect();
                     // A second steer could end without an echo, too: a repeat waits for a turn.
                     let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
                     n.restore(entries.extract_if(.., repeat).collect());
@@ -1769,8 +1767,8 @@ impl Inner {
         }
         let mut lead = String::new();
         if !entries.is_empty() {
-            // Marked, so the agent can tell what fleet reports from what the
-            // person typed after it.
+            // Marked, so the agent and the app can tell what fleet reports from
+            // what the person typed after it. A turn of its own needs no mark.
             lead.push_str(HELD_NOTICE_MARK);
             lead.push('\n');
             lead.push_str(&self.report_batch(&entries, kids));
@@ -2218,7 +2216,7 @@ impl Drop for MailWorker {
 
 /// The text a recipient sees for an agent message.
 fn mail_text(from: &SessionId, text: &str) -> (String, usize) {
-    let mut message = format!("[message from agent session {from}]\n");
+    let mut message = format!("{MAIL_MARK}{from}]\n");
     let start = message.len();
     message.push_str(text);
     (message, start)
@@ -2331,6 +2329,7 @@ impl Claim {
                 let mut redo = false;
                 match (st.notices.get_mut(&self.session), current, delivered) {
                     (Some(n), true, true) => {
+                        n.park_lines.clear();
                         if !self.sender_releases {
                             n.delivering = false;
                             redo = std::mem::take(&mut n.redo);
@@ -2481,6 +2480,8 @@ impl TurnClaim for Claim {
             let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let lost = self.lost;
             let own = self.sender_releases;
+            let line = self.entries.iter().any(|e| e.told.is_some());
+            let line_life = self.life.filter(|_| own && line);
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
@@ -2498,9 +2499,14 @@ impl TurnClaim for Claim {
                         && (!own || !inner.sessions.limited(parent))
                         && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
-                        && match &mail {
-                            Some(mail) => mail.writer_admitted(operation, fence),
-                            None => fence.claim(),
+                        && match (&mail, line_life) {
+                            (Some(mail), _) => mail.writer_admitted(operation, fence),
+                            (None, Some(life)) => inner
+                                .state
+                                .lock()
+                                .notices_in(parent, life)
+                                .is_some_and(|_| fence.claim()),
+                            (None, None) => fence.claim(),
                         }
                 },
                 self.inner.deps.shutdown.cancelled(),
@@ -2513,7 +2519,6 @@ impl TurnClaim for Claim {
                 ));
             }
             let refused = matches!(verdict, InputCommit::Rejected | InputCommit::Refused(_));
-            let line = self.entries.iter().any(|e| e.told.is_some());
             if self.sender_releases && line && !refused {
                 self.inner.state.lock().told_turns.insert(parent, turn);
             }

@@ -46,6 +46,7 @@ draft state, fork, file diff, repository)?
 | Harness change pending       | `TriangleAlert`, `Sm`, warning ink     |
 | Harness handoff in history   | `ArrowRightLeft`, `Sm`, muted or error ink |
 | Background work inside a collapsed row | `Clock`, `fg_tertiary`, `Xs` (a roll-up mark after the title; the `Waiting` state itself is a dot) |
+| Delegate with no sign of work for hours | `TriangleAlert`, `Xs`, `fg_warning` (after the title, also on a closed row above it) |
 | A background task's kind    | `Terminal` (shell), `Bot` (agent), `Network` (workflow), `Wrench` (other) |
 | A worktree or session another session created (origin gutter) | `Bot`, `Xs`, `fg_tertiary`, `fg_quaternary` once the creating session has ended or is not loaded; the tooltip names the creator |
 | A pinned worktree or session (pin gutter) | `Pin`, `Xs`, `fg_tertiary`; it takes the origin gutter's place, and its tooltip shows both marks, each with its icon |

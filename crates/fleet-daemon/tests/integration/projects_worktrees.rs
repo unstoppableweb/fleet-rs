@@ -1735,7 +1735,7 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
         .expect_err("cannot resolve root");
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("could not check its directory"));
-    assert!(err.message.contains("--force"));
+    assert!(err.message.contains("or let the person decide"));
     assert!(wt.path.join("README").is_file());
     svc.remove(wt.id, true).await?;
     assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
@@ -2079,7 +2079,7 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
         .expect_err("ownership is unproved");
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("not the checkout that fleet made"));
-    assert!(err.message.contains("--force"));
+    assert!(err.message.contains("or let the person decide"));
     assert!(held.join("README").is_file());
     assert_eq!(
         kernel.worktrees.get(wt.id).await?.state,
@@ -2105,7 +2105,7 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
     let dirty = svc.remove(wt.id, false).await.expect_err("ignored edit");
     assert!(dirty.message.contains("uncommitted changes"));
-    assert!(dirty.message.contains("--force"));
+    assert!(dirty.message.contains("or let the person decide"));
 
     git(&child, &["commit", "-qam", "local"])?;
     let head = git(&child, &["rev-parse", "HEAD"])?;
@@ -2113,7 +2113,7 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     let modules = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "modules"])?);
     let kept = svc.remove(wt.id, false).await.expect_err("local commit");
     assert!(kept.message.contains("submodule"));
-    assert!(kept.message.contains("--force"));
+    assert!(kept.message.contains("or let the person decide"));
     assert_eq!(git(&modules.join("child"), &["rev-parse", "HEAD"])?, head);
     std::fs::rename(modules, env.root.join("saved"))?;
     svc.remove(wt.id, false).await?;
@@ -2166,7 +2166,7 @@ async fn removal_requires_force_for_files_in_an_unfilled_submodule() -> TestResu
             let folder = if case == "link" { "modules" } else { "child" };
             let text = format!("/{folder}. Move its files out");
             assert!(kept.contains(&text), "{case}: {kept}");
-            assert!(kept.contains("--force"), "{case}: {kept}");
+            assert!(kept.contains("or let the person decide"), "{case}: {kept}");
             assert_eq!(child.join("note").exists(), case == "file");
             svc.remove(wt.id, true).await?;
         } else {
@@ -2417,6 +2417,7 @@ async fn a_removal_sees_the_programs_in_its_checkout() -> TestResult {
     let refused = svc.remove(first.id, false).await.expect_err("a job works");
     assert_eq!(refused.code, ErrorCode::Conflict);
     says(&refused.message, &format!("(pid {}). Wait", job.pid));
+    says(&refused.message, "end, or let the person decide");
     assert!(first.path.join("README").exists());
     assert_eq!(svc.get(first.id).await?.state, WorktreeState::Ready);
     let forced = svc.remove(first.id, true).await?.unwrap_or_default();
@@ -2526,6 +2527,115 @@ async fn list_pages_across_projects() -> TestResult {
 }
 
 #[tokio::test]
+async fn restart_recovers_create_under_a_linked_project_directory() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let root = &env.paths.worktrees;
+    let storage = root.join("project-storage");
+    std::fs::create_dir(&storage)?;
+    std::os::unix::fs::symlink(&storage, root.join(project.slug.as_str()))?;
+    let ctx = Env::ctx(Some("linked"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let wt = entry.worktree;
+    rewind_create(&env.kernel, "linked", &wt).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    let recovered = kernel.worktrees.get(wt.id).await?;
+    assert_eq!(recovered.state, WorktreeState::Ready);
+    assert!(kernel.worktrees.observe_checkout(wt.id, || {}).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_keeps_registrations_after_linking_a_moved_project_directory() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ready = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&ready.path, &["rev-parse", "--absolute-git-dir"])?);
+    let ctx = Env::ctx(Some("moved"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let creating = entry.worktree;
+    rewind_create(&env.kernel, "moved", &creating).await?;
+    let relative_links = |row: &Worktree| -> TestResult<PathBuf> {
+        let dir = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        let forward = dir.strip_prefix(&env.paths.home)?;
+        let back = row.path.strip_prefix(&env.paths.home)?;
+        let link = format!("gitdir: ../../../{}\n", forward.display());
+        std::fs::write(row.path.join(".git"), link)?;
+        let link = format!("../../../../{}/.git\n", back.display());
+        std::fs::write(dir.join("gitdir"), link)?;
+        Ok(dir)
+    };
+    let interrupted = async |key: &str| -> TestResult<(Worktree, PathBuf)> {
+        let ctx = Env::ctx(Some(key));
+        let entry = service.create(&ctx, project.id, None, None, None).await?;
+        let dir = relative_links(&entry.worktree)?;
+        rewind_create(&env.kernel, key, &entry.worktree).await?;
+        Ok((entry.worktree, dir))
+    };
+    let relative_ready = env.create_wt(project.id).await?.worktree;
+    let ready_dir = relative_links(&relative_ready)?;
+    let (relative, relative_dir) = interrupted("relative").await?;
+    let (redirected, redirected_dir) = interrupted("redirected").await?;
+    let folder = creating.path.parent().unwrap();
+    let moved = folder.with_extension("moved");
+    std::fs::rename(folder, &moved)?;
+    std::os::unix::fs::symlink(&moved, folder)?;
+    let other = folder.with_extension("other");
+    std::fs::create_dir(&other)?;
+    let target = other.join(redirected.path.file_name().unwrap());
+    std::fs::rename(&redirected.path, &target)?;
+    std::os::unix::fs::symlink(&target, &redirected.path)?;
+    assert_eq!(
+        fleet_git::attach::resolve_link(&redirected.path),
+        fleet_git::attach::CheckoutLink::GitDir(redirected_dir)
+    );
+    std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, creating.id).await?;
+    let recovered = kernel.worktrees.get(creating.id).await?;
+    assert_eq!(recovered.state, WorktreeState::Ready);
+    let name = kernel.worktrees.indexed_admin(ready.id).await?;
+    assert_eq!(name.as_deref(), admin.file_name().unwrap().to_str());
+    settled(&kernel, redirected.id).await?;
+    let state = kernel.worktrees.get(redirected.id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }), "{state:?}");
+    settled(&kernel, relative.id).await?;
+    let state = kernel.worktrees.get(relative.id).await?.state;
+    assert_eq!(state, WorktreeState::Ready);
+    for (row, dir) in [(relative, relative_dir), (relative_ready, ready_dir)] {
+        let name = kernel.worktrees.indexed_admin(row.id).await?;
+        assert_eq!(name.as_deref(), dir.file_name().unwrap().to_str());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_refuses_a_create_linked_to_another_mirror() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("foreign"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let wt = entry.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let name = admin.file_name().unwrap();
+    let foreign = env.root.join("foreign/worktrees").join(name);
+    std::fs::create_dir_all(&foreign)?;
+    let link = format!("gitdir: {}\n", foreign.display());
+    std::fs::write(wt.path.join(".git"), link)?;
+    rewind_create(&env.kernel, "foreign", &wt).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }), "{state:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_adopts_complete_create_with_relative_registration() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -2544,6 +2654,10 @@ async fn restart_adopts_complete_create_with_relative_registration() -> TestResu
     let edit = wt.path.join("later");
     std::fs::write(&edit, "keep")?;
     rewind_create(&env.kernel, "relative", &wt).await?;
+    let name = admin.file_name().unwrap().to_str().unwrap();
+    let stale = admin.with_file_name(format!("{name}-stale"));
+    std::fs::create_dir(&stale)?;
+    std::fs::copy(admin.join("gitdir"), stale.join("gitdir"))?;
     std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
     let (kernel, _paths, _tmp) = restart(env).await?;
     eventually("create settled", || async {
@@ -2554,6 +2668,8 @@ async fn restart_adopts_complete_create_with_relative_registration() -> TestResu
     assert_eq!(std::fs::read_to_string(edit)?, "keep");
     let recovered = kernel.worktrees.get(wt.id).await?;
     assert_eq!(recovered.state, WorktreeState::Ready);
+    let indexed = kernel.worktrees.indexed_admin(wt.id).await?;
+    assert_eq!(indexed.as_deref(), Some(name));
     Ok(())
 }
 
@@ -2561,11 +2677,35 @@ async fn restart_adopts_complete_create_with_relative_registration() -> TestResu
 async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
-    let ctx = Env::ctx(Some("creating"));
     let service = &env.kernel.worktrees;
-    let entry = service.create(&ctx, project.id, None, None, None).await?;
-    let wt = entry.worktree;
-    rewind_create(&env.kernel, "creating", &wt).await?;
+    let interrupted = async |key: &str| -> TestResult<Worktree> {
+        let ctx = Env::ctx(Some(key));
+        let entry = service.create(&ctx, project.id, None, None, None).await?;
+        rewind_create(&env.kernel, key, &entry.worktree).await?;
+        Ok(entry.worktree)
+    };
+    let wt = interrupted("creating").await?;
+    let unlinked = interrupted("missing-link").await?;
+    let missing = interrupted("missing-folder").await?;
+    let wrong_file = interrupted("wrong-file").await?;
+    let wrong_name = interrupted("wrong-name").await?;
+    let wrong_parent = interrupted("wrong-parent").await?;
+    let sibling = wrong_name.path.with_file_name("sibling");
+    let outside = env.root.join(wrong_parent.path.file_name().unwrap());
+    for (row, target) in [(&wrong_name, sibling), (&wrong_parent, outside)] {
+        let dir = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        let stale = dir.with_extension("stale");
+        std::fs::create_dir(&stale)?;
+        std::fs::copy(dir.join("gitdir"), stale.join("gitdir"))?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(dir.join("gitdir"), format!("{}/.git\n", target.display()))?;
+    }
+    let dir = git(&wrong_file.path, &["rev-parse", "--absolute-git-dir"])?;
+    let target = wrong_file.path.join("README");
+    let backlink = Path::new(&dir).join("gitdir");
+    std::fs::write(backlink, format!("{}\n", target.display()))?;
+    std::fs::rename(&missing.path, env.root.join("offline"))?;
+    std::fs::rename(unlinked.path.join(".git"), env.root.join("link"))?;
     let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
     let stale = project.mirror_path.join("worktrees/stale");
     std::fs::create_dir(&stale)?;
@@ -2573,13 +2713,22 @@ async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> Tes
     std::fs::create_dir(admin.join("gitdir"))?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
-    settled(&kernel, wt.id).await?;
-    let state = kernel.worktrees.get(wt.id).await?.state;
-    let WorktreeState::Failed { reason } = state else {
-        panic!("expected a failed creation, got {state:?}");
-    };
-    assert!(reason.contains("cannot list worktree admin directories"));
-    assert!(wt.path.join("README").exists());
+    for row in [wt, unlinked, wrong_file, wrong_name, wrong_parent] {
+        settled(&kernel, row.id).await?;
+        let state = kernel.worktrees.get(row.id).await?.state;
+        let WorktreeState::Failed { reason } = state else {
+            panic!("expected a failed creation, got {state:?}");
+        };
+        assert!(
+            reason.contains("cannot list worktree admin directories"),
+            "{reason}"
+        );
+        assert!(row.path.join("README").exists());
+    }
+    settled(&kernel, missing.id).await?;
+    let state = kernel.worktrees.get(missing.id).await?.state;
+    let named = format!("registration kept for {}", missing.path.display());
+    assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&named)));
     Ok(())
 }
 
@@ -2704,7 +2853,7 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
     })
     .await?;
     // Creating with a dir that Git did not link -> Failed, the dir stays.
-    let kept = |path: &Path| format!("files kept at {}", path.display());
+    let kept = |path: &Path| format!("files kept at {}. Check that no Git", path.display());
     eventually("partial failed", || async {
         matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { reason }) if reason.contains(&kept(&partial.path)))
     })
@@ -3058,6 +3207,7 @@ async fn a_held_lease_refuses_a_plain_removal_and_draining_refuses_leases() -> T
     let err = svc.remove(wt.id, false).await.expect_err("in use");
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("2 sessions"), "{}", err.message);
+    assert!(err.message.ends_with("or let the person decide"), "{err}");
     assert!(wt.path.exists());
     assert_eq!(svc.get(wt.id).await?.state, WorktreeState::Ready);
     drop(second);
@@ -3621,6 +3771,186 @@ async fn a_change_right_after_a_restart_is_reported_for_owned_worktrees() -> Tes
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_indexes_good_worktrees_beside_fifo_and_oversized_gitdirs() -> TestResult {
+    use fleet_daemon::server::{Server, ServerOptions};
+    use rustix::fs::{Mode, OFlags};
+    use tokio::time::timeout;
+
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let good = env.create_wt(project.id).await?.worktree;
+    let bad = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&bad.path, &["rev-parse", "--absolute-git-dir"])?);
+    let stale = project.mirror_path.join("worktrees/stale");
+    std::fs::create_dir(&stale)?;
+    std::fs::rename(admin.join("gitdir"), stale.join("gitdir"))?;
+    let oversized = format!("{}/.git\n{}", bad.path.display(), "\n".repeat(32768));
+    std::fs::write(admin.join("gitdir"), oversized)?;
+    let extra = project.mirror_path.join("worktrees/extra");
+    std::fs::create_dir(&extra)?;
+    let fifo = extra.join("gitdir");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+
+    let (kernel, paths, _tmp) = restart(env).await?;
+    let server = Server::bind(kernel.clone(), ServerOptions::default()).await?;
+    let stop = server.stop_token();
+    let serving = tokio::spawn(server.run());
+    let probe = async {
+        let client = fleet_client::Client::connect_with(
+            &fleet_client::Paths::new(&paths.home),
+            &fleet_client::ConnectOptions::default(),
+        )
+        .await?;
+        client.ping().await?;
+        let indexed = kernel.worktrees.indexed_admin(good.id).await?;
+        let usable = kernel.worktrees.observe_checkout(good.id, || {}).await;
+        let refused = kernel.worktrees.indexed_admin(bad.id).await?;
+        let fifo = fleet_git::worktree::path_for_admin(&project.mirror_path, "extra").await;
+        Ok::<_, Box<dyn std::error::Error>>((indexed, usable, refused, fifo))
+    };
+    let limit = Duration::from_secs(10);
+    let result = timeout(limit, probe).await;
+    if !matches!(result, Ok(Ok(_))) {
+        drop(rustix::fs::open(
+            &fifo,
+            OFlags::RDWR | OFlags::NONBLOCK,
+            Mode::empty(),
+        ));
+    }
+    stop.cancel();
+    timeout(limit, serving).await???;
+    let (indexed, usable, refused, fifo) = result.expect("worktree index waited on a FIFO")?;
+    assert!(indexed.is_some() && usable);
+    assert!(fifo.is_err());
+    assert_eq!(refused, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listing() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let other = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let sibling = PathBuf::from(git(&other.path, &["rev-parse", "--absolute-git-dir"])?);
+    let stale = project.mirror_path.join("worktrees/stale");
+    std::fs::create_dir(&stale)?;
+    std::fs::rename(admin.join("gitdir"), stale.join("gitdir"))?;
+    std::fs::create_dir(admin.join("gitdir"))?;
+
+    let (kernel, paths, _tmp) = restart(env).await?;
+    let service = &kernel.worktrees;
+    tokio::time::pause();
+    let name = service.indexed_admin(other.id).await?;
+    assert_eq!(name.as_deref(), sibling.file_name().unwrap().to_str());
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
+    assert_eq!(service.get(wt.id).await?.state, WorktreeState::Ready);
+
+    let started = Instant::now();
+    while service.status(wt.id).is_none() {
+        assert!(started.elapsed() < WAIT, "initial scan");
+        tokio::task::yield_now().await;
+    }
+    std::fs::rename(admin.join("gitdir"), paths.home.join("blocked"))?;
+    std::fs::rename(stale.join("gitdir"), admin.join("gitdir"))?;
+    let mut pass = std::pin::pin!(service.catch_up_project(project.id));
+    while futures::poll!(&mut pass).is_pending() {
+        assert!(started.elapsed() < WAIT, "project catch-up");
+        tokio::task::yield_now().await;
+    }
+    assert!(service.indexed_admin(wt.id).await?.is_some());
+    assert!(service.observe_checkout(wt.id, || {}).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn creation_retries_an_unreadable_registration() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let (kernel, paths, _tmp, log) = restart_logged(env).await?;
+    let admin = project.mirror_path.join("worktrees/retry");
+    let script = std::fs::read_to_string(&log.wrapper)?;
+    let (setup, git) = script.split_once("exec ").expect("git wrapper");
+    let wrapper = format!(
+        "{setup}set -e\n{git}case \" $* \" in *' worktree add '*)\n\
+         cd '{}' && mv gitdir saved && mkdir gitdir;;\nesac\n",
+        admin.display()
+    );
+    std::fs::write(&log.wrapper, wrapper)?;
+    let service = &kernel.worktrees;
+    let ctx = Env::ctx(None);
+    let create = service.create(&ctx, project.id, Slug::parse("retry"), None, None);
+    let row = create.await?.worktree;
+    assert_eq!(row.state, WorktreeState::Ready);
+    assert_eq!(service.indexed_admin(row.id).await?, None);
+    assert!(fake(&paths).delivered(&project.mirror_path));
+    std::fs::rename(admin.join("gitdir"), paths.home.join("blocked"))?;
+    std::fs::rename(admin.join("saved"), admin.join("gitdir"))?;
+    service.wait_for_status_idle().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let started = Instant::now();
+    while service.indexed_admin(row.id).await?.is_none() {
+        assert!(started.elapsed().as_secs() < 10, "creation retry");
+        tokio::task::yield_now().await;
+    }
+    assert!(service.observe_checkout(row.id, || {}).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_retries_unreadable_owned_registrations() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let first = env.create_wt(project.id).await?.worktree;
+    let second = env.create_wt(project.id).await?.worktree;
+    let hide = |row: &Worktree| -> TestResult<PathBuf> {
+        let admin = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        std::fs::rename(admin.join("gitdir"), admin.join("saved"))?;
+        Ok(admin)
+    };
+    let admins = [hide(&first)?, hide(&second)?];
+    let (kernel, paths, _tmp) = restart(env).await?;
+    tokio::time::pause();
+    let service = &kernel.worktrees;
+    let started = Instant::now();
+    while service.status(first.id).is_none() || service.status(second.id).is_none() {
+        assert!(started.elapsed() < WAIT, "initial scans");
+        tokio::task::yield_now().await;
+    }
+    let mut idle = std::pin::pin!(service.wait_for_status_idle());
+    while futures::poll!(&mut idle).is_pending() {
+        assert!(started.elapsed() < WAIT, "startup scans idle");
+        tokio::task::yield_now().await;
+    }
+    assert!(fake(&paths).delivered(&project.mirror_path));
+    for (admin, row, seconds) in [(&admins[0], first, 6), (&admins[1], second, 25)] {
+        assert!(!service.observe_checkout(row.id, || {}).await);
+        std::fs::rename(admin.join("saved"), admin.join("gitdir"))?;
+        assert_eq!(service.indexed_admin(row.id).await?, None);
+        std::fs::write(row.path.join("staged.txt"), "s")?;
+        git(&row.path, &["add", "staged.txt"])?;
+        assert_eq!(service.status(row.id).unwrap().staged, 0);
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        let started = Instant::now();
+        while !service.observe_checkout(row.id, || {}).await {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "retry {seconds}"
+            );
+            tokio::task::yield_now().await;
+        }
+        while service.status(row.id).is_none_or(|s| s.staged != 1) {
+            assert!(started.elapsed() < WAIT, "retry did not find staged file");
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     let env = Env::new().await?;
@@ -3650,36 +3980,43 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
     service.change_admin(other.id, None);
     service.catch_up_project(project.id).await;
     assert!(service.observe_checkout(other.id, || {}).await);
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
     assert_eq!(service.get(wt.id).await?.state, WorktreeState::Ready);
-    std::fs::rename(&backlink, paths.home.join("blocked"))?;
-    std::fs::rename(&saved, &backlink)?;
 
     let dotgit = wt.path.join(".git");
     let forward = std::fs::read(&dotgit)?;
     std::fs::write(&dotgit, std::fs::read(foreign.path.join(".git"))?)?;
+    std::fs::rename(&backlink, paths.home.join("blocked"))?;
+    std::fs::rename(&saved, &backlink)?;
     service.catch_up_project(project.id).await;
-    std::fs::write(&dotgit, forward)?;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
 
     std::fs::rename(&backlink, &saved)?;
+    std::fs::write(&dotgit, forward)?;
     service.catch_up_project(project.id).await;
-    std::fs::rename(saved, &backlink)?;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
 
-    let original = std::fs::read(&backlink)?;
+    std::fs::write(&backlink, format!("{}/README\n", wt.path.display()))?;
+    service.catch_up_project(project.id).await;
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
+
     std::fs::write(&backlink, format!("{}/.git\n", other.path.display()))?;
     service.catch_up_project(project.id).await;
-    std::fs::write(&backlink, original)?;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
 
     service.change_admin(other.id, Some(&name));
+    std::fs::rename(saved, &backlink)?;
     service.catch_up_project(project.id).await;
-    assert!(!service.observe_checkout(wt.id, || {}).await);
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
     service.change_admin(other.id, None);
-    service.catch_up_project(project.id).await;
-    assert!(service.observe_checkout(wt.id, || {}).await);
-    assert!(service.observe_checkout(other.id, || {}).await);
+    // A pass leaves out a row that changes meanwhile. A late scan does that here:
+    // it finds the branch of `wt` again, after one that saw the other `.git`.
+    eventually("both registrations are restored", || async {
+        service.catch_up_project(project.id).await;
+        service.observe_checkout(wt.id, || {}).await
+            && service.observe_checkout(other.id, || {}).await
+    })
+    .await?;
     Ok(())
 }
 
@@ -3709,8 +4046,6 @@ async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
     let admin = PathBuf::from(git(&other.path, &["rev-parse", "--absolute-git-dir"])?);
     let backlink = admin.join("gitdir");
     let saved = admin.join("saved");
-    std::fs::rename(&backlink, &saved)?;
-    std::fs::create_dir(&backlink)?;
     // The stream is up, but nothing proved it: it never delivers here.
     fake(&env.paths).set_dead(true);
     let (kernel, _paths, _tmp) = restart(env).await?;
@@ -3732,8 +4067,10 @@ async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
         is_status_for(wt.id, |s| s.staged == 1),
     )
     .await?;
+    assert!(kernel.worktrees.observe_checkout(other.id, || {}).await);
+    std::fs::rename(&backlink, &saved)?;
+    kernel.worktrees.change_admin(other.id, None);
     assert!(!kernel.worktrees.observe_checkout(other.id, || {}).await);
-    std::fs::rename(&backlink, admin.join("blocked"))?;
     std::fs::rename(saved, backlink)?;
     eventually("sweep restores the registration", || async {
         kernel.worktrees.observe_checkout(other.id, || {}).await
@@ -4073,7 +4410,7 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
         let removed = kernel.worktrees.remove(failed.id, false).await;
         let err = removed.expect_err("the path is occupied");
         assert_eq!(err.code, ErrorCode::Conflict);
-        assert!(err.message.contains("--force"));
+        assert!(err.message.contains("or let the person decide"));
         assert!(std::fs::symlink_metadata(&failed.path).is_ok());
     };
     std::os::unix::fs::symlink("nowhere", &failed.path)?;

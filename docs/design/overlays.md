@@ -91,7 +91,7 @@ What opens?
 | Plugins & skills panel    | a session menu's **Edit plugins** (that session's selection); a project page's "Plugins" (the default for its new sessions) |
 | Add-plugin form           | the Plugins page's **Add plugin**, and the panel's empty state |
 | Add-marketplace form      | the Plugins page's **Add marketplace**, and the panel's empty state |
-| Remove-plugin dialog      | a catalog entry's trash button (names who uses it) |
+| Remove-plugin dialog      | a catalog entry's trash button (names who uses it; when the plugin has saved lists, their number and a tick to delete them) |
 | Typeahead (`/`, `$`)      | typing a trigger in the composer: the session's skills and commands (see [Typeahead](#typeahead)) |
 
 ## Dropdown

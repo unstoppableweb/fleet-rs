@@ -104,13 +104,14 @@ pub(in crate::broker_delivery) fn settle_unused(
             "UPDATE broker_delivery_turn_owners
          SET phase = 'idle', slot_held = 0, revision = :next_revision, reopening = 0,
              parent_id = NULL, parent_incarnation = NULL, root_id = NULL, root_incarnation = NULL,
-             reservation_id = NULL, generation = NULL
+             reservation_id = NULL, generation = NULL, turn_id = NULL, turn_life_id = NULL,
+             turn_revision = NULL, wait_id = NULL
          WHERE session_id = :session AND session_incarnation = :incarnation
            AND parent_id = :parent AND parent_incarnation IS :parent_incarnation
            AND reservation_id = :reservation AND generation = :generation
            AND revision = :revision AND life_id IS :life
-           AND phase = 'reserved' AND slot_held = 1 AND turn_id IS NULL
-           AND wait_id IS NULL AND dispatch_attempt IS NULL",
+           AND phase = 'reserved' AND slot_held = 1 AND dispatch_attempt IS NULL
+           AND ((turn_id IS NULL AND wait_id IS NULL) OR (:restart AND provider_fence_id IS NULL))",
         )?
         .execute(named_params! {
             ":session": session.as_uuid(),
@@ -122,6 +123,7 @@ pub(in crate::broker_delivery) fn settle_unused(
             ":revision": owner.revision,
             ":next_revision": revision,
             ":life": owner.life,
+            ":restart": restart,
         })?;
     if changed != 1 {
         return Err(refused(super::mismatch(conn, session, owner)?));
@@ -734,7 +736,7 @@ pub(in crate::broker_delivery) fn wait_expiry(
     let Some(receipt) = receipt else {
         return Ok(None);
     };
-    let receipt: WaitExpiry = serde_json::from_str(&receipt)?;
+    let receipt: WaitExpiry = super::operation_outcome(&receipt)?;
     Ok(Some(receipt).filter(|receipt| {
         receipt.owner == owner.key
             && Some(receipt.turn) == owner.turn

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use fleet_core::event::ContentBlock;
+use fleet_core::handoff::InputOrigin;
 use fleet_core::session_credential::clean_blocks;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
@@ -131,11 +132,8 @@ impl PersonSend {
             } else {
                 UNCONFIRMED
             };
-            let mut line = format!("{first} Reason: {why}\n");
-            if let files @ 1.. = self.input.attachments.len() {
-                line = format!("{line}(with {files} file(s); add them again)\n");
-            }
-            line = line + "\n" + &whole_text(&self.input);
+            let text = lost_text(&whole_text(&self.input), self.input.attachments.len());
+            let line = format!("{first} Reason: {why}\n{text}");
             inner.unsent.lock().insert(key, Some(line));
         } else if let Some(inner) = self.inner.upgrade() {
             inner.unsent.lock().remove(&key);
@@ -663,15 +661,36 @@ impl Broker {
     }
 }
 
-/// The whole text of a message, for a notice: from its cleaned blocks, as the chat shows them.
-/// The notice is cleaned, too, when it is stored or sent.
+/// The whole text of a message, for a notice: not what Fleet put in front of it (also no mail of
+/// another session), and cleaned
+/// over the border of two blocks, as the chat does. The notice is cleaned, too, when it is stored or sent.
 pub(crate) fn whole_text(input: &TurnInput) -> String {
-    let blocks = clean_blocks(&input.content);
+    let (last, origins) = (input.content.len().saturating_sub(1), input.meta.origins());
+    let rides = |at: usize| at < last && origins.get(at) == Some(&InputOrigin::Mail);
+    let blocks = input.content.iter().enumerate();
+    let blocks = blocks.filter_map(|(at, block)| match block {
+        _ if rides(at) => None,
+        ContentBlock::Text { text } => {
+            let text = text.get(input.meta.authored_start(at)?..)?.to_owned();
+            Some(ContentBlock::Text { text })
+        }
+        _ => None,
+    });
+    let blocks: Vec<_> = blocks.collect();
+    let blocks = clean_blocks(&blocks);
     let blocks = blocks.iter().filter_map(|block| match block {
         ContentBlock::Text { text } => Some(text.as_str()),
         _ => None,
     });
     blocks.collect::<Vec<_>>().join("\n")
+}
+
+/// What a notice gives back of a lost message: a line on its files, and the whole text.
+pub(crate) fn lost_text(text: &str, files: usize) -> String {
+    match files {
+        0 => format!("\n{text}"),
+        files => format!("(with {files} file(s); add them again)\n\n{text}"),
+    }
 }
 
 fn mismatch() -> ServiceError {

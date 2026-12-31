@@ -1051,9 +1051,10 @@ async fn create_with_route_notice<T>(
 
 /// The session exists without a known first turn: a second one could run the prompt twice.
 fn first_prompt_failed(id: SessionId, error: &fleet_protocol::ProtoError) -> anyhow::Error {
-    anyhow::anyhow!(
+    let words = anyhow::anyhow!(
         "start the initial prompt: {error}. Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id} --all` shows the whole chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt."
-    )
+    );
+    crate::coded(Some(error.code), words)
 }
 
 async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
@@ -1957,6 +1958,8 @@ fn show(s: &Session, background_command: bool) -> std::io::Result<()> {
     }
     let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     for (key, value) in rows {
+        // The next lines of a value stand under it, so that no text makes a row of its own.
+        let value = value.replace('\n', &format!("\n{:width$}  ", ""));
         line(&format!("{key:<width$}  {value}"))?;
     }
 
@@ -2403,7 +2406,7 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
                 None => "unknown",
             }
         }
-        format!(
+        render::terminal_safe(&format!(
             "input={} cache_read={} cache_write={} output={} reasoning={} model={} effort={} context={} window={} input_includes_cache={} output_includes_reasoning={}",
             count(u.input_tokens),
             count(u.cache_read_tokens),
@@ -2416,7 +2419,8 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
             count(u.context_window),
             flag(u.input_includes_cache),
             flag(u.output_includes_reasoning)
-        )
+        ))
+        .into_owned()
     }
     let Some(usage) = usage else {
         return Ok(line("Tokens: unavailable (daemon has no usage method)")?);
@@ -2493,7 +2497,7 @@ mod tests {
         use futures::{SinkExt as _, StreamExt as _};
 
         let (a, b) = tokio::io::duplex(64 * 1024);
-        let daemon = tokio::spawn(async move {
+        let silent = |b: tokio::io::DuplexStream| async move {
             let mut io =
                 tokio_util::codec::Framed::new(b, ServerCodec::pre_auth(Codec::MessagePack));
             let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
@@ -2542,7 +2546,8 @@ mod tests {
                     other => panic!("connection ended: {other:?}"),
                 }
             }
-        });
+        };
+        let daemon = tokio::spawn(silent(b));
         let options = fleet_client::ConnectOptions {
             session_credential: None,
             ..crate::ctx::Ctx::connect_options()
@@ -2607,6 +2612,29 @@ mod tests {
         let text = text.unwrap();
         assert!(text.contains("get_session_detail") && text.contains("timed out"));
         assert!(text.contains("unknown") && text.contains("may still run"));
+        // The start of a background command. The clock is real until its request arrived.
+        #[cfg(unix)]
+        {
+            tokio::time::resume();
+            std::fs::create_dir_all(&ctx.paths.run_dir).unwrap();
+            std::fs::write(&ctx.paths.token, "token").unwrap();
+            let found = serde_json::json!({"pid": 4242, "started_at": 0, "version": "older", "protocol": ProtocolRange::CURRENT, "socket": ctx.paths.socket});
+            std::fs::write(&ctx.paths.discovery, found.to_string()).unwrap();
+            let listener = tokio::net::UnixListener::bind(&ctx.paths.socket).unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (mut a, b) = tokio::io::duplex(64 * 1024);
+                let bridge = tokio::io::copy_bidirectional(&mut socket, &mut a);
+                let hold = futures::FutureExt::inspect(silent(b), |_| tokio::time::pause());
+                let _ended = tokio::join!(bridge, hold);
+            });
+            let home = home.path().to_str().unwrap();
+            let args = format!("fleet --home {home} run background-cmd -- true");
+            let run = Box::pin(crate::cmd::run(clap::Parser::parse_from(args.split(' '))));
+            let (code, text) = crate::report(&run.await.unwrap_err(), true, false);
+            let line = r#"{"code":"timeout","message":"Result unknown. The job may have started. Do not retry. Inspect the worktree."}"#;
+            assert_eq!((code, text.as_deref()), (1, Some(line)));
+        }
     }
 
     /// A control character in a requested agent or model never reaches the

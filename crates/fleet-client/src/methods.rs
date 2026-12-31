@@ -1508,7 +1508,15 @@ impl Client {
 
     /// Removes a plugin from the catalog and every stored selection.
     pub async fn remove_plugin(&self, name: impl Into<CompactString>) -> Result<()> {
-        self.acknowledged(RequestBody::RemovePlugin { name: name.into() })
+        self.remove_plugin_with_lists(name.into(), false).await
+    }
+
+    pub async fn remove_plugin_with_lists(
+        &self,
+        name: CompactString,
+        delete_lists: bool,
+    ) -> Result<()> {
+        self.acknowledged(RequestBody::RemovePlugin { name, delete_lists })
             .await
     }
 

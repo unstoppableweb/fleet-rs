@@ -667,7 +667,8 @@ impl Inner {
             }
             if !force && entry.leases > 0 {
                 return Err(ServiceError::conflict(format!(
-                    "worktree {} is in use by {} session{}; stop them or use force",
+                    "worktree {} is in use by {} session{}; end them when their work is finished, \
+                     or let the person decide",
                     entry.row.slug,
                     entry.leases,
                     if entry.leases == 1 { "" } else { "s" }
@@ -929,7 +930,7 @@ mod tests {
         std::fs::create_dir_all(cfg.join(".git"))?;
         std::fs::write(cfg.join(".git/config"), "[core]\nworktree = ../wt\n")?;
         let ce = att(cfg).await.unwrap_err();
-        assert!(ce.code == ErrorCode::InvalidRequest && ce.message == msg);
+        assert!(ce.code == ErrorCode::InvalidRequest && ce.message.ends_with(msg));
         std::fs::create_dir_all(&oth)?;
         run_git(&oth, &["init", "-q", "-b", "main"])?;
         let wc = main_checkout.join(".git/config.worktree");
@@ -937,8 +938,8 @@ mod tests {
         let ae = att(oth.clone()).await.unwrap_err();
         let upd = |p| kernel.projects.update(project_id, Some(p));
         let pe = upd(oth).await.unwrap_err();
-        assert!(ae.code == ErrorCode::InvalidRequest && ae.message == msg);
-        assert!(pe.code == ErrorCode::InvalidRequest && pe.message == msg);
+        assert!(ae.code == ErrorCode::InvalidRequest && ae.message.ends_with(msg));
+        assert!(pe.code == ErrorCode::InvalidRequest && pe.message.ends_with(msg));
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));

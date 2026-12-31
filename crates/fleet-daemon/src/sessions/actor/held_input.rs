@@ -3,13 +3,15 @@ use std::io::{Result as IoResult, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::event::{ContentBlock, Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::model::HarnessKind;
 use fleet_core::session_credential::cut_end;
 use fleet_core::{ItemId, SessionId, TurnId};
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
 use super::{Actor, CallError, TurnAdditions, UnsentCause};
+use crate::broker::{lost_text, whole_text};
 use crate::ctx::{HoldPolicy, OpenOrigin};
 use crate::reach::SendGuard;
 use crate::sessions::settings::Applied;
@@ -17,19 +19,59 @@ use crate::sessions::settings::Applied;
 const BYTES: u64 = 1024 * 1024;
 const COUNT: u64 = 64;
 const ONE_ENTRY: u64 = 1 << 32;
+/// Most steers of a session that wait for the word of the harness.
+const OPEN_STEERS: usize = 64;
 
 /// What the notice of a lost message says of its text.
 pub(super) enum HeldText {
     /// The session that sent it hears its first words.
     Agent(SessionId, String),
-    /// A person gets the whole text back in this chat, which does not have it.
-    Person(String),
+    /// This chat does not have it, so it gets the whole text back, and the number of files.
+    /// After its dispatch, a held one has its charge here.
+    Whole(String, usize, Option<Charge>),
     /// The chat has the message, so its first words are enough.
     InChat(String),
 }
 
 fn first_words(text: &str) -> String {
     text[..cut_end(text, 80)].to_owned()
+}
+
+impl HeldText {
+    fn of(input: &TurnInput, from: &Provenance, chat: SessionId) -> Self {
+        let text = whole_text(input);
+        let added = |block: &&ContentBlock| block.as_attachment().is_some();
+        match *from {
+            Provenance::Agent { from } if from != chat => Self::Agent(from, first_words(&text)),
+            _ => Self::Whole(text, input.content.iter().filter(added).count(), None),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Whole(text, ..) => text.len() as u64,
+            _ => 0,
+        }
+    }
+
+    /// The chat shows the message now: a notice does not repeat the whole text.
+    fn shown(&mut self) {
+        if let Self::Whole(text, ..) = self {
+            *self = Self::InChat(first_words(text));
+        }
+    }
+}
+
+/// A steer that the harness did not take or refuse yet.
+pub(super) struct OpenSteer {
+    pub(super) echo: ItemId,
+    /// A fork copies the notice only with this turn.
+    turn: Option<TurnId>,
+    text: HeldText,
+    /// Its sender read "sent": from here a loss needs a notice.
+    answered: bool,
+    /// Lost before that answer; `true`: it may have arrived.
+    lost: Option<bool>,
 }
 
 #[derive(Default)]
@@ -141,13 +183,7 @@ impl Actor {
         let Some(charge) = Charge::reserve(&self.env, &input, sender.interactive_person) else {
             return false;
         };
-        let text = crate::broker::whole_text(&input);
-        let text = match sender.provenance {
-            Provenance::Agent { from } if from != self.id => {
-                HeldText::Agent(from, first_words(&text))
-            }
-            _ => HeldText::Person(text),
-        };
+        let text = HeldText::of(&input, &sender.provenance, self.id);
         self.held_text.insert(turn, text);
         self.held_input
             .get_or_insert_with(|| {
@@ -169,12 +205,105 @@ impl Actor {
         true
     }
 
-    /// The chat shows the message of `turn` now: a notice does not repeat the whole text.
-    pub(super) fn held_input_in_chat(&mut self, turn: TurnId) {
-        if let Some(held) = self.held_text.get_mut(&turn)
-            && let HeldText::Person(text) = held
-        {
-            *held = HeldText::InChat(first_words(text));
+    /// Keeps the text of a start that nobody holds, until the chat shows it or its turn ends.
+    pub(super) fn keep_start(&mut self, turn: TurnId, from: &Provenance, input: &TurnInput) {
+        if self.live.row.lock().harness.kind == HarnessKind::Acp {
+            return; // Its mail has a receipt. A direct text to it is a known limit.
+        }
+        let text = HeldText::of(input, from, self.id);
+        // The start of a plan has only words of Fleet, and a notice of its own.
+        if !matches!(&text, HeldText::Whole(text, 0, _) if text.is_empty()) {
+            self.held_text.insert(turn, text);
+        }
+    }
+
+    /// The turn or the session ended: tells the text of the start, unless the harness took it.
+    pub(super) async fn settle_start(&mut self, turn: TurnId) {
+        let accepted = self.accepted_start.take_if(|(id, _)| *id == turn);
+        if accepted.is_some_and(|(_, held)| held || self.held_text.contains_key(&turn)) {
+            Box::pin(self.settle_held_start(turn)).await;
+        }
+    }
+
+    /// The start of `turn` went out. The copy of a whole text keeps the charge of its message.
+    pub(super) fn keep_charge(&mut self, turn: TurnId, charge: Option<Charge>) {
+        if let Some(HeldText::Whole(.., kept)) = self.held_text.get_mut(&turn) {
+            *kept = charge;
+        }
+    }
+
+    /// The chat shows the user message `item` now.
+    pub(super) fn message_in_chat(&mut self, item: &Item) {
+        let prompt = item.turn.filter(|_| self.prompt_marks.is_prompt(item));
+        let steer = self.open_steers.iter_mut().find(|s| s.echo == item.id);
+        if let Some(text) = prompt.and_then(|turn| self.held_text.get_mut(&turn)) {
+            text.shown();
+        } else if let Some(steer) = steer {
+            steer.text.shown();
+            steer.turn = item.turn.or(steer.turn);
+        }
+    }
+
+    /// Before the harness gets the steer, so that no word on it comes too early. The oldest go
+    /// for it: over the number, or those with a whole text over `BYTES` together.
+    pub(super) async fn open_steer(
+        &mut self,
+        (echo, turn): (ItemId, Option<TurnId>),
+        from: &Provenance,
+        input: &TurnInput,
+    ) {
+        if matches!(from, Provenance::DelegateNotice { .. }) {
+            return; // The broker gives a report again itself.
+        }
+        let text = HeldText::of(input, from, self.id);
+        loop {
+            let bytes = |steers: &[OpenSteer]| steers.iter().map(|s| s.text.bytes()).sum::<u64>();
+            let full = self.open_steers.len() >= OPEN_STEERS;
+            let over = bytes(&self.open_steers) + text.bytes() > BYTES;
+            let goes = |s: &&OpenSteer| s.answered && (full || over && s.text.bytes() > 0);
+            let Some(oldest) = self.open_steers.iter().find(goes) else {
+                break;
+            };
+            self.lose_steers(true, Some(oldest.echo)).await;
+        }
+        self.open_steers.push(OpenSteer {
+            echo,
+            turn,
+            text,
+            answered: false,
+            lost: None,
+        });
+    }
+
+    /// The sender of the steer has its answer. After a refusal it needs no notice.
+    pub(super) async fn answer_steer(&mut self, echo: ItemId, sent: bool) {
+        self.open_steers.retain(|steer| sent || steer.echo != echo);
+        let steer = self.open_steers.iter_mut().find(|s| s.echo == echo);
+        let lost = steer.and_then(|steer| {
+            steer.answered = true;
+            steer.lost
+        });
+        if let Some(may_have) = lost {
+            self.lose_steers(may_have, Some(echo)).await;
+            self.flush_items().await;
+        }
+    }
+
+    /// The one place that tells the loss of a steer, or of all. Nothing here sends one again.
+    pub(super) async fn lose_steers(&mut self, may_have: bool, echo: Option<ItemId>) {
+        let (code, said) = [
+            ("steer_dropped", "Not delivered: the agent did not take it."),
+            ("delivery_unknown", super::HELD_UNKNOWN),
+        ][usize::from(may_have)];
+        for mut steer in std::mem::take(&mut self.open_steers) {
+            let lost = echo.is_none_or(|echo| echo == steer.echo);
+            if lost && steer.answered {
+                let item = (ItemId::new(), steer.turn);
+                Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
+                continue;
+            }
+            steer.lost = steer.lost.or(lost.then_some(may_have));
+            self.open_steers.push(steer);
         }
     }
 
@@ -274,23 +403,44 @@ impl Actor {
     /// Also tells the session that sent the message, one time. The text of a person goes only
     /// into this item: `post_notice` would give it to the agent of this chat.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
+        let text = self.held_text.remove(&turn);
+        let item = (ItemId::from_uuid(turn.as_uuid()), Some(turn));
+        self.tell_lost(item, text, code, message).await;
+    }
+
+    async fn tell_lost(
+        &mut self,
+        (id, turn): (ItemId, Option<TurnId>),
+        text: Option<HeldText>,
+        code: &str,
+        message: &str,
+    ) {
         let mut message = message.to_owned();
-        match self.held_text.remove(&turn) {
+        match text {
             Some(HeldText::Agent(from, words)) => {
-                let next = crate::scheduled::NEXT_STEP[usize::from(code == "delivery_unknown")];
-                let end = format!("{message} {next}");
-                let told = format!("Message to {}, turn {turn} ({words}): {end}", self.id);
+                let may_have = usize::from(code == "delivery_unknown");
+                // The session of a sender keeps and reads only these two.
+                let code = ["held_turn_not_sent", "delivery_unknown"][may_have];
+                let end = format!("{message} {}", crate::scheduled::NEXT_STEP[may_have]);
+                let on = turn.map_or_else(String::new, |turn| format!(", turn {turn}"));
+                let told = format!("Message to {}{on} ({words}): {end}", self.id);
                 let notice = super::super::plugins::notice(Severity::Warning, code, told);
                 let env = Arc::clone(&self.env);
-                tokio::spawn(async move { env.post_notice(from, notice).await });
+                // At a stop the chat of the sender closes, too, and takes no notice.
+                match env.hooks().filter(|_| env.is_closing()) {
+                    Some(hooks) => hooks.leave_line((from, code), notice.message),
+                    None => _ = tokio::spawn(async move { env.post_notice(from, notice).await }),
+                }
             }
-            Some(HeldText::Person(text)) => message = format!("{message}\n\n{text}"),
+            Some(HeldText::Whole(text, files, _)) => {
+                message = format!("{message}\n{}", lost_text(&text, files));
+            }
             Some(HeldText::InChat(words)) => message = format!("{message} It begins: {words}"),
             None => {}
         }
         self.on_item(Item {
-            id: ItemId::from_uuid(turn.as_uuid()),
-            turn: Some(turn),
+            id,
+            turn,
             body: ItemBody::Notice(Notice {
                 severity: Severity::Warning,
                 code: code.into(),

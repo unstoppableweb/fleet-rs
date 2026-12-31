@@ -706,13 +706,15 @@ pub fn list_operations(
             row.get_ref(9)?
                 .as_str()
                 .map_err(|_| StoreError::Corrupt("invalid ACP operation namespace".into()))?,
-        )?;
+        )
+        .map_err(|e| StoreError::from(e).in_table("acp_session_operations"))?;
         let key = NativeKey {
             namespace: Namespace { agent, store },
             native_id: row.get(10)?,
         };
         validate_key(&key)?;
-        records.push((key, read_operation(row)?));
+        let record = read_operation(row).map_err(|e| e.in_table("acp_session_operations"))?;
+        records.push((key, record));
     }
     Ok(records)
 }

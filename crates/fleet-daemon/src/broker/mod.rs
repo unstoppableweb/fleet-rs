@@ -124,7 +124,8 @@ pub use notice::{MailAttempt, MailClaimHandle};
 pub(crate) use state::{MailEvidence, MailVerdict};
 mod persist;
 mod person_send;
-pub(crate) use person_send::{PersonSendResponse, UNCONFIRMED, UNSENT_LIMIT, whole_text};
+pub(crate) use person_send::{PersonSendResponse, UNCONFIRMED, UNSENT_LIMIT};
+pub(crate) use person_send::{lost_text, whole_text};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
@@ -285,6 +286,12 @@ pub(crate) struct Inner {
     turn_end_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
     #[cfg(test)]
     background_wait_limit: Mutex<std::time::Duration>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Runs in `repin`, between the read of the pin and its store.
+    pub(crate) static PIN_READ: Box<dyn Fn(&Inner)>;
 }
 
 /// Where a test can stop the broker for one session, to force an
@@ -508,7 +515,11 @@ impl Inner {
     /// Tells the live session `id` whether it is waiting for delegates or
     /// notices (see [`State::pin_of`]).
     pub(crate) fn repin(&self, id: SessionId) {
-        let pinned = self.state.lock().pin_of(id);
+        // Stored under the lock: an older pin never replaces a newer one.
+        let st = self.state.lock();
+        let pinned = st.pin_of(id);
+        #[cfg(test)]
+        let _ = PIN_READ.try_with(|then| then(self));
         self.sessions.set_active_delegates(id, pinned);
     }
 
@@ -554,6 +565,18 @@ impl SessionHooks for Hooks {
                 inner.sessions.touch(session);
                 inner.repin(session);
             }
+        }
+    }
+
+    fn told_of_delegate(&self, parent: SessionId, text: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.told(parent, text, false);
+        }
+    }
+
+    fn leave_line(&self, key: (SessionId, &'static str), line: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.left_mail.lock().entry(key).or_default().push(line);
         }
     }
 
@@ -1175,7 +1198,7 @@ impl Broker {
                 self.inner.close_mail(&mut state, id, true);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(
-                    "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or remove the worktree with --force"
+                    "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or let the person decide"
                 )));
             }
         }
@@ -1464,7 +1487,11 @@ impl Broker {
         let mut items: Vec<Delegation> = st
             .waiting
             .range((from, std::ops::Bound::Unbounded))
-            .filter_map(|child| st.runs.get(child).map(|r| r.rec.clone()))
+            .filter_map(|child| st.runs.get(child))
+            .map(|r| Delegation {
+                silent: r.silent(),
+                ..r.rec.clone()
+            })
             .take(limit.saturating_add(1))
             .collect();
         drop(st);

@@ -399,6 +399,7 @@ async fn an_open_git_operation_stays_until_its_owner_ends_it() -> TestResult {
         let removed = svc.remove(wt.id, false).await.expect_err(row);
         for text in [reused.message, recycled.message, removed.message] {
             assert!(text.contains(name) && text.contains(end), "{row}: {text}");
+            assert!(text.ends_with("or let the person decide"), "{row}: {text}");
             let go_on = text.find(&end.replace("--quit", "--continue"));
             assert!(go_on.is_some() && go_on <= text.find(end), "{row}: {text}");
         }
@@ -473,7 +474,7 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
         &*path.to_string_lossy(),
         "README",
         "and 2 more",
-        "force deletes it all",
+        "or let the person decide",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }

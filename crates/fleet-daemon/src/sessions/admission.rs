@@ -65,7 +65,7 @@ use fleet_harness::CloseMode;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-use super::actor::{CallError, CloseCmd, ClosePolicy, Command};
+use super::actor::{CallError, CloseCmd, ClosePolicy, Command, ParkGuard};
 use super::env::{Admitted, Env, Hold};
 use super::index::EvictionClaim;
 use super::pool::{Lane, LivePermit, LivePool};
@@ -530,6 +530,50 @@ struct Stuck {
     activity: i64,
 }
 
+#[cfg(test)]
+impl super::SessionManager {
+    pub(crate) fn check_room_after_job(&self, id: SessionId, tell: impl FnOnce()) {
+        let pool = LivePool::new(1);
+        let _held = pool.enter(Lane::Queued).unwrap();
+        let _waiting = pool.enter(Lane::Queued).unwrap_err();
+        let live = self.env.index.live(id).unwrap();
+        live.last_active.store(1, Ordering::Relaxed);
+        tokio::time::pause();
+        let now = tokio::time::Instant::now();
+        let room = |activity, ms| {
+            let since = now - Duration::from_millis(ms);
+            make_room(&self.env, &pool, Some(Stuck { since, activity })).1
+        };
+        tell();
+        let activity = room(1, 1000).expect("the job starts a new wait");
+        assert_eq!(room(activity, 999), Some(activity));
+        assert_eq!(room(activity, 1000), None);
+        assert_eq!(pool.in_flight(), 1);
+        tokio::time::resume();
+    }
+
+    /// Chooses `id` in `scan`, runs `between`, then parks it. Returns whether it parked.
+    pub(crate) async fn park_chosen(
+        &self,
+        id: SessionId,
+        scan: &str,
+        between: impl FnOnce(),
+    ) -> bool {
+        let index = &self.env.index;
+        let live = index.live(id).unwrap();
+        live.last_active.store(1, Ordering::Relaxed);
+        let (claim, policy) = match scan {
+            "room" => (index.pick_victim(), ClosePolicy::IdleOnly),
+            "idle" => (index.idle_candidates(1).next(), ClosePolicy::IdleTimeout),
+            _ => (index.pick_pinned_victim(1), ClosePolicy::IdleOnly),
+        };
+        let claim = claim.expect("the scan chooses the session");
+        assert_eq!(claim.live().id, id);
+        between();
+        evict(&claim, policy).await.is_ok()
+    }
+}
+
 /// Starts the reclaimer: while the pool wants room it evicts the least
 /// recently active idle sessions, at most [`MAX_EVICTIONS_IN_FLIGHT`] at
 /// once. Holds the state weakly and ends at shutdown.
@@ -605,12 +649,12 @@ fn make_room(
                 None
             };
             // Unbroken for `RECHECK`: the same latest activity all along.
-            let long_enough = stuck.is_some_and(|activity| {
-                stuck_since.is_some_and(|s| s.activity == activity && s.since.elapsed() >= RECHECK)
-            });
-            let pinned = long_enough
-                .then(|| env.index.pick_pinned_victim())
-                .flatten();
+            let pinned = stuck
+                .filter(|&activity| {
+                    stuck_since
+                        .is_some_and(|s| s.activity == activity && s.since.elapsed() >= RECHECK)
+                })
+                .and_then(|activity| env.index.pick_pinned_victim(activity));
             let Some(victim) = pinned else { break };
             tracing::info!(
                 session = %victim.live().id,
@@ -661,7 +705,11 @@ async fn evict(claim: &EvictionClaim, policy: ClosePolicy) -> Result<(), CallErr
                 ancestor: false,
                 tree_stop: None,
                 accepted: None,
-                guard: None,
+                guard: Some(ParkGuard {
+                    reach: None,
+                    dispatch_fence: None,
+                    chosen: Some(claim.active),
+                }),
             }))
         })
         .await

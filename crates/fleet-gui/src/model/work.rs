@@ -64,6 +64,9 @@ impl Model {
         } else if work.total() == 0 && row.is_idle_after_failure() {
             text.push_str(" · last turn failed");
         }
+        if row.silent {
+            text.push_str(" · no sign of work for hours");
+        }
         if work.tasks > 0 {
             text.push_str(" · ");
             text.push_str(&crate::format::background_tasks(work.tasks));

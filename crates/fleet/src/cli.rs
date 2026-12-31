@@ -551,6 +551,9 @@ pub(crate) enum PluginCommand {
     Rm {
         /// Plugin name.
         name: String,
+        /// Also delete all saved lists for this plugin in every session.
+        #[arg(long)]
+        delete_lists: bool,
     },
     /// Show a plugin's skills, commands, agents, MCP servers and extension.
     Skills {

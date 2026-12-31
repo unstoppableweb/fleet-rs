@@ -1808,13 +1808,15 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// (queueing, lifecycle receipts, the order of events) settles one.
     async fn proven(&mut self, uuid: &str, taken: bool) -> Option<CompactString> {
         let at = self.unproven.iter().position(|input| input.uuid == uuid)?;
-        let Unproven { echo, words, .. } = self.unproven.remove(at);
+        let input = self.unproven.remove(at);
+        let echo = input.echo;
         self.send_event(HarnessEvent::InputSettled {
             echo,
             item: taken.then_some(echo),
         })
         .await;
-        Some(words)
+        // The daemon tells the loss of a steer.
+        (!input.steer).then_some(input.words)
     }
 
     /// Says what became of a message, as an item: a live notice is not stored.
@@ -1979,8 +1981,19 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 self.cli_active = true;
             }
             "idle" => {
-                // Nothing is queued in the CLI any more.
+                // Nothing is queued in the CLI any more, and no later `result`
+                // lists a steer it already ended. Without such a receipt, the
+                // CLI may not have read it yet: it can still run.
                 self.steers.clear();
+                let ended = |input: &mut Unproven| {
+                    input.steer && matches!(input.state.as_str(), "started" | "completed")
+                };
+                let ended: Vec<_> = self.unproven.extract_if(.., ended).collect();
+                for Unproven { echo, .. } in ended {
+                    let cancelled = false;
+                    self.send_event(HarnessEvent::InputDeliveryUnknown { echo, cancelled })
+                        .await;
+                }
                 if self.stale {
                     // The abandoned turn's tail is over.
                     self.stale = false;
@@ -2232,6 +2245,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     );
                     if let Some(models) = payload.as_ref().and_then(|p| p.get("models")) {
                         self.models.learn(models);
+                        *self.shared.resolved.lock() = crate::catalog::resolved(models).collect();
                     }
                     // Before the open completes: a session has its list
                     // before its first turn. The rest of the answer (account
@@ -2807,7 +2821,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
         // A prompt the CLI began has the end of its turn to show for it.
         for input in std::mem::take(&mut self.unproven) {
-            if input.steer || input.state == "queued" {
+            if !input.steer && input.state == "queued" {
                 let said = "Not known whether the agent took it before it ended:";
                 let said = format!("{said} {}", input.words);
                 self.note_message("delivery_unknown", said).await;

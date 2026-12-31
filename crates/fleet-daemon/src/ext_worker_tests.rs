@@ -122,6 +122,12 @@ pub(crate) async fn stalled_watchdog(
     (worker, expire, release)
 }
 
+pub(crate) fn idle_output(worker: &mut Worker) -> io::PipeWriter {
+    let (reader, writer) = io::pipe().unwrap();
+    worker.stdout = ChildStdout::from_std(std::os::fd::OwnedFd::from(reader).into()).unwrap();
+    writer
+}
+
 pub(crate) fn end_idle(worker: &mut Worker) {
     worker.stdin = None;
 }
@@ -335,13 +341,28 @@ async fn saved_snapshot_replies_check_scope_and_position() {
     request["saved"] = json!(true);
     assert_eq!(worker.exchange(&request).await.unwrap()["ok"], true);
     let scope = request["scope"].clone();
+    let fetch = json!({"op":"snapshot","scope":scope,"offset":0});
+    let mut read = invoke();
+    read["operation"]["arguments_json"] = json!(r#"{"same":true}"#);
+    assert_eq!(
+        worker.exchange(&read).await.unwrap()["output"]["tool"]["Ok"],
+        "0"
+    );
+    assert_eq!(worker.exchange(&fetch).await.unwrap()["data"], "MA==");
+    assert_eq!(
+        worker
+            .exchange(&json!({"op":"close","scope":scope}))
+            .await
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(worker.exchange(&request).await.unwrap()["ok"], true);
     let restore = json!({"op":"restore","scope":scope,"offset":0,"data":"Mw==","last":true});
     assert_eq!(worker.exchange(&restore).await.unwrap()["ok"], true);
     assert_eq!(
         worker.exchange(&invoke()).await.unwrap()["output"]["tool"]["Ok"],
         "4"
     );
-    let fetch = json!({"op":"snapshot","scope":scope,"offset":0});
     let reply = worker.exchange(&fetch).await.unwrap();
     assert_eq!(
         reply,

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use fleet_core::scheduled::ScheduledClient;
-use fleet_core::source::MessageSource;
+use fleet_core::source::{MessageSource, SentSource};
 use gpui::{InputEvent as _, Modifiers, MouseMoveEvent, point, px};
 
 use super::HeadlessApp;
@@ -117,6 +117,23 @@ fn render_theme(dir: &Path, theme: &str, mode: ThemeMode) -> Result<Vec<PathBuf>
         "{theme}: the focus view shows a header: {runs:?}"
     );
     shot(&mut app, "focus")?;
+
+    // A report and mail in front of the person's words: a note above the
+    // bubble in the whole history, left out of the focus view.
+    let held = "[delegate update]\ndelegate Synthesis finished: completed\n\n";
+    let mail = "[message from agent session ses_1]\nThe branch is pushed.";
+    let mut asked = sample::user_blocks(&[held, mail, "what about now?"]);
+    asked.source = Some(SentSource::of(MessageSource::Gui));
+    app.open_transcript(vec![asked], None)?;
+    let runs = texts(&mut app)?;
+    ensure!(runs == ["what about now?"], "{theme}: focus: {runs:?}");
+    shot(&mut app, "held-focus")?;
+    set_focus(&mut app, false);
+    let runs = texts(&mut app)?;
+    let want = [format!("{held}{mail}"), "what about now?".into()];
+    ensure!(runs == want, "{theme}: whole history: {runs:?}");
+    shot(&mut app, "held-history")?;
+    set_focus(&mut app, true);
 
     app.open_transcript(
         vec![

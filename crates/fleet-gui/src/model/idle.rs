@@ -27,6 +27,8 @@ pub(super) struct Load {
     pub(super) failed: u32,
     /// Sessions blocked on an approval.
     pub(super) needs: u32,
+    /// Delegates that show no sign of work.
+    pub(super) silent: u32,
 }
 
 impl Load {
@@ -36,6 +38,7 @@ impl Load {
             busy: u32::from(row.is_busy()),
             failed: u32::from(row.is_failed()),
             needs: u32::from(row.kind() == super::StateKind::AwaitingApproval),
+            silent: u32::from(row.silent),
         }
     }
 
@@ -51,7 +54,7 @@ impl Load {
     }
 
     pub(super) const fn is_zero(self) -> bool {
-        self.busy == 0 && self.failed == 0 && self.needs == 0
+        self.busy == 0 && self.failed == 0 && self.needs == 0 && self.silent == 0
     }
 
     /// This load with `delta` applied (never below zero).
@@ -60,6 +63,7 @@ impl Load {
             busy: self.busy.saturating_add_signed(delta.busy),
             failed: self.failed.saturating_add_signed(delta.failed),
             needs: self.needs.saturating_add_signed(delta.needs),
+            silent: self.silent.saturating_add_signed(delta.silent),
         }
     }
 
@@ -69,6 +73,7 @@ impl Load {
             busy: self.busy.saturating_add(other.busy),
             failed: self.failed.saturating_add(other.failed),
             needs: self.needs.saturating_add(other.needs),
+            silent: self.silent.saturating_add(other.silent),
         }
     }
 }
@@ -79,6 +84,7 @@ pub(super) struct Delta {
     busy: i32,
     failed: i32,
     needs: i32,
+    silent: i32,
 }
 
 impl Delta {
@@ -99,6 +105,7 @@ impl Delta {
             busy: signed(new.busy) - signed(old.busy),
             failed: signed(new.failed) - signed(old.failed),
             needs: signed(new.needs) - signed(old.needs),
+            silent: signed(new.silent) - signed(old.silent),
         }
     }
 }

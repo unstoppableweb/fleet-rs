@@ -383,6 +383,7 @@ fn confirm_replace(ctx: &Ctx, current: &str) -> Result<bool> {
     if ctx.json || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Ok(false);
     }
+    let current = crate::render::terminal_safe(current);
     eprint!("{current}. Replace that account? [y/N] ");
     io::stderr().flush()?;
     let mut answer = String::new();

@@ -1073,8 +1073,9 @@ pub enum RequestBody {
     },
     /// Every delegation waiting for admission right now (its `waiting_on`
     /// is set: a slot of its tree, or a live session of the daemon), across
-    /// the daemon, ordered by child id. For a client that shows queued
-    /// delegates, most of which have no session row yet: read once on
+    /// the daemon, ordered by child id, and every one that shows no sign of
+    /// work (its `silent` is set). For a client that shows queued delegates,
+    /// most of which have no session row yet, and silent ones: read once on
     /// connect, then follow `delegation_upserted`. Answered with
     /// `Delegations`. Served by daemons that advertise
     /// `delegation.waiting_on`.
@@ -1133,6 +1134,8 @@ pub enum RequestBody {
     RemovePlugin {
         /// Plugin name.
         name: CompactString,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_lists: bool,
     },
     /// Ingests every plugin of a marketplace repository (agent-plugins
     /// `plugins/*`, or a Claude/Codex marketplace's plugin directories), or

@@ -1131,6 +1131,11 @@ impl Pool {
         }
     }
 
+    /// Why the quarantine log could not be read at the start, if so.
+    pub(crate) fn log_problem(&self) -> Option<String> {
+        self.inner.state.lock().log_unreadable.clone()
+    }
+
     /// Current counters.
     #[must_use]
     pub fn stats(&self) -> PoolStats {

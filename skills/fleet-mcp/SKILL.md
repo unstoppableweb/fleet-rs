@@ -174,6 +174,7 @@ A non-default data root: `fleet --home DIR serve mcp` in the args, or `FLEET_HOM
 server environment. `fleetd` is found next to `fleet`, on `PATH`, or at `$FLEETD_BIN`.
 Start the CLI server with `--no-start` or `FLEET_NO_START=1` to require an
 existing daemon on tool calls and reconnects.
+On Windows, starting `fleetd` requires `FLEET_WINDOWS_DAEMON_PREVIEW=1` (development preview; not all Windows checks are complete).
 In stdio mode stdout carries only the protocol; diagnostics go to stderr.
 Tools that bind an account, change credentials or traffic routing, load code into the
 person's sessions (`fleet_import_apply`, dry runs included), or stop the daemon are the
@@ -216,6 +217,8 @@ daemon is down, the server fails to connect, saying the person must start
 fleet: ask them, and do not start it yourself. The daemon knows which session
 a stdio server runs for from its process tree and the credential, whatever its
 `--home` or the token file say. The HTTP endpoint's callers are unverified.
+The HTTP endpoint is for reading, and for sending to and controlling sessions in `plan` mode;
+when the person needs all rights, use `fleet serve mcp` over stdio.
 
 Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
 tools. Authentication uses the session credential. ACP provides the hint only
@@ -325,9 +328,8 @@ Create and change things:
 - `fleet_project_add` - register a repository by absolute `path` or git `url`. Fleet refuses
   a `url` with a password, a token, a query or a fragment: the person signs in with Git first.
   Answers show `***` in `url` in place of a password, a query, a fragment or an `https://`
-  user name. Do not clone from or send back such a `url`: Fleet refuses it as input. If a
-  command needs the stored address, put `$(git remote get-url origin)` into that command, in a
-  worktree of the project, and do not print it.
+  user name. With an `@` only after the host you see `https://***`. Do not clone from or send
+  back such a `url`: Fleet refuses it as input. If a step needs the full address, ask the person.
   On Linux and macOS, a remote `url` can also be a plain absolute path or
   `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
   local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows
@@ -377,7 +379,7 @@ Create and change things:
   worktree slug or label (a name matching both a group and a worktree is refused: use an id).
 - `fleet_worktree_recycle` - mark a finished owned worktree recyclable (`undo: true` clears the
   mark). Refused while sessions are live, changes are uncommitted or a file that Git ignores lies
-  directly in the main folder, unless `force`, which stops the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
+  directly in the main folder, unless `force`, which stops the sessions (only with the word of the person). Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
   Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
   block native subagents, or `false` to leave the harness's tools alone. Omit
@@ -602,6 +604,11 @@ Destructive (confirm with the user first):
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
   A failed session stays `failed` after a Stop, and only the person can resume it.
+  If Fleet could not save how a session ended, only a message that the person writes now
+  opens it. Any other, also each scheduled one, gets `internal` (`runtime_error` from a broker
+  tool). Nothing is sent. Do not send it again: tell the person. This is also so for a park
+  that Fleet could not save. An answer with a message to its waiting plan opens it, as it opens
+  a stopped session. A session that was still starting is not affected.
   A session with a higher permission mode than yours is refused, also a parked one. With
   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
@@ -609,10 +616,11 @@ Destructive (confirm with the user first):
   most 20 session IDs. If it says that more can still run, stop the tree again. The delegates are stopped also when the
   named session is not: then stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
-  not return the result yet. A second Stop joins the active stop. Check the
+  not return the result yet. A second Stop joins the active stop of a live session. While
+  a parked session is being stopped, it answers a conflict: try again. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
   With `scope: tree` a timeout is an error, but Fleet still stops the tree. Stop it again: it
-  joins each close that still runs and gives its own result.
+  joins each live close that still runs and gives its own result.
   Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
@@ -651,7 +659,7 @@ Destructive (confirm with the user first):
   A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
   An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
   command that ends it. End only your own operation, never one of somebody else.
-  Local submodule data requires `force: true`, even after deinitialization. Any file in the folder of a
+  Local submodule data blocks the removal, too, even after deinitialization. Any file in the folder of a
   submodule counts, also when it was never filled: `git status` does not show it. The message names the
   folder. Move its files out, and push or save its commits.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
@@ -662,10 +670,8 @@ Destructive (confirm with the user first):
   before the reset. When Fleet cannot find out in 10 seconds which programs work in it, the reuse
   is refused and nothing is reset or deleted, but programs can have got TERM or KILL. Try again
   later with `worktree`. `force` does not help. When the folder was replaced meanwhile, the reuse is
-  refused, too: look at the folder first. On Windows, reuse detects active or unverifiable same-user
-  checkout holders,
-  reports each PID and executable image name, and returns conflict without terminating
-  processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
+  refused, too: look at the folder first. On Windows, worktree reuse returns `unsupported`.
+  A named checkout must be recycled and unchanged since, and no file that Git ignores
   may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
   `worktree` it takes the most recently recycled one. `force` without `worktree` is refused for everybody,
   also for the person: the answer names the folder that it would have taken. Requires the `worktree.reuse` daemon
@@ -1189,7 +1195,8 @@ with `at` or `in_s`. For daily UTC, use a UTC `at` and `every_s: 86400`.
 A recurring send keeps one ID. Fleet combines missed intervals into one send.
 The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
 A refusal consumes an occurrence. List and show report `every_s`,
-the next `due_at`, and `last_occurrence` when available. Cancel while the send is pending.
+the next `due_at`, and `last_occurrence` when available. They give `[redacted]` in place of a session credential,
+and Fleet refuses an update that keeps this mark; it sends the whole text. Cancel while the send is pending.
 List pages reflect live data. Keep only the highest revision for each schedule ID across pages.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files
@@ -1353,5 +1360,6 @@ subagents. They exclude helper calls outside that pipeline. Legacy numeric
 usage fields cover only the main loop. A cumulative-only resume without a
 baseline keeps its first interval unknown. A fork at an earlier message also
 needs a new baseline. Claude effort describes the selected main loop when its
-model matches the report. Mixed models stay unknown. Native counts are
+model matches the report. This also works for a model that is set by a short
+name such as `opus`, or not set. Mixed models stay unknown. Native counts are
 estimates, not billing statements.

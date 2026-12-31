@@ -359,10 +359,10 @@ async fn exchange(
     send_msg(writer, codec, &welcome, deadline).await?;
     Ok(Accepted {
         caller,
+        lifecycle_caller: compared_caller(lifecycle_caller, hello.client.kind),
         hello,
         protocol,
         codec,
-        lifecycle_caller,
         direct_proof: direct_proof(person_proof, session_check),
         tool_credential_generation: match session_check {
             Some(ProofCheck::Valid(_, generation)) => Some(generation),
@@ -390,6 +390,19 @@ pub(super) fn policy_caller(caller: &Caller, kind: fleet_protocol::ClientKind) -
     }
 }
 
+/// The caller for the lifecycle check. An HTTP bridge serves whoever holds its bearer, so only
+/// one in an agent's tree keeps a floor of its own.
+fn compared_caller(caller: Caller, kind: fleet_protocol::ClientKind) -> Caller {
+    match caller {
+        Caller::Person | Caller::Unverified { .. }
+            if kind == fleet_protocol::ClientKind::McpHttp =>
+        {
+            UNVERIFIED_CONFLICT
+        }
+        caller => caller,
+    }
+}
+
 /// Combines where the peer runs with what its session proof turned out to be
 /// (ARCHITECTURE §4, "Callers"). Authority comes from the tree: a credential
 /// that disagrees with it, or that this daemon does not know, makes the caller
@@ -406,6 +419,12 @@ pub(super) fn caller_of(
 ) -> Caller {
     match peer {
         PeerClass::InProcess => Caller::Person,
+        // Without a proof it can be the person's app or terminal. An ended session's is unknown.
+        PeerClass::Uncertain | PeerClass::SharedSession
+            if matches!(proof, Some(ProofCheck::Valid(..) | ProofCheck::Unknown)) =>
+        {
+            UNVERIFIED_CONFLICT
+        }
         PeerClass::Uncertain => UNVERIFIED_OTHER,
         #[cfg(unix)]
         PeerClass::FailedDescendant => UNVERIFIED_CONFLICT,
@@ -587,26 +606,42 @@ mod tests {
         assert_eq!(caller_of(shared, None, CLI, served(&[])), UNVERIFIED_OTHER);
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Valid(s(1), 1)), CLI, served(&[])),
-            UNVERIFIED_OTHER
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Unknown), CLI, served(&[])),
-            UNVERIFIED_OTHER
+            UNVERIFIED_CONFLICT
         );
     }
 
     #[test]
     fn uncertain_is_never_the_person() {
-        for proof in [
-            None,
-            Some(ProofCheck::Inherited),
-            Some(ProofCheck::Valid(s(1), 1)),
-            Some(ProofCheck::Unknown),
+        for (proof, want) in [
+            (None, UNVERIFIED_OTHER),
+            (Some(ProofCheck::Inherited), UNVERIFIED_OTHER),
+            (Some(ProofCheck::Valid(s(1), 1)), UNVERIFIED_CONFLICT),
+            (Some(ProofCheck::Unknown), UNVERIFIED_CONFLICT),
         ] {
             assert_eq!(
                 caller_of(PeerClass::Uncertain, proof, CLI, served(&[])),
-                UNVERIFIED_OTHER
+                want
             );
+        }
+    }
+
+    #[test]
+    fn an_http_bridge_is_compared_unless_an_agent_runs_it() {
+        let agent = super::caller_of(ROOT, None, served(&[s(1)]));
+        let remote = Caller::Remote(crate::ctx::RemoteCaller { controller: None });
+        for (caller, want) in [
+            (Caller::Person, UNVERIFIED_CONFLICT),
+            (UNVERIFIED_OTHER, UNVERIFIED_CONFLICT),
+            (agent.clone(), agent),
+            (remote.clone(), remote),
+        ] {
+            let compared = |kind| super::compared_caller(caller.clone(), kind);
+            assert_eq!(compared(ClientKind::McpHttp), want);
+            assert_eq!(compared(CLI), caller);
         }
     }
 

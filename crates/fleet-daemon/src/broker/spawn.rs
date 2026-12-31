@@ -324,6 +324,7 @@ impl Inner {
             results: Vec::new(),
             notified: true,
             waiting_on: None,
+            silent: false,
         };
         let (reply, mut launched_rx) = oneshot::channel();
         let cancel = LaunchCancellation::new(self.deps.shutdown.child_token());
@@ -757,6 +758,7 @@ impl Inner {
                 Place::NewWorktree(parent.worktree_id)
             }
             "reuse" => {
+                crate::worktrees::check_reuse_supported()?;
                 if parent.project_id.is_none() {
                     return Err(ToolError::invalid(
                         "worktree `reuse` needs your session to belong to a project; use `inherit` or `none`",

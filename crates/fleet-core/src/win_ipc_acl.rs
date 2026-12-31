@@ -2746,7 +2746,8 @@ mod tests {
         let (n, d) = (AtomicUsize::new(0), run_dir.ancestors().count() - 1);
         let run = |f: &dyn Fn() -> bool| open_private_read_no_retry_checked(&excl_path, f);
         drop(run(&|| n.fetch_add(1, Relaxed) < usize::MAX).unwrap());
-        assert_eq!(n.load(Relaxed), 37 + 5 * d);
+        // 1 full_path + 4 root + 6*d dir walk + 17 parent verify + 3 leaf open + 13 leaf verify.
+        assert_eq!(n.load(Relaxed), 38 + 6 * d);
         for stop in 0..n.load(Relaxed) {
             let c = AtomicUsize::new(0);
             let k = run(&|| c.fetch_add(1, Relaxed) < stop).unwrap_err().kind();
@@ -2787,7 +2788,7 @@ mod tests {
             open_private_read_no_retry_checked(&ba_file, f)
         });
         drop(ba_run(&|| bn.fetch_add(1, Relaxed) < usize::MAX).unwrap());
-        assert_eq!(bn.load(Relaxed), 43 + 5 * d);
+        assert_eq!(bn.load(Relaxed), 44 + 6 * d);
         for stop in (bn.load(Relaxed) - 18)..bn.load(Relaxed) {
             let c = AtomicUsize::new(0);
             let k = ba_run(&|| c.fetch_add(1, Relaxed) < stop)

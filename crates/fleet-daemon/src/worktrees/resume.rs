@@ -71,9 +71,9 @@ use super::status::{WatchTarget, WatchUrgency};
 /// How long the filesystem checks of one checkout may take. A checkout on a
 /// dead mount (or anywhere else a `stat` can block) costs its own slot, not
 /// the batch.
-const CHECK_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const CHECK_DEADLINE: Duration = Duration::from_secs(5);
 /// Checkouts checked at once.
-const CHECK_CONCURRENCY: usize = 16;
+pub(super) const CHECK_CONCURRENCY: usize = 16;
 /// Worktrees resolved (`rev-parse`) at once; the git runner's own budget
 /// bounds the processes.
 const RESOLVE_CONCURRENCY: usize = 16;
@@ -472,6 +472,59 @@ impl Inner {
         self.resolve_rows(found.moved).await;
     }
 
+    pub(super) async fn retry_admins(self: Arc<Self>, ids: Vec<WorktreeId>) {
+        use WorktreeState::{Archived, Failed};
+
+        let signal = self.state.read().admin_changed.clone();
+        let start = tokio::time::Instant::now();
+        let retry = async {
+            let mut delays = [5, 30, 120].into_iter().peekable();
+            loop {
+                let changed = signal.notified();
+                let mut groups = HashMap::<ProjectId, Vec<Worktree>>::new();
+                {
+                    let st = self.state.read();
+                    for entry in ids.iter().filter_map(|id| st.get(*id)) {
+                        let row = &entry.row;
+                        let active = !matches!(row.state, Archived | Failed { .. });
+                        if active && row.origin.is_owned() && entry.admin.is_none() {
+                            groups.entry(row.project_id).or_default().push(row.clone());
+                        }
+                    }
+                }
+                if groups.is_empty() {
+                    return;
+                }
+                let Some(&secs) = delays.peek() else {
+                    let count: usize = groups.values().map(Vec::len).sum();
+                    tracing::warn!(count, "managed worktrees still lack registration names");
+                    return;
+                };
+                let at = start + Duration::from_secs(secs);
+                if at > tokio::time::Instant::now() {
+                    tokio::select! { () = changed => (), () = tokio::time::sleep_until(at) => () }
+                    continue;
+                }
+                delays.next();
+                for (id, mut rows) in groups {
+                    rows.retain(|row| row.state == WorktreeState::Ready);
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let mut targets: Vec<_> = rows.iter().map(|r| (r.id, r.path.clone())).collect();
+                    self.restore_admins(id, rows).await;
+                    targets.retain(|(id, _)| {
+                        let st = self.state.read();
+                        st.get(*id)
+                            .is_some_and(|e| e.admin.is_some() && e.fingerprint.is_none())
+                    });
+                    self.mark_group("unverified", 0, targets);
+                }
+            }
+        };
+        self.deps.shutdown.run_until_cancelled(retry).await;
+    }
+
     async fn restore_admins(&self, id: ProjectId, rows: Vec<Worktree>) {
         let Ok(project) = self.ready_project(id).await else {
             return;
@@ -747,6 +800,111 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[tokio::test]
+    async fn registration_retries_end_on_removal_exhaustion_and_shutdown() {
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let kernel = crate::test_support::open(
+            crate::Paths::new(home.path().canonicalize().unwrap()),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        kernel.worktrees.wait_ready().await.unwrap();
+        let inner = &kernel.worktrees.inner;
+        let path = inner.deps.paths.worktrees.join("demo/test");
+        let insert = || {
+            let id = WorktreeId::new();
+            let row = serde_json::json!({
+                "id": id, "project_id": ProjectId::new(), "slug": "test", "branch": "topic",
+                "base_ref": "refs/heads/main", "path": path, "origin": "owned",
+                "state": WorktreeState::Ready, "created_at": 1
+            });
+            let row = serde_json::from_value(row).unwrap();
+            inner.state.write().insert(row, None);
+            id
+        };
+        tokio::time::pause();
+        let id = insert();
+        let mut removed = std::pin::pin!(inner.clone().retry_admins(vec![id]));
+        assert!(futures::poll!(&mut removed).is_pending());
+        inner.state.write().remove(id).unwrap();
+        assert!(futures::poll!(&mut removed).is_ready());
+        assert!(inner.state.read().get(id).is_none());
+
+        let id = insert();
+        let project = inner.state.read().get(id).unwrap().row.project_id;
+        let mirror = inner.deps.paths.mirror(project);
+        let record = serde_json::json!({
+            "id": project, "slug": "demo", "name": "demo", "mirror_path": mirror,
+            "source": {"kind": "local", "path": path}, "default_branch": "main", "created_at": 1
+        });
+        let write = WriteCmd::UpsertProject(serde_json::from_value(record).unwrap());
+        inner.deps.store.write(write).await.unwrap();
+        let admin = mirror.join("worktrees/test");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+        std::fs::write(admin.join("gitdir"), path.join(".git").to_str().unwrap()).unwrap();
+        let mut last = inner.state.read().get(id).unwrap().row.clone();
+        last.id = WorktreeId::new();
+        last.slug = fleet_core::Slug::parse("last").unwrap();
+        last.path.set_file_name("last");
+        inner.state.write().insert(last.clone(), None);
+        let mut refused = std::pin::pin!(inner.clone().retry_admins(vec![id, last.id]));
+        assert!(futures::poll!(&mut refused).is_pending());
+        inner.state.write().get_mut(id).unwrap().row.state = WorktreeState::Removing {
+            op: fleet_core::OperationId::new(),
+        };
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(futures::poll!(&mut refused).is_pending());
+        inner.state.write().get_mut(id).unwrap().row.state = WorktreeState::Ready;
+        tokio::time::advance(Duration::from_secs(25)).await;
+        let started = Instant::now();
+        while inner.state.read().get(id).unwrap().admin.is_none() {
+            assert!(futures::poll!(&mut refused).is_pending(), "third retry due");
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::task::yield_now().await;
+        }
+        let dir = mirror.join("worktrees/last");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&last.path).unwrap();
+        let dotgit = last.path.join(".git");
+        std::fs::write(&dotgit, format!("gitdir: {}", dir.display())).unwrap();
+        std::fs::write(dir.join("gitdir"), dotgit.to_str().unwrap()).unwrap();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        while futures::poll!(&mut refused).is_pending() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::task::yield_now().await;
+        }
+        let (restored, _) = inner.state.write().remove(id).unwrap();
+        assert_eq!(restored.admin.as_deref(), Some("test"));
+        let (last, _) = inner.state.write().remove(last.id).unwrap();
+        assert_eq!(last.admin.as_deref(), Some("last"));
+
+        let id = insert();
+        let mut exhausted = std::pin::pin!(inner.clone().retry_admins(vec![id]));
+        assert!(futures::poll!(&mut exhausted).is_pending());
+        tokio::time::advance(Duration::from_secs(119)).await;
+        assert!(futures::poll!(&mut exhausted).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let started = Instant::now();
+        while futures::poll!(&mut exhausted).is_pending() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::task::yield_now().await;
+        }
+        assert!(inner.state.read().get(id).unwrap().admin.is_none());
+
+        tokio::time::resume();
+        let mut stopped = std::pin::pin!(inner.clone().retry_admins(vec![id]));
+        assert!(futures::poll!(&mut stopped).is_pending());
+        tokio::time::timeout(Duration::from_secs(4), kernel.shutdown())
+            .await
+            .unwrap();
+        assert!(futures::poll!(&mut stopped).is_ready());
+    }
 
     #[tokio::test]
     async fn one_slow_checkout_does_not_hold_up_the_rest() {

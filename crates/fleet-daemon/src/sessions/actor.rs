@@ -587,6 +587,8 @@ pub(super) struct CloseCmd {
 pub(super) struct ParkGuard {
     pub(super) reach: Option<crate::reach::SendGuard>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    /// The activity that the scan saw when Fleet itself chose the session.
+    pub(super) chosen: Option<i64>,
 }
 
 /// [`Command::HandoffPark`].
@@ -932,7 +934,7 @@ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
         return format!("the initial prompt was not started: {why}");
     }
     // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
-    let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
+    let next = "If it is not there, or only in a notice, park the session and look again: send it again only if the chat shows neither the message itself nor any work of the agent. If Fleet refuses the park, read why.";
     format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
 }
 
@@ -951,12 +953,14 @@ pub(super) struct Creation {
 
 /// The notice of a create's initial prompt that did not start.
 pub(super) fn initial_prompt_failed(error: &ServiceError, prompt: &TurnInput) -> Notice {
-    use crate::broker::whole_text;
-    let (said, text) = (initial_prompt_error(error), whole_text(prompt));
+    use crate::broker::{lost_text, whole_text};
+    let blocks = prompt.content.iter();
+    let files = blocks.filter_map(ContentBlock::as_attachment).count();
+    let said = fleet_core::private_paths::hide(&initial_prompt_error(error));
     Notice {
         severity: Severity::Warning,
         code: "initial_prompt_failed".into(),
-        message: format!("{said}\n\n{text}"),
+        message: format!("{said}\n{}", lost_text(&whole_text(prompt), files)),
         limit: None,
         compaction: None,
     }
@@ -1501,6 +1505,7 @@ pub(super) struct Actor {
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
+    open_steers: Vec<held_input::OpenSteer>,
     accepted_start: Option<(TurnId, bool)>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
@@ -1824,6 +1829,7 @@ impl Actor {
             held_input: None,
             held_start: None,
             held_text: std::collections::HashMap::new(),
+            open_steers: Vec::new(),
             accepted_start: None,
             refused_input: None,
             prior_last_turn: None,
@@ -2384,9 +2390,13 @@ impl Actor {
                 {
                     // `into_service` above drops the class for a delegate.
                     e.not_sent |= unsent;
-                    self.emitter.emit(EventKind::Notice {
-                        notice: initial_prompt_failed(&e, &retry.preflight_input),
-                    });
+                    let notice = initial_prompt_failed(&e, &retry.preflight_input);
+                    self.flush_items().await;
+                    let stored = self.emitter.retain_notice(self.env.store(), notice.clone());
+                    if let Err(error) = stored.await {
+                        tracing::warn!(session = %self.id, %error, "a lost first prompt is not in the chat");
+                        self.emitter.emit(EventKind::Notice { notice });
+                    }
                 }
                 if reopen {
                     Err(FirstTurnFailed::Reopen(Box::new(retry)))
@@ -4167,6 +4177,11 @@ impl Actor {
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
         let waits = additions.send.is_some();
+        // The others read the end of their turn. A held one is kept already.
+        let kept = waits || additions.mail.is_some();
+        if kept {
+            self.keep_start(turn, &provenance, &input);
+        }
         let mut result = self
             .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
             .await;
@@ -4178,6 +4193,11 @@ impl Actor {
                 hooks.start_refused(turn);
             }
             result = Err(error.not_sent().into());
+        }
+        let accepted = self.accepted_start.is_some_and(|(id, _)| id == turn);
+        if kept && (result.is_err() || !accepted) {
+            // Its sender reads the answer, so no notice comes later.
+            self.held_text.remove(&turn);
         }
         if self.held_start.is_none()
             && self
@@ -5229,11 +5249,11 @@ impl Actor {
                     if let Some(claim) = legacy_claim {
                         claim.commit();
                     }
-                    self.accepted_start = Some((turn, self.held_start.take().is_some()));
-                    if (self.finished || !self.has_turn(turn))
-                        && let Some((_, true)) = self.accepted_start.take()
-                    {
-                        Box::pin(self.settle_held_start(turn)).await;
+                    let held = self.held_start.take();
+                    self.accepted_start = Some((turn, held.is_some()));
+                    self.keep_charge(turn, held.map(|(charge, _)| charge));
+                    if self.finished || !self.has_turn(turn) {
+                        self.settle_start(turn).await;
                         self.flush_items().await;
                     }
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
@@ -6760,12 +6780,13 @@ impl Actor {
             let mut input = input.clone();
             let echo = ItemId::new();
             input.meta.set_echo(echo);
-            if let Some(turn) = self
+            let into = self
                 .turn
                 .as_ref()
                 .map(|t| t.id)
-                .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
-            {
+                .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id));
+            self.open_steer((echo, into), provenance, &input).await;
+            if let Some(turn) = into {
                 self.expect_echo(turn, &mut input, provenance, EchoKind::Steer);
             }
             let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
@@ -6809,6 +6830,7 @@ impl Actor {
             if steered.is_err() && !unknown {
                 self.forget_echo(echo);
             }
+            self.answer_steer(echo, steered.is_ok()).await;
             let ended = turn.filter(|turn| !self.has_turn(*turn));
             // Nothing went out, so the history of the turn stays complete.
             let unsent = acp && refused || matches!(steered, Err(HarnessError::NotDispatched(_)));
@@ -7990,7 +8012,8 @@ impl Actor {
                 if let Some(fence) = fence {
                     fence.check_current().map_err(superseded)?;
                 }
-                self.env.index.begin_close(&self.live, check_jobs)
+                let chosen = park_guard.and_then(|park| park.chosen);
+                self.env.index.begin_close(&self.live, check_jobs, chosen)
             })
         });
         if let Err(error) = closing {
@@ -8600,6 +8623,11 @@ impl Actor {
                     MailVerdict::Refused
                 };
                 self.on_acp_mail_receipt(echo, verdict);
+                if item.is_none() {
+                    self.lose_steers(false, Some(echo)).await;
+                }
+                self.open_steers
+                    .retain(|s| item.is_none() || s.echo != echo);
                 let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
                 if let Some(id) = item {
                     let unsourced = self.unsourced.iter().position(|i| *i == id);
@@ -8615,6 +8643,7 @@ impl Actor {
                 }
             }
             HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
+                self.lose_steers(true, Some(echo)).await;
                 if cancelled {
                     self.on_acp_mail_receipt(echo, MailVerdict::Cancelled);
                     Box::pin(self.on_input_settled(echo, None)).await;
@@ -10528,7 +10557,11 @@ impl Actor {
         {
             // A missing native model can mean several pipeline models. Keep
             // that ambiguity instead of relabeling consumption as one model.
-            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == active.model {
+            // A helper, a fallback or a refused change ran another model: no effort.
+            // An endpoint can rename the selected model: the name that was sent counts.
+            let sent = active.model.as_ref().map(|name| self.model_sent(name));
+            let set = self.live.handle.resolved_model(sent.as_deref());
+            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == set {
                 tokens.effort.clone_from(&active.effort);
             }
         }
@@ -10841,9 +10874,7 @@ impl Actor {
         let limited = delegate && limited && matches!(outcome, TurnOutcome::Failed { .. });
         self.live.limited.store(limited, Ordering::Release);
         if known && !compacting {
-            if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
-                Box::pin(self.settle_held_start(turn)).await;
-            }
+            self.settle_start(turn).await;
             self.note_held_input_end(
                 turn,
                 native_end && matches!(outcome, TurnOutcome::Completed),
@@ -12088,9 +12119,11 @@ impl Actor {
         }
         let requested = self.closing.as_ref().map(|c| c.mode);
         self.merge_native(self.live.handle.native_ref());
-        if let Some((turn, true)) = self.accepted_start.take() {
-            Box::pin(self.settle_held_start(turn)).await;
+        if let Some((turn, _)) = self.accepted_start {
+            self.settle_start(turn).await;
         }
+        // No word on them can come any more.
+        self.lose_steers(true, None).await;
         // Whatever the harness said last must reach the store before the
         // session leaves the live set.
         self.flush_items().await;
@@ -12693,6 +12726,16 @@ impl Actor {
                 self.fail_history_write().await;
             }
             tracing::warn!(session = %self.id, error = %e, "persisting session state failed");
+            // The end once more, alone. The slot is still held, so the row is the same as above.
+            // Also a park: else a healthy session looks like one whose end was not saved.
+            if !new.is_live() {
+                let end = WriteCmd::UpsertSession(snapshot.clone());
+                let write =
+                    tokio::time::timeout(Duration::from_secs(5), self.env.store().write(end));
+                if matches!(write.await, Ok(Ok(_))) {
+                    self.env.bus().publish(EventBody::SessionUpserted(snapshot));
+                }
+            }
             // The harness event is still true when storage is unavailable.
             // Keep it separately from the cloned commit-gated event so a
             // failed write cannot strand turn waiters or invent history.
@@ -12879,9 +12922,7 @@ impl Actor {
                 ..
             }
         ) {
-            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
-                self.held_input_in_chat(turn);
-            }
+            self.message_in_chat(&item);
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {

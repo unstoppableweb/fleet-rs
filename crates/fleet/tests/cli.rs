@@ -257,14 +257,16 @@ async fn run_background_cmd_output() {
     }
     // The daemon takes the request and goes away without an answer.
     let lost = run_with_scripted_daemon(
-        &["run", "background-cmd", "--", "true"],
+        &["--json", "run", "background-cmd", "--", "true"],
         fleet_protocol::Manifest::current(),
         async |mut command| command.output().await.unwrap(),
         async |mut peer, _| drop(futures::StreamExt::next(&mut peer).await),
     );
     let lost = lost.await;
     assert_eq!(lost.status.code(), Some(1));
-    let text = String::from_utf8_lossy(&lost.stderr);
+    let error: Value = serde_json::from_slice(&lost.stderr).unwrap();
+    assert_eq!(error["code"], "unknown", "{error}");
+    let text = error["message"].as_str().unwrap();
     assert!(text.contains("may have started. Do not retry"), "{text}");
 }
 
@@ -328,8 +330,14 @@ async fn run_mcp_call_io() {
     }
     for (code, expected) in [
         (ErrorCode::InvalidRequest, "invalid managed MCP payload"),
-        (ErrorCode::Timeout, "timed out"),
-        (ErrorCode::Unavailable, "unavailable"),
+        (
+            ErrorCode::Timeout,
+            "managed MCP call timed out. The tool may have run.",
+        ),
+        (
+            ErrorCode::Unavailable,
+            "unavailable: cannot call managed MCP tool",
+        ),
     ] {
         let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
         let output = run_scripted_cli(
@@ -339,9 +347,10 @@ async fn run_mcp_call_io() {
         .await;
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stdout, b"");
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains(expected));
-        assert!(!error.contains("fixture-detail"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+            json!({"code": code, "message": expected})
+        );
     }
 }
 
@@ -430,8 +439,25 @@ async fn run_mcp_io() {
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(error.contains(expected));
             assert!(!error.contains("fixture-detail"));
+            if args.contains(&"--json") {
+                let error: Value = serde_json::from_str(&error).unwrap();
+                assert_eq!(error["code"], json!(code), "{error}");
+            }
         }
     }
+    // No answer: the command stops at its own limit of 5 seconds.
+    let silent = run_with_scripted_daemon(
+        &["run", "mcp", "--json"],
+        fleet_protocol::Manifest::current(),
+        async |mut command| command.output().await.unwrap(),
+        async |mut peer, _| while let Some(Ok(_)) = futures::StreamExt::next(&mut peer).await {},
+    )
+    .await;
+    assert_eq!(silent.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&silent.stderr).unwrap(),
+        json!({"code": "timeout", "message": "unavailable: cannot list managed MCP servers"})
+    );
 }
 
 #[tokio::test]
@@ -1450,7 +1476,8 @@ fn status_json_starts_the_daemon_and_reports_it() {
 /// no caller outside fleetd's own processes is the person until it is gone.
 /// The status says so (JSON and text), a person-only action is refused with
 /// the cause and whom to ask, and the file is left as it is. No earlier
-/// process exists here: the damaged file alone is the evidence.
+/// process exists here: the damaged file alone is the evidence. The damaged
+/// list of Codex threads beside it is in the status, too.
 #[test]
 fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
     use std::os::unix::fs::DirBuilderExt as _;
@@ -1462,6 +1489,9 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         .create(&run)
         .unwrap();
     std::fs::write(run.join("children.json"), b"{not json").unwrap();
+    // The parser repeats a wrong value: the status must cut it.
+    let long = format!(r#"{{"threads":"{}"}}"#, "x".repeat(4096));
+    std::fs::write(run.join("codex-quarantine.json"), long).unwrap();
     // This daemon refuses a stop request, so the test owns it.
     let _daemon = own_daemon(Command::new(fleetd_bin()), fleet.home.path());
 
@@ -1471,6 +1501,8 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         .as_str()
         .expect("a problem");
     assert!(problem.contains("parsed"), "{problem}");
+    let codex = status["codex_threads_problem"].as_str().expect("a problem");
+    assert!(codex.len() <= fleet_protocol::EARLIER_CHILD_TEXT_BYTES);
     assert_eq!(status["caller"]["kind"], "unverified");
 
     // Without the variables of an agent, so that only the pipe hides the way.
@@ -1483,6 +1515,7 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
         "{text}"
     );
     assert!(text.contains("child registry is damaged"), "{text}");
+    assert!(text.contains("the list of the Codex threads"), "{text}");
     let refused = fleet.fail(&["harnesses", "set", "claude", "--setting-sources", "default"]);
     // An agent can read both (this output is no terminal): neither names the way.
     for shown in [&text, &refused] {
@@ -1491,6 +1524,7 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_whom_to_ask() {
             "{shown}"
         );
         assert!(!shown.contains("children.json"), "{shown}");
+        assert!(!shown.contains("codex-quarantine"), "{shown}");
     }
     // The only evidence of what the earlier run left is never written over.
     assert_eq!(
@@ -1778,7 +1812,8 @@ fn projects_and_worktrees_round_trip() {
     let error = loop {
         let refused = fleet.output(&["project", "rm", "demo", "--json"]);
         assert_eq!(refused.status.code(), Some(1));
-        if let Ok(error) = serde_json::from_slice::<Value>(&refused.stderr) {
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        if error["local_work"].is_array() {
             break error;
         }
         assert!(Instant::now() < deadline, "the local work is not listed");
@@ -2652,6 +2687,49 @@ fn session_new_wait_streams_the_reply_and_exits_zero() {
     assert_eq!(stdout, "echo: hi\n");
 }
 
+/// No text view prints a control code that an agent wrote, and `--json` keeps each character.
+#[test]
+fn text_views_print_no_control_code_of_an_agent() {
+    let fleet = Fleet::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd = cwd.path().to_str().unwrap();
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", cwd]);
+    let id = session["id"].as_str().unwrap();
+    let words = "a\u{1b}[2J\u{9b}1m\u{7}\u{8}\u{7f}\r\u{202e}b\tc";
+    let prompt = format!("{words}\n!notice warning code {words}");
+    fleet.json(&["session", "rename", id, &format!("{words}\nstate  idle")]);
+    let mut raw = Vec::new();
+    let mut view = |args: &[&str]| {
+        let out = fleet.output(args);
+        assert!(out.status.success(), "{out:?}");
+        let [out, err] = [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap());
+        let bad = |c: char| c.is_control() && !"\n\t".contains(c) || c == '\u{202e}';
+        for (to, text) in [("stdout", &out), ("stderr", &err)] {
+            if text.contains(bad) {
+                raw.push(format!("{} {to}", args[1]));
+            }
+        }
+        out + &err
+    };
+    view(&["session", "send", id, &prompt, "--wait"]);
+    fleet.ok(&["session", "park", id]);
+    view(&["session", "transcript", id]);
+    view(&["session", "list"]);
+    let show = view(&["session", "show", id]);
+    let attach = view(&["session", "attach", id, "--until-settled"]);
+    assert_eq!(raw, Vec::<String>::new(), "views with a raw code");
+    // A line break in a title makes no row at the left edge.
+    let rows = show.lines().filter(|row| row.starts_with("state"));
+    assert_eq!(rows.count(), 1, "{show}");
+    let next = format!("b\tc\n{:11}state  idle", "");
+    assert!(show.contains(&next), "{show}");
+    assert!(attach.contains("b?c?state  idle"), "{attach}");
+    let items = fleet.json(&["session", "transcript", id, "--all"]);
+    let reply = format!("echo: {prompt}");
+    let kept = |item: &Value| item["body"]["content"][0]["text"] == reply.as_str();
+    assert!(items.as_array().unwrap().iter().any(kept), "{items}");
+}
+
 /// A script that reads exit 1 finds the session on stdout, and on stderr what to do with it.
 #[test]
 fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
@@ -2669,8 +2747,13 @@ fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
             args.extend(["--cwd", cwd, "--prompt", prompt, option]);
             let out = fleet.output(&args);
             let stdout = String::from_utf8(out.stdout).unwrap();
-            let stderr = String::from_utf8(out.stderr).unwrap();
+            let mut stderr = String::from_utf8(out.stderr).unwrap();
             assert_eq!(out.status.code(), Some(1), "{option}: {stdout}\n{stderr}");
+            if option == "--json" {
+                let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                assert_eq!(error["code"], ["unsupported", "timeout"][starts], "{error}");
+                stderr = format!("{}\n", error["message"].as_str().unwrap());
+            }
             let id = stderr.split("Session ").nth(1).expect(&stderr);
             let id = id.split(' ').next().unwrap();
             let next = format!(
@@ -3935,6 +4018,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
     let failure = serde_json::json!({
         "outcome": "failed", "message": "synthetic failure", "retryable": false
     });
+    let name = "m\nstate  idle";
     let replies = || {
         [
             (
@@ -3957,12 +4041,12 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     page: PageRequest::default(),
                 },
                 serde_json::json!({"ok": {"type": "session_usage", "data": {
-                    "total": {}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
+                    "total": {"model": name}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
                         {"turn": completed, "started_at": Timestamp(1), "ended_at": Timestamp(2),
                          "outcome": {"outcome": "completed"}, "usage": null},
                         {"turn": failed, "started_at": Timestamp(3), "ended_at": Timestamp(4),
                          "outcome": failure, "usage": null},
-                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": null},
+                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": {"effort": name}},
                     ]}
                 }}}),
             ),
@@ -4023,6 +4107,9 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
             );
             assert!(text.contains(&format!("turn {repaired_turn}")), "{text}");
             assert!(text.contains("ordinary forks remain blocked"), "{text}");
+            // A line break in a model or an effort makes no row.
+            let rows = text.lines().filter(|row| row.starts_with("state"));
+            assert_eq!(rows.count(), 1, "{text}");
             assert!(
                 text.contains(&format!("dispatch unconfirmed: {turn}")),
                 "{text}"
@@ -4092,6 +4179,20 @@ async fn run_model_guard_cli(
     result: Value,
 ) -> Output {
     run_scripted_cli(args, [(expected, result)]).await
+}
+
+/// A JSON error keeps every character, with its control codes escaped.
+#[tokio::test]
+async fn a_json_error_keeps_every_character() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody::ListExtensionApprovals as List};
+    let words = "a\u{1b}\u{9b}\u{7f}\u{202e}b";
+    let error = ProtoError::new(ErrorCode::StateMismatch, words);
+    let replies = [(List { after: None }, serde_json::json!({ "err": error }))];
+    let out = run_scripted_cli(&["--json", "plugin", "approvals"], replies).await;
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(!text.contains(['\u{1b}', '\u{9b}', '\u{7f}']), "{text:?}");
+    let error: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error["message"], words, "{text:?}");
 }
 
 #[cfg(unix)]
@@ -6380,6 +6481,28 @@ fn names(value: &Value) -> Vec<&str> {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn plugin_removal_sends_consent_only_with_delete_lists() {
+    for confirmed in [false, true] {
+        let mut args = vec!["plugin", "rm", "notes"];
+        let mut params = serde_json::json!({"name":"notes"});
+        if confirmed {
+            args.push("--delete-lists");
+            params["delete_lists"] = Value::Bool(true);
+        }
+        let request = serde_json::json!({"method":"remove_plugin","params":params});
+        let expected = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::json!(expected), request);
+        let ok = serde_json::json!({"ok":{"type":"ok"}});
+        let list = (
+            fleet_protocol::RequestBody::ListPlugins,
+            serde_json::json!({"ok":{"type":"plugins","data":[]}}),
+        );
+        let output = run_scripted_cli(&args, [list, (expected, ok)]).await;
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 #[test]
@@ -9940,6 +10063,26 @@ fn refused_steer_with_json_is_one_unsupported_feature_error() {
         );
         assert!(error.get("actual_state").is_none(), "{error}");
     }
+    // The other refusals of a send to a busy session are JSON too, with exit 1.
+    for (extra, code, words) in [
+        (&[][..], "conflict", "is already running a turn"),
+        (
+            &["--if-state", "running"],
+            "invalid_request",
+            "requires steer=true",
+        ),
+    ] {
+        let send = ["--json", "session", "send", id, "guidance"];
+        let out = f.output(&[&send[..], extra].concat());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["code"], code, "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(words),
+            "{error}"
+        );
+    }
     // Without --json the same refusal is the usual one-line text.
     let text = f.output_with_stdin(&["session", "steer", id, "-"], b"guidance");
     assert_eq!(text.status.code(), Some(5));
@@ -9991,13 +10134,12 @@ fn raw_compact_preflight_precedes_steer_capability_on_the_cli_send_route() {
 
     assert_eq!(compact.status.code(), Some(1));
     assert!(compact.stdout.is_empty(), "{compact:?}");
-    let compact = String::from_utf8_lossy(&compact.stderr);
+    let compact: Value = serde_json::from_slice(&compact.stderr).unwrap();
     assert!(
-        compact.contains("use compaction instead of sending /compact"),
-        "{compact}"
-    );
-    assert!(
-        serde_json::from_str::<Value>(compact.trim()).is_err(),
+        compact["message"]
+            .as_str()
+            .unwrap()
+            .contains("use compaction instead of sending /compact"),
         "{compact}"
     );
     assert_eq!(guidance.status.code(), Some(5));
@@ -10120,7 +10262,9 @@ fn send_steer_resolves_missing_attachment_before_compacting_conflict() {
 
     assert!(!refused.status.success(), "{refused:?}");
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let error = String::from_utf8_lossy(&refused.stderr);
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["code"], "invalid_request", "{error}");
+    let error = error["message"].as_str().unwrap();
     assert!(error.contains("cannot attach"), "{error}");
     assert!(error.contains(missing.to_str().unwrap()), "{error}");
     assert!(stopped_session.status.success());

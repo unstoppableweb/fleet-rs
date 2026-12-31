@@ -338,6 +338,20 @@ impl Fixture {
         self.authenticate(stream, session, kind).await
     }
 
+    /// A program with the socket token and no session proof: the app or a terminal.
+    async fn token_only(&self, stream: UnixStream, kind: ClientKind) -> Socket {
+        let (mut io, nonce) = challenge(stream, kind).await;
+        let token = std::fs::read(&self.rig.kernel.deps.paths.token).unwrap();
+        let auth = Auth {
+            proof: Proof::compute(token.trim_ascii(), &nonce),
+            session: None,
+            remote: None,
+        };
+        io.send(ClientMessage::Auth(auth)).await.unwrap();
+        assert!(matches!(receive(&mut io).await, ServerMessage::Welcome(_)));
+        io
+    }
+
     async fn acp(&self, mode: PermissionMode) -> Session {
         let mut req = self.rig.request(mode);
         req.harness.kind = HarnessKind::Acp;
@@ -1332,12 +1346,7 @@ async fn excluded_lifecycle_paths_match_main() {
     }
     usage_retry(&fixture, &mut lower.io, &mut higher_agent.io).await;
 
-    for kind in [
-        ClientKind::Cli,
-        ClientKind::McpStdio,
-        ClientKind::McpHttp,
-        ClientKind::Remote,
-    ] {
+    for kind in [ClientKind::Cli, ClientKind::McpStdio, ClientKind::Remote] {
         let mut socket = fixture.local(higher.id, kind).await;
         let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
         let closes = fixture.probe.closes.load(SeqCst);
@@ -1365,26 +1374,6 @@ async fn excluded_lifecycle_paths_match_main() {
             );
         }
         assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
-        if kind == ClientKind::McpHttp {
-            let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
-            fixture.run_turn(target).await;
-            let interrupts = fixture.probe.interrupts.load(SeqCst);
-            assert_eq!(
-                call(&mut socket, interrupt(target)).await.unwrap(),
-                ResponseBody::Ok
-            );
-            assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
-
-            let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
-            let closes = fixture.probe.closes.load(SeqCst);
-            assert_eq!(
-                call(&mut socket, RequestBody::ParkSession { id: target })
-                    .await
-                    .unwrap(),
-                ResponseBody::Ok
-            );
-            assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
-        }
     }
 
     for caller in [Caller::Internal, caller(lower.identity, None)] {
@@ -2066,6 +2055,31 @@ async fn assert_socket_bounds(
     }
 }
 
+/// Only sessions in plan are in reach, and the refusal names the way out for the person.
+async fn assert_plan_caller(fixture: &Fixture, io: &mut Socket) {
+    assert_socket_bounds(fixture, io, PermissionMode::Plan, "plan").await;
+    let trees = Trees::new(fixture).await;
+    let tree = trees.tree(false).await;
+    let higher = trees.member(tree.id, PermissionMode::FullAccess).await;
+    let forced = call(io, trees.forced("remove_worktree", tree.id)).await;
+    let mut refused = forced.unwrap_err();
+    let way_out = "If you are the person, use the fleet app or a new terminal window.";
+    assert!(refused.message.contains(way_out), "{}", refused.message);
+    let start = format!("Nothing changed, see \"{}\". ", higher.title);
+    refused.message = refused.message.strip_prefix(&start).unwrap().to_owned();
+    assert_refusal(refused, higher.id, "plan", "full_access");
+    trees.assert_unchanged(&tree, &higher, &higher.state).await;
+}
+
+/// The bridge in fleetd connects from fleetd's own process.
+#[tokio::test]
+async fn an_http_client_outside_an_agent_counts_as_plan() {
+    let fixture = Fixture::new().await;
+    let mut http = fixture.local(SessionId::new(), ClientKind::McpHttp).await;
+    Box::pin(assert_plan_caller(&fixture, &mut http)).await;
+    fixture.finish().await;
+}
+
 #[tokio::test]
 async fn admission_follows_authenticated_evidence() {
     let fixture = Fixture::new().await;
@@ -2102,6 +2116,7 @@ async fn admission_follows_authenticated_evidence() {
     fixture.finish().await;
 }
 
+/// During the limit after a crash of fleetd, too. The person's app and terminal stay free there.
 #[tokio::test]
 async fn credential_only_session_is_checked() {
     const RELAY: &str = "FLEET_TEST_ADMISSION_RELAY";
@@ -2109,25 +2124,52 @@ async fn credential_only_session_is_checked() {
         rustix::process::setsid().unwrap();
         let fixture = Fixture::new().await;
         let owner = fixture.rig.session(PermissionMode::Ask).await;
-        let mut stream = UnixStream::connect(relay).await.unwrap();
-        let path = fixture.rig.kernel.deps.paths.socket.as_os_str().as_bytes();
-        stream
-            .write_u16(path.len().try_into().unwrap())
-            .await
-            .unwrap();
-        stream.write_all(path).await.unwrap();
-        let mut io = fixture
-            .authenticate(stream, owner.id, ClientKind::McpStdio)
-            .await;
-        let ResponseBody::DaemonStatus(status) =
-            call(&mut io, RequestBody::DaemonStatus).await.unwrap()
-        else {
-            panic!()
+        let connect = async || {
+            let mut stream = UnixStream::connect(&relay).await.unwrap();
+            let path = fixture.rig.kernel.deps.paths.socket.as_os_str().as_bytes();
+            let len = path.len().try_into().unwrap();
+            stream.write_u16(len).await.unwrap();
+            stream.write_all(path).await.unwrap();
+            stream
         };
-        let caller = status.caller.unwrap();
-        assert_eq!(caller.kind, CallerKind::Session);
-        assert_eq!(caller.session, Some(owner.id));
+        let caller_of = async |io: &mut Socket| {
+            let status = call(io, RequestBody::DaemonStatus).await.unwrap();
+            let ResponseBody::DaemonStatus(status) = status else {
+                panic!()
+            };
+            status.caller.map(|caller| (caller.kind, caller.session))
+        };
+        let kind = ClientKind::McpStdio;
+        let mut io = fixture.authenticate(connect().await, owner.id, kind).await;
+        let placed = Some((CallerKind::Session, Some(owner.id)));
+        assert_eq!(caller_of(&mut io).await, placed);
         assert_socket_bounds(&fixture, &mut io, PermissionMode::Plan, "plan").await;
+        drop(io);
+
+        let damaged = fleet_proc::SweepReport {
+            registry_problem: Some("damaged".into()),
+            ..fleet_proc::SweepReport::default()
+        };
+        fixture.rig.kernel.set_leftovers(&damaged);
+        let unplaced = Some((CallerKind::Unverified, None));
+        let mut io = fixture.authenticate(connect().await, owner.id, kind).await;
+        assert_eq!(caller_of(&mut io).await, unplaced);
+        Box::pin(assert_plan_caller(&fixture, &mut io)).await;
+        drop(io);
+        for kind in [ClientKind::Gui, ClientKind::Cli] {
+            let mut io = fixture.token_only(connect().await, kind).await;
+            assert_eq!(caller_of(&mut io).await, unplaced);
+            let session = async || fixture.rig.session(PermissionMode::FullAccess).await.id;
+            let (running, live, id) = (session().await, session().await, session().await);
+            fixture.run_turn(running).await;
+            let park = RequestBody::ParkSession { id };
+            for action in [interrupt(running), stop(live), park] {
+                call(&mut io, action).await.unwrap();
+            }
+            let fork = call(&mut io, RequestBody::ForkSession { id }).await;
+            let refused = fork.unwrap_err().message;
+            assert!(refused.contains("has unknown evidence"), "{refused}");
+        }
         fixture.finish().await;
         return;
     }
@@ -2149,22 +2191,18 @@ async fn credential_only_session_is_checked() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::timeout(WAIT, async {
-        let (mut stream, _) = relay.accept().await.unwrap();
-        let mut path = vec![0; usize::from(stream.read_u16().await.unwrap())];
-        stream.read_exact(&mut path).await.unwrap();
-        let mut socket = UnixStream::connect(OsStr::from_bytes(&path)).await.unwrap();
-        let transfer = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
-        assert!(child.wait().await.unwrap().success());
-        if let Err(error) = transfer {
-            assert!(
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-                ),
-                "{error}"
-            );
+    tokio::time::timeout(WAIT * 3, async {
+        for _ in 0..4 {
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            let (mut stream, _) = relay.accept().await.unwrap();
+            let mut path = vec![0; usize::from(stream.read_u16().await.unwrap())];
+            stream.read_exact(&mut path).await.unwrap();
+            let mut socket = UnixStream::connect(OsStr::from_bytes(&path)).await.unwrap();
+            let transfer = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+            let error = transfer.err().map(|error| error.kind());
+            assert!(matches!(error, None | Some(BrokenPipe | ConnectionReset)));
         }
+        assert!(child.wait().await.unwrap().success());
     })
     .await
     .unwrap();

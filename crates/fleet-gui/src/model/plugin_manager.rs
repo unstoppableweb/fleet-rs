@@ -66,6 +66,8 @@ pub enum PluginRequest {
     Remove {
         /// The plugin.
         name: CompactString,
+        /// The person confirmed that its saved lists are deleted too.
+        delete_lists: bool,
     },
 }
 
@@ -89,7 +91,7 @@ impl PluginRequest {
                 count(only.len(), "plugin", "plugins"),
             ),
             Self::Update { name } => format!("Updating {name}"),
-            Self::Remove { name } => format!("Removing {name}"),
+            Self::Remove { name, .. } => format!("Removing {name}"),
         }
     }
 
@@ -113,7 +115,7 @@ impl PluginRequest {
             Self::Preview { .. } => "Could not read the marketplace".to_owned(),
             Self::AddMarketplace { .. } => "Could not add the marketplace's plugins".to_owned(),
             Self::Update { name } => format!("Could not update {name}"),
-            Self::Remove { name } => format!("Could not remove {name}"),
+            Self::Remove { name, .. } => format!("Could not remove {name}"),
         }
     }
 
@@ -122,6 +124,15 @@ impl PluginRequest {
     pub const fn mutates(&self) -> bool {
         !matches!(self, Self::Preview { .. } | Self::Enable(_))
     }
+}
+
+/// How many saved lists stopped the removal of `plugin`. Only the daemon's
+/// refusal has the number; any other text is `None`.
+#[must_use]
+pub fn saved_lists(refusal: &str, plugin: &str) -> Option<u64> {
+    let rest = refusal.strip_prefix("Removing ")?.strip_prefix(plugin)?;
+    let (count, _) = rest.strip_prefix(" deletes ")?.split_once(" saved list")?;
+    count.parse().ok()
 }
 
 fn verb_for(source: &PluginSource) -> &'static str {
@@ -847,6 +858,13 @@ mod tests {
         }
     }
 
+    fn remove_p() -> PluginRequest {
+        PluginRequest::Remove {
+            name: "p".into(),
+            delete_lists: false,
+        }
+    }
+
     fn add(source: &str) -> PluginRequest {
         PluginRequest::Add {
             source: PluginSource::Path {
@@ -1018,9 +1036,7 @@ mod tests {
         assert!(m.is_expanded("p"));
         m.stage_removal("p".into());
         assert_eq!(m.staged_removal().map(CompactString::as_str), Some("p"));
-        let id = m
-            .begin(PluginRequest::Remove { name: "p".into() }, None)
-            .expect("idle");
+        let id = m.begin(remove_p(), None).expect("idle");
         m.finish(id, Ok(PluginDone::Removed("p".into())));
         assert!(!m.is_expanded("p"));
         m.toggle_expanded("q");
@@ -1378,10 +1394,6 @@ mod tests {
             "Adding 1 plugin from the marketplace"
         );
         assert!(git.source().is_some());
-        assert!(
-            PluginRequest::Remove { name: "p".into() }
-                .source()
-                .is_none()
-        );
+        assert!(remove_p().source().is_none());
     }
 }

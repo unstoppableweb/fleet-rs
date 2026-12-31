@@ -112,7 +112,7 @@ fn refuse_dirty(row: &Worktree, st: &fleet_core::model::WorktreeStatus) -> Servi
     }
     Err(ServiceError::conflict(format!(
         "worktree {} has uncommitted changes ({} staged, {} unstaged, {} untracked, \
-         {} conflicted); use --force to remove it anyway",
+         {} conflicted). Commit them or save the files, or let the person decide",
         row.slug, st.staged, st.unstaged, st.untracked, st.conflicted
     )))
 }
@@ -603,7 +603,7 @@ impl Inner {
         {
             return ServiceError::conflict(format!(
                 "retained failed worktree {}/{} reserves this slug; retry with another slug \
-                 or run `fleet wt rm {}`, with --force if files are left at the path",
+                 or run `fleet wt rm {}`",
                 project.slug, row.slug, row.id
             ));
         }
@@ -649,6 +649,9 @@ impl Inner {
         let published = {
             let mut st = self.state.write();
             st.set_row(row.clone());
+            if admin.is_none() {
+                tokio::spawn(self.clone().retry_admins(vec![row.id]));
+            }
             st.set_admin(row.id, admin);
             st.get(row.id)
                 .map_or_else(|| row.clone(), |entry| entry.row.clone())
@@ -851,7 +854,8 @@ impl Inner {
         if !force && entry.leases > 0 {
             // Refused: leave `draining` as the caller had it.
             return Err(ServiceError::conflict(format!(
-                "worktree {} is in use by {} session{}; stop them or use force",
+                "worktree {} is in use by {} session{}; end them when their work is finished, \
+                 or let the person decide",
                 entry.row.slug,
                 entry.leases,
                 if entry.leases == 1 { "" } else { "s" }
@@ -972,8 +976,7 @@ impl Inner {
             let names = name_programs(&found[..ours], 0);
             return Err(ServiceError::conflict(format!(
                 "worktree {slug} was not removed: programs that Fleet started before its last \
-                 restart still work in it: {names}. Wait until they end. With --force Fleet \
-                 removes the folder, and they go on without it"
+                 restart still work in it: {names}. Wait until they end, or let the person decide"
             )));
         }
         let names = name_programs(&found, ours);
@@ -996,7 +999,7 @@ impl Inner {
         match checked {
             Ok((st, ..)) => refuse_dirty(row, &st),
             Err(GitError::RemovalRefused(why)) => Err(ServiceError::conflict(format!(
-                "worktree {} was not recycled: {why}. Use --force to recycle it anyway",
+                "worktree {} was not recycled: {why}. Solve this first, or let the person decide",
                 row.slug
             ))),
             // A checkout that is already gone has nothing to lose.
@@ -1009,7 +1012,8 @@ impl Inner {
     async fn plan_removal(&self, project: &Project, row: &Worktree) -> ServiceResult<Teardown> {
         let refuse = |problem: &str| {
             ServiceError::conflict(format!(
-                "worktree {} at {} was not removed: {problem}. Use --force to remove it anyway",
+                "worktree {} at {} was not removed: {problem}. Solve this first, \
+                 or let the person decide",
                 row.slug,
                 row.path.display()
             ))
@@ -1361,6 +1365,7 @@ impl Inner {
         project: &Project,
         id: WorktreeId,
         admin: Result<Option<CompactString>, String>,
+        listing_error: Option<&str>,
     ) -> bool {
         let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
             Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
@@ -1386,10 +1391,15 @@ impl Inner {
                 let registered =
                     matches!(admin, Ok(Some(_))).then(|| row.path.display().to_string());
                 let checkout = match tokio::fs::symlink_metadata(row.path.join(".git")).await {
+                    Ok(_) if registered.is_some() => {
+                        let link = super::boot::link_name(&project.mirror_path, &row).await;
+                        Ok(link.map(|(_, name)| name))
+                    }
                     Ok(_) => admin,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
                     Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
                 };
+                let unverified = listing_error.filter(|_| matches!(checkout, Ok(None)));
                 let checkout = match checkout {
                     Ok(Some(admin)) => {
                         match worktree::add_unfinished(&project.mirror_path, &admin).await {
@@ -1441,9 +1451,11 @@ impl Inner {
                                 || "interrupted".to_owned(),
                                 |kept| format!("create interrupted; registration kept for {kept}"),
                             ),
+                        _ if let Some(error) = unverified => error.to_owned(),
                         _ => format!(
-                            "create interrupted; look into the folder first; files kept at {}. If no Git \
-                             still works there and nothing in it is needed: `fleet wt rm {} --force`",
+                            "create interrupted; look into the folder first; files kept at {}. Check \
+                             that no Git still works there, save what is needed, and let the person \
+                             remove {}",
                             row.path.display(),
                             row.id
                         ),
@@ -1530,7 +1542,7 @@ impl Inner {
             } else {
                 Ok(None)
             };
-            if self.recover_row(&project, id, admin).await
+            if self.recover_row(&project, id, admin, None).await
                 || tokio::time::Instant::now() >= deadline
             {
                 return;

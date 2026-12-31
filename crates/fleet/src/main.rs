@@ -143,7 +143,12 @@ async fn main() -> ExitCode {
         Err(error) => {
             let (code, text) = report(&error, as_json, extended_delivery);
             if let Some(text) = text {
-                out::note(&text);
+                // A text error starts with "fleet: ".
+                if as_json && text.starts_with('{') {
+                    out::json_note(&text);
+                } else {
+                    out::note(&text);
+                }
             }
             ExitCode::from(code)
         }
@@ -211,11 +216,6 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
-    if let Some(fleet_client::ClientError::Timeout { method, .. }) = client_error
-        && fleet_protocol::RequestBody::is_known_method(method)
-    {
-        return (1, Some(format!("{}. {UNKNOWN_RESULT}", plain(error))));
-    }
     if let Some(error @ fleet_client::ClientError::StartDisabled(_)) = client_error {
         let text = if as_json {
             serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})
@@ -229,10 +229,7 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
         && let Some((code, refusal)) = refusal(e, delivery)
     {
         let text = if as_json {
-            serde_json::to_string(&refusal).map_or_else(
-                |_| plain(error),
-                |text| out::escape_controls(&text).into_owned(),
-            )
+            serde_json::to_string(&refusal).unwrap_or_else(|_| plain(error))
         } else if let (Some(holder), Some(delay)) = (refusal.holder, refusal.retry_after_ms) {
             safe_lines(&format!(
                 "fleet: {error:#}; holder: {holder}; retry after {delay} ms"
@@ -242,18 +239,49 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
         };
         return (code, Some(text));
     }
-    (1, Some(plain(error)))
+    let own = error.downcast_ref::<ProtoError>();
+    let mut message = own.map_or_else(|| format!("{error:#}"), |e| e.message.clone());
+    // Only a shell keeps what was typed.
+    if message.contains(fleet_core::address::HOLDS_KEY) {
+        message.push_str(". If you typed a key, replace it: your shell history can hold it");
+    }
+    let code = match client_error {
+        Some(fleet_client::ClientError::Daemon(e)) => e.code,
+        Some(fleet_client::ClientError::Timeout { method, .. })
+            if fleet_protocol::RequestBody::is_known_method(method) =>
+        {
+            message = format!("{message}. {UNKNOWN_RESULT}");
+            ErrorCode::Timeout
+        }
+        // No code, or the one that `coded` kept.
+        _ => own.map_or(ErrorCode::Unknown, |e| e.code),
+    };
+    let text = if as_json {
+        let body = serde_json::json!({"code": code, "message": message}).to_string();
+        out::escape_controls(&body).into_owned()
+    } else {
+        safe_lines(&format!("fleet: {message}"))
+    };
+    (1, Some(text))
+}
+
+/// The code of a failed request: the daemon's, or `timeout` at the client's limit.
+fn code_of(error: &fleet_client::ClientError) -> Option<ErrorCode> {
+    let timeout = matches!(error, fleet_client::ClientError::Timeout { .. });
+    error.code().or(timeout.then_some(ErrorCode::Timeout))
+}
+
+/// An error with its own words and the code of the failed request, for `report`.
+/// Without a code it stays as it is, so `report` still finds a closed pipe in it.
+fn coded(code: Option<ErrorCode>, error: anyhow::Error) -> anyhow::Error {
+    let Some(code) = code else { return error };
+    ProtoError::new(code, format!("{error:#}")).into()
 }
 
 /// The text line of an error. Its words can come from the daemon or a
 /// request (a label, a model id): never raw to a terminal.
 fn plain(error: &anyhow::Error) -> String {
-    let mut text = format!("fleet: {error:#}");
-    // Only a shell keeps what was typed.
-    if text.contains(fleet_core::address::HOLDS_KEY) {
-        text.push_str(". If you typed a key, replace it: your shell history can hold it");
-    }
-    safe_lines(&text)
+    safe_lines(&format!("fleet: {error:#}"))
 }
 
 #[cfg(test)]
@@ -267,7 +295,10 @@ mod tests {
     fn a_refused_address_names_the_shell_history() {
         let refused = ProtoError::new(ErrorCode::InvalidRequest, fleet_core::address::HOLDS_KEY);
         let error = anyhow::Error::new(fleet_client::ClientError::Daemon(refused));
-        assert!(super::plain(&error).ends_with("your shell history can hold it"));
+        for json in [false, true] {
+            let (_, text) = super::report(&error, json, false);
+            assert!(text.unwrap().contains("your shell history can hold it"));
+        }
     }
 
     #[test]
@@ -282,7 +313,38 @@ mod tests {
         assert!(text.unwrap().contains("connection"));
     }
 
-    /// The `(exit, JSON)` a refusal maps to, or `None` for exit 1.
+    /// The words of the command stay, in both forms, and the code goes with them.
+    #[test]
+    fn replaced_words_keep_the_code_of_the_request() {
+        use fleet_client::ClientError;
+        let timeout = ClientError::Timeout {
+            method: "background_command",
+            after: std::time::Duration::from_secs(600),
+        };
+        let refused = ClientError::Daemon(ProtoError::conflict("private detail"));
+        for (error, code) in [(timeout, "timeout"), (refused, "conflict")] {
+            let words = || anyhow::anyhow!("own words").context("start");
+            let kept = super::coded(super::code_of(&error), words());
+            let (exit, line) = super::report(&kept, true, true);
+            assert_eq!(exit, 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&line.expect("a line")).expect("JSON"),
+                json!({"code": code, "message": "start: own words"})
+            );
+            assert_eq!(
+                super::report(&kept, false, true),
+                super::report(&words(), false, true)
+            );
+        }
+        // An answer that was no error has no code: a closed stdout pipe is still no error.
+        let closed = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            super::report(&super::coded(None, closed), true, false),
+            (0, None)
+        );
+    }
+
+    /// The `(exit, JSON)` of a refusal with its own shape, or `None` for the general one.
     fn mapped(error: &ProtoError, delivery: bool) -> Option<(u8, Value)> {
         refusal(error, delivery)
             .map(|(code, body)| (code, serde_json::to_value(body).expect("serializes")))
@@ -367,6 +429,49 @@ mod tests {
         // Without a delivery option (a plain send or steer) nothing is exit 5.
         let steer = ProtoError::unsupported("x").with_unsupported_feature("steer_mid_turn");
         assert_eq!(mapped(&steer, false), None);
-        assert_eq!(mapped(&ProtoError::conflict("busy"), true), None);
+    }
+
+    /// A busy session too: the daemon's code, and the words of the text form.
+    #[test]
+    fn every_other_error_is_one_json_line_with_exit_1() {
+        use fleet_client::ClientError;
+        let daemon = |error| anyhow::Error::new(ClientError::Daemon(error)).context("send turn");
+        let timeout = |method| {
+            let after = std::time::Duration::from_secs(600);
+            anyhow::Error::new(ClientError::Timeout { method, after })
+        };
+        let unknown_result = "`send_turn` timed out after 600s. The result is unknown. The request may still run in Fleet.";
+        for (error, code, message) in [
+            (
+                daemon(ProtoError::conflict("busy")),
+                "conflict",
+                "send turn: Conflict: busy",
+            ),
+            (
+                daemon(ProtoError::invalid_request(
+                    "m\u{1b}[31m\u{9b}\nsecond line",
+                )),
+                "invalid_request",
+                "send turn: InvalidRequest: m\u{1b}[31m\u{9b}\nsecond line",
+            ),
+            (timeout("send_turn"), "timeout", unknown_result),
+            (
+                timeout("handshake"),
+                "unknown",
+                "`handshake` timed out after 600s",
+            ),
+            (anyhow::anyhow!("no such file"), "unknown", "no such file"),
+        ] {
+            let (exit, line) = super::report(&error, true, true);
+            let line = line.expect("a line");
+            assert_eq!(exit, 1);
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).expect("JSON"),
+                json!({"code": code, "message": message})
+            );
+            let text = super::safe_lines(&format!("fleet: {message}"));
+            assert_eq!(super::report(&error, false, true), (1, Some(text)));
+        }
     }
 }

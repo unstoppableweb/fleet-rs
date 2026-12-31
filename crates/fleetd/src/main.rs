@@ -105,6 +105,16 @@ const _: () = assert!(
 
 fn daemon_main() -> ExitCode {
     let args = Args::parse();
+    #[cfg(windows)]
+    if std::env::var_os("FLEET_WINDOWS_DAEMON_PREVIEW").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        #[expect(clippy::print_stderr, reason = "Windows daemon preview gate notice")]
+        {
+            eprintln!("Fleet's daemon isn't ready for Windows yet.");
+        }
+        return ExitCode::FAILURE;
+    }
     let stopped = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

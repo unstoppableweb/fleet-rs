@@ -399,16 +399,7 @@ fn read_answers() -> io::Result<tokio::sync::mpsc::Receiver<io::Result<String>>>
 /// breaks and escape sequences) and bidirectional overrides become `?`, so a
 /// name cannot redraw or reorder the approval prompt.
 fn printable(text: &str) -> String {
-    terminal_safe(text)
-        .chars()
-        .map(|c| {
-            if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}') {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
+    terminal_safe(text).into_owned()
 }
 
 #[cfg(test)]

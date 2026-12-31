@@ -686,6 +686,12 @@ pub trait HarnessDriver: Send + Sync + 'static {
         false
     }
 
+    /// Why this driver refuses to load each earlier thread for the whole run:
+    /// its list of the threads that an earlier run may still hold is damaged.
+    fn thread_problem(&self) -> Option<String> {
+        None
+    }
+
     /// Retries a settled native close without attaching or restoring a session.
     async fn retry_acp_close(
         &self,
@@ -1025,6 +1031,11 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     /// This is not the session's requested model or its current selection.
     fn applied_turn_model(&self, _turn: TurnId) -> Option<CompactString> {
         None
+    }
+
+    /// The name usage reports give the model that a session set to `model` runs.
+    fn resolved_model(&self, model: Option<&str>) -> Option<CompactString> {
+        model.map(Into::into)
     }
 
     /// The OS pid of the process serving this session: the session's own

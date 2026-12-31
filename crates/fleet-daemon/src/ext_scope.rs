@@ -32,8 +32,14 @@ const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7c
 #[derive(Clone, Copy)]
 struct Target {
     id: SessionId,
-    root: SessionId,
     deadline: Instant,
+    binding: Binding,
+}
+
+/// The caller kind and the live session that a tool call is bound to.
+#[derive(Clone, Copy)]
+struct Binding {
+    root: SessionId,
     process: ProcessIdentity,
     generation: u64,
     person: bool,
@@ -49,14 +55,15 @@ impl Target {
         epoch: Option<u64>,
         action: impl FnOnce(bool) -> Option<T>,
     ) -> Result<Option<ServiceResult<T>>, ToolBusy> {
+        let bound = self.binding;
         let peer = match &ctx.caller {
-            Caller::Person if self.person && ctx.tool_credential_generation.is_none() => None,
+            Caller::Person if bound.person && ctx.tool_credential_generation.is_none() => None,
             Caller::Session(agent)
-                if !self.person
+                if !bound.person
                     && agent.session == Some(self.id)
-                    && agent.harness == Some(self.process)
+                    && agent.harness == Some(bound.process)
                     && agent.evidence == Evidence::Both
-                    && ctx.tool_credential_generation == Some(self.generation) =>
+                    && ctx.tool_credential_generation == Some(bound.generation) =>
             {
                 let Some(check) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
                     return Ok(Some(Err(refused())));
@@ -65,21 +72,21 @@ impl Target {
             }
             _ => return Ok(Some(Err(refused()))),
         };
-        let binding = (&self.id, &self.process, self.generation);
+        let binding = (&self.id, &bound.process, bound.generation);
         let proof = kernel.sessions.with_full_access_target(
             retry,
             binding,
             false,
-            self.selection.is_some(),
+            bound.selection.is_some(),
             |selection, _, granted, row| {
-                if row.root != self.root
+                if row.root != bound.root
                     || row.harness.kind != HarnessKind::Claude
                     || peer.is_some_and(|check| !check())
                     || ctx.cancel.is_cancelled()
                 {
                     return Err(refused());
                 }
-                if granted && self.selection.is_some_and(|seen| seen != selection) {
+                if granted && bound.selection.is_some_and(|seen| seen != selection) {
                     return Err(queue::busy());
                 }
                 if kernel.is_shutting_down() || Instant::now() >= self.deadline {
@@ -272,25 +279,27 @@ impl Kernel {
         }
         Ok(Target {
             id,
-            root,
             deadline,
-            process,
-            generation,
-            person,
-            selection: discovery.then_some(selection),
+            binding: Binding {
+                root,
+                process,
+                generation,
+                person,
+                selection: discovery.then_some(selection),
+            },
         })
     }
 
     async fn extension_authority(&self, ctx: &RequestCtx, target: Target) -> ServiceResult<u64> {
         for _ in 0..=crate::credentials::AUTHORITY_RECHECKS {
             let epoch = self.deps.credentials.authority_generation();
-            let authority = if target.person {
+            let authority = if target.binding.person {
                 self.reach.session_authority(target.id).await
             } else {
                 self.reach.authority(&ctx.caller).await
             };
             if authority.tree != [target.id]
-                || authority.process != Some(target.process)
+                || authority.process != Some(target.binding.process)
                 || authority.floor != Some(PermissionMode::FullAccess)
             {
                 return Err(refused());
@@ -352,7 +361,7 @@ impl Kernel {
             .filter(|approval| {
                 approval.id == extension && approval.allows(ExtensionOperation::Tool)
             });
-        let mut origin = Self::root_check(self.remote_control(), target.root);
+        let mut origin = Self::root_check(self.remote_control(), target.binding.root);
         let mut budget = root_budget(target);
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
@@ -385,7 +394,7 @@ impl Kernel {
         let plugin = crate::plugins::plugin_ref(&entry)?;
         let scope = self
             .sessions
-            .extension_scope(id, target.generation, approval, activation)
+            .extension_scope(id, target.binding.generation, approval, activation)
             .ok_or_else(refused)?;
         Ok(Some((plugin, scope)))
     }
@@ -492,7 +501,7 @@ impl Kernel {
         tests::BEFORE_RECHECK.pause(owner).await;
         let (plugin, scope) = tokio::select! {
             biased;
-            () = approved.1.retired.cancelled(), if target.selection.is_some() => return Err(refused()),
+            () = approved.1.retired.cancelled(), if target.binding.selection.is_some() => return Err(refused()),
             result = self.approved_extension(ctx, target, extension, epoch, None) => result?,
         };
         if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
@@ -559,7 +568,7 @@ impl CallerCheck<'_> {
             Err(_) => return Err(denied),
         };
         let mut retry = ToolRetry::default();
-        let mut origin = Kernel::root_check(self.kernel.remote_control(), self.target.root);
+        let mut origin = Kernel::root_check(self.kernel.remote_control(), self.target.binding.root);
         let mut budget = root_budget(self.target);
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
@@ -614,6 +623,7 @@ pub(crate) struct Dispatch(
     Arc<AsyncMutex<Option<Running>>>,
     Arc<Mutex<Vec<compact_str::CompactString>>>,
     Arc<Notify>,
+    #[cfg(test)] Arc<Notify>,
 );
 
 struct Job {
@@ -703,6 +713,8 @@ impl Dispatch {
     fn watch_end(&self, worker: &Worker, mut last: Instant) {
         let slot = Arc::downgrade(&self.0);
         let notice = worker.end_notice();
+        #[cfg(test)]
+        let waiting = Arc::clone(&self.3);
         tokio::spawn(async move {
             tokio::pin!(notice);
             let idle = loop {
@@ -712,7 +724,18 @@ impl Dispatch {
                     () = tokio::time::sleep_until(last + IDLE_LIMIT) => false,
                 };
                 let Some(slot) = slot.upgrade() else { return };
-                let mut slot = slot.lock().await;
+                let lock = slot.lock();
+                #[cfg(test)]
+                let mut lock = std::pin::pin!(lock);
+                #[cfg(test)]
+                let lock = std::future::poll_fn(|cx| {
+                    let poll = lock.as_mut().poll(cx);
+                    if !ended && poll.is_pending() {
+                        waiting.notify_one();
+                    }
+                    poll
+                });
+                let mut slot = lock.await;
                 // A job can replace this worker while the watcher waits for the lock.
                 if ended || futures::FutureExt::now_or_never(notice.as_mut()).is_some() {
                     Self::remove_ended(&mut slot);
@@ -824,7 +847,8 @@ impl Dispatch {
         job: Job,
     ) -> Result<Value, WorkerError> {
         let call = job.call;
-        let key = json!({"session": call.target.generation, "activation": call.scope.activation});
+        let key =
+            json!({"session": call.target.binding.generation, "activation": call.scope.activation});
         let request = json!({"op": "invoke", "scope": key,
             "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
         let frame = json!({"id": u64::MAX, "request": request});
@@ -893,7 +917,7 @@ impl Dispatch {
                 stores: Vec::new(),
             })
         };
-        let result = if cfg!(test) && approval.id == state::CHECKLIST {
+        let result = if approval.id == state::CHECKLIST {
             state::edit(&mut running.worker, &caller, &key, &request).await
         } else {
             self.exchange(running, caller, key, &request).await
