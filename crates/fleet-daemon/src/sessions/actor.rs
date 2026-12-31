@@ -934,7 +934,7 @@ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
         return format!("the initial prompt was not started: {why}");
     }
     // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
-    let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
+    let next = "If it is not there, or only in a notice, park the session and look again: send it again only if the chat shows neither the message itself nor any work of the agent. If Fleet refuses the park, read why.";
     format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
 }
 
@@ -953,12 +953,14 @@ pub(super) struct Creation {
 
 /// The notice of a create's initial prompt that did not start.
 pub(super) fn initial_prompt_failed(error: &ServiceError, prompt: &TurnInput) -> Notice {
-    use crate::broker::whole_text;
-    let (said, text) = (initial_prompt_error(error), whole_text(prompt));
+    use crate::broker::{lost_text, whole_text};
+    let blocks = prompt.content.iter();
+    let files = blocks.filter_map(ContentBlock::as_attachment).count();
+    let said = fleet_core::private_paths::hide(&initial_prompt_error(error));
     Notice {
         severity: Severity::Warning,
         code: "initial_prompt_failed".into(),
-        message: format!("{said}\n\n{text}"),
+        message: format!("{said}\n{}", lost_text(&whole_text(prompt), files)),
         limit: None,
         compaction: None,
     }
@@ -2388,9 +2390,13 @@ impl Actor {
                 {
                     // `into_service` above drops the class for a delegate.
                     e.not_sent |= unsent;
-                    self.emitter.emit(EventKind::Notice {
-                        notice: initial_prompt_failed(&e, &retry.preflight_input),
-                    });
+                    let notice = initial_prompt_failed(&e, &retry.preflight_input);
+                    self.flush_items().await;
+                    let stored = self.emitter.retain_notice(self.env.store(), notice.clone());
+                    if let Err(error) = stored.await {
+                        tracing::warn!(session = %self.id, %error, "a lost first prompt is not in the chat");
+                        self.emitter.emit(EventKind::Notice { notice });
+                    }
                 }
                 if reopen {
                     Err(FirstTurnFailed::Reopen(Box::new(retry)))
