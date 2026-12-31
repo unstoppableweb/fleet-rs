@@ -206,7 +206,10 @@ impl HarnessSession for RecordingSession {
 }
 
 fn child() -> (Child, ProcessIdentity) {
-    let child = Command::new(std::env::current_exe().expect("test executable"))
+    let mut cmd = Command::new(std::env::current_exe().expect("test executable"));
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let child = cmd
         .args(["--exact", "reach::caller_child_helper", "--test-threads=1"])
         .env("FLEET_TEST_REACH_CHILD", "1")
         .stdin(std::process::Stdio::piped())
@@ -255,10 +258,29 @@ fn caller_child_helper() {
             .build()
             .expect("runtime")
             .block_on(async {
+                #[cfg(windows)]
+                {
+                    let mut relay =
+                        tokio::net::TcpStream::connect(relay.to_string_lossy().as_ref())
+                            .await
+                            .expect("relay");
+                    let socket = crate::ipc::connect(std::path::Path::new(&socket))
+                        .await
+                        .expect("socket");
+                    let (mut rr, mut rw) = relay.split();
+                    let (mut sr, mut sw) = tokio::io::split(socket);
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut rr, &mut sw) => {}
+                        _ = tokio::io::copy(&mut sr, &mut rw) => {}
+                    }
+                }
+                #[cfg(unix)]
                 let mut relay = tokio::net::UnixStream::connect(relay).await.expect("relay");
+                #[cfg(unix)]
                 let mut socket = tokio::net::UnixStream::connect(socket)
                     .await
                     .expect("socket");
+                #[cfg(unix)]
                 tokio::io::copy_bidirectional(&mut relay, &mut socket)
                     .await
                     .expect("relay ends");
@@ -898,7 +920,10 @@ fn stored_files(folder: &std::path::Path) -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && (!cfg!(windows) || entry.file_name() != ".staged.lock")
+        })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
@@ -920,16 +945,36 @@ async fn only_full_access_attaches_a_file_by_path() {
     let kernel = &rig.kernel;
     let files = tempfile::tempdir().expect("files");
     let root = files.path().canonicalize().expect("canonical files");
+    #[cfg(windows)]
+    let strip = |p: std::path::PathBuf| {
+        p.to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or(p)
+    };
+    #[cfg(windows)]
+    let root = strip(root);
     let (own, other) = (root.join("own"), root.join("other"));
     for folder in [&own, &other] {
         std::fs::create_dir(folder).expect("folder");
         std::fs::write(folder.join("note.txt"), b"note").expect("file");
     }
-    let link = |to: &str, name: &str| {
-        std::os::unix::fs::symlink(other.join(to), own.join(name)).expect("link");
+    let try_link = |src: &std::path::Path, dst: &std::path::Path| -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst).expect("link");
+            true
+        }
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(src, dst) {
+            Ok(()) => true,
+            // Windows file symlinks need elevation or Developer Mode (ERROR_PRIVILEGE_NOT_HELD).
+            Err(err) if err.raw_os_error() == Some(1314) => false,
+            Err(err) => panic!("link: {err}"),
+        }
     };
-    link("note.txt", "link.txt");
-    link("missing.txt", "dangling.txt");
+    let has_symlinks = try_link(&other.join("note.txt"), &own.join("link.txt"))
+        && try_link(&other.join("missing.txt"), &own.join("dangling.txt"));
     let request = |mode| {
         let mut request = rig.request(mode);
         request.cwd = Some(own.clone());
@@ -956,6 +1001,8 @@ async fn only_full_access_attaches_a_file_by_path() {
     let below = rig.child(low_root, PermissionMode::FullAccess).await.id;
 
     let data = rig.home.path().canonicalize().expect("canonical home");
+    #[cfg(windows)]
+    let data = strip(data);
     let folder = |id: SessionId| data.join("attachments").join(id.to_string());
     for id in [target, stranger] {
         let sent = send_file(kernel, &Caller::Person, id, &other.join("note.txt")).await;
@@ -984,19 +1031,25 @@ async fn only_full_access_attaches_a_file_by_path() {
 
     // A link in the folder of the receiver does not lead out of it.
     let out = folder(target).join("out.txt");
-    std::os::unix::fs::symlink(other.join("note.txt"), &out).expect("link");
-    // From `from` up to `/` and down again to `to`.
+    let has_out = has_symlinks && try_link(&other.join("note.txt"), &out);
+    // From `from` up to root and down again to `to`.
     let climb = |from: &std::path::Path, to: &std::path::Path| {
-        let up = "../".repeat(from.components().count() - 1);
-        from.join(up).join(to.strip_prefix("/").expect("absolute"))
+        let up = "../".repeat(
+            from.components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count(),
+        );
+        let tail: std::path::PathBuf = to
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .collect();
+        from.join(up).join(tail)
     };
     let (copy, gone) = (folder(target).join("note.txt"), staged.join("gone.txt"));
     let absent = root.join("absent");
-    let paths = [
+    let mut paths = vec![
         own.join("note.txt"),
         own.join("missing.txt"),
-        own.join("link.txt"),
-        own.join("dangling.txt"),
         other.join("note.txt"),
         other.join("missing.txt"),
         folder(stranger).join("note.txt"),
@@ -1008,11 +1061,14 @@ async fn only_full_access_attaches_a_file_by_path() {
         climb(&absent, &copy),
         climb(&own, &gone),
         climb(&absent, &gone),
-        out,
         gone.clone(),
     ];
-    for path in [&paths[8], &paths[10], &paths[14]] {
+    for path in [&paths[6], &paths[8]] {
         assert!(path.is_file(), "{path:?}");
+    }
+    if has_out {
+        assert!(out.is_file(), "{out:?}");
+        paths.extend([own.join("link.txt"), own.join("dangling.txt"), out]);
     }
     let mut answers = Vec::new();
     for who in [&planner, &below, &unplaced] {

@@ -15,24 +15,37 @@ use fleet_harness::{
     CloseMode, EventSink, HarnessDriver, HarnessError, HarnessEvent, HarnessSession, SessionSpec,
 };
 use fleet_proc::Supervisor;
+#[cfg(windows)]
+use fleet_proc::{Child, SpawnSpec, StdioMode};
+#[cfg(unix)]
+use fleet_protocol::CallerKind;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::{
-    Auth, CallerKind, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, GoodbyeReason,
-    Hello, Nonce, Proof, ProtoError, ProtocolRange, Request, RequestBody, ResponseBody,
-    ServerMessage, SessionProof, StopScope,
+    Auth, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, GoodbyeReason, Hello, Nonce,
+    Proof, ProtoError, ProtocolRange, Request, RequestBody, ResponseBody, ServerMessage,
+    SessionProof, StopScope,
 };
 use futures::{SinkExt as _, StreamExt as _};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
-use std::{collections::HashMap, ffi::OsStr, os::unix::ffi::OsStrExt};
+#[cfg(unix)]
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(windows)]
+use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use tokio::process::{Child, Command};
 use tokio_util::codec::Framed;
 
 const WAIT: Duration = Duration::from_secs(10);
-type Socket = Framed<UnixStream, ClientCodec>;
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Io for T {}
+type Socket = Framed<Box<dyn Io>, ClientCodec>;
 
 #[derive(Debug, Default)]
 struct Probe {
@@ -189,6 +202,8 @@ struct Fixture {
     probe: Arc<Probe>,
     stop: tokio_util::sync::CancellationToken,
     server: tokio::task::JoinHandle<fleet_daemon::server::Result<()>>,
+    // Used only by the Unix domain socket relay in `spawn_agent`.
+    #[cfg(unix)]
     next_relay: AtomicUsize,
 }
 
@@ -213,13 +228,20 @@ impl Fixture {
             })
         };
         let home = crate::test_tempdir::tempdir().unwrap();
+        #[cfg(windows)]
+        let supervisor = Supervisor::with_outer_job(
+            fleet_proc::SupervisorConfig::default(),
+            fleet_proc::create_anonymous_job().unwrap(),
+        );
+        #[cfg(not(windows))]
+        let supervisor = Supervisor::new();
         let kernel = fleet_daemon::test_support::open(
             Paths::new(home.path()),
             DaemonConfig::default(),
             DriverRegistry::new()
                 .with(driver(HarnessKind::Fake))
                 .with(driver(HarnessKind::Acp)),
-            Supervisor::new(),
+            supervisor,
         )
         .await
         .unwrap();
@@ -237,6 +259,7 @@ impl Fixture {
             probe,
             stop,
             server: tokio::spawn(server.run()),
+            #[cfg(unix)]
             next_relay: AtomicUsize::new(0),
         }
     }
@@ -258,11 +281,42 @@ impl Fixture {
         self.agent_with_claim(row, kind, row.id).await
     }
 
+    #[cfg(unix)]
     async fn agent_with_claim(&self, row: &Session, kind: ClientKind, claim: SessionId) -> Agent {
         let command = Command::new(std::env::current_exe().unwrap());
         self.spawn_agent(command, row, kind, claim).await
     }
 
+    #[cfg(windows)]
+    async fn agent_with_claim(&self, row: &Session, kind: ClientKind, claim: SessionId) -> Agent {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap().to_string();
+        let sock = crate::ipc::endpoint(&self.rig.kernel.deps.paths).unwrap();
+        let spec = SpawnSpec::new(std::env::current_exe().unwrap())
+            .args(["--exact", "reach::caller_child_helper", "--test-threads=1"])
+            .set_env("FLEET_TEST_REACH_RELAY", addr)
+            .set_env("FLEET_TEST_REACH_SOCKET", sock)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Null);
+        let child = self.rig.kernel.deps.supervisor.spawn(spec).unwrap();
+        let pid = child.pid();
+        let start_time = fleet_proc::process_start_time(pid).unwrap();
+        let creds = &self.rig.kernel.deps.credentials;
+        let binding = creds.bind_process(pid, start_time, row.id, row.permission_mode);
+        let (stream, _) = tokio::time::timeout(WAIT, relay.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        Agent {
+            io: self.authenticate(stream, claim, kind).await,
+            identity: ProcessIdentity { pid, start_time },
+            _binding: binding,
+            _child: child,
+        }
+    }
+
+    // Uses Unix domain socket relay and tokio Child spawning.
+    #[cfg(unix)]
     async fn spawn_agent(
         &self,
         mut command: Command,
@@ -307,7 +361,7 @@ impl Fixture {
 
     async fn authenticate(
         &self,
-        stream: UnixStream,
+        stream: impl Io + 'static,
         session: SessionId,
         kind: ClientKind,
     ) -> Socket {
@@ -332,13 +386,15 @@ impl Fixture {
     }
 
     async fn local(&self, session: SessionId, kind: ClientKind) -> Socket {
-        let stream = UnixStream::connect(&self.rig.kernel.deps.paths.socket)
+        let stream = crate::ipc::connect_paths(&self.rig.kernel.deps.paths)
             .await
             .unwrap();
         self.authenticate(stream, session, kind).await
     }
 
     /// A program with the socket token and no session proof: the app or a terminal.
+    // Called only by the Unix-only `credential_only_session_is_checked` test.
+    #[cfg(unix)]
     async fn token_only(&self, stream: UnixStream, kind: ClientKind) -> Socket {
         let (mut io, nonce) = challenge(stream, kind).await;
         let token = std::fs::read(&self.rig.kernel.deps.paths.token).unwrap();
@@ -408,8 +464,11 @@ impl Fixture {
     }
 }
 
-async fn challenge(stream: UnixStream, kind: ClientKind) -> (Socket, Nonce) {
-    let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
+async fn challenge(stream: impl Io + 'static, kind: ClientKind) -> (Socket, Nonce) {
+    let mut io = Framed::new(
+        Box::new(stream) as Box<dyn Io>,
+        ClientCodec::new(Codec::MessagePack),
+    );
     io.send(ClientMessage::Hello(Hello {
         protocol: ProtocolRange::CURRENT,
         codec: Codec::MessagePack,
@@ -1672,7 +1731,7 @@ impl<'a> Trees<'a> {
     async fn new(fixture: &'a Fixture) -> Self {
         let repo = crate::test_tempdir::tempdir().unwrap();
         let path = repo.path().to_owned();
-        crate::broker::init_repo(&path);
+        crate::worktree_labels::make_repo(&path).unwrap();
         let (ctx, source) = (RequestCtx::internal(), ProjectSource::Local { path });
         let project = fixture.rig.kernel.projects.add(&ctx, None, source, None);
         let project = project.await.unwrap().id;
@@ -1788,6 +1847,10 @@ async fn a_refused_forced_removal_changes_nothing() {
                 _ => {}
             }
             for way in ways {
+                // Worktree reuse returns Unsupported on Windows before reach checks.
+                if cfg!(windows) && *way == "reuse_worktree" {
+                    continue;
+                }
                 let refused = call(&mut agent.io, trees.forced(way, tree.id)).await;
                 assert_tree_refusal(&fixture, refused.unwrap_err(), higher.id).await;
                 trees.assert_unchanged(&tree, &higher, &state).await;
@@ -1943,6 +2006,10 @@ async fn the_person_is_never_compared_for_a_forced_removal() {
     for kind in [ClientKind::Gui, ClientKind::Cli] {
         let mut person = fixture.local(other, kind).await;
         for way in ["remove", "recycle", "reuse", "detach"] {
+            // Worktree reuse returns Unsupported on Windows.
+            if cfg!(windows) && way == "reuse" {
+                continue;
+            }
             let tree = trees.tree(way == "detach").await;
             let parked = trees.member(tree.id, PermissionMode::FullAccess).await;
             sessions.park(parked.id).await.unwrap();
@@ -1961,7 +2028,7 @@ async fn conflicting_session_evidence_is_checked() {
     let fixture = Fixture::new().await;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
     let other = fixture.rig.session(PermissionMode::Ask).await;
-    let stream = UnixStream::connect(&fixture.rig.kernel.deps.paths.socket)
+    let stream = crate::ipc::connect_paths(&fixture.rig.kernel.deps.paths)
         .await
         .unwrap();
     let (mut invalid, _) = challenge(stream, ClientKind::Cli).await;
@@ -2080,6 +2147,8 @@ async fn an_http_client_outside_an_agent_counts_as_plan() {
     fixture.finish().await;
 }
 
+// Uses a POSIX `/bin/sh` grandchild wrapper.
+#[cfg(unix)]
 #[tokio::test]
 async fn admission_follows_authenticated_evidence() {
     let fixture = Fixture::new().await;
@@ -2117,6 +2186,8 @@ async fn admission_follows_authenticated_evidence() {
 }
 
 /// During the limit after a crash of fleetd, too. The person's app and terminal stay free there.
+// Uses POSIX `setsid` and raw-byte Unix domain socket path relay.
+#[cfg(unix)]
 #[tokio::test]
 async fn credential_only_session_is_checked() {
     const RELAY: &str = "FLEET_TEST_ADMISSION_RELAY";

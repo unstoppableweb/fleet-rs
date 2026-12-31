@@ -58,8 +58,6 @@ mod session_rows;
     reason = "fixed sample values that always parse (the protocol tests' own module)"
 )]
 mod protocol_samples;
-// Uses Unix socket and shell test helpers.
-#[cfg(unix)]
 mod reach;
 mod real_watcher;
 // Uses Unix shell and /tmp test helpers.

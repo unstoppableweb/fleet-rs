@@ -62,6 +62,11 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
     ] {
         cmd.env_remove(k);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     let out = cmd
         .args([
             "-c",
@@ -91,7 +96,7 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn make_repo(dir: &Path) -> TestResult {
+pub(crate) fn make_repo(dir: &Path) -> TestResult {
     std::fs::create_dir_all(dir)?;
     git(dir, &["init", "-q", "-b", "main"])?;
     std::fs::write(dir.join("README"), "hello\n")?;
