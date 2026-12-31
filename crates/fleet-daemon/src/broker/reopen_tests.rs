@@ -34615,6 +34615,7 @@ fn told(sub: &mut crate::bus::Subscription, child: SessionId) -> Vec<bool> {
 fn listed(rig: &Rig, child: SessionId) -> bool {
     let page = rig.kernel.broker.list_queued(&PageRequest::default());
     let items = page.unwrap().items;
+    assert!(items.iter().all(|r| r.silent || r.waiting_on.is_some()));
     items.iter().any(|rec| rec.child == child && rec.silent)
 }
 

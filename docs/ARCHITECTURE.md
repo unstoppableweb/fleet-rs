@@ -11188,7 +11188,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     record with `silent`, and `list_queued_delegations` lists the marked ones, so the desktop
     app shows it. Each list compares the mark with the present: a sign since the look, or an
     end that is being stored, takes it away at once. Another change of the record (a text goes
-    in line or is refused) takes it away until the next look. Fleet tells no agent and ends
+    in line or is refused) takes it away until the next look. A look while the text waits in
+    line starts the count again. Fleet tells no agent and ends
     nothing: a turn for such a line could take the place of the answer of a parent that
     waits, or end its run as failed. A run with a reason that Fleet knows has no mark:
     open work (`open_work`), an approval, a retry, a place in line, or a run that did not

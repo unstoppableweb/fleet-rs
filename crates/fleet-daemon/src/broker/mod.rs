@@ -1489,6 +1489,7 @@ impl Broker {
                 silent: self.inner.shows_silence(r),
                 ..r.rec.clone()
             })
+            .filter(|rec| rec.silent || rec.waiting_on.is_some())
             .take(limit.saturating_add(1))
             .collect();
         drop(st);
