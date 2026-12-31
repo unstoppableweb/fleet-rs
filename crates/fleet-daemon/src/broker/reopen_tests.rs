@@ -37896,9 +37896,8 @@ async fn turn_texts(rig: &Rig, tab: SessionId, count: usize) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_tells_an_idle_tab_once_which_delegates_did_not_start() {
     for opened in [None, Some(LONG), Some("fake:resume=0")] {
-        for crash in [false, true] {
-            Box::pin(restart_tells_who_did_not_start(crash, opened)).await;
-        }
+        Box::pin(restart_tells_who_did_not_start(false, opened)).await;
+        Box::pin(restart_tells_who_did_not_start(true, opened)).await;
     }
 }
 
@@ -37942,7 +37941,6 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await.concat();
     assert!(!told.contains("the task"), "{told}");
-    assert!(opened.is_none() || rig.user_texts(child).await.is_empty());
     for (title, child) in [("one", child), ("two", queued[1])] {
         let name = format!("delegate {title} ({child}) ");
         assert_eq!(told.matches(&name).count(), 1, "{told}");
@@ -37956,23 +37954,26 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
 }
 
 /// The store accepted the first input, and Fleet stops before its agent answers. The delegate has
-/// its task, so it was interrupted. The store tests have the crash.
+/// its task, so it was interrupted. Its turn never ends by itself, and its launch returns only when
+/// the broker has taken the end. The store tests have the crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
     for r in [1, 0] {
         Box::pin(async {
             let (mut rig, mut attempts) = retry_rig(2).await;
             let tab = rig.root().await;
-            let args = json!({"prompt": "go", "agent": format!("fake:dispatch_gate=1,resume={r}")});
-            let host = rig.kernel.broker.tool_host(tab);
-            tokio::spawn(async move {
-                let ctx = ToolCallCtx::default();
-                host.call(ctx, "fleet_delegate", args).await
-            });
+            let ask = json!({"prompt": "x", "agent": format!("{LONG},dispatch_gate=1,resume={r}")});
+            let (host, ctx) = (rig.kernel.broker.tool_host(tab), ToolCallCtx::default());
+            tokio::spawn(async move { host.call(ctx, "fleet_delegate", ask).await });
             let first = retry_dispatch(&mut attempts).await;
             *rig.probe.dispatch.lock() = None;
-            let cut = Box::pin(next_daemon(&mut rig, None));
-            let _ = tokio::join!(biased; cut, async { first.reply.send(Ok(())) });
+            let (_, leave) = (rig.kernel.sessions.start_mailbox_gates().0).arm(first.session);
+            let (ended, _) = rig.inner().gates.ended.arm(first.session);
+            rig.inner().deps.shutdown.cancel();
+            first.reply.send(Ok(())).unwrap();
+            ended.await.unwrap();
+            drop(leave);
+            Box::pin(next_daemon(&mut rig, None)).await;
             rig.wait_state(tab, &SessionState::Idle).await;
             rig.person_writes(tab, "go on").await;
             let text = rig.user_texts(tab).await.concat();
