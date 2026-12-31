@@ -1002,12 +1002,14 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let mut rel: PathBuf = cwd.components().skip(2).map(|_| "..").collect();
         rel.extend(hm.join("w").components().skip(2));
+        let same = cwd.components().next() == hm.components().next();
+        let ok = if same { rel } else { hm.join("w") };
         let ctx = Ctx { paths, json, spawn };
-        let req = vec![rel, r"\\192.0.2.1\s\sec".into()];
+        let req = vec![ok, r"\\192.0.2.1\s\sec".into(), r"C:\w\sec.".into()];
         let res = attach(&ctx, &cl, &pid.to_string(), req, None, false).await;
         let s = res.unwrap_err().to_string();
         let wts = cl.list_worktrees(Some(pid), pg).await.unwrap();
-        assert!(s.contains("1 worktree(s)") && !s.contains("sec") && wts.items.len() == 1);
+        assert!(s.contains("2 worktree(s)") && !s.contains("sec") && wts.items.len() == 1);
         let _ = (drop(cl), stop.cancel(), task.await, kn.shutdown().await);
     }
 }
