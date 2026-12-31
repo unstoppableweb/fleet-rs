@@ -6631,6 +6631,17 @@ pub(crate) mod tests {
         assert!(!is_policy_mismatch(&err));
     }
 
+    pub(crate) fn vol_guid_target(path: &Path) -> String {
+        use std::os::windows::process::CommandExt as _;
+        let abs = std::fs::canonicalize(path).unwrap();
+        let raw = abs.to_string_lossy();
+        let rest = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let mut cmd = std::process::Command::new("mountvol");
+        cmd.args([&rest[..3], "/L"]).creation_flags(0x0800_0000);
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        let guid = out.trim().strip_prefix(r"\\?\").unwrap();
+        format!(r"\??\{guid}{}", &rest[3..])
+    }
     pub(crate) fn create_raw_ntfs_junction(
         junction: &Path,
         sub: &str,

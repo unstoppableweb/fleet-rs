@@ -125,7 +125,7 @@ pub(super) enum Stale {
 fn stale((checkout, attachment): (PathBuf, Attachment)) -> Option<Stale> {
     #[cfg(windows)]
     match crate::projects::canonicalize_local_sync(&checkout, true) {
-        Ok(c) if c == checkout => {}
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Stale::Gone),
         _ => return Some(Stale::Moved),
     }
@@ -747,7 +747,7 @@ fn fingerprint_moved((admin, checkout, adopted): (PathBuf, PathBuf, Fingerprint)
 )]
 fn checkout_gone(path: PathBuf) -> bool {
     #[cfg(windows)]
-    if !matches!(crate::projects::canonicalize_local_sync(&path, true), Ok(c) if c == path) {
+    if crate::projects::canonicalize_local_sync(&path, true).is_err() {
         return true;
     }
     matches!(
@@ -822,7 +822,8 @@ mod tests {
         let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
         let (tp, mk_l) = (tmp.path(), fleet_core::win_fs::create_ntfs_junction);
         let (dir, uj, lj) = (tp.join("r"), tp.join("u"), tp.join("l"));
-        let _ = (std::fs::create_dir(&dir).unwrap(), mk_l(&lj, &dir).unwrap());
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        mk_l(&lj, &dir).unwrap();
         let rj = crate::win_fs::tests::create_raw_ntfs_junction;
         rj(&uj, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
         let canon = crate::projects::canonicalize_path(&lj).await.unwrap();
@@ -845,7 +846,7 @@ mod tests {
         };
         let old = Attachment {
             common: git,
-            admin: "m".into(),
+            admin: ".".into(),
         };
         let bad = kn.worktrees.inner.vet(&vet, &uj, &pr, Some(&old)).await;
         let ok = kn.worktrees.inner.vet(&vet, &canon, &pr, Some(&old)).await;
@@ -858,9 +859,14 @@ mod tests {
         let (_, rr) = kn.worktrees.inner.resolve_row(&vs, wid, &uj).await;
         let refused = matches!(rr, Err(Unresolved::Refused(Refusal::NotCanonical(_))));
         let el = fleet_core::win_fs::ensure_local_drive_letter;
-        let drv = (b'M'..=b'Z').rev().find(|&d| el(d).is_err()).unwrap();
+        let nm = |d: &u8| el(*d).is_err_and(|e| e.to_string() == "drive not mounted");
+        let drv = (b'M'..=b'Z').rev().find(nm).unwrap();
         let md = PathBuf::from(format!(r"{}:\missing-wt", char::from(drv)));
+        let (vj, vt) = (tp.join("v"), crate::win_fs::tests::vol_guid_target(&dir));
+        rj(&vj, &vt, &vt).unwrap();
         assert!(refused && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
+        assert!(stale((lj.clone(), old.clone())).is_none() && !checkout_gone(lj));
+        assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && checkout_gone(vj));
         assert_eq!(stale((tp.join("gone"), old.clone())), Some(Stale::Gone));
         assert_eq!(stale((md.clone(), old)), Some(Stale::Gone));
         assert!(checkout_gone(uj) && checkout_gone(md));

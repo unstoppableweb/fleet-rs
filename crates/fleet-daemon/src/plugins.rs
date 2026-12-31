@@ -5064,7 +5064,7 @@ mod tests {
         assert!(bad(&e1) && bad(&e2) && bad(&e3) && bad(&e4) && bge.is_err());
         let (git, repo) = (&k.deps.git, tp.join("r"));
         fs::create_dir(&repo).unwrap();
-        let g = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x|worktree add -q -b b1 ../wl|worktree add -q -b b2 ../wu";
+        let g = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x|worktree add -q -b b1 ../wl|worktree add -q -b b2 ../wu|worktree add -q -b b3 ../wv";
         for a in g.split('|') {
             let c = GitCall::new(a.split(' ')).cwd(&repo);
             git.run(c).await.unwrap();
@@ -5072,33 +5072,43 @@ mod tests {
         let src = fleet_core::model::ProjectSource::Local { path: repo };
         let pid2 = k.projects.add(&ctx, None, src, None).await.unwrap().id;
         let (wl, wlr, wu) = (tp.join("wl"), tp.join("wlr"), tp.join("wu"));
+        let (wv, wvr) = (tp.join("wv"), tp.join("wvr"));
         let _ = (fs::rename(&wl, &wlr).unwrap(), lj(&wl, &wlr).unwrap());
         let _ = (fs::remove_dir_all(&wu).unwrap(), rj(&wu, nt, unc).unwrap());
+        fs::rename(&wv, &wvr).unwrap();
+        let vt = crate::win_fs::tests::vol_guid_target(&wvr);
+        rj(&wv, &vt, &vt).unwrap();
         let found = k.worktrees.discover(pid2).await.unwrap();
-        let wc = cp(&wlr).await.unwrap();
-        assert!(found.iter().any(|c| c.path == wc) && !format!("{found:?}").contains("192.0.2.1"));
+        let (wc, wvc) = (cp(&wlr).await.unwrap(), cp(&wvr).await.unwrap());
+        let ok_f = found.iter().any(|c| c.path == wc) && !found.iter().any(|c| c.path == wvc);
+        assert!(ok_f && !format!("{found:?}").contains("192.0.2.1"));
         sm.stop(s1.id).await.unwrap();
         let _ = (fs::remove_dir(&sd).unwrap(), rj(&sd, nt, unc).unwrap());
         let eu = sm.send_turn(&ctx, s1.id, Ti::text("u")).await.unwrap_err();
         let _ = (fs::remove_dir(&sd).unwrap(), lj(&sd, &real).unwrap());
         sm.send_turn(&ctx, s1.id, Ti::text("ok")).await.unwrap();
         let el = wf::ensure_local_drive_letter;
-        let drv = (b'M'..=b'Z').rev().find(|&d| el(d).is_err()).unwrap();
+        let nm = |d: &u8| el(*d).is_err_and(|e| e.to_string() == "drive not mounted");
+        let drv = (b'M'..=b'Z').rev().find(nm).unwrap();
         let mut s3 = sm.get(s1.id).await.unwrap();
         (s3.id, s3.state) = (SessionId::new(), SessionState::Stopped);
-        s3.cwd = PathBuf::from(format!(r"{}:\missing-drive-folder", char::from(drv)));
-        let nf = crate::projects::canonicalize_local_sync(&s3.cwd, false)
-            .unwrap_err()
-            .kind();
-        assert!(nf == std::io::ErrorKind::NotFound && wf::is_local_drive_type(wf::DRIVE_REMOVABLE));
-        let w = WriteCmd::UpsertSession(s3.clone());
-        k.deps.store.write(w).await.unwrap();
-        let lst = sm.list(Sf::default(), Pr::default()).await.unwrap();
-        let eg = sm.send_turn(&ctx, s3.id, Ti::text("g")).await.unwrap_err();
-        let gone = eg.code == fleet_protocol::error::ErrorCode::Conflict;
-        assert!(lst.items.iter().any(|x| x.id == s3.id) && eu.code == inv && ok_l(&eu.message));
-        assert!(gone && eg.message.contains("no longer exists"));
-        assert_eq!(sm.get(s3.id).await.unwrap().cwd, s3.cwd);
+        let md = PathBuf::from(format!(r"{}:\missing-drive-folder", char::from(drv)));
+        let nf = crate::projects::canonicalize_local_sync(&md, false).unwrap_err();
+        let rm = wf::is_local_drive_type(wf::DRIVE_REMOVABLE);
+        assert!(
+            nf.kind() == std::io::ErrorKind::NotFound && rm && eu.code == inv && ok_l(&eu.message)
+        );
+        for cwd in [md, tp.join("no-such-folder")] {
+            s3.cwd = cwd;
+            let w = WriteCmd::UpsertSession(s3.clone());
+            k.deps.store.write(w).await.unwrap();
+            let lst = sm.list(Sf::default(), Pr::default()).await.unwrap();
+            let eg = sm.send_turn(&ctx, s3.id, Ti::text("g")).await.unwrap_err();
+            let gone = eg.code == fleet_protocol::error::ErrorCode::Conflict;
+            assert!(lst.items.iter().any(|x| x.id == s3.id) && gone);
+            assert!(eg.message.contains("no longer exists"));
+            assert_eq!(sm.get(s3.id).await.unwrap().cwd, s3.cwd);
+        }
         k.deps.shutdown.cancel();
     }
 
