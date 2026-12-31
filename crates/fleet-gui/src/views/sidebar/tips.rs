@@ -239,6 +239,9 @@ pub(super) enum RowTip {
     /// The dashed glyph of a delegate waiting for admission: what it waits
     /// for.
     Queued(DelegationWait),
+    /// The delegate of this row, or one below this closed row, shows no sign
+    /// of work.
+    Silence,
 }
 
 impl RowTip {
@@ -340,9 +343,19 @@ impl RowTip {
                 ),
             ),
             Self::Queued(wait) => (QUEUED_TITLE, queued_explanation(wait).to_owned()),
+            Self::Silence => (
+                SILENCE_TITLE,
+                "A delegate here has shown no sign of work for hours. Fleet does not see what \
+                 it waits for: a long command, a timer or a person can be the reason. Look at \
+                 its chat, then wait, write to it or stop it."
+                    .to_owned(),
+            ),
         }
     }
 }
+
+/// Title of the no-sign-of-work mark's tooltip, and its accessible label.
+pub(super) const SILENCE_TITLE: &str = "No sign of work";
 
 /// Title of the queued glyph's tooltip.
 pub(super) const QUEUED_TITLE: &str = "Queued";

@@ -8537,6 +8537,7 @@ async fn delivery_inspection_keeps_retired_queue_out_of_parent_waits() {
                 results: Vec::new(),
                 notified: false,
                 waiting_on: None,
+                silent: false,
             }))
             .await
             .unwrap();
@@ -10803,6 +10804,7 @@ fn settled_delegate(parent: SessionId, child: SessionId) -> fleet_core::model::D
         }],
         notified: false,
         waiting_on: None,
+        silent: false,
     }
 }
 
@@ -33991,8 +33993,41 @@ async fn marked(rig: &Rig, parent: SessionId) -> bool {
     mark.is_some()
 }
 
+/// What the events since the last call say about the mark of `child`.
+fn told(sub: &mut crate::bus::Subscription, child: SessionId) -> Vec<bool> {
+    use fleet_protocol::event::EventBody;
+    let mut marks = Vec::new();
+    while let Some(Some(delivery)) = futures::FutureExt::now_or_never(sub.next()) {
+        assert!(!matches!(delivery, crate::bus::Delivery::Lagged));
+        if let crate::bus::Delivery::Event(event) = delivery
+            && let EventBody::DelegationUpserted(rec) = event.body.as_ref()
+            && rec.child == child
+        {
+            marks.push(rec.silent);
+        }
+    }
+    marks
+}
+
+/// Whether the list that a client reads on connect has the mark of `child`.
+fn listed(rig: &Rig, child: SessionId) -> bool {
+    let page = rig.kernel.broker.list_queued(&PageRequest::default());
+    let items = page.unwrap().items;
+    items.iter().any(|rec| rec.child == child && rec.silent)
+}
+
+fn retry_wait() -> super::state::RetryWait {
+    super::state::RetryWait {
+        capacity: None,
+        id: uuid::Uuid::now_v7(),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        reopening: false,
+    }
+}
+
 /// The row has the mark after 4 hours with no sign of work, until a sign comes. The run goes on, and
-/// nobody is told.
+/// no agent is told. A client gets an event when the mark comes and when it goes, and finds it in
+/// the list on connect.
 #[tokio::test]
 async fn a_silent_run_has_a_mark_until_a_sign_of_work() {
     for case in "a turn|a turn before a report|a wait|a parked wait".split('|') {
@@ -34020,10 +34055,15 @@ async fn silent_run(case: &str) {
         }
         _ => {}
     }
+    let filter = fleet_protocol::event::SubscriptionFilter::default();
+    let mut sub = rig.kernel.bus().subscribe(filter, None).unwrap();
     looks(&rig, 48).await;
     assert!(!marked(&rig, root).await, "{case}: too early");
+    assert!(!told(&mut sub, child).contains(&true), "{case}: too early");
     looks(&rig, 1).await;
     assert!(marked(&rig, root).await, "{case}: no mark");
+    assert!(told(&mut sub, child).contains(&true), "{case}: no event");
+    assert!(listed(&rig, child), "{case}: not in the list");
     assert_eq!(rig.queued(root).len(), 0, "{case}: nobody is told");
     if case == "a turn before a report" {
         return rig.kernel.shutdown().await;
@@ -34048,8 +34088,30 @@ async fn silent_run(case: &str) {
         rig.actor_idle(child).await;
     }
     assert!(!marked(&rig, root).await, "{case}: a sign of work");
-    looks(&rig, 60).await;
+    looks(&rig, 1).await;
+    restart_event(&mut sub, |body| {
+        matches!(body, fleet_protocol::event::EventBody::DelegationUpserted(rec)
+            if rec.child == child && !rec.silent)
+    })
+    .await;
+    assert!(!listed(&rig, child), "{case}: still in the list");
+    looks(&rig, 59).await;
     assert!(marked(&rig, root).await, "{case}: silent again");
+    assert!(told(&mut sub, child).contains(&true), "{case}: told again");
+    if case != "a turn" {
+        // A reason that comes without a turn: only the look can tell that the mark went.
+        let retry = Some(retry_wait());
+        {
+            let mut state = rig.inner().state.lock();
+            state.runs.get_mut(&child).unwrap().retry_wait = retry;
+        }
+        looks(&rig, 1).await;
+        assert_eq!(told(&mut sub, child), [false], "{case}: a reason");
+        assert!(
+            !listed(&rig, child),
+            "{case}: a reason, and still in the list"
+        );
+    }
     assert!(rig.inner().state.lock().runs.contains_key(&child), "{case}");
     rig.kernel.shutdown().await;
 }
@@ -34120,14 +34182,8 @@ async fn silent_with_a_reason(case: &str) {
             assert_eq!(state.uncharged_turns.get(&child), Some(&turn));
         }
         "a retry" => {
-            let retry = super::state::RetryWait {
-                capacity: None,
-                id: uuid::Uuid::now_v7(),
-                cancel: tokio_util::sync::CancellationToken::new(),
-                reopening: false,
-            };
             let mut state = rig.inner().state.lock();
-            state.runs.get_mut(&child).unwrap().retry_wait = Some(retry);
+            state.runs.get_mut(&child).unwrap().retry_wait = Some(retry_wait());
         }
         _ => {}
     }

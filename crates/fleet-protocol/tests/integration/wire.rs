@@ -3979,10 +3979,18 @@ fn a_waiting_delegation_names_the_limit_it_waits_on() {
     tree.waiting_on = Some(DelegationWait::TreeConcurrency);
     assert!(json(&tree).contains(r#""waiting_on":"tree_concurrency""#));
 
+    // The mark of a delegate with no sign of work: absent when it is off.
+    assert!(plain.get("silent").is_none(), "{plain}");
+    let mut silent = delegation();
+    silent.silent = true;
+    assert_eq!(serde_json::to_value(&silent).unwrap()["silent"], true);
+    round_trip(&EventBody::DelegationUpserted(silent));
+
     // A record from a daemon that predates the field decodes with none; a
     // limit newer than this build reads as `other`.
     let back: fleet_core::model::Delegation = serde_json::from_value(plain).unwrap();
     assert_eq!(back.waiting_on, None);
+    assert!(!back.silent);
     let mut newer = serde_json::to_value(&tree).unwrap();
     newer["waiting_on"] = "gpu_hours".into();
     let back: fleet_core::model::Delegation = serde_json::from_value(newer).unwrap();

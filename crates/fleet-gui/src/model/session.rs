@@ -163,6 +163,9 @@ pub struct SessionRow {
     /// A daemon shutdown cut it off and nothing has resumed or dismissed it
     /// yet (`Session.interrupted`).
     pub interrupted: Option<Box<Interruption>>,
+    /// The delegate shows no sign of work for hours (`Delegation.silent`): the delegation says it,
+    /// not the session, so [`super::Model`] keeps it while the state stays.
+    pub silent: bool,
 }
 
 impl From<Session> for SessionRow {
@@ -213,6 +216,7 @@ impl From<Session> for SessionRow {
                 .is_some_and(|l| matches!(l.outcome, TurnOutcome::Failed { .. })),
             last_turn_sign_in,
             interrupted: s.interrupted,
+            silent: false,
         }
     }
 }

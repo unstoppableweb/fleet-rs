@@ -324,6 +324,7 @@ impl Inner {
             results: Vec::new(),
             notified: true,
             waiting_on: None,
+            silent: false,
         };
         let (reply, mut launched_rx) = oneshot::channel();
         let cancel = LaunchCancellation::new(self.deps.shutdown.child_token());

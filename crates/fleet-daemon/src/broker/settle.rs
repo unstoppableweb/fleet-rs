@@ -20,6 +20,7 @@ use fleet_core::model::{
 };
 use fleet_core::session_credential::cut_end;
 use fleet_core::{Capabilities, ItemId, ReservationId, SessionId, Timestamp, TurnId};
+use fleet_protocol::event::EventBody;
 use fleet_store::WriteCmd;
 use fleet_store::broker_delivery::OwnerSnapshot;
 use fleet_store::broker_delivery::cutover::{SettlementCommit, StuckRun, stuck_run};
@@ -86,7 +87,7 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
 /// After this many looks with no sign of work (`last_active_at`), 4 hours, the row has the mark.
-const SILENT_LOOKS: u8 = 48;
+pub(super) const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
@@ -1816,7 +1817,8 @@ impl Inner {
         seen.filter(|_| looks == STUCK_LOOKS)
     }
 
-    /// Counts the looks that see no new sign of work. Tells nobody and ends nothing.
+    /// Counts the looks that see no new sign of work. Tells the clients when the mark comes or goes,
+    /// but no agent, and ends nothing.
     fn look_for_silence(&self, child: SessionId) {
         let mut st = self.state.lock();
         let row = self.sessions.live_row(child);
@@ -1836,7 +1838,15 @@ impl Inner {
         if let Some(run) = st.runs.get_mut(&child) {
             let same = seen.is_some() && run.silence.0 == seen;
             let looks = run.silence.1.saturating_add(1);
+            let was = run.silent();
             run.silence = (seen, if same { looks } else { 0 });
+            if run.silent() != was {
+                let mut rec = run.rec.clone();
+                rec.silent = run.silent();
+                st.index_wait(child);
+                // Under the lock: the record of a later end comes after it.
+                self.deps.bus.publish(EventBody::DelegationUpserted(rec));
+            }
         }
     }
 
@@ -1845,9 +1855,9 @@ impl Inner {
         let st = self.state.lock();
         let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
         let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+        // A sign since the last look counts here at once.
         let silent = runs.filter(|run| {
-            run.silence.1 >= SILENT_LOOKS
-                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
+            run.silent() && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
         });
         silent.map(|run| run.rec.child).collect()
     }
