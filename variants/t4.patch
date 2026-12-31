@@ -1,0 +1,15 @@
+(c): the record goes out without the mark, and the count stays full, so no look tells it again.
+On top of whole.patch. Must be red: fleet-daemon --lib the_mark_of_a_silent_run_comes_back_after_a_refused_text: "the next look"
+
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index c71c3c812..d2b874fc6 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2252,7 +2252,6 @@ impl Inner {
+     /// so a client drops the mark. The next look gives it again, if no sign of work came.
+     pub(super) fn publish_run_update(&self, st: &mut State, child: SessionId) {
+         if let Some(run) = st.runs.get_mut(&child) {
+-            run.silence.1 = run.silence.1.min(super::settle::SILENT_LOOKS - 1);
+             run.rec.updated_at = Timestamp::now();
+             self.persist.upsert(run.rec.clone());
+             st.index_wait(child);

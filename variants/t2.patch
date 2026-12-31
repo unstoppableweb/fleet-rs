@@ -1,0 +1,16 @@
+Point 3: the lists do not look at an end that is being stored.
+On top of whole.patch. Must be red: fleet-daemon --lib a_silent_run_has_a_mark_until_a_sign_of_work: case "a turn", "its end is being stored"
+
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 2d99dfdfc..e14c986c0 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1864,7 +1864,7 @@ impl Inner {
+     pub(super) fn shows_silence(&self, run: &super::state::Run) -> bool {
+         let (id, seen) = (run.rec.child, run.silence.0.map(|(_, sign)| sign));
+         let last = || self.sessions.live_row(id).map(|row| row.last_active_at);
+-        run.silent() && !run.settling && seen == Some(last())
++        run.silent() && seen == Some(last())
+     }
+ 
+     /// The delegates in `rows` whose run still shows no sign of work.

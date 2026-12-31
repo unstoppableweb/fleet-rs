@@ -1,0 +1,31 @@
+Point 3, the first form: `settling` in Run::silent. The index loses a run whose end is refused.
+On top of whole.patch. Must be red: fleet-daemon --lib a_silent_run_has_a_mark_until_a_sign_of_work: case "a turn", "the run goes on"
+
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 2d99dfdfc..e14c986c0 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1864,7 +1864,7 @@ impl Inner {
+     pub(super) fn shows_silence(&self, run: &super::state::Run) -> bool {
+         let (id, seen) = (run.rec.child, run.silence.0.map(|(_, sign)| sign));
+         let last = || self.sessions.live_row(id).map(|row| row.last_active_at);
+-        run.silent() && !run.settling && seen == Some(last())
++        run.silent() && seen == Some(last())
+     }
+ 
+     /// The delegates in `rows` whose run still shows no sign of work.
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index b1f5dff55..c040b8424 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -552,7 +552,9 @@ impl Run {
+     /// Whether the looks saw no sign of work of this generation for hours, and no reason.
+     pub(super) fn silent(&self) -> bool {
+         let seen = self.silence.0.map(|(generation, _)| generation);
+-        self.silence.1 >= super::settle::SILENT_LOOKS && seen == Some(self.rec.generation)
++        self.silence.1 >= super::settle::SILENT_LOOKS
++            && !self.settling
++            && seen == Some(self.rec.generation)
+     }
+ 
+     pub(crate) fn new(rec: Delegation) -> Self {

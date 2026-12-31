@@ -1,0 +1,16 @@
+Point 1: the list on connect takes the mark of the last look again.
+On top of whole.patch. Must be red: fleet-daemon --lib a_silent_run_with_a_reason_has_no_mark: case "an approval", "the mark beside a request"; and a_silent_run_has_a_mark_until_a_sign_of_work: case "a wait", "a sign, before the next look"
+
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 2e7aa8095..9c3e92948 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1486,7 +1486,7 @@ impl Broker {
+             .range((from, std::ops::Bound::Unbounded))
+             .filter_map(|child| st.runs.get(child))
+             .map(|r| Delegation {
+-                silent: self.inner.shows_silence(r),
++                silent: r.silent(),
+                 ..r.rec.clone()
+             })
+             .take(limit.saturating_add(1))
