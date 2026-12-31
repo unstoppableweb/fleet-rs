@@ -1423,7 +1423,6 @@ pub(super) struct ActorParts {
     pub(super) admitted: Admitted,
     pub(super) actor_owner: Option<broker_delivery::InputOwner>,
     pub(super) startup: Startup,
-    pub(super) focus_originals: super::focus::Originals,
 }
 
 /// Most item positions an actor remembers; past it the table is dropped and
@@ -1561,7 +1560,6 @@ pub(super) struct Actor {
     /// that names it, so the proof sends the stored item again, now with its
     /// source.
     unsourced: std::collections::VecDeque<ItemId>,
-    focus_originals: super::focus::Originals,
     /// The `n` of the newest record sent (its order among records at one
     /// event seq).
     last_input_n: u64,
@@ -1798,7 +1796,6 @@ impl Actor {
             admitted,
             actor_owner,
             startup,
-            focus_originals,
         } = parts;
         *live.caps.lock() = Some(caps.clone());
         let requires_history_checkpoint =
@@ -1857,7 +1854,6 @@ impl Actor {
             echoes_owed: Vec::new(),
             recent_sources: std::collections::VecDeque::new(),
             unsourced: std::collections::VecDeque::new(),
-            focus_originals,
             last_input_n: 0,
             answer_by_person: true,
             queued_compact: None,
@@ -6110,16 +6106,8 @@ impl Actor {
             return;
         };
         self.prune_echoes_owed();
-        if self.focus_note_on() {
-            let original = self
-                .handoff_run
-                .as_deref()
-                .filter(|run| run.echo == Some(record.echo))
-                .and_then(|run| run.display.as_ref())
-                .map_or(input.content.as_slice(), |(_, blocks)| blocks.as_slice());
-            let start_turn = (kind == EchoKind::Start).then_some(turn);
-            self.focus_originals
-                .remember(record.echo, start_turn, original);
+        // An empty input gets none: a note that is alone stays in the transcript.
+        if self.focus_note_on() && !input.content.is_empty() {
             let last = input
                 .content
                 .iter_mut()
@@ -6153,8 +6141,7 @@ impl Actor {
         while self.echoes_owed.len() > MAX_ECHOES_OWED
             || self.echoes_owed.iter().map(Owed::bytes).sum::<usize>() > MAX_ECHOES_OWED_BYTES
         {
-            let dropped = self.echoes_owed.remove(0);
-            self.focus_originals.forget(dropped.record.echo);
+            self.echoes_owed.remove(0);
         }
     }
 
@@ -6183,9 +6170,9 @@ impl Actor {
             })
     }
 
-    /// Reads the source from the proved send record. Restores the original
-    /// blocks if the send carried the note. Publishes the corrected item.
-    async fn correct_item(&mut self, id: ItemId, late_echo: Option<ItemId>) {
+    /// Publishes the stored item again, now with the source of its proved send
+    /// record.
+    async fn correct_item(&mut self, id: ItemId) {
         if self.pending.get(id).is_some() {
             self.flush_items().await;
         }
@@ -6199,46 +6186,27 @@ impl Actor {
                 .await
         };
         match read.await {
-            Ok(Some(row)) => {
-                let mut item = row.item;
-                let restored = self
-                    .focus_originals
-                    .restore(late_echo.unwrap_or(id), &mut item);
-                if restored {
-                    scrub::item(&mut item);
-                    self.pending.upsert(item.clone(), self.flush_interval);
-                    Box::pin(self.flush_items()).await;
-                }
-                if restored || item.source.is_some() {
-                    self.emitter.emit(EventKind::ItemUpserted { item });
-                }
+            Ok(Some(row)) if row.item.source.is_some() => {
+                self.emitter
+                    .emit(EventKind::ItemUpserted { item: row.item });
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "reading a user item for its source failed");
             }
-        }
-        if let Some(echo) = late_echo {
-            self.focus_originals.forget(echo);
         }
     }
 
     /// The harness refused the input whose echo is `echo`: never recorded.
     fn forget_echo(&mut self, echo: ItemId) {
         self.echoes_owed.retain(|o| o.record.echo != echo);
-        self.focus_originals.forget(echo);
     }
 
     /// Drops tentative records whose proof never came in time: a missing
     /// record is safe (the next harness gets less), a guessed one is not.
     fn prune_echoes_owed(&mut self) {
-        self.echoes_owed.retain(|owed| {
-            if owed.sent.elapsed() < ECHO_PROOF_DEADLINE {
-                return true;
-            }
-            self.focus_originals.forget(owed.record.echo);
-            false
-        });
+        self.echoes_owed
+            .retain(|owed| owed.sent.elapsed() < ECHO_PROOF_DEADLINE);
     }
 
     fn own_acp_mail(
@@ -6315,9 +6283,8 @@ impl Actor {
 
     /// The harness settled the input sent with `echo`: with `item` (its own
     /// user item for it) it took it, and fleet's record is stored, naming
-    /// that item; without, it did not, and nothing is recorded. Returns the
-    /// echo of a late original to use only for correction of an existing item.
-    async fn on_input_settled(&mut self, echo: ItemId, item: Option<ItemId>) -> Option<ItemId> {
+    /// that item; without, it did not, and nothing is recorded.
+    async fn on_input_settled(&mut self, echo: ItemId, item: Option<ItemId>) {
         self.prune_echoes_owed();
         // The proof of which item is the prompt: the mark moves to the item
         // the harness reported. When that is not the echo, a naming-only write
@@ -6333,7 +6300,6 @@ impl Actor {
         }
         let mut cmds = Vec::new();
         let mut recorded_turn = None;
-        let mut late_echo = None;
         if let Some(at) = self.echoes_owed.iter().position(|o| o.record.echo == echo) {
             let Owed {
                 after_seq,
@@ -6353,11 +6319,6 @@ impl Actor {
             if let Some(item) = item {
                 input.echo = item;
                 recorded_turn = Some(input.turn);
-                if self.has_turn(input.turn) {
-                    self.focus_originals.prove(echo, item, input.turn);
-                } else if self.focus_originals.contains(echo) {
-                    late_echo = Some(echo);
-                }
                 if let Some(source) = &input.source {
                     if self.recent_sources.len() >= MAX_RECENT_SOURCES {
                         self.recent_sources.pop_front();
@@ -6370,8 +6331,6 @@ impl Actor {
                     n,
                     input,
                 });
-            } else {
-                self.focus_originals.forget(echo);
             }
         }
         // The input that carried a handoff's context: its proof clears `due`
@@ -6416,7 +6375,7 @@ impl Actor {
         }
         let Some(next) = settled else {
             let cmd = match cmds.len() {
-                0 => return late_echo,
+                0 => return,
                 1 => cmds.swap_remove(0),
                 _ => WriteCmd::Batch(cmds),
             };
@@ -6434,7 +6393,7 @@ impl Actor {
             {
                 self.flush_items().await;
             }
-            return late_echo;
+            return;
         };
         cmds.push(WriteCmd::UpsertSession(next.clone()));
         let mut stored = false;
@@ -6455,7 +6414,7 @@ impl Actor {
             self.fail_history_write_for(recorded_turn).await;
             tracing::error!(session = %self.id, "settling a handoff context send failed");
             Box::pin(self.fail_closed(None)).await;
-            return late_echo;
+            return;
         }
         if item.is_some()
             && let Some(run) = self.handoff_run.as_mut()
@@ -6468,7 +6427,6 @@ impl Actor {
         {
             self.flush_items().await;
         }
-        late_echo
     }
 
     /// Publishes the session's plugin state after the harness caught up.
@@ -8668,18 +8626,12 @@ impl Actor {
                 }
                 self.open_steers
                     .retain(|s| item.is_none() || s.echo != echo);
-                let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
-                if let Some(id) = item {
-                    let unsourced = self.unsourced.iter().position(|i| *i == id);
-                    if let Some(at) = unsourced {
-                        self.unsourced.remove(at);
-                    }
-                    if late_echo.is_some()
-                        || unsourced.is_some()
-                        || (id != echo && self.focus_originals.contains(id))
-                    {
-                        Box::pin(self.correct_item(id, late_echo)).await;
-                    }
+                Box::pin(self.on_input_settled(echo, item)).await;
+                if let Some(id) = item
+                    && let Some(at) = self.unsourced.iter().position(|i| *i == id)
+                {
+                    self.unsourced.remove(at);
+                    Box::pin(self.correct_item(id)).await;
                 }
             }
             HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
@@ -10527,7 +10479,6 @@ impl Actor {
         scrub::outcome(&mut outcome);
         #[cfg(test)]
         self.env.turn_settlement_gate.pause(self.id).await;
-        self.focus_originals.end_turn(turn);
         let provider_end = self.provider_turn == Some(turn);
         if provider_end {
             if source != TurnEndSource::Provider
@@ -12937,7 +12888,6 @@ impl Actor {
             change.to_label = None;
         }
         self.last_error = None;
-        self.focus_originals.restore(item.id, &mut item);
         item = fleet_core::handoff::without_focus_note(item);
         // The turn that carries the handoff context shows its own blocks:
         // every harness echoes, and Codex rebuilds, the whole input.

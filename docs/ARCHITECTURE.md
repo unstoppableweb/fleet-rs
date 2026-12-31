@@ -2994,21 +2994,13 @@ them are additive: no SQL migration, and every new field is absent when unset.
   tools, the actor adds one text block, `sessions::focus::NOTE`, at the end
   of every input it sends (turn start, steer and steered report, after the
   broker's riders; a steered report must stay one text block for Codex, so
-  there the note ends that block). The actor keeps the original blocks only
-  in memory, with a separate 1 MiB cap. Focus Mode adds no fields to the send
-  record. On each upsert, the actor restores the blocks by the planned echo ID
-  or the item ID that the delivery proof names. The actor keeps a proved
-  original until the turn ends. A later proof can correct only an existing
-  item. A text match does not prove identity.
-
-  Gap repair can also use the client ID that Codex records for the turn start.
-  That ID selects only the start's original in memory, not a steer's original.
-  A user item loses the note also when the actor finds no original:
-  `handoff::without_focus_note` runs before the actor stores and publishes the
-  item, and at each decode of a stored item, so older rows are clean, too. It
-  compares the exact text: with a new wording, keep the old one as well.
+  there the note ends that block). Focus Mode adds no fields to the
+  send record. An input with no block gets no note.
+  `handoff::without_focus_note` takes the note off a user item before the actor
+  stores and publishes the item, and at each decode of a stored item, so older
+  rows are clean, too. It compares the exact text: with a new wording, keep the
+  old one as well.
   Fleet does not edit the harness's own history.
-  A later import of the native transcript (`fleet-import`) can include the note.
 - **`ItemBody::FocusedResponse { text }`** is written by the daemon, never by
   an adapter: `fleet_send_focused_response` asks the caller's own session
   actor (the session the transport serves) for one such item in its current

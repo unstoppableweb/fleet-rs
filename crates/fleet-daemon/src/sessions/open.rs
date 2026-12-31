@@ -1414,18 +1414,11 @@ async fn open_session_inner(
     if native.id.is_some() {
         session.native = native;
     }
-    let focus_originals = super::focus::Originals::default();
     if !is_new
         && resume_mode == ResumeMode::Continue
         && session.harness.kind == fleet_core::model::HarnessKind::Codex
     {
-        Box::pin(env.refresh_transcript_gap(
-            session.id,
-            session.project_id,
-            handle.as_ref(),
-            &focus_originals,
-        ))
-        .await;
+        Box::pin(env.refresh_transcript_gap(session.id, session.project_id, handle.as_ref())).await;
     }
     // The open taught the driver whether this agent can resume. The event that
     // says so comes later, and an eviction can ask before the actor reads it.
@@ -1491,7 +1484,6 @@ async fn open_session_inner(
         caps,
         admitted,
         actor_owner,
-        focus_originals,
         startup: Startup {
             creation,
             notices,
