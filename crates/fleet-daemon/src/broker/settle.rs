@@ -815,7 +815,7 @@ impl Inner {
                     inner.report_unsent(&st, child, &authority.followups);
                     inner.tell_lost(&st, child, &authority.senders);
                 }
-                if retry_turn && let Some(ended) = st.ends.get(&child) {
+                if let Some(ended) = st.ends.get(&child) {
                     let outcome =
                         Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent);
                     inner.begin_durable_settlement(&mut st, child, outcome);
