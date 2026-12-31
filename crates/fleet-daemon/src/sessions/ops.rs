@@ -1488,7 +1488,7 @@ impl Env {
                             .await?;
                         return Ok(());
                     }
-                    soon = true; // Another one took the chat just now: look again.
+                    continue; // Another one took the chat just now: look who it is.
                 }
             }
             tokio::select! {
