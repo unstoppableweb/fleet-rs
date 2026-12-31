@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use fleet_core::address::shown;
 use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
 use fleet_plugins::{MAX_WALK_DEPTH, MAX_WALK_ENTRIES, ReadDirOptions, parse_frontmatter};
 
@@ -771,10 +772,8 @@ fn skill_item(
     }
     let mut facts = vec![ImportFact::new("Source", source.label.clone())];
     if let Some(origin) = &source.origin {
-        facts.push(ImportFact::new(
-            "Origin",
-            super::projects::strip_credentials(origin),
-        ));
+        let origin = super::projects::strip_credentials(origin);
+        facts.push(ImportFact::new("Origin", shown(&origin)));
     }
     facts.push(ImportFact::new("Format", "SKILL.md"));
     facts.push(ImportFact::new(

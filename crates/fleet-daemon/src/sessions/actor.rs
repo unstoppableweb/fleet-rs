@@ -10565,7 +10565,11 @@ impl Actor {
         {
             // A missing native model can mean several pipeline models. Keep
             // that ambiguity instead of relabeling consumption as one model.
-            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == active.model {
+            // A helper, a fallback or a refused change ran another model: no effort.
+            // An endpoint can rename the selected model: the name that was sent counts.
+            let sent = active.model.as_ref().map(|name| self.model_sent(name));
+            let set = self.live.handle.resolved_model(sent.as_deref());
+            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == set {
                 tokens.effort.clone_from(&active.effort);
             }
         }

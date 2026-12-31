@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use data_encoding::HEXLOWER;
+use fleet_core::address::{check_full, shown as redact};
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
@@ -985,7 +986,7 @@ impl PluginService {
                         root.display()
                     ))
                 })?;
-                let canonical = tokio::fs::canonicalize(&*root)
+                let canonical = crate::projects::canonicalize_path(&*root)
                     .await
                     .map_err(|e| ServiceError::invalid(format!("{}: {e}", root.display())))?;
                 #[cfg(windows)]
@@ -1005,7 +1006,7 @@ impl PluginService {
             }
             PluginSource::Path { path, root: None } => {
                 local_source(path).await.map_err(ServiceError::invalid)?;
-                let canonical = tokio::fs::canonicalize(&*path)
+                let canonical = crate::projects::canonicalize_path(&*path)
                     .await
                     .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
                 #[cfg(windows)]
@@ -1023,6 +1024,7 @@ impl PluginService {
                 Ok((canonical, None))
             }
             PluginSource::Git { url, rev, subdir } => {
+                check_full(url).map_err(ServiceError::invalid)?;
                 if url.trim().is_empty()
                     || url.starts_with('-')
                     || (cfg!(windows) && url.chars().any(char::is_control))
@@ -2615,21 +2617,6 @@ fn clone_failure(url: &str, rev: Option<&str>, error: &fleet_git::GitError) -> S
     format!("cloning {what}: {why}")
 }
 
-fn redact(url: &str) -> String {
-    // `https://user:token@host/...` must not reach an error message, also when
-    // the token has a `/`.
-    let url: &str = &fleet_git::error::redact(url);
-    match url.split_once("://") {
-        Some((scheme, rest)) => match rest.rsplit_once('@') {
-            Some((_, host)) if !rest.split('/').next().unwrap_or("").is_empty() => {
-                format!("{scheme}://***@{host}")
-            }
-            _ => url.to_owned(),
-        },
-        None => url.to_owned(),
-    }
-}
-
 async fn discard_dir(dir: PathBuf) {
     if let Err(e) = tokio::fs::remove_dir_all(&dir).await
         && e.kind() != std::io::ErrorKind::NotFound
@@ -3172,6 +3159,11 @@ fn fingerprint<'a>(
 /// it are the person's own (macOS `/tmp` and `/var` are symlinks).
 async fn local_source(path: &Path) -> Result<(), String> {
     fleet_core::check_local_path(path, cfg!(windows), true).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let r = crate::projects::canonicalize_path(p).await;
+        r.map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
@@ -4207,7 +4199,7 @@ mod tests {
             redact("https://github.com/x/y.git"),
             "https://github.com/x/y.git"
         );
-        assert_eq!(redact("https://made/up-key@h/r"), "https://***@h/r");
+        assert_eq!(redact("https://made/up-key@h/r"), "https://***");
         assert_eq!(redact("/local/path"), "/local/path");
     }
 
@@ -4998,7 +4990,13 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_plugin_add_rejects_userinfo_file_url_without_echoing_token() {
+        use crate::projects::canonicalize_path as cp;
+        use crate::win_fs::tests::create_raw_ntfs_junction as rj;
+        use fleet_core::{SessionId, model::SessionState, win_fs as wf};
         use fleet_protocol::response::AttachOutcome::Failed;
+        use fleet_protocol::{PageRequest as Pr, SessionFilter as Sf, TurnInput as Ti};
+        use serde_json::{from_value, json};
+        use std::fs;
         let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
         let (p, cfg) = (
             Paths::new(tmp.path().join("f")),
@@ -5086,6 +5084,86 @@ mod tests {
             assert!(err.code == inv && ok, "{err}");
         }
         let _ = (std::fs::remove_dir(&link), std::fs::remove_dir_all(&dot));
+        let (tp, lj) = (tmp.path(), wf::create_ntfs_junction);
+        let (nt, unc) = (r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r");
+        let (real, uj, lo, sd) = (tp.join("r0"), tp.join("u"), tp.join("l"), tp.join("r0/s"));
+        for d in ["p", "m/p", "s"] {
+            fs::create_dir_all(real.join(d)).unwrap();
+        }
+        fs::write(real.join("p/plugin.json"), r#"{"name":"p1"}"#).unwrap();
+        fs::write(real.join("m/p/plugin.json"), r#"{"name":"p2"}"#).unwrap();
+        let _ = (rj(&uj, nt, unc).unwrap(), lj(&lo, &real).unwrap());
+        let ce = cp(&uj).await.unwrap_err();
+        let rq = |c: &Path| from_value(json!({"harness":{"kind":"fake"},"cwd":c})).unwrap();
+        let (sm, pl) = (&k.sessions, &k.deps.plugins);
+        let e1 = sm.create(&ctx, rq(&uj)).await.unwrap_err();
+        let s1 = sm.create(&ctx, rq(&lo.join("s"))).await.unwrap();
+        assert!(ce.kind() == std::io::ErrorKind::InvalidInput && e1.code == inv);
+        assert_eq!(s1.cwd, cp(&sd).await.unwrap());
+        let (up, lp, um, lm) = (uj.join("p"), lo.join("p"), uj.join("m"), lo.join("m"));
+        let lse = local_source(&up).await.unwrap_err();
+        let lp_ok = local_source(&lp).await.is_ok();
+        let ok_l = |s: &str| s.contains("local drive") && !s.contains("192.0.2.1");
+        assert!(lse.contains(&up.display().to_string()) && ok_l(&lse) && lp_ok);
+        let e2 = pl.add(ps(up.clone(), None)).await.unwrap_err();
+        let e3 = pl.add(ps(um.join("p"), Some(um))).await.unwrap_err();
+        let (mut u0, mut l0) = (ps(up, None), ps(lp.clone(), None));
+        let e4 = pl.resolve_source(&mut u0, false).await.unwrap_err();
+        let (uc, _) = pl.resolve_source(&mut l0, false).await.unwrap();
+        assert_eq!(uc, cp(&real.join("p")).await.unwrap());
+        pl.add(ps(lp, None)).await.unwrap();
+        pl.add(ps(lm.join("p"), Some(lm))).await.unwrap();
+        let bg = fleet_protocol::request::BackgroundAction::Start { argv: vec![] };
+        let bge = sm.background_job(&k.reach, &ctx, s1.id, bg).await;
+        let bad = |e: &ServiceError| e.code == inv && ok_l(&e.message);
+        assert!(bad(&e1) && bad(&e2) && bad(&e3) && bad(&e4) && bge.is_err());
+        let (git, repo) = (&k.deps.git, tp.join("r"));
+        fs::create_dir(&repo).unwrap();
+        let g = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x|worktree add -q -b b1 ../wl|worktree add -q -b b2 ../wu|worktree add -q -b b3 ../wv";
+        for a in g.split('|') {
+            let c = GitCall::new(a.split(' ')).cwd(&repo);
+            git.run(c).await.unwrap();
+        }
+        let src = fleet_core::model::ProjectSource::Local { path: repo };
+        let pid2 = k.projects.add(&ctx, None, src, None).await.unwrap().id;
+        let (wl, wlr, wu) = (tp.join("wl"), tp.join("wlr"), tp.join("wu"));
+        let (wv, wvr) = (tp.join("wv"), tp.join("wvr"));
+        let _ = (fs::rename(&wl, &wlr).unwrap(), lj(&wl, &wlr).unwrap());
+        let _ = (fs::remove_dir_all(&wu).unwrap(), rj(&wu, nt, unc).unwrap());
+        fs::rename(&wv, &wvr).unwrap();
+        let vt = crate::win_fs::tests::vol_guid_target(&wvr);
+        rj(&wv, &vt, &vt).unwrap();
+        let found = k.worktrees.discover(pid2).await.unwrap();
+        let (wc, wvc) = (cp(&wlr).await.unwrap(), cp(&wvr).await.unwrap());
+        let ok_f = found.iter().any(|c| c.path == wc) && !found.iter().any(|c| c.path == wvc);
+        assert!(ok_f && !format!("{found:?}").contains("192.0.2.1"));
+        sm.stop(s1.id).await.unwrap();
+        let _ = (fs::remove_dir(&sd).unwrap(), rj(&sd, nt, unc).unwrap());
+        let eu = sm.send_turn(&ctx, s1.id, Ti::text("u")).await.unwrap_err();
+        let _ = (fs::remove_dir(&sd).unwrap(), lj(&sd, &real).unwrap());
+        sm.send_turn(&ctx, s1.id, Ti::text("ok")).await.unwrap();
+        let el = wf::ensure_local_drive_letter;
+        let nm = |d: &u8| el(*d).is_err_and(|e| e.to_string() == "drive not mounted");
+        let drv = (b'M'..=b'Z').rev().find(nm).unwrap();
+        let mut s3 = sm.get(s1.id).await.unwrap();
+        (s3.id, s3.state) = (SessionId::new(), SessionState::Stopped);
+        let md = PathBuf::from(format!(r"{}:\missing-drive-folder", char::from(drv)));
+        let nf = crate::projects::canonicalize_local_sync(&md, false).unwrap_err();
+        let rm = wf::is_local_drive_type(wf::DRIVE_REMOVABLE);
+        assert!(
+            nf.kind() == std::io::ErrorKind::NotFound && rm && eu.code == inv && ok_l(&eu.message)
+        );
+        for cwd in [md, tp.join("no-such-folder")] {
+            s3.cwd = cwd;
+            let w = WriteCmd::UpsertSession(s3.clone());
+            k.deps.store.write(w).await.unwrap();
+            let lst = sm.list(Sf::default(), Pr::default()).await.unwrap();
+            let eg = sm.send_turn(&ctx, s3.id, Ti::text("g")).await.unwrap_err();
+            let gone = eg.code == fleet_protocol::error::ErrorCode::Conflict;
+            assert!(lst.items.iter().any(|x| x.id == s3.id) && gone);
+            assert!(eg.message.contains("no longer exists"));
+            assert_eq!(sm.get(s3.id).await.unwrap().cwd, s3.cwd);
+        }
         k.deps.shutdown.cancel();
     }
 

@@ -273,7 +273,8 @@ impl EventBus {
     /// Publishes an event. Durable events are journaled and fanned out to
     /// lifecycle lanes; session deltas go to delta lanes. Never blocks on
     /// slow subscribers.
-    pub fn publish(&self, body: EventBody) {
+    pub fn publish(&self, mut body: EventBody) {
+        body.hide_keys();
         if let EventBody::Session { project, event } = &body
             && let EventKind::ItemDelta { item, delta } = &event.kind
         {
