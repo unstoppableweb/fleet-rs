@@ -2013,8 +2013,8 @@ daemon restart without a persisted counter or deleted-child records.
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
     of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
-    There is also no notice after a panic of the actor, or when Fleet stops while the create
-    restarts the agent and the agent ends at that moment.
+    There is also no notice after a panic of the actor. There can be none when Fleet stops while
+    the create restarts the agent and the agent ends at that moment.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
