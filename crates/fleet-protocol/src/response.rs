@@ -1113,7 +1113,7 @@ pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its t
 
 impl ResponseBody {
     /// Hides the key in each address of a repository. A new answer with a
-    /// source belongs here; the sample test then checks it.
+    /// source belongs here, with a sample that has the shared project or plugin.
     pub fn hide_keys(&mut self) {
         match self {
             Self::Project(project) => project.source.hide_key(),

@@ -63,18 +63,21 @@ fn hide_user_info(text: &str, out: &mut String) {
     out.push_str(rest);
 }
 
-/// One address for a list or a message. Hides also a key with a raw `/` before
-/// the `@` (`https://ke/y@host/r`).
+/// One address for a list or a message, without its whole query and fragment.
+/// An `@` after the host is a part of the path, or it ends a key with a raw `/`
+/// or `?`. Nobody can tell, and a wrong host is worse than none: the scheme stays.
 #[must_use]
 pub fn shown(url: &str) -> String {
-    let url = redact(url);
-    let hidden = url.split_once("://").and_then(|(scheme, rest)| {
-        let (authority, path) = rest.split_once('/')?;
-        let (_, host) = path.rsplit_once('@')?;
-        (!authority.is_empty() && !authority.contains('@'))
-            .then(|| format!("{scheme}://***@{host}"))
-    });
-    hidden.unwrap_or(url)
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    if scheme != "file" && !authority(rest).contains('@') && rest.contains('@') {
+        return format!("{scheme}://***");
+    }
+    match url.find(['?', '#']) {
+        Some(at) => format!("{}{}***", redact(&url[..at]), &url[at..=at]),
+        None => redact(url),
+    }
 }
 
 /// Refuses an address that comes back as [`shown`] gave it. Only an address
@@ -93,8 +96,13 @@ mod tests {
     #[test]
     fn a_shown_address_has_no_key_and_a_clean_one_is_unchanged() {
         for (url, want) in [
-            ("https://made/up-key@h/r", "https://***@h/r"),
+            ("https://made/up-key@h/r", "https://***"),
+            ("https://other.example/x@h/r", "https://***"),
+            ("https://made?up-key@h/r", "https://***"),
+            ("https:///u:made-up-key@h/r", "https://***"),
             ("https://u:p@h/r?made-up-key", "https://***@h/r?***"),
+            ("https://h/r?made-up-key/ up-key).", "https://h/r?***"),
+            ("https://h/r#made-up-key/", "https://h/r#***"),
             ("ssh://u:made-up-key@h/r", "ssh://***@h/r"),
         ] {
             assert_eq!(shown(url), want);
@@ -104,6 +112,7 @@ mod tests {
             "https://github.com/o/r.git",
             "ssh://git@github.com/o/r.git",
             "git@github.com:o/r.git",
+            "file:///a@b/r",
         ] {
             assert_eq!(shown(url), url);
             assert!(check_full(url).is_ok());

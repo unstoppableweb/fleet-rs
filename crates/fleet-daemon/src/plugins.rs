@@ -4194,7 +4194,7 @@ mod tests {
             redact("https://github.com/x/y.git"),
             "https://github.com/x/y.git"
         );
-        assert_eq!(redact("https://made/up-key@h/r"), "https://***@h/r");
+        assert_eq!(redact("https://made/up-key@h/r"), "https://***");
         assert_eq!(redact("/local/path"), "/local/path");
     }
 

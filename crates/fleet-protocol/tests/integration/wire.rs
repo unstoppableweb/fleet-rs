@@ -2722,8 +2722,8 @@ fn select_catalog_keeps_the_second_select_on_the_advertising_route() {
     assert_eq!(serde_json::to_value(decoded).unwrap(), catalog);
 }
 
-/// Puts a key into the address of each sample. A new answer or event with a
-/// project or a plugin fails here until its address is hidden, too.
+/// Puts a key into the address of each sample that has the shared project or plugin.
+/// An answer with no such sample is not checked here: give a new one that sample.
 #[test]
 fn no_answer_and_no_event_shows_a_key() {
     fn check<T: Serialize + DeserializeOwned>(bodies: Vec<T>, hide: fn(&mut T)) -> usize {

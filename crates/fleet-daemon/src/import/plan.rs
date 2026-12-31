@@ -1429,7 +1429,8 @@ mod tests {
     #[test]
     fn a_managed_clone_with_a_remote_is_seeded_when_it_can_be_and_downloaded_when_not() {
         let clone = Path::new("/canopy/repos/app");
-        let url = "https://example.test/o/app.git";
+        let url = "https://example.test/o/app.git?made-up-key";
+        let shown = "https://example.test/o/app.git?***";
         let remote = ProjectSource::Remote {
             url: url.to_owned(),
         };
@@ -1437,7 +1438,7 @@ mod tests {
         let download = managed_clone(url, clone, false);
         assert_eq!(download.source, remote);
         assert_eq!(download.seed_from, None);
-        assert_eq!(download.how, format!("Will clone from {url}"));
+        assert_eq!(download.how, format!("Will clone from {shown}"));
 
         let seeded = managed_clone(url, clone, true);
         assert_eq!(
@@ -1445,12 +1446,9 @@ mod tests {
             "the project is the remote one either way"
         );
         assert_eq!(seeded.seed_from.as_deref(), Some(clone));
-        assert!(
-            seeded
-                .how
-                .starts_with("Seeded from Canopy's clone (no download)"),
-            "{}",
-            seeded.how
+        assert_eq!(
+            seeded.how,
+            format!("Seeded from Canopy's clone (no download); remote {shown}")
         );
         assert!(
             seeded
@@ -1478,7 +1476,7 @@ mod tests {
         let item = mcp_item("project:r", "r");
         let judged = judge_project(&view(&[]), &item, &intent, Some(&probe));
         let facts: Vec<_> = judged.facts.iter().map(|f| f.value.as_str()).collect();
-        let shown = "https://***@h/r.git?***";
+        let shown = "https://***";
         assert_eq!(facts, [shown, &format!("Will clone from {shown}")]);
         // The add gets the full address.
         assert!(format!("{:?}", judged.action).contains(url));

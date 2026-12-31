@@ -1082,11 +1082,6 @@ fleet project rm app                              # refused while only Fleet has
   credential helper or an SSH agent (SSH usernames are allowed).
   Remote-helper `transport::address` wrappers are refused; use the direct URL.
   Non-file URLs must name the host immediately after `://` (no extra slashes).
-- Text, `--json` and `watch` show the address of a project or plugin with `***` in place of
-  a password, a query and a fragment. An `https://` user name is hidden too; an `ssh://` one
-  stays. Fleet refuses an address with `***` as input: give the full address again. If a
-  command needs the stored address, put `$(git remote get-url origin)` into that command, in a
-  worktree of the project, and do not print it.
   Related URL-to-URL moves work. Fleet refuses unrelated history by default.
   A switch refuses plain paths, even absolute ones. A new `file://` URL gets
   the same directory checks as an add, but no seed. With an older
@@ -1100,6 +1095,10 @@ fleet project rm app                              # refused while only Fleet has
   source without the flag. Fleet records the caller on a successful change.
   If an old worktree has no merge base with the new base, its committed diff reports zero.
   Its uncommitted diff still measures changes against its own `HEAD`.
+- Text, `--json` and `watch` show the address of a project or plugin with `***` in place of
+  a password, a query and a fragment. An `https://` user name is hidden too; an `ssh://` one
+  stays. With an `@` only after the host you see `https://***`. Fleet refuses an address with
+  `***` as input. If a step needs the full address, ask the person.
 - `project rm` deletes the project's mirror. It refuses when the mirror has work that no known
   remote branch has: commits of a branch, a tag, the stash or a detached worktree `HEAD`, and
   files staged in an offline worktree. It also refuses when it cannot read the mirror or all of its
