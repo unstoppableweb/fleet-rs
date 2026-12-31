@@ -1,0 +1,54 @@
+diff --git a/crates/fleet-daemon/tests/integration/sessions.rs b/crates/fleet-daemon/tests/integration/sessions.rs
+index 1bdcda13a..f2d04144e 100644
+--- a/crates/fleet-daemon/tests/integration/sessions.rs
++++ b/crates/fleet-daemon/tests/integration/sessions.rs
+@@ -26402,6 +26402,49 @@ async fn lost_notices(rig: &Rig, chat: SessionId) -> Vec<String> {
+     texts.collect()
+ }
+ 
++/// The Focus view shows a message of the person only with its source. A view that opens before
++/// the harness proves the delivery (Claude: at the end of the turn) has it like the open view.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_view_opened_before_the_proof_keeps_the_source() {
++    use fleet_core::source::{MessageSource, SentSource};
++
++    let probe = Arc::new(Probe {
++        steer_supported: true.into(),
++        ..Probe::default()
++    });
++    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
++    let id = rig.create(None, None).await.id;
++    let turn = rig.probe_turn(&probe, id).await;
++    let mut person = RequestCtx::internal();
++    person.caller = Caller::Person;
++    person.client.kind = fleet_protocol::ClientKind::Gui;
++    let steer = RequestBody::Steer {
++        session: id,
++        input: TurnInput::text("mine"),
++        source_label: None,
++    };
++    rig.kernel.handle(&person, steer).await.unwrap();
++    let echo = probe.steers.lock().unwrap()[0].meta.echo().unwrap();
++    let mut sub = rig.subscribe();
++    // As the Claude adapter does: the item goes out at once, and no `InputSettled` yet.
++    let message = user_message(echo, turn, "mine");
++    probe.sink(id).emit(message).await.unwrap();
++    let live = loop {
++        if let EventBody::Session { event, .. } = next_body(&mut sub).await
++            && let EventKind::ItemUpserted { item } = event.kind
++            && item.id == echo
++        {
++            break item.source;
++        }
++    };
++    let gui = Some(SentSource::of(MessageSource::Gui));
++    assert_eq!(live, gui, "the open view");
++    let open = rig.kernel.sessions.open_snapshot(id, 50, false);
++    let items = open.await.unwrap().items;
++    let opened = items.into_iter().find(|item| item.id == echo).unwrap();
++    assert_eq!(opened.source, gui, "a view that opens before the proof");
++}
++
+ /// The sender of a steer reads "sent". When the harness then says that the agent did not take it,
+ /// or ends without a word, the chat has the whole text one time. `early`: the actor handles that
+ /// word while `steer_gate` still holds the answer to the sender.
