@@ -19737,21 +19737,39 @@ async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
 /// it. A refused answer leaves the approval to the person. A plain no and a cancel always count.
 #[tokio::test]
 async fn an_approval_answer_is_compared_with_the_current_limit_of_its_caller() {
-    for answer in ["allow", "deny", "cancel", "text", "plan"] {
+    for answer in ["allow", "deny", "cancel", "text", "plan", "reply"] {
         for limit in ["stays", "falls", "ends", "person"] {
             Box::pin(mail_step(answer, approval_answer(answer, limit))).await;
         }
     }
 }
 
-/// `plan`: a yes to the plan of a parked session. `text`: a no with text.
+/// A first answer that opens a session in full access is compared in the launch, for a session that
+/// opens in the program of its caller and in another one. A refused one opens and changes nothing.
+#[tokio::test]
+async fn an_open_for_an_answer_is_compared_with_the_current_limit_of_its_caller() {
+    for answer in ["kept text own", "kept text", "kept plan own", "kept plan"] {
+        for limit in ["stays", "falls", "ends", "person"] {
+            Box::pin(mail_step(answer, approval_answer(answer, limit))).await;
+        }
+    }
+    for limit in ["stays", "ends"] {
+        Box::pin(mail_step(limit, approval_answer("kept text new", limit))).await;
+    }
+}
+
+/// `plan`: a yes to the plan of a parked session. `text`: a no with text. `reply`: the same to the
+/// plan of a live session. `kept`: the limit changes while the driver opens the session. `own`: it
+/// opens in the program of its caller. `new`: a handoff to a new harness is pending.
 async fn approval_answer(answer: &str, limit: &str) {
     use crate::ctx::{Caller, Evidence, SessionCaller};
     use PermissionMode::{Ask, FullAccess as Full, Plan};
-    use fleet_core::event::Decision::Cancelled;
+    use fleet_core::{event::Decision::Cancelled, plan::IMPLEMENT_PROMPT};
     let (rig, caller) = delegate_open_fixture(Some(Full)).await;
     let root = |agent, mode| rig.root_with_mode(HarnessKind::Fake, agent, Some(mode));
-    let mode = if answer == "plan" { Plan } else { Ask };
+    let kept = answer.starts_with("kept");
+    let planned = kept || matches!(answer, "plan" | "reply");
+    let mode = if planned { Plan } else { Ask };
     let id = root("fake:tools=1,approval=1,plan=1", mode).await;
     // In `ask`, the turn waits for its tool before it comes to the plan.
     rig.send(id, "!plan \"A list.\"").await;
@@ -19760,12 +19778,27 @@ async fn approval_answer(answer: &str, limit: &str) {
     let asked = wait_for("approval", || async { open().await.pop() }).await;
     if mode == Plan {
         rig.wait_state(id, &SessionState::Idle).await;
+    }
+    if kept || answer == "plan" {
         sessions.park(id).await.unwrap();
     }
+    let mut row = sessions.get(id).await.unwrap();
     let (mut program, process) = crate::reach::tests::child_process();
+    if kept {
+        row.set_permission_mode(Full);
+        let write = fleet_store::WriteCmd::UpsertSession(row.clone());
+        rig.kernel.deps.store.write(write).await.unwrap();
+        // The driver takes this ID only when it completes the launch.
+        let other = (!answer.ends_with("own")).then_some(std::process::id());
+        *rig.probe.next_pid.lock() = other.or(program.id());
+    }
+    if answer.ends_with("new") {
+        queue_handoff(&rig, id, HarnessKind::Fake).await;
+    }
     let credentials = &rig.kernel.deps.credentials;
     let _bound = credentials.register_process(process, caller, Full);
     let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Person;
     if limit != "person" {
         ctx.caller = Caller::Session(SessionCaller {
             evidence: Evidence::Tree,
@@ -19774,12 +19807,16 @@ async fn approval_answer(answer: &str, limit: &str) {
         });
     }
     // The claimed effect is always a no. Only the effect of the offered option counts.
-    let option = &asked.options[usize::from(!matches!(answer, "allow" | "plan"))].id;
+    let text = answer.contains("text") || answer == "reply";
+    let no = text || matches!(answer, "deny" | "cancel");
+    let option = &asked.options[usize::from(no)].id;
     let decision = json!({"decision": if answer == "cancel" { "cancelled" } else { "selected" },
-        "option": option, "effect": "deny_once", "message": (answer == "text").then_some("No.")});
+        "option": option, "effect": "deny_once", "message": text.then_some("No.")});
     let params = json!({"session": id, "request": asked.id, "decision": decision});
     let body = serde_json::from_value(json!({"method": "respond_approval", "params": params}));
-    let (ready, resume) = crate::sessions::BEFORE_ANSWER_CHECK.arm(id);
+    let gate: &crate::test_gate::Gate = &crate::sessions::BEFORE_ANSWER_CHECK;
+    let gate = if kept { &rig.probe.opening } else { gate };
+    let (ready, resume) = gate.arm(id);
     let mut request = Box::pin(rig.kernel.handle(&ctx, body.unwrap()));
     tokio::select! {
         ended = &mut request => panic!("{answer}, {limit}: ended too early: {ended:?}"),
@@ -19794,12 +19831,33 @@ async fn approval_answer(answer: &str, limit: &str) {
     }
     resume.send(()).unwrap();
     let code = request.await.err().map(|error| error.code);
-    let refused = matches!(answer, "allow" | "text" | "plan") && matches!(limit, "falls" | "ends");
+    let refused = !matches!(answer, "deny" | "cancel") && matches!(limit, "falls" | "ends");
     let expected = refused.then_some(fleet_protocol::ErrorCode::Unauthorized);
     assert_eq!(code, expected, "{answer}, {limit}");
     // A refused answer: the person still sees the approval and can answer it. Else it is answered.
     let listed = open().await.iter().any(|other| other.id == asked.id);
     assert!(listed || !refused, "{answer}, {limit}: it is gone");
+    if refused {
+        let after = sessions.get(id).await.unwrap();
+        assert_eq!(after.pending_plan, row.pending_plan, "{answer}, {limit}");
+        assert_eq!(after.permission_mode, row.permission_mode, "{answer}");
+        assert_eq!(sessions.is_live(id), !kept, "{answer}, {limit}: opened");
+        let launched = rig.probe.next_pid.lock().is_none();
+        assert!(!launched || limit == "ends" || !kept, "{answer}: launched");
+    } else if kept {
+        let sent = if text { "No." } else { IMPLEMENT_PROMPT };
+        // The chat gets the text a moment after the answer.
+        let times = async || {
+            let texts = rig.user_texts(id).await;
+            texts.iter().filter(|said| *said == sent).count()
+        };
+        wait_for("the text", || async { (times().await > 0).then_some(()) }).await;
+        rig.wait_state(id, &SessionState::Idle).await;
+        assert_eq!(times().await, 1, "{answer}, {limit}");
+        // The harness of a handoff has no agent name here.
+        let agent = sessions.get(id).await.unwrap().harness.agent;
+        assert_eq!(agent.is_none(), answer.ends_with("new"), "{answer}");
+    }
     let by_person = sessions.respond(id, asked.id, Cancelled).await;
     assert_eq!(by_person.is_ok(), refused, "{answer}, {limit}");
     rig.kernel.shutdown().await;

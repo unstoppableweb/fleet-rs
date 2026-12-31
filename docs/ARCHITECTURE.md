@@ -3848,7 +3848,10 @@ that harness is gone or at its usage limit and costs no model call.
     whatever a credential names. An agent's answer is compared at the request
     and again when a running session takes it; a refused answer leaves the
     approval open. The second comparison leaves out a no without text and a cancel,
-    which only take away. A scheduled send records its creator
+    which only take away; it asks for full access and reach. A first answer that
+    opens a stopped session is also compared before the agent starts; a refused
+    one starts no turn, and the plan stays open.
+    A scheduled send records its creator
     (`ScheduledSend.creator`: the person, or the session caller's tree, floor
     and harness process). An agent may cancel a send its tree created. It may
     edit the text or due time from the creator's harness process. Once that

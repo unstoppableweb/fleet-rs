@@ -86,6 +86,10 @@ pub(super) static REOPEN_PREPARED_PAUSE: std::sync::LazyLock<super::env::TestPau
 
 type ResumeAuthority<'a> = (&'a Arc<CallerReach>, &'a CallerAuthority, &'a Caller);
 
+/// The caller of an answer: compared where the session takes the answer, and
+/// where an answer opens the session.
+pub(super) type AnswerGuard<'a> = (SendGuard, ResumeAuthority<'a>);
+
 /// How far reopening one session goes.
 #[derive(Clone, Copy)]
 enum Reach<'a> {

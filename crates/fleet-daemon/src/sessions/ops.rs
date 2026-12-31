@@ -2002,7 +2002,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        answer: (bool, OpenOrigin, Option<SendGuard>),
+        answer: (bool, OpenOrigin, Option<super::resume::AnswerGuard<'_>>),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
         let kept = row.pending_plan.filter(|p| p.request == request);
@@ -2051,6 +2051,7 @@ impl Env {
                 .answer_kept_plan(id, request, decision, false, answer)
                 .await;
         }
+        let answer = (answer.0, answer.1, answer.2.map(|(guard, _)| guard));
         self.respond_live(id, request, decision, answer).await
     }
 
@@ -2271,10 +2272,20 @@ impl Env {
         request: RequestId,
         decision: Decision,
         saw_record: bool,
-        (by_person, origin, guard): (bool, OpenOrigin, Option<SendGuard>),
+        (by_person, origin, guard): (bool, OpenOrigin, Option<super::resume::AnswerGuard<'_>>),
     ) -> ServiceResult<()> {
+        let (guard, authority) = guard.unzip();
         let decision = vet_plan_answer(decision)?;
-        match plan::read(&decision) {
+        // The first text of an agent goes the way of a yes: the open is compared, and then
+        // the running session takes the answer. Only a message applies a pending handoff.
+        let row = self.get_session(id).await?;
+        let handoff = row.handoff.is_some_and(|h| h.pending.is_some());
+        let first = authority.is_some() && !saw_record && !handoff;
+        let read = match plan::read(&decision) {
+            PlanAnswer::KeepPlanning { feedback: Some(_) } if first => PlanAnswer::Implement,
+            read => read,
+        };
+        match read {
             PlanAnswer::Implement => {
                 // A person's answer: their lane, with its deadline.
                 Box::pin(self.resume_session(
@@ -2285,7 +2296,7 @@ impl Env {
                         &CancellationToken::new(),
                         origin,
                     ),
-                    None,
+                    authority,
                 ))
                 .await?;
                 // A pooled agent restarts once more, in the mode it
@@ -2324,6 +2335,7 @@ impl Env {
                     None,
                     TurnPlan {
                         send: Some(super::Waits(None)),
+                        guard: guard.filter(|_| !saw_record),
                         ..TurnPlan::default()
                     },
                 ))

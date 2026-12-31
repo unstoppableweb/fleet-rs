@@ -2806,15 +2806,20 @@ impl Kernel {
             } => {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_approval(&auth, session).await?;
-                // Asked again where the session takes the answer.
+                // Asked again where the session takes the answer. Its own session was refused
+                // above: the open for this answer can put another one into its process.
                 let (reach, caller) = (Arc::clone(&self.reach), ctx.caller.clone());
                 let guard: SendGuard = Arc::new(move || {
                     let (reach, caller) = (Arc::clone(&reach), caller.clone());
                     Box::pin(async move {
                         let auth = reach.authority(&caller).await;
-                        reach.check_approval(&auth, session).await
+                        let full = PermissionMode::FullAccess;
+                        crate::reach::Reach::check_mode(&auth, full, "answer an approval")?;
+                        reach.check_reach(&auth, session).await
                     })
                 });
+                // An open for the answer is compared like an explicit resume.
+                let guard = (guard, (&self.reach, &auth, &ctx.caller));
                 let guard = matches!(ctx.caller, Caller::Session(_)).then_some(guard);
                 self.sessions
                     .respond_from(session, request, decision, (&ctx.caller, guard))
