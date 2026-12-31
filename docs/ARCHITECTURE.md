@@ -2001,7 +2001,8 @@ daemon restart without a persisted counter or deleted-child records.
     most as large as one input, until the chat shows it or the turn ends. A run of a
     delegate has its report, and a plan has `plan_not_started`. For an ACP agent the actor keeps
     only a text of another session: its chat shows each text at once, also when the prompt fails,
-    and its queued mail has a receipt. The store has a report of a delegate as given from the
+    and its queued mail has a receipt. An answer "cancelled" counts as taken for the direct text,
+    and as unknown for the queued mail. The store has a report of a delegate as given from the
     start on, also when the agent refuses the start, early or late. Fleet does not give it again.
     The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
     a delegate gets no line in its run, which ends as failed, or as stopped after an interrupt. For an ACP
@@ -2009,7 +2010,9 @@ daemon restart without a persisted counter or deleted-child records.
     A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
     or in front of another text. After a refusal it starts one turn more, if it may start one.
     Then it waits for the next turn that takes reports. After an end without a proof it only
-    waits, and its first words say that the agent may have read it. An end of the session drops it.
+    waits. Its first words then say that the agent may have read it, and for an ACP agent always:
+    an error without output is no proof that it did not read. A line about a lost message only
+    waits. An end of the session drops each line.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice, and a panic of the actor gives none for its start.
