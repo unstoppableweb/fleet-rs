@@ -597,6 +597,15 @@ fn approval_shots(
         ready != pending,
         "a pending copy must change the approval row",
     )?;
+    page.rows[1].enabled = true;
+    app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+    app.settle();
+    let pending_on = app.cx.capture_screenshot(app.window.into())?;
+    expect(
+        pending != pending_on,
+        "a pending row must show if the plugin is on",
+    )?;
+    page.rows[1].enabled = false;
     capture(app, "several", &page)?;
     page.rows[0].session_copies = Some("1 on, 1 off (1 pending)".into());
     page.session_totals = Some((1, 1));
