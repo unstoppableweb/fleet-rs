@@ -69,7 +69,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   that it names, but no failed session below it. A stop keeps it `failed`.
   If Fleet could not save how a session ended, only a message that the person writes now
   opens it. Any other, also each scheduled one, gets `internal`. Nothing is sent. Do not
-  send it again: tell the person.
+  send it again: tell the person. This is also so for a park that Fleet could not save. An
+  answer with a message to its waiting plan opens it, as it opens a stopped session. A
+  session that was still starting is not affected.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal

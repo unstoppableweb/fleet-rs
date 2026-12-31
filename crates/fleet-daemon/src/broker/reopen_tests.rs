@@ -39485,6 +39485,7 @@ async fn cutover_an_end_that_the_store_refused_is_written_again() {
     let rig = Box::pin(Rig::new()).await;
     Box::pin(enable_cutover(&rig)).await;
     let (failed, stopped) = (rig.root().await, rig.root().await);
+    let parked = rig.root().await;
     let end = "instr(NEW.data, CAST('session_state' AS BLOB)) > 0";
     let db = refuse_writes(&rig, &format!("INSERT ON items WHEN {end}"));
     let count = "SELECT count(*) FROM items WHERE instr(data, CAST('session_state' AS BLOB)) > 0";
@@ -39492,8 +39493,10 @@ async fn cutover_an_end_that_the_store_refused_is_written_again() {
     let before = items();
     fail_session(&rig, failed).await;
     rig.kernel.sessions.stop(stopped).await.unwrap();
+    rig.kernel.sessions.park(parked).await.unwrap();
     assert_eq!(rig.state(stopped).await, SessionState::Stopped);
-    assert_eq!(items(), before, "the store refused both first writes");
+    assert_eq!(rig.state(parked).await, SessionState::Parked);
+    assert_eq!(items(), before, "the store refused the three first writes");
     rig.kernel.shutdown().await;
 }
 
@@ -39573,4 +39576,25 @@ async fn cutover_a_message_in_the_moment_of_a_park_opens_the_session() {
     rig.turn_ended(tab, sent.unwrap()).await;
     assert_eq!(rig.user_texts(tab).await, ["go on"]);
     rig.kernel.shutdown().await;
+}
+
+/// An open of a parked session fails, and the store refuses the write back. An agent opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_an_agent_opens_a_session_whose_last_open_failed() {
+    use fleet_core::event::Provenance;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (ctx, sessions) = (RequestCtx::internal(), &rig.kernel.sessions);
+    let (from, to) = (rig.root().await, rig.root().await);
+    sessions.park(to).await.unwrap();
+    let _db = refuse_writes(&rig, "UPDATE ON sessions WHEN NEW.state = 'parked'");
+    *rig.probe.fail_open.lock() = Some(to);
+    for opens in [false, true] {
+        let (text, by) = (TurnInput::text("go on"), Provenance::Agent { from });
+        let go = sessions.send_turn_with_dispatch_fence(&ctx, to, text, by, None, None, true, None);
+        assert_eq!(Box::pin(go).await.is_ok(), opens);
+        assert_eq!(rig.state(to).await != SessionState::Starting, opens);
+    }
+    assert_eq!(texts_of_turns(&rig, to, 1).await, ["go on"]);
 }

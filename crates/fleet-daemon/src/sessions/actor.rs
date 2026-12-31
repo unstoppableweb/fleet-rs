@@ -12708,7 +12708,8 @@ impl Actor {
             }
             tracing::warn!(session = %self.id, error = %e, "persisting session state failed");
             // The end once more, alone. The slot is still held, so the row is the same as above.
-            if matches!(new, SessionState::Stopped | SessionState::Failed { .. }) {
+            // Also a park: else a healthy session looks like one whose end was not saved.
+            if !new.is_live() {
                 let end = WriteCmd::UpsertSession(snapshot.clone());
                 let write =
                     tokio::time::timeout(Duration::from_secs(5), self.env.store().write(end));
