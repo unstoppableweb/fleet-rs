@@ -12648,17 +12648,26 @@ after submission, discovery exits 3. A call exits 5 because the tool may
 have run. Never use error text to decide whether a call ran.
 
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
-service for discovery and tool calls. Only the local socket can use it.
+service for socket discovery and calls from the local socket or Claude's in-band host.
 Direct kernel requests remain closed. The service binds
 one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
 | --- | --- |
 | Local person | Require `Caller::Person`, a direct GUI or CLI client, and the local daemon proof without a session claim. An inherited proof does not qualify here, even on a nested daemon. Require an explicit session. Read its live generation from the daemon. |
-| Agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
-| Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
-| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
+| CLI agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
+| Native agent | Bind the in-band host to the session and credential generation at open. Neither HTTP nor tool arguments supply this identity. |
+| Claude only | Require a live Claude session for all callers. A single process binding does not qualify another harness. |
+| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse remote and unverified callers and internal callers without native proof. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
+
+At open, the full-access Claude host lists `ext_probe__read` from the verified
+manifest only for a known local root. A pending copy gives no right to call.
+Each call checks current rights. Withdrawal blocks calls immediately. Approval
+of the same pinned content with tool access restores a listed tool. A tool
+absent at open stays unknown until reopen.
+For native replies, check release at handoff to the adapter, not at its later
+write. Record the handoff as delivery with caller `native`.
 
 For a tool call refused before invocation, `kind: "refused"` can include
 `outside_input: true`. Only a confirmed mark and a verified caller with a
@@ -12738,7 +12747,8 @@ After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
 
-Start the deadline at socket receipt, before the connection and daemon
+For native calls, start the deadline when the host calls `run_extension`.
+For socket requests, start it at receipt, before the connection and daemon
 request permits. If either permit is unavailable, return `Busy` without
 starting a task. Do not use the generic request timeout. Allow up to 5 seconds for
 discovery or 60 seconds for a call. Use a shorter client limit if present.

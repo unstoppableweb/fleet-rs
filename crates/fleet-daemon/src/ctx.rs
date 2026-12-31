@@ -58,6 +58,8 @@ pub struct RequestCtx {
     pub(crate) create_id: Option<SessionId>,
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     pub(crate) outside_input_refusal: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) native_extension: Option<Arc<(SessionId, u64)>>,
 }
 
 impl RequestCtx {
@@ -87,6 +89,8 @@ impl RequestCtx {
             create_id: None,
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
             outside_input_refusal: None,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            native_extension: None,
         }
     }
 

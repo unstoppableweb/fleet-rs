@@ -247,42 +247,10 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
 }
 
 fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<ExitCode> {
-    use crate::cli::EXT_USAGE;
     use crate::render::terminal_safe;
     use serde_json::json;
 
-    let (code, message) = match answer {
-        Ext::StateUnreadable => (3, "Fleet cannot read the saved list. The tool did not run."),
-        Ext::StateNotSaved => (1, "Fleet did not save the change. Try again."),
-        Ext::StateTooLarge => (
-            1,
-            "The list exceeds 1 MiB or a part exceeds 128 KiB. Fleet kept the previous list. Shorten the edit and try again.",
-        ),
-        Ext::InvalidInput => (2, EXT_USAGE),
-        Ext::Unavailable => (3, "Extension unavailable. The tool did not run."),
-        Ext::Busy => (3, "Busy, try again."),
-        Ext::SessionBusy => (3, "Busy, try again. This session has two waiting calls."),
-        Ext::EarlierWorker => (3, "An earlier worker may still be running."),
-        Ext::StartFailed => (3, "The extension worker could not start."),
-        Ext::ComponentRefused => (3, "The extension worker refused the component."),
-        Ext::Refused {
-            outside_input: true,
-        } => (
-            4,
-            "Fleet refuses extension calls in chats marked as having outside input. Ask the person to start a new chat in the Fleet app.",
-        ),
-        Ext::Refused { .. } => (4, "Extension tool call refused."),
-        Ext::MissingSession => (4, "A person must specify --session."),
-        Ext::SessionOverride => (4, "An agent cannot specify --session."),
-        Ext::Unknown => (5, "The tool may have run. Do not repeat the call."),
-        Ext::NotReleased => (
-            5,
-            "The call may have run. The answer was not released. Do not repeat the call.",
-        ),
-        Ext::ReplyBusy => (
-            5,
-            "The call may have run. The answer could not be checked. Do not repeat the call.",
-        ),
+    match answer {
         Ext::Extensions {
             extensions,
             temporary,
@@ -294,7 +262,7 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
                     out::line(&terminal_safe(&name))?;
                 }
             }
-            return Ok(ExitCode::SUCCESS);
+            Ok(ExitCode::SUCCESS)
         }
         Ext::Tools { tools, temporary } => {
             if json {
@@ -306,7 +274,7 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
                     out::line(&terminal_safe(&line))?;
                 }
             }
-            return Ok(ExitCode::SUCCESS);
+            Ok(ExitCode::SUCCESS)
         }
         Ext::Result {
             text,
@@ -318,10 +286,13 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
             } else {
                 out::line(&terminal_safe(&text))?;
             }
-            return Ok(ExitCode::from(status));
+            Ok(ExitCode::from(status))
         }
-    };
-    Ok(extension_note(json, code, message))
+        error => {
+            let (code, message) = error.error_note().unwrap_or((5, "Do not repeat the call."));
+            Ok(extension_note(json, code, message))
+        }
+    }
 }
 
 fn start_command(argv: Vec<String>, timeout: std::time::Duration) -> Result<BackgroundCommand> {

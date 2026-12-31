@@ -24,7 +24,11 @@ impl Kernel {
             Action::Call { .. } => ("call", Outcome::Unknown),
         };
         let mut audit = Audit {
-            caller: ctx.caller.kind(),
+            caller: if ctx.native_extension.is_some() {
+                "native"
+            } else {
+                ctx.caller.kind()
+            },
             target: None,
             scope: None,
             phase,

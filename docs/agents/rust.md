@@ -81,7 +81,7 @@ bash scripts/test-build.sh &&
   scripts/build.sh --debug --no-gui --ext-host &&
   cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings &&
   PATH="$PATH:${CARGO_TARGET_DIR:-target}/debug" cargo test --locked -p fleet-daemon --features ext-host --lib -- \
-    ext_worker::tests ext_scope::tests plugins::tests::extension::consent_binding \
+    ext_worker::tests ext_scope::tests broker::reopen_tests::native_without_extensions plugins::tests::extension::consent_binding \
     plugins::tests::extension::session_copies_at_first_readiness \
     credentials::tests::run_tool_requires_current_process_liveness \
     server::handshake::tests::a_credential_the_tree_disagrees_with_is_unverified \

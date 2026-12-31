@@ -5050,6 +5050,7 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    claude_tools: Mutex<Vec<fleet_harness::ToolDef>>,
     no_fork: std::sync::atomic::AtomicBool,
     refused_start: std::sync::OnceLock<Arc<Mutex<Option<TurnId>>>>,
     no_native: Mutex<bool>,
@@ -5566,9 +5567,73 @@ impl HarnessDriver for ControlledKind {
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         if self.1 == HarnessKind::Claude {
             spec.on_process.as_ref().unwrap()(std::process::id());
+            if let Some(tools) = &spec.tools {
+                *self.0.claude_tools.lock() = tools.host.tools();
+            }
         }
         self.0.open(spec, sink).await
     }
+}
+
+#[tokio::test]
+async fn native_without_extensions_keeps_the_catalog_and_first_turn_bytes() {
+    let rig = Rig::new().await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let id = rig
+        .root_with_mode(
+            HarnessKind::Claude,
+            "fake:chunks=1,dispatch_gate=1",
+            Some(PermissionMode::FullAccess),
+        )
+        .await;
+    assert_eq!(
+        serde_json::to_vec(&*rig.probe.claude_tools.lock()).unwrap(),
+        serde_json::to_vec(super::catalog::defs()).unwrap()
+    );
+    let text = "Inspect the worktree.\nKeep this text unchanged.";
+    let receive = async {
+        let attempt = attempts.recv().await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&attempt.input).unwrap(),
+            serde_json::to_vec(&TurnInput::text(text)).unwrap()
+        );
+        attempt.reply.send(Ok(())).unwrap();
+    };
+    tokio::join!(rig.send(id, text), receive);
+    #[cfg(not(feature = "ext-host"))]
+    {
+        use crate::plugins::SelectionChange;
+        use fleet_core::plugins::PluginSource;
+        rig.wait_state(id, &SessionState::Idle).await;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
+        let (entry, _) = rig
+            .kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path { path, root: None })
+            .await
+            .unwrap();
+        let patch = json!({"enable":["probe"],"extensions":[{
+            "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
+        }]});
+        let sessions = &rig.kernel.sessions;
+        sessions
+            .change_plugins(
+                id,
+                SelectionChange::Patch(serde_json::from_value(patch).unwrap()),
+            )
+            .await
+            .unwrap();
+        sessions.park(id).await.unwrap();
+        rig.probe.claude_tools.lock().clear();
+        sessions
+            .resume(&RequestCtx::internal(), id, StopScope::Session)
+            .await
+            .unwrap();
+        assert_eq!(*rig.probe.claude_tools.lock(), super::catalog::defs());
+    }
+    rig.kernel.shutdown().await;
 }
 
 fn git(dir: &Path, args: &[&str]) {

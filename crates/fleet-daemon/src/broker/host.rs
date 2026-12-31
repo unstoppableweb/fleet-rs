@@ -51,6 +51,131 @@ fn tool_output(result: Result<Value, ToolError>) -> ToolOutput {
     }
 }
 
+#[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+mod native {
+    use fleet_core::plugins::ExtensionOperation;
+    use fleet_protocol::request::{ExtensionAction, RunExtension};
+    use fleet_protocol::response::ExtensionOutcome;
+    use std::task::Poll;
+
+    use super::{
+        Arc, RequestCtx, SessionId, ToolCallCtx, ToolDef, ToolError, ToolHost, ToolOutput, Value,
+        Weak, async_trait,
+    };
+
+    struct Host {
+        base: Arc<dyn ToolHost>,
+        kernel: Weak<crate::Kernel>,
+        proof: Arc<(SessionId, u64)>,
+        tools: Vec<ToolDef>,
+    }
+
+    impl crate::Deps {
+        pub(crate) async fn extension_host(
+            &self,
+            session: SessionId,
+            generation: u64,
+            base: &Arc<dyn ToolHost>,
+        ) -> Option<Arc<dyn ToolHost>> {
+            let selection = self
+                .plugins
+                .session_selection(session)
+                .await
+                .ok()??
+                .selection;
+            let approval = selection.consent("probe")?;
+            if !selection.is_enabled("probe")
+                || !crate::Kernel::pinned(approval)
+                || !approval.allows(ExtensionOperation::Tool)
+            {
+                return None;
+            }
+            let entry = self.plugins.get("probe").await.ok()?;
+            if !approval.matches(&entry) {
+                return None;
+            }
+            let plugin = crate::plugins::plugin_ref(&entry).ok()?;
+            let grants = approval.grants.clone();
+            let store = self.plugins.store().clone();
+            let tools = tokio::task::spawn_blocking(move || {
+                store.extension_tools(&plugin, "probe", &grants)
+            })
+            .await
+            .ok()??
+            .into_iter()
+            .map(|tool| ToolDef {
+                name: format!("ext_probe__{}", tool.name).into(),
+                description: tool.description,
+                input_schema: Value::Object(tool.input_schema),
+            })
+            .collect();
+            Some(Arc::new(Host {
+                base: Arc::clone(base),
+                kernel: self.extension_kernel.get()?.clone(),
+                proof: Arc::new((session, generation)),
+                tools,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl ToolHost for Host {
+        fn tools(&self) -> Vec<ToolDef> {
+            let mut tools = self.base.tools();
+            tools.extend_from_slice(&self.tools);
+            tools
+        }
+
+        async fn call(&self, call: ToolCallCtx, name: &str, args: Value) -> ToolOutput {
+            let bare = name.strip_prefix("mcp__fleet__").unwrap_or(name);
+            let Some(tool) = bare.strip_prefix("ext_probe__") else {
+                return self.base.call(call, name, args).await;
+            };
+            let Value::Object(arguments) = args else {
+                return ToolOutput::error(ExtensionOutcome::USAGE);
+            };
+            let Some(kernel) = self.kernel.upgrade() else {
+                return ToolError::shutting_down().into_output();
+            };
+            let ctx = RequestCtx {
+                native_extension: Some(Arc::clone(&self.proof)),
+                ..RequestCtx::internal()
+            };
+            let request = RunExtension {
+                session: None,
+                action: ExtensionAction::Call {
+                    extension: "probe".into(),
+                    tool: tool.into(),
+                    arguments,
+                },
+            };
+            let (answer, audit) = kernel
+                .run_extension(&ctx, request, Some(tokio::time::Instant::now()))
+                .await;
+            let answer = match audit
+                .release(&kernel, &ctx, &answer, &kernel.deps.shutdown, |_| {
+                    Poll::Ready(())
+                })
+                .await
+            {
+                Ok(()) => {
+                    audit.delivered(&answer);
+                    answer
+                }
+                Err(error) => error,
+            };
+            match answer {
+                ExtensionOutcome::Result { text, is_error, .. } => ToolOutput { text, is_error },
+                error => ToolOutput::error(
+                    error
+                        .error_note()
+                        .map_or("Do not repeat the call.", |(_, text)| text),
+                ),
+            }
+        }
+    }
+}
+
 impl super::Broker {
     pub(crate) async fn run_read_tool(
         &self,

@@ -26,6 +26,52 @@ pub(crate) fn count_invoke(id: SessionId) {
     *INVOKES.lock().entry(id).or_default() += 1;
 }
 
+#[tokio::test]
+async fn native_withdrawal_orders_the_invoke_and_the_handoff() {
+    for (gate, count, expected) in [
+        (&*BEFORE_WRITE, 0, REFUSED),
+        (&*AFTER_WRITE, 1, ExtensionOutcome::Unknown),
+        (&*FIRST_BYTE, 1, ExtensionOutcome::NotReleased),
+    ] {
+        let rig = approved().await;
+        let path = rig.dir.path().join("native.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(fs::File::create(&path).unwrap())
+            .json()
+            .finish();
+        test_tempdir::keep_log_lines();
+        let capture = tracing::subscriber::set_default(subscriber);
+        let host = rig.native().await;
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(native_read(&host));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("early answer: {result:?}"),
+        }
+        rig.remove_probe().await;
+        let _ = release.send(());
+        let answer = call.await;
+        assert!(answer.is_error);
+        assert_eq!(answer.text, expected.error_note().unwrap().1);
+        assert_eq!(INVOKES.lock().remove(&rig.id), Some(count + 1));
+        drop(capture);
+        let log = fs::read_to_string(path).unwrap();
+        let results: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+            .filter(|fields| fields["caller"] == "native")
+            .map(|mut fields| fields["result"].take())
+            .collect();
+        let last = match expected {
+            ExtensionOutcome::NotReleased => "abandoned",
+            ExtensionOutcome::Unknown => "unknown",
+            _ => "refused",
+        };
+        assert_eq!(results, ["success", last]);
+        rig.kernel.shutdown().await;
+    }
+}
+
 struct Lab {
     rig: Fixture,
     server: Server,
