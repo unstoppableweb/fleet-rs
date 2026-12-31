@@ -729,6 +729,11 @@ fn approval_shots(
     capture(app, "disabled", &page)?;
     page.session_totals = None;
     page.rows.retain(|row| row.enabled);
+    let note = app.with_state(|s, _| s.manager.approval_note.clone());
+    app.select_worktree();
+    let closed = !app.with_state(|s, _| s.plugins_page_open());
     app.show_plugins_page(None);
+    let kept = app.with_state(|s, _| s.manager.approval_note == note);
+    expect(closed && note.is_some() && kept, "leaving lost the result")?;
     capture(app, "older", &page)
 }
