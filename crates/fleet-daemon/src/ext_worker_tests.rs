@@ -42,7 +42,10 @@ static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
 static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
 type IdleSample = (bool, oneshot::Sender<()>, mpsc::Receiver<()>);
-static IDLE_SAMPLE: [Mutex<Option<IdleSample>>; 2] = [const { Mutex::new(None) }; 2];
+static IDLE_SAMPLE: [Mutex<Option<IdleSample>>; 3] = [const { Mutex::new(None) }; 3];
+pub(crate) const LATE_SAMPLE: usize = 0;
+pub(crate) const FAILED_SAMPLE: usize = 1;
+pub(crate) const STALLED_SAMPLE: usize = 2;
 
 pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
     let (release, wait) = oneshot::channel();
@@ -124,9 +127,9 @@ pub(crate) async fn stalled_watchdog(
     (worker, expire, release)
 }
 
-pub(crate) fn control_idle_sample<const FAIL_READ: bool>(workers: &mut ExtWorkers) {
+pub(crate) fn control_idle_sample<const SAMPLE: usize>(workers: &mut ExtWorkers) {
     workers.sample = |child| {
-        let mut sample = IDLE_SAMPLE[usize::from(FAIL_READ)].lock();
+        let mut sample = IDLE_SAMPLE[SAMPLE].lock();
         if let Some((fail, ..)) = sample.as_mut()
             && std::mem::take(fail)
         {
@@ -141,12 +144,15 @@ pub(crate) fn control_idle_sample<const FAIL_READ: bool>(workers: &mut ExtWorker
         child.peak_memory()
     };
 }
-pub(crate) async fn hold_idle_sample(worker: &Worker, fail_read: bool) -> mpsc::Sender<()> {
+pub(crate) async fn hold_idle_sample(worker: &Worker, sample: usize) -> mpsc::Sender<()> {
     let (reached, ready) = oneshot::channel();
     let (release, wait) = mpsc::channel();
-    *IDLE_SAMPLE[usize::from(fail_read)].lock() = Some((fail_read, reached, wait));
-    ready.await.unwrap();
-    if !fail_read {
+    *IDLE_SAMPLE[sample].lock() = Some((sample == FAILED_SAMPLE, reached, wait));
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    if sample != FAILED_SAMPLE {
         worker.shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
     }
     release

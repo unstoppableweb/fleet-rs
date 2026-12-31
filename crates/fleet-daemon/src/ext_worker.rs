@@ -623,16 +623,19 @@ impl Worker {
         self.shared.end(End::Stopped);
     }
 
-    /// Checks for an exit. Waits for the watchdog if its check is due.
-    pub(crate) fn plan_stop(&self) -> Option<End> {
+    /// Checks for an exit and gives the watchdog until the idle stop deadline.
+    pub(crate) fn plan_stop(&self, wait_expired: bool) -> Option<End> {
         let mut state = self.shared.state.lock();
         state.ended = state.ended.or_else(|| {
             if self.shared.child.try_exit_kind().is_some() {
                 return Some(End::WorkerEnded);
             }
             self.silent().err().or_else(|| {
-                (!state.memory_retry && state.checked.elapsed() < CHECK_LIMIT)
-                    .then_some(End::Stopped)
+                if !state.memory_retry && state.checked.elapsed() < CHECK_LIMIT {
+                    Some(End::Stopped)
+                } else {
+                    wait_expired.then_some(End::Unsupervised)
+                }
             })
         });
         state.ended

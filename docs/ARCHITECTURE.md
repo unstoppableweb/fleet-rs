@@ -12609,8 +12609,7 @@ the old ID, wake the queue head. Check again after each wake.
 Keep the selected place locked from the choice through the job. Thus another
 job cannot use a worker between the idle check and replacement.
 After 60 seconds without a job, remove the worker under the same lock.
-A planned idle stop waits for a pending watchdog retry. If the last good check
-is at least two seconds old, the stop waits for a new check.
+At idle expiry, wait up to two seconds for the watchdog if a retry is pending or the last check is at least two seconds old.
 An idle stop skips the one-second drain before it requests a kill.
 A job that takes the lock first can use the worker and reset its idle time.
 The worker permit stays taken until the supervisor confirms exit.
@@ -12700,7 +12699,7 @@ To limit repeated starts, the daemon keeps the last 64 distinct extension ID
 and approved digest pairs that failed. Count a failed launch, upload or compile
 or an unexpected worker end once, even if the worker was idle. Do not count
 permission refusals, a busy pool, normal stops or daemon shutdown.
-A planned idle stop is a normal stop and never counts as a failure for this delay.
+A healthy planned idle stop is a normal stop and never counts as a failure for this delay.
 After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,
 quarantine the pair for 60 seconds. The person sees `Busy, try again.` without

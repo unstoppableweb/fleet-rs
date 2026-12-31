@@ -14,6 +14,7 @@ use serde_json::{from_value, json};
 
 use super::*;
 use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
+use crate::ext_worker::tests::{FAILED_SAMPLE, LATE_SAMPLE, STALLED_SAMPLE};
 use crate::plugins::SelectionChange;
 use crate::test_gate::{Gate, Switch};
 use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
@@ -2849,34 +2850,40 @@ async fn check_stalled_read(replace: bool) {
 
 #[tokio::test]
 async fn an_idle_stop_counts_only_an_earlier_worker_failure() {
-    check_idle_stop::<false>(End::Stopped, false).await;
-    check_idle_stop::<false>(End::WorkerEnded, false).await;
+    check_idle_stop::<LATE_SAMPLE>(End::Stopped, false).await;
+    check_idle_stop::<LATE_SAMPLE>(End::WorkerEnded, false).await;
 }
 
 #[tokio::test]
 async fn an_idle_stop_counts_a_watchdog_failure() {
-    check_idle_stop::<true>(End::Unsupervised, true).await;
+    check_idle_stop::<FAILED_SAMPLE>(End::Unsupervised, true).await;
 }
 
 #[tokio::test]
 async fn an_idle_stop_waits_for_a_fresh_watchdog_check() {
-    check_idle_stop::<false>(End::Stopped, true).await;
+    check_idle_stop::<LATE_SAMPLE>(End::Stopped, true).await;
 }
 
-async fn check_idle_stop<const FAIL_READ: bool>(expected: End, hold_check: bool) {
+#[tokio::test]
+async fn an_idle_stop_ends_dispatch_when_the_watchdog_stalls() {
+    check_idle_stop::<STALLED_SAMPLE>(End::Unsupervised, true).await;
+}
+
+async fn check_idle_stop<const SAMPLE: usize>(expected: End, hold_check: bool) {
+    use fleet_protocol::extension::{CHECK_LIMIT, WATCH_INTERVAL};
     use tokio::time::{Duration, advance, pause, resume, timeout};
 
     let rig = approved().await;
     let failure_first = expected != End::Stopped;
     let mut calls = Calls::new();
     if hold_check {
-        crate::ext_worker::tests::control_idle_sample::<FAIL_READ>(&mut calls.workers);
+        crate::ext_worker::tests::control_idle_sample::<SAMPLE>(&mut calls.workers);
     }
     // Advancing Tokio time moves the test clock ahead of the worker's clock.
     crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
     calls.count(&rig, "1").await;
     let (last, watcher) = calls.watch_idle_store().await;
-    let (attempt, recorded, released, output, held) = {
+    let (attempt, recorded, released, output, mut held) = {
         let mut slot = calls.dispatch.0.lock().await;
         let running = slot.as_mut().unwrap();
         (
@@ -2885,7 +2892,7 @@ async fn check_idle_stop<const FAIL_READ: bool>(expected: End, hold_check: bool)
             crate::ext_worker::tests::released(&running.worker),
             crate::ext_worker::tests::idle_output(&mut running.worker),
             if hold_check {
-                Some(crate::ext_worker::tests::hold_idle_sample(&running.worker, FAIL_READ).await)
+                Some(crate::ext_worker::tests::hold_idle_sample(&running.worker, SAMPLE).await)
             } else {
                 None
             },
@@ -2902,8 +2909,15 @@ async fn check_idle_stop<const FAIL_READ: bool>(expected: End, hold_check: bool)
     let output = (expected != End::WorkerEnded).then_some(output);
     drop(slot);
     let waited = !hold_check || (calls.dispatch.0.lock().await.is_some() && recorded().is_none());
-    drop(held);
-    let closed = timeout(Duration::from_secs(5), watcher).await;
+    let closed = if SAMPLE == STALLED_SAMPLE {
+        pause();
+        let result = timeout_at(last + IDLE_LIMIT + CHECK_LIMIT + WATCH_INTERVAL, watcher).await;
+        resume();
+        result
+    } else {
+        drop(held.take());
+        timeout(Duration::from_secs(5), watcher).await
+    };
     drop(output);
     let planned = recorded();
     let blocked = rig.kernel.queue().backoff.blocked(&attempt);
@@ -2919,7 +2933,7 @@ async fn check_idle_stop<const FAIL_READ: bool>(expected: End, hold_check: bool)
     assert!(waited, "the idle stop did not wait for the watchdog check");
     assert!(alive_before_deadline, "the worker ended before 60 s");
     closed
-        .expect("the idle worker kept its store after 60 s")
+        .expect("the idle worker kept its store past the stop deadline")
         .unwrap();
     assert!(removed, "the idle worker kept its dispatch place");
     assert_eq!(planned, Some(expected));

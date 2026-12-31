@@ -8,7 +8,7 @@ use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
-use fleet_protocol::extension::{IDLE_LIMIT, WATCH_INTERVAL};
+use fleet_protocol::extension::{CHECK_LIMIT, IDLE_LIMIT, WATCH_INTERVAL};
 use fleet_protocol::response::ExtensionOutcome;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -746,10 +746,11 @@ impl Dispatch {
                 check_at = running.last + IDLE_LIMIT;
                 if Instant::now() >= check_at {
                     if running.worker.end_cause().is_none() {
-                        match running.worker.plan_stop() {
+                        let deadline = check_at + CHECK_LIMIT;
+                        match running.worker.plan_stop(Instant::now() >= deadline) {
                             Some(End::Stopped) => break slot.take(),
                             None => {
-                                check_at = Instant::now() + WATCH_INTERVAL;
+                                check_at = (Instant::now() + WATCH_INTERVAL).min(deadline);
                                 continue;
                             }
                             Some(_) => {}
