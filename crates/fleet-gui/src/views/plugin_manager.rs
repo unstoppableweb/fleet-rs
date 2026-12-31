@@ -557,7 +557,7 @@ fn catalog(
 }
 
 fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
-    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope, STALE_APPROVAL_STEPS};
     let manager = &app.manager;
     if let Some(result) = &manager.approval_note {
         let notice = match result {
@@ -589,7 +589,8 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         None => return,
     };
     if let Some(text) = data.stale_notice() {
-        page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
+        let notice = Notice::new(NoticeIntent::Attention, text).body(STALE_APPROVAL_STEPS);
+        page.push(notice.into_any_element());
     }
     let title = if let Some((on, off)) = data.session_totals {
         let new = data.unseen;
@@ -621,6 +622,9 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         };
         let by = match (origin, caller) {
             ("inheritance", _) => "Copied from the project approval".to_owned(),
+            (_, "session") if stamp.session.map(ApprovalScope::Session) == Some(row.key.scope) => {
+                "Approved by this session (an agent)".to_owned()
+            }
             (_, "session") => format!("Approved by session {name} (an agent)"),
             (_, "person") => "Approved by you".to_owned(),
             _ => "Approver unknown".to_owned(),

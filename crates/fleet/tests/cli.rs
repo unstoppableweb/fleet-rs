@@ -7281,7 +7281,7 @@ fn consent_json() {
     assert_eq!(defaults["enabled"], serde_json::json!([]));
     fleet.ok(&["wt", "new", "demo", "--slug", "w1"]);
     let wt = "demo/w1";
-    fleet.ok(&["session", "new", "--harness", "fake", "--worktree", wt]);
+    let copy = fleet.json(&["session", "new", "--harness", "fake", "--worktree", wt]);
     let answer = fleet.ok(&["project", "plugins", "demo", "--disable-extension", "notes"]);
     assert!(answer.contains("0 on, 1 off. List: fleet plugin approvals"));
     assert!(answer.contains("fleet session plugins <session> --disable-extension notes"));
@@ -7293,6 +7293,23 @@ fn consent_json() {
     let text = list();
     assert!(text.contains("Stale extension approvals: 2"), "{text}");
     assert!(text.contains("0 on, 0 off"), "{text}");
+    // The commands that the notice names show and clear a project's and a session's approval.
+    assert!(text.contains("fleet plugin skills <plugin>"), "{text}");
+    let member = fleet.ok(&["plugin", "skills", "notes"]);
+    let (_, review) = member.split_once("extension review: ").unwrap();
+    let review = review.lines().next().unwrap();
+    for (kind, id) in [
+        ("project", "demo"),
+        ("session", copy["id"].as_str().unwrap()),
+    ] {
+        assert!(
+            text.contains(&format!("fleet {kind} plugins <{kind}>")),
+            "{text}"
+        );
+        assert!(fleet.ok(&[kind, "plugins", id]).contains("stale"));
+        fleet.ok(&[kind, "plugins", id, "--enable-extension", review]);
+    }
+    assert!(!list().contains("Stale"));
 }
 
 #[test]
