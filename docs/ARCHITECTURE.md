@@ -11643,9 +11643,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     one, continues it without a task. Its session stays as the stop left it. If the
     store accepted the input, the delegate was interrupted, also if its agent never
     got it. An older start settled such a run without this word. If it is sure that
-    the agent never got the input of its last turn, a stop does not mark that turn as
-    cut, so recovery does not continue the delegate. If Fleet is not sure, or if the
-    agent worked in a turn of its own, the stop marks it as before.
+    the agent never got the input of a run, a stop does not mark that turn as cut, so
+    recovery does not continue the delegate. The next input takes this away. If Fleet
+    is not sure, or if the agent works in a turn of its own, the stop marks it as
+    before. A turn without a run, such as the report turn of a tab, is always marked:
+    its report counts as read, so only recovery can give that session a turn.
     *Who tells the parent.* Before recovery changes a session, the start writes for
     each cut run who tells its parent: the recovery, or the report
     (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
@@ -11655,8 +11657,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     this covers an input that was accepted and not sent, a start of which the agent gave
     no sign, and a turn that was over before its end was stored. After a stop it covers a
     turn that the agent surely never got, and a delegate whose launch failed and stopped
-    its session: then the text says that the session has ended. After both it covers a
-    follow-up with a slot and no input. If the agent took the input and showed no turn
+    its session: then the text says that the session has ended. After a crash, and after a
+    stop if the session was open, it covers a follow-up with a slot and no input. If a stop
+    comes while such a follow-up opens a parked session, recovery still sends the
+    continuation without the text. If the agent took the input and showed no turn
     before a stop, Fleet is not sure, so recovery continues the delegate. The
     pass reads only unread reports from after the last recorded start, so an update
     wakes no tab for old losses. If the pass fails, Fleet starts and writes one log
@@ -11665,7 +11669,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     stops the delegate before its tab opens, the tab still gets this turn. If no start
     time was recorded, because the pass or the end of a run failed, the next start uses
     the older time: a delegate that went on meanwhile can then give its tab one turn too
-    many, or old advice for its first run. A follow-up that still waited in the queue
+    many, or old advice for its first run. A delegate whose row has an open
+    `usage_limit` record is not continued, and its report still waits for the next turn
+    of the tab. A follow-up that still waited in the queue
     gives no report (see "Held follow-up at restart").
     Recovery also ends every other open wait, because no run in memory would
     hear the reports it waits for. The waited-for delegates are not stopped, and

@@ -38053,10 +38053,11 @@ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
 
 /// Fleet stops while a task is on its way. The program refuses it, or its answer is lost and the
 /// launch stops the session: recovery sends the delegate nothing. The agent took the task and showed
-/// no turn, a later start was not refused, or the agent has a turn of its own: recovery goes on.
+/// no turn, a later input can have reached it, or it has a turn of its own: recovery goes on. So it
+/// does with a tab whose report turn was refused, because the report counts as read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
-    for case in ["refused", "lost", "silent", "later turn", "own turn"] {
+    for case in "refused lost silent own later text tab".split(' ') {
         let (mut rig, mut attempts) = retry_rig(2).await;
         // Without a fork there is no checkpoint, as with Codex.
         rig.probe.no_fork.store(case != "silent", Ordering::Relaxed);
@@ -38068,23 +38069,35 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
         tokio::spawn(async move { host.call(ctx, "fleet_delegate", ask).await });
         let mut start = retry_dispatch(&mut attempts).await;
         let child = start.session;
-        if case == "own turn" {
+        if case == "own" {
             let (turn, provenance) = (TurnId::new(), fleet_core::event::Provenance::System);
             let own = fleet_core::EventKind::TurnStarted { turn, provenance };
             let (seen, _) = crate::sessions::BEFORE_FENCE_WRITE.arm(child);
             rig.probe.sink(child).emit(own).await.unwrap();
             seen.await.unwrap();
         }
-        if case == "later turn" {
+        if matches!(case, "later" | "text" | "tab") {
             start.reply.send(Err(HarnessError::Busy)).unwrap();
             start = retry_dispatch(&mut attempts).await;
             start.reply.send(Err(HarnessError::Busy)).unwrap();
             settled_record(&rig, tab, child).await;
-            follow_up(&rig, tab, child, "go on").await;
+            if case == "later" {
+                follow_up(&rig, tab, child, "go on").await;
+            } else if case == "text" {
+                story_message(&rig, child, fleet_core::event::Provenance::Human);
+            } else {
+                // The delegate now has a turn of its own, and another tab gets a report.
+                native_start(&rig, child).await;
+                let other = rig.root_with("fake:chunks=1,dispatch_gate=1").await;
+                story_report(&rig, other).await;
+                let inner = Arc::clone(rig.inner());
+                tokio::spawn(async move { inner.deliver_now(other).await });
+            }
             start = retry_dispatch(&mut attempts).await;
         }
         let (answer, end) = match case {
-            "refused" | "own turn" => (Err(HarnessError::Busy), "its session is kept"),
+            "refused" | "own" | "tab" => (Err(HarnessError::Busy), "its session is kept"),
+            "text" => (Err(HarnessError::Timeout("no answer")), ""),
             "lost" => (Err(HarnessError::Closed), "its session has ended"),
             _ => (Ok(()), ""),
         };
@@ -38093,13 +38106,25 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
         let answered = async {
             closing.await.unwrap();
             start.reply.send(answer).unwrap();
+            if case == "tab" {
+                let again = retry_dispatch(&mut attempts).await;
+                again.reply.send(Err(HarnessError::Busy)).unwrap();
+            }
             launched.await.unwrap();
             drop(close);
         };
         tokio::join!(Box::pin(next_daemon(&mut rig, None)), answered);
         if !matches!(case, "refused" | "lost") {
-            let sent = dispatch_text(&retry_dispatch(&mut attempts).await);
-            assert!(sent.contains(crate::sessions::RESTART_CONTINUATION));
+            for _ in 0..=usize::from(case == "tab") {
+                let next = retry_dispatch(&mut attempts).await;
+                let text = dispatch_text(&next);
+                assert!(text.contains(crate::sessions::RESTART_CONTINUATION));
+                next.reply.send(Ok(())).unwrap();
+            }
+            rig.kernel.release_startup_wakes().await;
+            // The tab gets no turn for the cut run. After a refused run it hears of that one.
+            let quiet = only_waits(&rig, tab);
+            assert_eq!(quiet, matches!(case, "silent" | "own"), "{case}");
             rig.kernel.shutdown().await;
             continue;
         }
