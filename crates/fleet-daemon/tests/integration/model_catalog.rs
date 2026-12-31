@@ -227,6 +227,15 @@ async fn turn_attribution(turns: &[(Option<&str>, &str)]) -> Vec<(Option<String>
     std::fs::create_dir_all(&cwd).unwrap();
     let kernel = open(&Paths::new(root.join("fleet")), stand_in(&root)).await;
     let ctx = RequestCtx::internal();
+    let renames = fleet_core::EndpointId::new();
+    let profile = serde_json::json!({
+        "id": renames, "name": "renames", "api": "anthropic", "via": "direct",
+        "base_url": "http://127.0.0.1:9", "model_map": {"opus": "sonnet"},
+    });
+    let put = fleet_protocol::RequestBody::PutEndpoint {
+        profile: serde_json::from_value(profile).unwrap(),
+    };
+    kernel.handle(&ctx, put).await.unwrap();
     let mut seen = Vec::new();
     for (model, prompt) in turns {
         let request = CreateSession {
@@ -240,7 +249,7 @@ async fn turn_attribution(turns: &[(Option<&str>, &str)]) -> Vec<(Option<String>
             model: model.map(Into::into),
             reasoning_effort: Some("high".into()),
             permission_mode: None,
-            endpoint: None,
+            endpoint: prompt.contains("+endpoint").then_some(renames),
             title: None,
             no_endpoint: false,
             plugins: None,
@@ -307,6 +316,18 @@ async fn a_turn_on_another_model_than_its_session_says_no_effort() {
         seen,
         [sonnet.clone(), sonnet.clone(), sonnet, said(None, None)]
     );
+}
+
+/// The endpoint sends `sonnet` for `opus`: only a turn on Sonnet ran as it was set.
+#[tokio::test]
+async fn a_turn_on_a_model_that_the_endpoint_renames_goes_by_the_name_that_was_sent() {
+    let seen = Box::pin(turn_attribution(&[
+        (Some("opus"), "ran=claude-sonnet-5-5;+endpoint"),
+        (Some("opus"), "ran=claude-opus-5-5;+endpoint"),
+    ]))
+    .await;
+    let sonnet = said(Some("claude-sonnet-5-5"), Some("high"));
+    assert_eq!(seen, [sonnet, said(Some("claude-opus-5-5"), None)]);
 }
 
 #[tokio::test]

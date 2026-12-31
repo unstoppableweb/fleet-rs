@@ -2546,6 +2546,7 @@ Unacknowledged model or effort changes make both attribution fields unknown.
 After an unsuccessful setting request, including a selection during session
 open, attribution stays unknown until the session restarts and obtains
 authoritative settings.
+When an endpoint renames the selected model, the session actor compares the name that Fleet sent.
 It reads prompt-response usage and retains context size from `usage_update`. A context-only update does not imply measured zero tokens.
 ACP output remains the native output count, even when thought usage is absent.
 
