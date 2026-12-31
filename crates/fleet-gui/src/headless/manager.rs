@@ -592,6 +592,7 @@ fn approval_shots(
     page.unseen = 1;
     capture(app, "new", &page)?;
     let expected = "Approval for notes in project demo was removed at ";
+    let session_note = "Approval for notes in project demo · session \"Draft notes\", ";
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
         let cursor = Some((None, key.scope, "opaque".into()));
@@ -645,7 +646,9 @@ fn approval_shots(
             app.push(&mut vec![Update::Approvals(read, Ok(changed)), next()]);
             app.settle();
             let reason = app.with_state(|s, _| s.manager.approval_note.clone());
-            expect(reason.is_some(), "explain the changed approval")?;
+            let named = matches!(&reason, Some(Ok(text)) if text.starts_with("Approval for notes in project demo, ")
+                && text.ends_with(" UTC: Approval changed. Check it again."));
+            expect(named, "explain which approval changed and when")?;
             expect(
                 !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
                 "page one must close Disable and replace the older page",
@@ -699,7 +702,7 @@ fn approval_shots(
         app.push(&mut vec![Update::ApprovalEdited(Ok(message.into()))]);
         app.settle();
         let note = match action {
-            ApprovalAction::Seen => message,
+            ApprovalAction::Seen => session_note,
             ApprovalAction::Disable => expected,
         };
         expect(
@@ -735,5 +738,21 @@ fn approval_shots(
     app.show_plugins_page(None);
     let kept = app.with_state(|s, _| s.manager.approval_note == note);
     expect(closed && note.is_some() && kept, "leaving lost the result")?;
-    capture(app, "older", &page)
+    capture(app, "older", &page)?;
+    let key = page.rows[0].key.clone();
+    for result in [Ok("Marked as seen".to_owned()), Err("busy".to_owned())] {
+        app.with_state(|s, cx| s.edit_approval(key.clone(), ApprovalAction::Seen, cx));
+        app.push(&mut vec![Update::ApprovalEdited(result.clone())]);
+        app.settle();
+        let note = app.with_state(|s, _| s.manager.approval_note.clone());
+        let named = match (&note, &result) {
+            (Some(Ok(text)), Ok(end)) | (Some(Err(text)), Err(end)) => {
+                text.starts_with(session_note) && text.ends_with(&format!(" UTC: {end}"))
+            }
+            _ => false,
+        };
+        expect(named, "a result names its row and its time")?;
+        capture(app, if result.is_ok() { "seen" } else { "failed" }, &page)?;
+    }
+    Ok(())
 }

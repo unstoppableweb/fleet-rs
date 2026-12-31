@@ -215,6 +215,7 @@ pub use plugin_manager::{
     SourceError, SourceForm, SourceKind, UpdateChange, describe_update, effect_label, layout_label,
     provides_summary, redact_url, saved_lists, source_kind, source_summary, usage_summary,
 };
+pub(crate) use plugin_manager::{approval_scope, approval_subject};
 pub use plugins::{MemberKind, MemberView, PluginTarget, PluginView, PluginsModel};
 pub use project_input::{
     FolderError, PLACEHOLDER as PROJECT_INPUT_PLACEHOLDER, ProjectInput, folder_root,
