@@ -5,7 +5,7 @@
 //! - A send record (`turn_inputs.data`) keeps its source, and a record an
 //!   older daemon wrote (no source key) still reads, with no source. An older daemon reads a new
 //!   record too: named-field `MessagePack` lets it skip the field.
-//! - An item's source travels beside it, never in its stored body.
+//! - An item keeps the source it was written with; the source of a stored record comes first.
 //! - `Session.focus` lives in the session row's JSON.
 
 use fleet_core::handoff::{InputOrigin, SentInput, SentKind, SentPart};
@@ -181,7 +181,7 @@ async fn a_send_record_from_before_sources_reads_with_none() {
 }
 
 #[tokio::test]
-async fn an_item_source_is_never_stored_in_its_body() {
+async fn an_item_keeps_its_source_until_a_record_has_one() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
     let s = session();
@@ -208,7 +208,7 @@ async fn an_item_source_is_never_stored_in_its_body() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.item.source, None);
+    assert_eq!(row.item.source, item.source);
     assert_eq!(row.item.body, item.body);
 }
 

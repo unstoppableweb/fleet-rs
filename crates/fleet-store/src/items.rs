@@ -84,7 +84,8 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<ItemRow> {
     // migration that added it).
     item.order = Some(seq);
     item.created_at = row.get::<_, Option<i64>>(3)?.map(Timestamp);
-    item.source = record_source(row)?;
+    // The record is the proved one. Until it is stored, and if it never is, the item has its own.
+    item.source = record_source(row)?.or(item.source);
     Ok(ItemRow {
         seq,
         item,
