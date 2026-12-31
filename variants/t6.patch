@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 07a7c652a..17c556c8c 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5595,7 +5595,7 @@ impl Actor {
+     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
+         let writer_owned = self.owns_committed_turn(turn);
+         self.refused_input = Some(error.clone());
+-        self.unsent = self.provider_turn.is_none().then_some(turn);
++        self.unsent = Some(turn);
+         let outcome = TurnOutcome::Failed {
+             message: error.message,
+             retryable: false,

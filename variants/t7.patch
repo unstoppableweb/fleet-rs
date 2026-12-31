@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index c4671463c..f07a79ed5 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -315,7 +315,7 @@ async fn recover(
+             recover_uncharged(store, gone).await?;
+         }
+         // Not after a failure: the next start judges what remains by the same limit.
+-        if failed.is_empty() && told.is_ok() {
++        if failed.is_empty() {
+             let started = WriteCmd::PutKv {
+                 key: RUN_STARTED_KEY.into(),
+                 value: serde_json::to_vec(&now)?,

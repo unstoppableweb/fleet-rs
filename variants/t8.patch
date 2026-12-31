@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 86af412b4..ca49d9547 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -473,7 +473,7 @@ pub async fn recover_held_followups(store: &Store) -> Result<()> {
+ /// case the report itself is news. A report from `since` or before is of an earlier restart.
+ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+     conn.prepare_cached(
+-        "UPDATE broker_delivery_generations INDEXED BY broker_delivery_unread
++        "UPDATE broker_delivery_generations
+          SET data = json_set(data, '$.results[#-1].reason', 'daemon_restarted_left')
+          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
+            AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
