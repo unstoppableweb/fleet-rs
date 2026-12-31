@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 66b1b2a7e..fced17d59 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -127,8 +127,7 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
+     e.status == DelegationStatus::Stopped
+         && (because(e, DAEMON_RESTARTED_WAITING)
+             || because(e, DAEMON_RESTARTED_AGAIN)
+-            || because(e, DAEMON_RESTARTED_ENDED)
+-            || because(e, DAEMON_RESTARTED_NOT_STARTED))
++            || because(e, DAEMON_RESTARTED_ENDED))
+ }
+ 
+ /// One notice as a line of text.

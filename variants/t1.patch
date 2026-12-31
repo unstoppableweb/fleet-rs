@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery.rs b/crates/fleet-store/src/broker_delivery.rs
+index 84b6a92e6..8e16f4517 100644
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -798,7 +798,7 @@ fn page(
+     let sql = match (unread, parent.is_some()) {
+         (true, _) => {
+             "SELECT state, data, report, accepted_by, unknown_reason, reservation_id, EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS r WHERE (r.parent_id, r.child_id, r.generation) = (broker_delivery_generations.parent_id, broker_delivery_generations.child_id, broker_delivery_generations.generation)) FROM broker_delivery_generations
+-         WHERE report = 1 AND accepted_by IS NULL AND parent_id = ?1
++         WHERE report = 1 AND parent_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
+              WHERE fence.parent_id = broker_delivery_generations.parent_id
+                AND fence.child_id = broker_delivery_generations.child_id

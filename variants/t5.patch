@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/legacy.rs b/crates/fleet-store/src/broker_delivery/legacy.rs
+index 187b15a76..5ee3d5441 100644
+--- a/crates/fleet-store/src/broker_delivery/legacy.rs
++++ b/crates/fleet-store/src/broker_delivery/legacy.rs
+@@ -209,7 +209,7 @@ pub(super) fn settle_rowless(conn: &Connection, record: &Delegation, data: &str)
+         data,
+         record.updated_at.as_millis(),
+     ])?;
+-    report_not_started(conn, record.child)
++    Ok(())
+ }
+ 
+ /// The report of a delegate that a restart ended before it had a session, which is proved here, in

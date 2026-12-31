@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery.rs b/crates/fleet-store/src/broker_delivery.rs
+index 84b6a92e6..6986b7d58 100644
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -1507,7 +1507,7 @@ fn accept(
+     {
+         return Err(refused("acceptance target is not available"));
+     }
+-    let writer = ChildWrite(conn);
++    let writer = guard_children(conn, acceptance.reports.iter().map(|id| id.child))?;
+     if !echo
+         && conn
+             .prepare_cached(

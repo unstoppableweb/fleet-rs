@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/broker_delivery.rs b/crates/fleet-store/src/broker_delivery.rs
+index 84b6a92e6..2d66a1094 100644
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -1534,7 +1534,6 @@ fn accept(
+         "UPDATE broker_delivery_generations SET accepted_by = ?4
+          WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
+            AND report = 1 AND accepted_by IS NULL
+-           AND (operation IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = ?2))
+            AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
+                WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3 AND (SELECT phase FROM broker_delivery_steers WHERE operation = fence.operation) <> 'released'
+                  AND NOT (?5 AND fence.operation = ?4))",
