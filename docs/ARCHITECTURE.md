@@ -12506,8 +12506,8 @@ any supported layout (Claude `.claude-plugin/plugin.json`, Codex
 `plugin.json` / `.antigravity-plugin/plugin.json`) into a **content-addressed immutable root**
 `$FLEET_HOME/plugins/roots/<sha256>/` (read-only, atomic publish) and records
 it in the `plugins` table with its inventory (skills, commands, agents, MCP
-server names + transports, hook count). `AddMarketplace` ingests the plugins
-it discovers in a marketplace repository. The catalog key is the
+server names and transports, hook count, and optional extension). `AddMarketplace`
+ingests the plugins it discovers in a marketplace repository. The catalog key is the
 manifest name; re-adding replaces the entry and marks sessions that enabled it
 pending. A new spelling of an existing name is rejected when only the letter
 case differs. The stored root is pinned `catalog:<name>`.
@@ -12516,6 +12516,8 @@ case differs. The stored root is pinned `catalog:<name>`.
 the plugin name. Add, update, and marketplace inspection validate the root files
 `fleet-extension.toml` and `extension.wasm` before publishing the stored root.
 A root file named exactly `fleet-extension.toml` opts in to extension handling.
+Without it, Fleet treats `extension.wasm` as an ordinary file or directory name.
+With it, Fleet reserves both names at the root, regardless of ASCII letter case.
 Preview applies the same checks. The manifest accepts `api = "0.1"`, tool names,
 descriptions and object input schemas, tab IDs and titles, and the grants `tools`
 and `ui.session_panel`. Extension and tab IDs take up to 20 ASCII bytes. Tool names
@@ -12526,9 +12528,11 @@ The manifest cap is 1048576 bytes.
 If the member fails validation, Fleet adds one fixed warning to the catalog
 entry and leaves the rest of the plugin usable. The rejected files are excluded
 from the stored root. Valid files stay in the stored root and are excluded from
-harness projections. A valid member appears as `inventory.extension` with its ID
-and `executable: true`. The catalog checks the component header. It does not run
-the component. `wit/fleet-extension.wit` defines the guest interface.
+harness projections. A Source-to-Source projection preserves them. In catalog JSON,
+`inventory.extension` contains `id`, `executable: true`, and sorted `grants`.
+Fleet omits this field for plugins without a valid member. Older entries can omit `grants`.
+The catalog checks the component header. It does not run the component.
+`wit/fleet-extension.wit` defines the guest interface.
 
 **Saved extension state.** Fleet keeps one versioned BLOB of at most 1 MiB
 per session UUID and catalog name in its private database. A read checks the
@@ -13176,6 +13180,10 @@ like a change of the MCP set; secrets only in memory/env as for every other MCP
 server). The stored (catalog) root includes MCP files and omits rejected
 extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
+
+`PROJECTION_VERSION` affects `projection_key`, which has no production caller.
+The daemon's in-memory cache uses the source root ID, target layout, Antigravity
+copy flag, and disabled member names. The published root ID uses output paths and bytes.
 
 **Codex command skills.** The reference Claude and Source exporters make
 commands explicit-only, which keeps them out of a worker's skill discovery.
