@@ -11597,7 +11597,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     (status `stopped` for interrupted turns), `daemon_restarted_again` for a turn
     that was itself a restart continuation, or `daemon_restarted_waiting` for
     one that waited with no turn of its own; a child that could not
-    start `launch_failed: …`. The stopper's own parent is not sent a notice,
+    start `launch_failed: …`. While Fleet stops, `launch_failed` is no reason for the
+    end of a session: a delegate whose first input was accepted settles
+    `daemon_restarted`, and one without it stays open for the next start (see
+    "Before the first task"). The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
     gets that notice turn like any other. A tree stop's settlement
@@ -11629,6 +11632,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     resume) settles with the same reason. Before it closes the store, shutdown
     drains queued session hooks and commits their settlements. When recovery
     settles a retry wait, it reports `failed` with reason `daemon_restarted`.
+    *Before the first task.* A delegate can have its session but not its task when
+    Fleet stops or crashes, because its agent still opens. The start decides this,
+    not the stop: run 1 with a slot that is still `reserved` and has no turn never
+    had an accepted input, and no write brings a used slot back to that state. Its
+    result gets the word `daemon_restarted_not_started`, as for a delegate without
+    a session, and the parent reads that it did not start. The same transaction
+    takes `mid_turn` off the interruption record, so no recovery, also not a manual
+    one, continues it without a task. Its session stays as the stop left it. If the
+    store accepted the input, the delegate was interrupted, also if its agent never
+    got it. An older start settled such a run without this word.
     Recovery also ends every other open wait, because no run in memory would
     hear the reports it waits for. The waited-for delegates are not stopped, and
     their reports lead the next turn that its parent or a person starts. The

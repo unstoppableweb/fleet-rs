@@ -81,8 +81,8 @@ cannot grant consent or change an extension mode.
    continue it. When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
    `fleet_delegate_message`. If you were idle and Fleet could not continue a delegate, its
-   notice starts your turn. When the notice says that a delegate did not start, it has no
-   session: start it again with `fleet_delegate`. `fleet_sessions {"scope": "children", "interrupted": true}` shows
+   notice starts your turn. When the notice says that a delegate did not start, it never
+   got its task: start it again with `fleet_delegate`. `fleet_sessions {"scope": "children", "interrupted": true}` shows
    the reason as `resume_error`.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 

@@ -37890,25 +37890,24 @@ async fn turn_texts(rig: &Rig, tab: SessionId, count: usize) -> Vec<String> {
 
 /// Two delegates wait for a place in the tree when Fleet stops or crashes. The next start writes
 /// their reports and crashes before the tab gets them. The start after it tells both in one turn,
-/// and no later start tells them again. `starts`: the first one got its session just before the
-/// cut, so it did start.
+/// and no later start tells them again. `opened`: the first one has its session, with this agent,
+/// but Fleet refuses its first input at the stop. So it did not start, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_tells_an_idle_tab_once_which_delegates_did_not_start() {
-    for (crash, starts) in [(false, false), (true, false), (false, true), (true, true)] {
-        Box::pin(restart_tells_who_did_not_start(crash, starts)).await;
+    for opened in [None, Some(LONG), Some("fake:resume=0")] {
+        for crash in [false, true] {
+            Box::pin(restart_tells_who_did_not_start(crash, opened)).await;
+        }
     }
 }
 
-async fn restart_tells_who_did_not_start(crash: bool, starts: bool) {
-    let mut limits = quiet();
-    limits.max_tree_concurrency = 1;
-    let mut rig = Rig::with(limits).await;
-    enable_cutover(&rig).await;
+async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
+    let (mut rig, _) = retry_rig(1).await;
     let tab = rig.root().await;
     let first = rig.long_delegate(tab).await;
     let mut queued: Vec<SessionId> = Vec::new();
-    for title in ["one", "two"] {
-        let args = json!({"prompt": "the task", "description": title, "agent": LONG});
+    for (title, agent) in [("one", opened.unwrap_or(LONG)), ("two", LONG)] {
+        let args = json!({"prompt": "the task", "description": title, "agent": agent});
         let out = rig.tool(tab, "fleet_delegate", args).await;
         assert_eq!(out["status"], "queued", "{out}");
         queued.push(out["delegate"].as_str().unwrap().parse().unwrap());
@@ -37917,33 +37916,72 @@ async fn restart_tells_who_did_not_start(crash: bool, starts: bool) {
     short_notices(&mut rig);
     let child = queued[0];
     let (committed, go_on) = rig.kernel.sessions.before_owned_input_commit().arm(child);
-    if starts {
+    let mut go_on = Some(go_on);
+    if opened.is_some() {
         rig.finish(tab, first).await;
         committed.await.unwrap();
         let store = &rig.kernel.deps.store;
         let row = store.read(move |conn| fleet_store::sessions::get(conn, child));
         assert!(row.await.unwrap().is_some(), "its session is committed");
+        if !crash {
+            // The launch is over, and its end is before the barrier of the shutdown.
+            let (launched, _) = rig.inner().gates.launched.arm(tab);
+            rig.inner().deps.shutdown.cancel();
+            drop(go_on.take());
+            launched.await.unwrap();
+        }
     }
     let copies = [TempDir::new().unwrap(), TempDir::new().unwrap()];
     // The first poll makes the cut, and only then the input goes on.
     let cut = Box::pin(next_daemon(&mut rig, crash.then_some(&copies[0])));
-    let _ = tokio::join!(biased; cut, async { go_on.send(()) });
+    tokio::join!(biased; cut, async { drop(go_on.take()) });
     rig.wait_state(tab, &SessionState::Idle).await;
     assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
     Box::pin(next_daemon(&mut rig, Some(&copies[1]))).await;
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await.concat();
     assert!(!told.contains("the task"), "{told}");
-    for (title, child, started) in [("one", child, starts), ("two", queued[1], false)] {
-        let count = |end| (told.matches(&format!("delegate {title} ({child}) {end}"))).count();
-        assert_eq!(count("did not start:"), usize::from(!started), "{told}");
-        assert_eq!(count("was interrupted") > 0, started, "{told}");
+    assert!(opened.is_none() || rig.user_texts(child).await.is_empty());
+    for (title, child) in [("one", child), ("two", queued[1])] {
+        let name = format!("delegate {title} ({child}) ");
+        assert_eq!(told.matches(&name).count(), 1, "{told}");
+        assert!(told.contains(&format!("{name}did not start:")), "{told}");
     }
     Box::pin(next_daemon(&mut rig, None)).await;
     let store = &rig.kernel.deps.store;
     let left = store.read(move |conn| fleet_store::broker_delivery::unread(conn, tab, None, 9));
-    assert!((left.await.unwrap().iter()).all(|row| row.record.child != queued[1]));
+    assert!((left.await.unwrap().iter()).all(|row| !queued.contains(&row.record.child)));
     rig.kernel.shutdown().await;
+}
+
+/// The store accepted the first input, and Fleet stops before its agent answers. The delegate has
+/// its task, so it was interrupted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
+    for (crash, r) in [(false, 1), (true, 1), (false, 0), (true, 0)] {
+        Box::pin(async {
+            let (mut rig, mut attempts) = retry_rig(2).await;
+            let tab = rig.root().await;
+            let args = json!({"prompt": "go", "agent": format!("fake:dispatch_gate=1,resume={r}")});
+            let host = rig.kernel.broker.tool_host(tab);
+            tokio::spawn(async move {
+                let ctx = ToolCallCtx::default();
+                host.call(ctx, "fleet_delegate", args).await
+            });
+            let first = retry_dispatch(&mut attempts).await;
+            *rig.probe.dispatch.lock() = None;
+            let copy = crash.then(|| TempDir::new().unwrap());
+            let cut = Box::pin(next_daemon(&mut rig, copy.as_ref()));
+            let _ = tokio::join!(biased; cut, async { first.reply.send(Ok(())) });
+            rig.wait_state(tab, &SessionState::Idle).await;
+            rig.person_writes(tab, "go on").await;
+            let text = rig.user_texts(tab).await.concat();
+            assert!(text.contains(") was interrupted before"), "{text}");
+            assert!(!text.contains("did not start"), "{text}");
+            rig.kernel.shutdown().await;
+        })
+        .await;
+    }
 }
 
 /// The store refuses a delegate without a session in a steer. The other report of the batch goes

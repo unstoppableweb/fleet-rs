@@ -116,7 +116,7 @@ pub(super) fn restarted(e: &NoticeEntry) -> bool {
         && (left_by_restart(e) || CUT.iter().any(|word| because(e, word)))
 }
 
-fn because(e: &NoticeEntry, word: &str) -> bool {
+pub(super) fn because(e: &NoticeEntry, word: &str) -> bool {
     matches!(&e.reason, Some((reason, _)) if reason == word)
 }
 
@@ -138,7 +138,7 @@ fn line(e: &NoticeEntry) -> String {
     }
     if restarted(e) && because(e, DAEMON_RESTARTED_NOT_STARTED) {
         return format!(
-            "delegate {} ({}) did not start: the daemon restarted while it waited. \
+            "delegate {} ({}) did not start: the daemon restarted before it got its task. \
              Start it again with fleet_delegate if you still need it",
             e.title, e.child
         );

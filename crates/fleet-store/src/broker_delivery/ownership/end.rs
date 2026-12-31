@@ -131,6 +131,12 @@ pub(in crate::broker_delivery) fn settle_unused(
     if restart {
         conn.prepare_cached("DELETE FROM session_restart_turns WHERE session_id = ?1")?
             .execute([session.as_bytes().as_slice()])?;
+        // Its first run had no input: no turn was cut, so nothing can continue it without a task.
+        conn.prepare_cached(
+            "UPDATE sessions SET data = json_remove(data, '$.interrupted.mid_turn')
+             WHERE id = ?1 AND ?2 = 1",
+        )?
+        .execute(params![session.as_bytes(), record.generation])?;
     }
     let same_parent = owner_snapshot(conn, record.parent)?
         .is_some_and(|parent| Some(parent.key.incarnation) == owner.parent_incarnation);

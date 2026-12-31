@@ -63,7 +63,7 @@ pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
 pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// In-memory reason for a restart report whose delegate session has ended.
 pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
-/// Only in the report of a delegate that a restart ended before it had a session.
+/// Only in the report of a delegate that a restart ended before it got its task.
 pub(super) const DAEMON_RESTARTED_NOT_STARTED: &str = "daemon_restarted_not_started";
 /// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
 pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
@@ -1713,7 +1713,15 @@ impl Inner {
                 }
             }
         }
-        let intent = st.intents.remove(&ev.session);
+        let mut intent = st.intents.remove(&ev.session);
+        // Not the launch failed, but Fleet stops. Without a turn, the next start ends the run: the
+        // store then proves that the delegate did not get its task, and the parent hears it.
+        if shutting_down
+            && intent.take_if(|i| i.reason == "launch_failed").is_some()
+            && ev.owned.is_none()
+        {
+            return;
+        }
         let ending = Self::end_outcome(ev, intent.as_ref(), shutting_down);
         if let Some(proof) = ev.owned {
             if st
@@ -3664,6 +3672,7 @@ impl Inner {
                 let mut ended = HashSet::new();
                 for entry in page.iter().filter_map(durable_entry) {
                     if super::notice::restarted(&entry)
+                        && !super::notice::because(&entry, DAEMON_RESTARTED_NOT_STARTED)
                         && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
                         && sessions.ended_for_restart(&row)
                     {
