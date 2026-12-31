@@ -455,8 +455,8 @@ Create and change things:
   requests for its own session (any session in its process tree); it answers another
   session's only from `full_access`, and only when that session is within its reach. An
   answer is checked again when a running session takes it. A refused answer leaves the
-  approval open: ask the person, or try again if the refusal says so. An answer to the plan
-  of a session that is not running is also checked right before the agent starts. The same
+  approval open: ask the person, or try again if the refusal says so. A first answer
+  that opens a stopped session is also compared before the agent starts. The same
   holds for `fleet_session_answer`.
 - `fleet_session_answer` - answer a pending request of kind `questions` (the agent's
   questions), question by question.

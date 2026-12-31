@@ -2027,8 +2027,7 @@ impl Env {
             // implements it once. Keeping planning or dismissing it drops the
             // approval (see `answer_kept_plan`).
             let decision = vet_plan_answer(decision)?;
-            // An agent's retry of a claim answers the plan that an open offers again.
-            if plan::read(&decision) == PlanAnswer::Implement && !(claimed && answer.2.is_some()) {
+            if plan::read(&decision) == PlanAnswer::Implement {
                 self.check_harness_launch(&row.harness, answer.1)?;
                 // A crash left an in-place claim: this answer is the retry on
                 // purpose.
@@ -2039,12 +2038,6 @@ impl Env {
                         .await;
                 }
                 let attempt = kept.and_then(|p| p.implementing).map_or(0, |i| i.attempt);
-                // This answer only opens the session: compared right before the launch.
-                if let Some((_, authority)) = answer.2 {
-                    let wait = Wait::Until(Instant::now() + RESUME_TO_ANSWER);
-                    let open = OpenRequest::new(&wait, &self.deps.shutdown, answer.1);
-                    Box::pin(self.open_parked(id, open, Some(authority))).await?;
-                }
                 return self.open_to_implement(id, request, attempt, answer.1).await;
             }
             return self
@@ -2216,7 +2209,6 @@ impl Env {
                             &CancellationToken::new(),
                             origin,
                         ),
-                        None,
                     )
                     .await
                 });
@@ -2284,7 +2276,16 @@ impl Env {
     ) -> ServiceResult<()> {
         let (guard, authority) = guard.unzip();
         let decision = vet_plan_answer(decision)?;
-        match plan::read(&decision) {
+        // The first text of an agent goes the way of a yes: the open is compared, and then
+        // the running session takes the answer. Only a message applies a pending handoff.
+        let row = self.get_session(id).await?;
+        let handoff = row.handoff.is_some_and(|h| h.pending.is_some());
+        let first = authority.is_some() && !saw_record && !handoff;
+        let read = match plan::read(&decision) {
+            PlanAnswer::KeepPlanning { feedback: Some(_) } if first => PlanAnswer::Implement,
+            read => read,
+        };
+        match read {
             PlanAnswer::Implement => {
                 // A person's answer: their lane, with its deadline.
                 Box::pin(self.resume_session(
@@ -2314,7 +2315,6 @@ impl Env {
                 // An approved plan would be implemented by the open this
                 // message makes: drop its record first (under the claim).
                 if saw_record {
-                    self.check_reopen_guard(guard.as_ref()).await?;
                     self.drop_kept_implement(id, request).await?;
                 }
                 // The person's words only when the person sent them.
@@ -2335,7 +2335,7 @@ impl Env {
                     None,
                     TurnPlan {
                         send: Some(super::Waits(None)),
-                        guard,
+                        guard: guard.filter(|_| !saw_record),
                         ..TurnPlan::default()
                     },
                 ))

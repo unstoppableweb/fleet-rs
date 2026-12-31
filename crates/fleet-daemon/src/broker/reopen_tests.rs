@@ -19744,24 +19744,27 @@ async fn an_approval_answer_is_compared_with_the_current_limit_of_its_caller() {
     }
 }
 
-/// An answer that opens a session in full access is compared right before the launch. A refused one
-/// opens nothing and changes nothing.
+/// A first answer that opens a session in full access is compared in the launch, for a session that
+/// opens in the program of its caller and in another one. A refused one opens and changes nothing.
 #[tokio::test]
 async fn an_open_for_an_answer_is_compared_with_the_current_limit_of_its_caller() {
-    for end in ["plan", "text", "record", "claim", "record text"] {
-        let answer = format!("kept {end}");
+    for answer in ["kept text own", "kept text", "kept plan own", "kept plan"] {
         for limit in ["stays", "falls", "ends", "person"] {
-            Box::pin(mail_step(&answer, approval_answer(&answer, limit))).await;
+            Box::pin(mail_step(answer, approval_answer(answer, limit))).await;
         }
+    }
+    for limit in ["stays", "ends"] {
+        Box::pin(mail_step(limit, approval_answer("kept text new", limit))).await;
     }
 }
 
 /// `plan`: a yes to the plan of a parked session. `text`: a no with text. `reply`: the same to the
-/// plan of a live session. `kept`: compared at the open. `record`, `claim`: left by an earlier yes.
+/// plan of a live session. `kept`: the limit changes while the driver opens the session. `own`: it
+/// opens in the program of its caller. `new`: a handoff to a new harness is pending.
 async fn approval_answer(answer: &str, limit: &str) {
     use crate::ctx::{Caller, Evidence, SessionCaller};
     use PermissionMode::{Ask, FullAccess as Full, Plan};
-    use fleet_core::event::Decision::Cancelled;
+    use fleet_core::{event::Decision::Cancelled, plan::IMPLEMENT_PROMPT};
     let (rig, caller) = delegate_open_fixture(Some(Full)).await;
     let root = |agent, mode| rig.root_with_mode(HarnessKind::Fake, agent, Some(mode));
     let kept = answer.starts_with("kept");
@@ -19783,16 +19786,15 @@ async fn approval_answer(answer: &str, limit: &str) {
     let (mut program, process) = crate::reach::tests::child_process();
     if kept {
         row.set_permission_mode(Full);
-        let left = json!({"target": Full, "from_plan": true, "attempt": 1});
-        let left = Some(serde_json::from_value(left).unwrap());
-        let plan = row.pending_plan.as_mut().unwrap();
-        plan.implementing = left.filter(|_| answer.contains("record"));
-        plan.claim = left.filter(|_| answer.contains("claim"));
         let write = fleet_store::WriteCmd::UpsertSession(row.clone());
         rig.kernel.deps.store.write(write).await.unwrap();
+        // The driver takes this ID only when it completes the launch.
+        let other = (!answer.ends_with("own")).then_some(std::process::id());
+        *rig.probe.next_pid.lock() = other.or(program.id());
     }
-    // This session opens in the program of its caller: both have full access.
-    *rig.probe.next_pid.lock() = program.id().filter(|_| answer == "kept record");
+    if answer.ends_with("new") {
+        queue_handoff(&rig, id, HarnessKind::Fake).await;
+    }
     let credentials = &rig.kernel.deps.credentials;
     let _bound = credentials.register_process(process, caller, Full);
     let mut ctx = RequestCtx::internal();
@@ -19805,18 +19807,15 @@ async fn approval_answer(answer: &str, limit: &str) {
         });
     }
     // The claimed effect is always a no. Only the effect of the offered option counts.
-    let text = answer.ends_with("text") || answer == "reply";
+    let text = answer.contains("text") || answer == "reply";
     let no = text || matches!(answer, "deny" | "cancel");
     let option = &asked.options[usize::from(no)].id;
     let decision = json!({"decision": if answer == "cancel" { "cancelled" } else { "selected" },
         "option": option, "effect": "deny_once", "message": text.then_some("No.")});
     let params = json!({"session": id, "request": asked.id, "decision": decision});
     let body = serde_json::from_value(json!({"method": "respond_approval", "params": params}));
-    let gate: &crate::test_gate::Gate = match answer {
-        "kept record text" => sessions.respond_gate(),
-        _ if kept => sessions.starting_gate(),
-        _ => &crate::sessions::BEFORE_ANSWER_CHECK,
-    };
+    let gate: &crate::test_gate::Gate = &crate::sessions::BEFORE_ANSWER_CHECK;
+    let gate = if kept { &rig.probe.opening } else { gate };
     let (ready, resume) = gate.arm(id);
     let mut request = Box::pin(rig.kernel.handle(&ctx, body.unwrap()));
     tokio::select! {
@@ -19843,6 +19842,20 @@ async fn approval_answer(answer: &str, limit: &str) {
         assert_eq!(after.pending_plan, row.pending_plan, "{answer}, {limit}");
         assert_eq!(after.permission_mode, row.permission_mode, "{answer}");
         assert_eq!(sessions.is_live(id), !kept, "{answer}, {limit}: opened");
+        let launched = rig.probe.next_pid.lock().is_none();
+        assert!(
+            !(kept && launched && limit == "falls"),
+            "{answer}: launched"
+        );
+    } else if kept {
+        rig.wait_state(id, &SessionState::Idle).await;
+        let sent = if text { "No." } else { IMPLEMENT_PROMPT };
+        let texts = rig.user_texts(id).await;
+        let times = texts.iter().filter(|said| *said == sent).count();
+        assert_eq!(times, 1, "{answer}, {limit}: {texts:?}");
+        // The harness of a handoff has no agent name here.
+        let agent = sessions.get(id).await.unwrap().harness.agent;
+        assert_eq!(agent.is_none(), answer.ends_with("new"), "{answer}");
     }
     let by_person = sessions.respond(id, asked.id, Cancelled).await;
     assert_eq!(by_person.is_ok(), refused, "{answer}, {limit}");

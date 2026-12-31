@@ -479,10 +479,8 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         request: OpenRequest<'_>,
-        authority: Option<ResumeAuthority<'_>>,
     ) -> ServiceResult<Session> {
         self.check_open()?;
-        let guard = self.reopen_authority_guard(id, authority);
         let interrupted_at = self
             .get_session(id)
             .await?
@@ -491,7 +489,7 @@ impl Env {
             .map(|record| record.at);
         let usage_mark = self.usage_mark(id);
         let reopened = self
-            .reopen(id, Reach::Open(request), None, true, guard.as_ref())
+            .reopen(id, Reach::Open(request), None, true, None)
             .await?;
         if let Some(at) = interrupted_at {
             if let Err(error) = self.check_recovery_harness(&reopened.session, Some(reopened.live))
