@@ -7,6 +7,7 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -290,8 +291,14 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
     let path = rig.dir.join(FileVault::filename("mcp/demo/header/x-key"));
     let root = rig.home.path();
     let alias = root.join("alias");
+    #[cfg(unix)]
     symlink(&rig.dir, &alias).unwrap();
+    #[cfg(windows)]
+    fleet_core::win_fs::create_ntfs_junction(&alias, &rig.dir).unwrap();
+    // File symlinks require elevation on Windows.
+    #[cfg(unix)]
     let link = root.join("entry-link");
+    #[cfg(unix)]
     symlink(&path, &link).unwrap();
     std::fs::create_dir(root.join("other")).unwrap();
     // A hard link outside the vault is the same file: matched by inode.
@@ -301,6 +308,7 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
         hard,
         path.clone(),
         alias.join(path.file_name().unwrap()),
+        #[cfg(unix)]
         link,
         root.join("other/../secrets")
             .join(path.file_name().unwrap()),
