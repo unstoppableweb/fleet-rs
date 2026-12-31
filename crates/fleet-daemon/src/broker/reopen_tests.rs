@@ -4124,7 +4124,77 @@ async fn a_start_ends_the_run_of_a_delegate_whose_process_no_list_names() {
             assert!(told, "the parent hears of it");
         } else {
             assert_eq!(run.state, GenerationState::Active);
+            rig.kernel.release_startup_wakes().await;
+            rig.resume(root).await;
+            let args = json!({"delegate": child});
+            let answer = Box::pin(rig.tool(root, "fleet_delegate_stop", args)).await;
+            assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
+            assert!(answer["run_open"].is_string(), "after a restart: {answer}");
         }
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The agent program is gone without a proof, so the store refuses the end of the run. The answer
+/// of the stop says that the run is open. As its text says, a stop by the person ends it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_says_that_the_run_stays_open() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = rig.long_delegate(root).await;
+    let lost = HarnessEvent::UnconfirmedExit { error: None };
+    rig.probe.sink(child).send(lost).await.unwrap();
+    let gone = async || (!rig.kernel.sessions.is_live(child)).then_some(());
+    wait_for("the end of the actor", gone).await;
+    let args = json!({"delegate": child});
+    let stop = Box::pin(rig.tool(root, "fleet_delegate_stop", args));
+    let answer = tokio::time::timeout(WAIT, stop).await.unwrap();
+    let stats = || rig.kernel.broker.tree_stats(root);
+    assert_eq!((answer["stopped"] == true, stats().running), (true, 1));
+    assert!(answer["run_open"].is_string(), "without a proof: {answer}");
+    ask_as_person(&rig, stop_of(child)).await.unwrap();
+    third_look(&rig, child).await;
+    let over = async || ((stats().active, stats().running) == (0, 0)).then_some(());
+    wait_for("the end of the run", over).await;
+    rig.kernel.shutdown().await;
+}
+
+/// The end of the run is on its way when the session has ended. The stop waits for it, and its
+/// answer has no word more. A delegate of the stopped one goes on and holds nothing back.
+#[tokio::test]
+async fn an_orderly_stop_waits_for_the_end_of_the_run() {
+    for below in [false, true] {
+        eprintln!("a delegate below: {below}");
+        let rig = Rig::with(quiet()).await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = if below {
+            Box::pin(rig.idle_waiting_delegate(root)).await
+        } else {
+            rig.long_delegate(root).await
+        };
+        let (written, write) = rig.inner().persist.before_settle.arm(child);
+        let args = json!({"delegate": child});
+        let stop = Box::pin(rig.tool(root, "fleet_delegate_stop", args));
+        let end = async {
+            mail_step("the end on its way", written).await.unwrap();
+            let closed = async || (!rig.kernel.sessions.has_slot(child)).then_some(());
+            wait_for("the closed session", closed).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            write.send(()).unwrap();
+        };
+        let (answer, ()) = tokio::join!(stop, end);
+        let want = json!({
+            "ok": true, "delegate": child, "stopped": true, "scope": "session",
+            "was_queued": false, "unsent_followups": null,
+        });
+        assert_eq!(answer, want);
+        let left = || rig.kernel.broker.tree_stats(root).active == u32::from(below);
+        wait_for("only the one below", async || left().then_some(())).await;
         rig.kernel.shutdown().await;
     }
 }

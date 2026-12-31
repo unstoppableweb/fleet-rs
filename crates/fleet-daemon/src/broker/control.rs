@@ -58,6 +58,12 @@ struct Applied {
     effort: Option<CompactString>,
 }
 
+/// The word of a stop when the run is still open.
+const RUN_OPEN: &str = "\
+Only about `delegate`: its session has ended, but Fleet could not end its run yet, which can keep its slot. \
+Do not stop it again or wait for it. Its program can still run: look at its files before you start a new \
+delegate. If it still runs in `fleet_delegates` after 20 minutes, ask the person to `fleet session stop` it.";
+
 /// How a follow-up reached the delegate.
 enum Delivery {
     /// Merged into the task (or follow-up) that is already waiting for a
@@ -1034,6 +1040,22 @@ impl Inner {
         self.resume_held(child);
     }
 
+    /// Whether the run of `child` is still open 2 s after the end of its session. An orderly end needs
+    /// a few writes. A run that a restart could not end has only its slot here.
+    async fn run_stays_open(&self, child: SessionId) -> bool {
+        let open = || {
+            let st = self.state.lock();
+            st.runs.contains_key(&child) || st.recovered_charges.contains_key(&child)
+        };
+        let ended = async {
+            while open() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let late = tokio::time::timeout(Duration::from_secs(2), ended);
+        late.await.is_err()
+    }
+
     pub(super) async fn tool_stop(
         self: &Arc<Self>,
         caller: SessionId,
@@ -1151,14 +1173,19 @@ impl Inner {
             )
             .retryable());
         }
-        Ok(json!({
+        let open = self.run_stays_open(child).await;
+        let mut answer = json!({
             "ok": true,
             "delegate": child,
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
             "unsent_followups": unsent().await,
-        }))
+        });
+        if open {
+            answer["run_open"] = RUN_OPEN.into();
+        }
+        Ok(answer)
     }
 
     // ---- fleet_send_message ----------------------------------------------------

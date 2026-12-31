@@ -266,7 +266,7 @@ it is stopped. When the delegate itself does not stop, the call fails, but the d
 have ended all the same. A delegate still waiting in a queue (for a slot or a live session) is cancelled. \
 A tree stop goes on when your call is cancelled or runs out of time. Stopping a delegate is final (it \
 cannot be resumed); its result so far stays readable with `fleet_delegate_output`. Stopping is \
-idempotent.
+idempotent. If the answer has `run_open`, the session ended but its run did not: do what that text says.
 
 Errors: `not_found`, `parent_unavailable` (not your descendant), `invalid_request`.";
 
