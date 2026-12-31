@@ -174,7 +174,6 @@ impl Env {
         id: SessionId,
         project: Option<ProjectId>,
         handle: &dyn fleet_harness::HarnessSession,
-        originals: &super::focus::Originals,
     ) {
         let refresh = async {
             if !self
@@ -188,8 +187,7 @@ impl Env {
                 .refresh_transcript()
                 .await
                 .map_err(|error| CallError::from(error).into_service(id))?;
-            if !candidates.is_empty() && self.backfill_transcript(id, candidates, originals).await?
-            {
+            if !candidates.is_empty() && self.backfill_transcript(id, candidates).await? {
                 self.bus().invalidate_transcript(id, project);
             }
             Ok(())
@@ -206,7 +204,6 @@ impl Env {
         &self,
         id: SessionId,
         candidates: Vec<Item>,
-        originals: &super::focus::Originals,
     ) -> fleet_store::Result<bool> {
         let missing = self
             .store()
@@ -243,7 +240,6 @@ impl Env {
         let writes = missing
             .into_iter()
             .map(|mut item| {
-                originals.restore_gap(&mut item);
                 fleet_core::session_credential::item(&mut item);
                 WriteCmd::InsertItem { session: id, item }
             })

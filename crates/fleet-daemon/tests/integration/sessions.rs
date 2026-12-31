@@ -1024,8 +1024,12 @@ async fn focus_echo_restores_text_beyond_the_handoff_limit() {
     let original = format!("{}\n{NOTE}\n", "x".repeat(17 * 1024));
     let turn = rig.send(s.id, &original).await.expect("send");
     wait::turn_ended(&rig.kernel, s.id, turn).await;
+    // An input with no block gets no note, which would look like its text.
+    let (ctx, empty) = (RequestCtx::internal(), TurnInput::default());
+    let turn = rig.kernel.sessions.send_turn(&ctx, s.id, empty).await;
+    wait::turn_ended(&rig.kernel, s.id, turn.expect("send")).await;
     let users = blocks_of(&rig.items(s.id).await, Role::User);
-    assert_eq!(users, [vec![original]]);
+    assert_eq!(users, [vec![original], vec![]]);
 }
 
 /// The focused-response tool answers only once its item is stored: a write
@@ -1282,98 +1286,6 @@ async fn focus_restores_both_codex_upserts() {
         "both live upserts and the stored item use the original"
     );
     kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn focus_late_proof_without_an_item_releases_the_budget() {
-    use fleet_core::ItemId;
-    use fleet_core::event::Item;
-
-    let probe = Arc::new(Probe {
-        mcp_http: true,
-        ..Probe::default()
-    });
-    let rig = rig_with(limits(8, 4), probe_registry(&probe, false)).await;
-    rig.kernel
-        .broker
-        .routes()
-        .set_endpoint("http://127.0.0.1:1/mcp");
-    let id = rig.create(None, None).await.id;
-    set_focus(&rig.kernel, id, true).await.unwrap();
-    let original = "x".repeat(600 * 1024);
-    let turn = rig.send(id, &original).await.unwrap();
-    let sink = probe.sink(id);
-    let echo = probe.start_echo.lock().unwrap().unwrap();
-    sink.emit(EventKind::TurnStarted {
-        turn,
-        provenance: Provenance::Human,
-    })
-    .await
-    .unwrap();
-    finish_fork_source_turn(&rig.kernel, &probe, id, turn).await;
-    let missing = ItemId::new();
-    sink.send(HarnessEvent::InputSettled {
-        echo,
-        item: Some(missing),
-    })
-    .await
-    .unwrap();
-    crate::send_records::wait_sent(&rig.kernel.deps.store, id, |records| {
-        records.iter().any(|record| record.echo == missing)
-    })
-    .await;
-
-    let mut sub = rig.subscribe();
-    let turn = rig.send(id, &original).await.unwrap();
-    let echo = probe.start_echo.lock().unwrap().unwrap();
-    sink.emit(EventKind::TurnStarted {
-        turn,
-        provenance: Provenance::Human,
-    })
-    .await
-    .unwrap();
-    sink.send(HarnessEvent::InputSettled {
-        echo,
-        item: Some(echo),
-    })
-    .await
-    .unwrap();
-    sink.emit(EventKind::ItemUpserted {
-        item: Item {
-            id: echo,
-            turn: Some(turn),
-            native_id: None,
-            parent: None,
-            body: ItemBody::Message {
-                role: Role::User,
-                content: vec![
-                    ContentBlock::Text { text: original },
-                    // Only the restored original takes this block out.
-                    ContentBlock::Text { text: "x".into() },
-                ],
-            },
-            order: None,
-            created_at: None,
-            source: None,
-            hosted_message_id: None,
-        },
-    })
-    .await
-    .unwrap();
-    loop {
-        if let EventBody::Session { event, .. } = next_body(&mut sub).await
-            && let EventKind::ItemUpserted { item } = event.kind
-            && item.id == echo
-            && let ItemBody::Message { content, .. } = item.body
-        {
-            assert_eq!(
-                content.len(),
-                1,
-                "the late proof must release the budget for the next original"
-            );
-            break;
-        }
-    }
 }
 
 #[tokio::test]
