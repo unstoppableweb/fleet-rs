@@ -648,14 +648,20 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
                 })
         };
         let prefix = if stamp.seen { "" } else { "New · " };
-        let status = if row.enabled { "on" } else { "off" };
+        let status = if stamp.pending_from.is_some() {
+            "Pending"
+        } else if row.enabled {
+            "Approved · on"
+        } else {
+            "Approved · off"
+        };
         let copies = row
             .session_copies
             .as_ref()
             .map(|counts| format!(" · Sessions: {counts}"))
             .unwrap_or_default();
         let mut entry = Entry::new(("approval", index), format!("{prefix}{}", row.key.id))
-            .version(format!("Approved · {status}"))
+            .version(status)
             .summary(scope.to_owned())
             .facts(format!("{by}, {time}"));
         if !stamp.seen {
