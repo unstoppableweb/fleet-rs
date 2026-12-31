@@ -79,8 +79,8 @@ cannot grant consent or change an extension mode.
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
    continue it. In `fleet_delegate_output`, `daemon_restarted_left` means that the restart cut
-   the run at a moment that Fleet does not continue by itself, for example before the agent
-   showed a turn. Its notice starts your turn if you were idle. Read what it did, and send it a
+   the run at a moment that Fleet does not continue by itself, for example a crash before the
+   agent showed a turn. Its notice starts your turn if you were idle. Read what it did, and send it a
    message to continue it if its session is kept. In rare cases, after an error at the start of
    Fleet, such a notice can come for a run that went on: look at `fleet_delegates` first.
    When a restarted delegate's session has ended (for example, an agent that

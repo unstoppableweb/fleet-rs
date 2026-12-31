@@ -38037,9 +38037,9 @@ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
     rig.kernel.shutdown().await;
 }
 
-/// Fleet stops while a task is on its way. The program refuses it, its answer is lost, or it takes
-/// the task and shows no turn, as an ACP agent. Recovery sends the delegate nothing. It continues a
-/// later turn, whose start was not refused, and a turn that the agent started itself.
+/// Fleet stops while a task is on its way. The program refuses it, or its answer is lost and the
+/// launch stops the session: recovery sends the delegate nothing. The agent took the task and showed
+/// no turn, a later start was not refused, or the agent has a turn of its own: recovery goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
     for case in ["refused", "lost", "silent", "later turn", "own turn"] {
@@ -38072,7 +38072,7 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
         let (answer, end) = match case {
             "refused" | "own turn" => (Err(HarnessError::Busy), "its session is kept"),
             "lost" => (Err(HarnessError::Closed), "its session has ended"),
-            _ => (Ok(()), "its session is kept"),
+            _ => (Ok(()), ""),
         };
         // The stop looks at all sessions, and only then it closes the tab. It waits for the launch.
         let (closing, close) = rig.kernel.sessions.close_started_gate().arm(tab);
@@ -38083,7 +38083,7 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
             drop(close);
         };
         tokio::join!(Box::pin(next_daemon(&mut rig, None)), answered);
-        if case.ends_with("turn") {
+        if !matches!(case, "refused" | "lost") {
             let sent = dispatch_text(&retry_dispatch(&mut attempts).await);
             assert!(sent.contains(crate::sessions::RESTART_CONTINUATION));
             rig.kernel.shutdown().await;

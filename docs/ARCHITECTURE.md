@@ -11651,10 +11651,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
     row of the delegate still owes a turn: its state is a running turn, or its
     `interrupted` record has `mid_turn` and not `continued`. In each other case the
-    result gets the word `daemon_restarted_left`, and the report is news. This covers
-    an input that was accepted and not sent, a start of which the agent gave no sign, a
-    turn that was over before its end was stored, and a follow-up with a slot and no
-    input. If the session was stopped meanwhile, the text says that it has ended. The
+    result gets the word `daemon_restarted_left`, and the report is news. After a crash
+    this covers an input that was accepted and not sent, a start of which the agent gave
+    no sign, and a turn that was over before its end was stored. After a stop it covers a
+    turn that the agent surely never got, and a delegate whose launch failed and stopped
+    its session: then the text says that the session has ended. After both it covers a
+    follow-up with a slot and no input. If the agent took the input and showed no turn
+    before a stop, Fleet is not sure, so recovery continues the delegate. The
     pass reads only unread reports from after the last recorded start, so an update
     wakes no tab for old losses. If the pass fails, Fleet starts and writes one log
     line; it records no start time, so the next start does the pass again, and until
