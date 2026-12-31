@@ -100,8 +100,6 @@ pub fn check_no_key(url: &str) -> Result<(), &'static str> {
     check_full(url)?;
     let url = url.trim();
     let key = if let Some((scheme, rest)) = url.split_once("://") {
-        // curl takes more slashes before the host.
-        let rest = rest.trim_start_matches('/');
         let (user, rest) = match authority(rest).rsplit_once('@') {
             Some((user, _)) => (user, &rest[user.len() + 1..]),
             None => ("", rest),

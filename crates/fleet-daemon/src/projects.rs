@@ -541,6 +541,11 @@ impl Inner {
             seed_from,
             adopt_seed,
         } = request;
+        // Only here: a retry and a restart prepare a stored address again. Before
+        // the replay below: a repeated request brings in no hidden address, too.
+        if let ProjectSource::Remote { url } = &source {
+            check_no_key(url).map_err(ServiceError::invalid)?;
+        }
         let _key_guard = match &key {
             Some(k) => Some(self.locks.lock(k.clone()).await),
             None => None,
@@ -577,10 +582,6 @@ impl Inner {
                 ))
             })
         };
-        // Only here: a retry and a restart prepare a stored address again.
-        if let ProjectSource::Remote { url } = &source {
-            check_no_key(url).map_err(ServiceError::invalid)?;
-        }
         let mut prepared = prepare_on(&self.deps.git, source, self.fleet_dirs()).await?;
         // After the idempotency replay above, which must still answer.
         #[cfg(windows)]

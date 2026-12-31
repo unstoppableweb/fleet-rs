@@ -5735,15 +5735,19 @@ async fn every_way_in_refuses_an_address_with_a_key() -> TestResult {
     use fleet_core::plugins::PluginSource;
     let env = Env::new().await?;
     let s = env.seeded()?;
-    let project = env.add_project(&s.seed).await?;
-    let mut events = env.subscribe()?;
-    let ctx = Env::ctx(None);
+    // The import below repeats the key of this request.
+    let ctx = Env::ctx(Some("again"));
     let ask = |body| env.kernel.handle(&ctx, body);
     let projects = &env.kernel.projects;
+    let path = s.seed.clone();
+    let local = ProjectSource::Local { path };
+    let project = projects.add(&ctx, None, local, None).await?;
+    let mut events = env.subscribe()?;
     for url in [
         "http://u:made-up-key@127.0.0.1:1/r",
         "http://ghp_made-up-key@127.0.0.1:1/r",
         "http://127.0.0.1:1/r?made-up-key",
+        "http://made/up-key@127.0.0.1:1/r",
     ] {
         let remote = ProjectSource::Remote { url: url.into() };
         let plugin = || PluginSource::Git {
@@ -5769,11 +5773,12 @@ async fn every_way_in_refuses_an_address_with_a_key() -> TestResult {
         for (door, error) in refused.into_iter().enumerate() {
             let text = error.ok_or(format!("way {door} took {url}"))?.message;
             assert!(text.contains("give the plain address"), "{door}: {text}");
-            assert!(!text.contains("made-up-key"), "{door}: {text}");
+            assert!(!text.contains("up-key"), "{door}: {text}");
         }
     }
     // Without a scheme it reads as a path; that text does not repeat it, too.
     let path = "made-up-key@h/r".into();
+    let ctx = Env::ctx(None);
     let bare = projects.add(&ctx, None, ProjectSource::Local { path }, None);
     let text = bare.await.err().ok_or("took a relative path")?.message;
     assert!(text.contains("is relative") && !text.contains("made-up-key"));
