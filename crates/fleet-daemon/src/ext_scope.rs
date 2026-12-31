@@ -77,7 +77,7 @@ impl Target {
             }
             Caller::Internal
                 if bound.origin == Origin::Native
-                    && ctx.native_extension == Some((self.id, bound.generation)) =>
+                    && ctx.native_extension.as_deref() == Some(&(self.id, bound.generation)) =>
             {
                 None
             }
@@ -278,7 +278,10 @@ impl Kernel {
             assert!(!tests::socket::PANIC.take(*id), "test request panic");
         }
         let (id, origin) = match (&ctx.caller, requested) {
-            (Caller::Internal, None) => (ctx.native_extension.ok_or(REFUSED)?.0, Origin::Native),
+            (Caller::Internal, None) => (
+                ctx.native_extension.as_ref().ok_or(REFUSED)?.0,
+                Origin::Native,
+            ),
             (Caller::Person, _) if !ctx.is_direct_person() || !ctx.direct_proof => {
                 return Err(REFUSED);
             }

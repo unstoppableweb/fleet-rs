@@ -66,8 +66,7 @@ mod native {
     struct Host {
         base: Arc<dyn ToolHost>,
         kernel: Weak<crate::Kernel>,
-        session: SessionId,
-        generation: u64,
+        proof: Arc<(SessionId, u64)>,
         tools: Vec<ToolDef>,
     }
 
@@ -113,8 +112,7 @@ mod native {
             Some(Arc::new(Host {
                 base: Arc::clone(base),
                 kernel: self.extension_kernel.get()?.clone(),
-                session,
-                generation,
+                proof: Arc::new((session, generation)),
                 tools,
             }))
         }
@@ -140,7 +138,7 @@ mod native {
                 return ToolError::shutting_down().into_output();
             };
             let ctx = RequestCtx {
-                native_extension: Some((self.session, self.generation)),
+                native_extension: Some(Arc::clone(&self.proof)),
                 ..RequestCtx::internal()
             };
             let request = RunExtension {
