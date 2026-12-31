@@ -133,7 +133,7 @@ Read `rows`, `session_totals` (on, off) and `unseen`. Each project row has
 omits these counts and writes a notice to stderr. Without snapshot support,
 the command accepts only a complete first page. Otherwise it shows no rows
 and says that it works after the person restarts Fleet.
-Text counts stale approvals separately. It names up to five plugins and their projects or sessions, then gives the remaining count.
+Text counts stale approvals separately. It names up to five approvals and their projects or sessions, then gives the remaining count.
 Older daemons give only the count. Use the review commands shown after the count.
 A Fleet update or an extension change can require another review. JSON lists only current approvals.
 With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
