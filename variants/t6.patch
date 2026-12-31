@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 86af412b4..31ce14e8d 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -475,7 +475,7 @@ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+     conn.prepare_cached(
+         "UPDATE broker_delivery_generations INDEXED BY broker_delivery_unread
+          SET data = json_set(data, '$.results[#-1].reason', 'daemon_restarted_left')
+-         WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
++         WHERE report = 1 AND accepted_by IS NULL
+            AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
+            AND data ->> '$.results[#-1].finished_at' > ?1
+            AND NOT EXISTS (

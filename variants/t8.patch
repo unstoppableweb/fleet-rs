@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 2321b7449..952ac6dfa 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -128,7 +128,6 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
+         && (because(e, DAEMON_RESTARTED_WAITING)
+             || because(e, DAEMON_RESTARTED_AGAIN)
+             || because(e, DAEMON_RESTARTED_ENDED)
+-            || because(e, DAEMON_RESTARTED_LEFT)
+             || because(e, DAEMON_RESTARTED_NOT_STARTED))
+ }
+ 

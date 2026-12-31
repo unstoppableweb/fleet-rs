@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 86af412b4..f2764bb68 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -477,7 +477,7 @@ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+          SET data = json_set(data, '$.results[#-1].reason', 'daemon_restarted_left')
+          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
+            AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
+-           AND data ->> '$.results[#-1].finished_at' > ?1
++           AND data ->> '$.results[#-1].finished_at' > min(0, ?1)
+            AND NOT EXISTS (
+                SELECT 1 FROM sessions AS child
+                WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')

@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 86af412b4..833e0ebb6 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -480,9 +480,7 @@ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+            AND data ->> '$.results[#-1].finished_at' > ?1
+            AND NOT EXISTS (
+                SELECT 1 FROM sessions AS child
+-               WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')
+-                   OR (child.data ->> '$.interrupted.mid_turn' = 1
+-                       AND child.data ->> '$.interrupted.continued' IS NOT 1)))",
++               WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')))",
+     )?
+     .execute([since.as_millis()])?;
+     Ok(())
