@@ -549,6 +549,12 @@ impl Run {
         children
     }
 
+    /// Whether the looks saw no sign of work of this generation for hours, and no reason.
+    pub(super) fn silent(&self) -> bool {
+        let seen = self.silence.0.map(|(generation, _)| generation);
+        self.silence.1 >= super::settle::SILENT_LOOKS && seen == Some(self.rec.generation)
+    }
+
     pub(crate) fn new(rec: Delegation) -> Self {
         Self {
             settlement_status: rec.status,
@@ -1583,9 +1589,9 @@ pub(crate) struct State {
     /// is not republished yet (`Inner::publish_waits` drains it, under the
     /// same lock).
     pub(crate) waits_changed: Vec<SessionId>,
-    /// The runs whose `waiting_on` is set, by child id: what
+    /// The runs whose `waiting_on` is set or that are silent, by child id: what
     /// `list_queued_delegations` pages through (O(log n + page)). Kept by
-    /// [`State::index_wait`] wherever a `waiting_on` changes.
+    /// [`State::index_wait`] wherever one of the two changes.
     pub(crate) waiting: BTreeSet<SessionId>,
     /// How delegate sessions ended while they had no active run to settle
     /// (see [`Ended`]): a `fleet_delegate_message` that read the session as
@@ -1901,12 +1907,12 @@ impl State {
     }
 
     /// Brings `waiting` in line with `child`'s run (call after changing its
-    /// `waiting_on`, or removing it).
+    /// `waiting_on` or whether it is silent, or removing it).
     pub(crate) fn index_wait(&mut self, child: SessionId) {
         if self
             .runs
             .get(&child)
-            .is_some_and(|r| r.rec.waiting_on.is_some())
+            .is_some_and(|r| r.rec.waiting_on.is_some() || r.silent())
         {
             self.waiting.insert(child);
         } else {
@@ -2778,6 +2784,7 @@ mod tests {
             results: Vec::new(),
             notified: true,
             waiting_on: None,
+            silent: false,
         }
     }
 
@@ -3148,6 +3155,22 @@ mod tests {
         assert_eq!(st.runs[&ends].rec.waiting_on, None);
         assert_eq!(st.waiting, BTreeSet::from([stays]));
         assert!(st.waits_changed.contains(&ends));
+    }
+
+    /// A held follow-up starts the next generation in the same run, before the next look.
+    #[test]
+    fn a_run_is_silent_only_in_the_generation_that_the_looks_saw() {
+        let (child, mut st) = (SessionId::new(), State::default());
+        st.insert_run(Run::new(rec(child, SessionId::new())));
+        let run = st.runs.get_mut(&child).unwrap();
+        run.silence = (Some((1, None)), u8::MAX);
+        assert!(run.silent());
+        st.index_wait(child);
+        assert_eq!(st.waiting, BTreeSet::from([child]));
+        st.runs.get_mut(&child).unwrap().rec.generation = 2;
+        assert!(!st.runs[&child].silent());
+        st.index_wait(child);
+        assert_eq!(st.waiting.len(), 0);
     }
 
     #[test]

@@ -617,6 +617,7 @@ mod tests {
             unanswered_plan: None,
             last_turn_failed: false,
             last_turn_sign_in: None,
+            silent: false,
             interrupted: None,
         }
     }

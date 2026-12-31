@@ -383,7 +383,11 @@ still applies.
 `fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
 `tree`: it and everything below). When the delegate itself does not stop, a `tree` call
 fails, but the delegates below it can have ended all the same. Stopping is idempotent and, for
-you, final: only a user can reopen it (`fleet session resume`). A
+you, final: only a user can reopen it (`fleet session resume`).
+The answer normally comes after the end of the run. If it has `run_open`, the session of
+`delegate` has ended, but its run has not ended yet and can keep its slot. Do what the text says:
+do not stop it again, do not wait for it, and look at its files before you start a new delegate.
+With `tree`, `run_open` is only about `delegate`, not about those below it. A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable. A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message

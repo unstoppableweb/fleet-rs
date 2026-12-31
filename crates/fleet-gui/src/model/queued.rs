@@ -28,6 +28,7 @@ const WAITING: Load = Load {
     busy: 1,
     failed: 0,
     needs: 0,
+    silent: 0,
 };
 
 /// A delegation waiting for admission.
@@ -73,8 +74,48 @@ impl Model {
     }
 
     /// Applies a delegation record (`delegation_upserted`): it waits while
-    /// its `waiting_on` is set and it has not settled.
+    /// its `waiting_on` is set and it has not settled, and its session has the
+    /// mark while it is `silent`.
     pub fn upsert_delegation(&mut self, d: &Delegation) -> Applied {
+        let marked = self.set_silent(d.child, d.silent);
+        match self.upsert_wait(d) {
+            Applied::Ignored if marked => Applied::Content,
+            applied => applied,
+        }
+    }
+
+    /// Marks session `id` as silent, or not. Whether that changed. O(depth).
+    fn set_silent(&mut self, id: SessionId, silent: bool) -> bool {
+        let row = self.sessions.get_mut(&id);
+        let Some(row) = row.filter(|row| row.silent != silent) else {
+            return false;
+        };
+        let (old, parent) = (Load::shown(row), row.parent);
+        row.silent = silent;
+        let delta = Delta::between(old, Load::shown(row));
+        self.shift_direct_work(parent, delta);
+        self.shift_load_above(parent, delta, false);
+        true
+    }
+
+    /// Whether row `key` has the mark "no sign of work": its own, or that of a
+    /// delegate inside while it is closed. Two lookups for a row without one.
+    #[must_use]
+    pub fn shows_silence(&self, key: NodeKey) -> bool {
+        let own = |id| self.sessions.get(&id).is_some_and(|row| row.silent);
+        let below = |id| self.below_of(id).silent > 0;
+        let closed = || self.child_count(key) > 0 && !self.is_expanded(key);
+        match key.unpinned() {
+            NodeKey::Session(id) => own(id) || (below(id) && closed()),
+            NodeKey::IdleGroup(id) if below(id) && closed() => {
+                let kids = self.session_children.get(&id);
+                kids.is_some_and(|kids| kids.idle.iter().any(|&(_, id)| own(id) || below(id)))
+            }
+            _ => false,
+        }
+    }
+
+    fn upsert_wait(&mut self, d: &Delegation) -> Applied {
         let wait = d.waiting_on.filter(|_| !d.status.is_terminal());
         let Some(wait) = wait else {
             let Some(old) = self.queued.remove(&d.child) else {

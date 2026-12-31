@@ -600,6 +600,11 @@ Destructive (confirm with the user first):
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
   A failed session stays `failed` after a Stop, and only the person can resume it.
+  If Fleet could not save how a session ended, only a message that the person writes now
+  opens it. Any other, also each scheduled one, gets `internal` (`runtime_error` from a broker
+  tool). Nothing is sent. Do not send it again: tell the person. This is also so for a park
+  that Fleet could not save. An answer with a message to its waiting plan opens it, as it opens
+  a stopped session. A session that was still starting is not affected.
   A session with a higher permission mode than yours is refused, also a parked one. With
   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.

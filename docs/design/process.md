@@ -79,7 +79,10 @@ one idle with a working delegate of its own: the closed `Idle Agents` row, the
 row open with a member selected, a member's delegates listed directly with no
 second row inside the group, the row taking in a delegate that finished, and the
 row with its red dot after two sessions inside it fail) and asserts the grouping
-and the failure count on the way. It also writes the row marks' rich tooltips:
+and the failure count on the way. `sidebar-silent-{open,closed}-{dark,light}.png` and
+`sidebar-tip-silent-dark.png` show two delegates with no sign of work, then their mark on the
+closed `Idle Agents` row; it asserts which rows have the mark, the closed parent too. It also
+writes the row marks' rich tooltips:
 `sidebar-tip-rows-dark.png` (every mark at rest),
 `sidebar-tip-{changes,conflict}-{dark,light}.png` and
 `sidebar-tip-{rebase,ahead,behind,attached,background,live,attention,delegates,background-below,project-totals,project-background,project-attention}-dark.png`;

@@ -957,6 +957,9 @@ impl Env {
         (options, plan): (Option<&SendOptions>, TurnPlan),
     ) -> ServiceResult<(TurnId, super::ActorLife)> {
         let origin = request.origin;
+        // The last write of an actor that ended can still wait in the queue.
+        let flushed = self.store().flush().await;
+        flushed.map_err(|error| ServiceError::from(error).not_sent())?;
         let session = self
             .store()
             .read(move |conn| fleet_store::sessions::get(conn, id))
@@ -1094,6 +1097,18 @@ impl Env {
         if let Some(error) = super::choice::blocked(self, &session, false) {
             return Err(error.not_sent());
         }
+        // An idle or busy state and no actor: the session was open, and the row does not say how
+        // it ended. `Stopped` and `Failed` are the person's to open, so only a message that the
+        // person writes now opens this one. `Starting` says only that an open did not come to its
+        // end, so it is as `Parked`. Not a `conflict`: the broker holds a message, or tries it
+        // again, on that. Before the guard: that of a follow-up gives a `conflict` for such a row.
+        let was_open = session.state.is_live() && session.state != SessionState::Starting;
+        if was_open && (plan.scheduled || !matches!(provenance, Provenance::Human)) {
+            return Err(refuse(ServiceError::internal(format!(
+                "Fleet could not save how session {id} ended. Not sent. Do not send it again: \
+                 only a message that the person writes now opens this session"
+            ))));
+        }
         // Check before the state-specific reopen path: a refused guarded
         // send must not announce a stopped session as reopened to the hooks.
         if let Some(guard) = &plan.guard {
@@ -1173,8 +1188,7 @@ impl Env {
                         .map_err(refuse)?,
                 );
             }
-            // `Parked`; a live-state row with no actor is a leftover of an
-            // unclean end and is resumed the same way.
+            // `Parked`, `Starting`, or an idle or busy state that the person writes to (see above).
             _ => {}
         }
         // Passive mail and held delegate reports for a parked top-level

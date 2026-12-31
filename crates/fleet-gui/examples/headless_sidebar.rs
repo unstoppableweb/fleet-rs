@@ -8,7 +8,8 @@
 //! into `$FLEET_GUI_SHOT_DIR` (default
 //! `target/screenshots`), `sidebar-idle-{collapsed,expanded,nested,regrouped,failed}-{dark,light}.png`
 //! (the "Idle Agents" row), `sidebar-queued-{rows,started}-{dark,light}.png`
-//! (delegations waiting for admission), `sidebar-other-sessions-{dark,light}.png`
+//! (delegations waiting for admission), `sidebar-silent-{open,closed}-{dark,light}.png`
+//! (delegates with no sign of work), `sidebar-other-sessions-{dark,light}.png`
 //! (sessions grouped by working directory), and `sidebar-tip-*.png` (the rich
 //! tooltip of every row mark: `changes` and `conflict` in dark and light, the
 //! rest in dark). Read them to check the gutters (state, harness mark, child

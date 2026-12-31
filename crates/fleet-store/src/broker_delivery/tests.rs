@@ -101,6 +101,7 @@ fn record(
         },
         notified: false,
         waiting_on: None,
+        silent: false,
     }
 }
 
