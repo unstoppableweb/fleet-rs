@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 07a7c652a..7ecc92384 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8180,7 +8180,7 @@ impl Actor {
+             .as_ref()
+             .map(|turn| turn.turn);
+         // The agent never got the last turn, so the stop cuts nothing.
+-        let unsent = self.unsent.is_some() && active_turn.or(last_turn) == self.unsent;
++        let unsent = self.unsent.is_some();
+         let record = Interruption {
+             at: Timestamp::now(),
+             cause: InterruptionCause::Shutdown,

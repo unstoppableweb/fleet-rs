@@ -1,0 +1,103 @@
+diff --git a/crates/fleet-store/src/broker_delivery/tests.rs b/crates/fleet-store/src/broker_delivery/tests.rs
+index 5ddab7c9f..6e8abf36c 100644
+--- a/crates/fleet-store/src/broker_delivery/tests.rs
++++ b/crates/fleet-store/src/broker_delivery/tests.rs
+@@ -9695,3 +9695,98 @@ async fn hosted_message_id_uniqueness_refuses_reuse_and_cleans_up_bindings() {
+         .unwrap();
+     close(store).await;
+ }
++
++/// SCRATCH, NOT FOR A COMMIT. One number: the time of the pass `TellLeft` in a large store.
++/// 10,000 delegates are the largest scale of docs/perf/scale.md. Each had 10 runs with the longest
++/// stored text. 300 reports are unread, and the restart cut 30 of these runs.
++mod scratch {
++    use super::*;
++
++    const PARENTS: usize = 100;
++    const DELEGATES: usize = 10_000;
++    const RUNS: u32 = 10;
++    const UNREAD: usize = 300;
++    const CUT: usize = 30;
++
++    #[tokio::test]
++    #[ignore = "a measure"]
++    async fn time_of_the_pass_in_a_large_store() {
++        let directory = tempfile::tempdir().unwrap();
++        let path = directory.path().join("fleet.db");
++        let parents: Vec<_> = (0..PARENTS).map(|_| SessionId::new()).collect();
++        drop(fixture(&path, crate::migrate::STEPS.len(), &parents));
++        let store = open(&path);
++        cutover::activate_store(&store).await.unwrap();
++        close(store).await;
++
++        let mut db = Connection::open(&path).unwrap();
++        let fill = db.transaction().unwrap();
++        for parent in &parents {
++            // The operation of the input that took the read reports.
++            fill.execute(
++                "INSERT INTO broker_delivery_inputs (operation, parent_id, turn_id, steer_id, data)
++                 VALUES (?1, ?1, ?1, zeroblob(16), '{}')",
++                [parent.as_bytes()],
++            )
++            .unwrap();
++        }
++        for number in 0..DELEGATES {
++            let (parent, child) = (parents[number % PARENTS], SessionId::new());
++            insert_session(&fill, child);
++            let mut run = record(parent, child, 1, DelegationStatus::Completed);
++            run.results.clear();
++            for generation in 1..=RUNS {
++                let last = generation == RUNS;
++                let mut next = record(parent, child, generation, DelegationStatus::Completed);
++                next.results[0].excerpt = "x".repeat(fleet_core::model::MAX_RESULT_EXCERPT);
++                if last && number < CUT {
++                    next.status = DelegationStatus::Stopped;
++                    next.reason = Some("daemon_restarted".into());
++                    next.results[0].status = next.status;
++                    next.results[0].reason.clone_from(&next.reason);
++                }
++                run.results.append(&mut next.results);
++                next.results.clone_from(&run.results);
++                let read = (!last || number >= UNREAD).then_some(*parent.as_bytes());
++                fill.execute(
++                    "INSERT INTO broker_delivery_generations
++                         (parent_id, child_id, generation, state, data, report, accepted_by)
++                     VALUES (?1, ?2, ?3, 'settled', ?4, 1, ?5)",
++                    params![
++                        parent.as_bytes(),
++                        child.as_bytes(),
++                        generation,
++                        serde_json::to_string(&next).unwrap(),
++                        read
++                    ],
++                )
++                .unwrap();
++            }
++        }
++        fill.commit().unwrap();
++        db.close().unwrap();
++        let size = std::fs::metadata(&path).unwrap().len() / 1_000_000;
++
++        // The last start was at 50, and each last run ended at 100.
++        let store = open(&path);
++        let mut times = Vec::new();
++        for _ in 0..5 {
++            let start = std::time::Instant::now();
++            write(&store, Write::TellLeft(Timestamp(50))).await.unwrap();
++            times.push(start.elapsed());
++        }
++        let marked: i64 = store
++            .read_blocking(|conn| {
++                Ok(conn.query_row(
++                    "SELECT COUNT(*) FROM broker_delivery_generations
++                     WHERE data ->> '$.results[#-1].reason' = 'daemon_restarted_left'",
++                    [],
++                    |row| row.get(0),
++                )?)
++            })
++            .unwrap();
++        assert_eq!(marked, 30);
++        eprintln!("store {size} MB, first pass and four repeats: {times:?}");
++        close(store).await;
++    }
++}

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index e6705af04..e657454b8 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -630,7 +630,7 @@ impl Inner {
+                 || Outcome::new(DelegationStatus::Stopped, Some("interrupted".into())),
+                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
+             );
+-        } else if ev.source == TurnEndSource::DefinitelyUnsent && self.closing() {
++        } else if false && self.closing() {
+             // Fleet stops, so the agent did not get this input.
+             outcome = Outcome::new(DelegationStatus::Stopped, Some(DAEMON_RESTARTED.into()));
+         }
