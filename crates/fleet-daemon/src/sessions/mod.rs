@@ -178,6 +178,11 @@ pub(crate) static BEFORE_RESEND: std::sync::LazyLock<crate::test_gate::Gate> =
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
+/// In the actor: the answer has left its queue and is not compared yet.
+#[cfg(test)]
+pub(crate) static BEFORE_ANSWER_CHECK: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
 #[cfg(test)]
 pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
@@ -1878,7 +1883,7 @@ impl SessionManager {
         decision: Decision,
     ) -> ServiceResult<()> {
         self.env
-            .respond(id, request, decision, (true, OpenOrigin::Internal))
+            .respond(id, request, decision, (true, OpenOrigin::Internal, None))
             .await
     }
 
@@ -1897,7 +1902,7 @@ impl SessionManager {
             OpenOrigin::Agent
         };
         self.env
-            .respond(id, request, decision, (by_person, origin))
+            .respond(id, request, decision, (by_person, origin, None))
             .await
     }
 
@@ -1906,14 +1911,14 @@ impl SessionManager {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        caller: &Caller,
+        (caller, guard): (&Caller, Option<crate::reach::SendGuard>),
     ) -> ServiceResult<()> {
         self.env
             .respond(
                 id,
                 request,
                 decision,
-                (caller.is_person(), caller.open_origin()),
+                (caller.is_person(), caller.open_origin(), guard),
             )
             .await
     }
