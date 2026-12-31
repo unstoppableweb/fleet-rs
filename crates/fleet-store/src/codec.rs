@@ -141,7 +141,9 @@ pub fn decoded_len(data: &[u8]) -> Result<usize> {
 /// [`StoreError::Corrupt`] for an unknown tag or a bad length;
 /// [`StoreError::Serde`] when the payload does not decode.
 pub fn decode_item(data: &[u8]) -> Result<Item> {
-    decode(data)
+    // The caller gets the item as the person sees it, not the stored bytes.
+    // Rows from before the note was taken off at the write can hold it.
+    Ok(fleet_core::handoff::without_focus_note(decode(data)?))
 }
 
 /// Decodes a payload [`encode`] wrote (or a legacy untagged item).

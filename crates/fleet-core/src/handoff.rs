@@ -17,7 +17,7 @@ use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
 use crate::background::BackgroundTask;
-use crate::event::ContentBlock;
+use crate::event::{ContentBlock, Item, ItemBody, Role};
 use crate::ids::ItemId;
 use crate::model::{HarnessKind, HarnessRef, NativeRef};
 use crate::time::Timestamp;
@@ -446,6 +446,32 @@ pub fn split_held(mut content: &[ContentBlock]) -> (String, &[ContentBlock]) {
     (held, content)
 }
 
+/// `item` without the Focus Mode note, which is the last text of a user item
+/// (Codex puts files after it) or the end of a steered report. A person's note
+/// stays when it is alone or has a text after it. Their own text that looks
+/// like such a report loses the note too: one block cannot tell the two apart.
+#[must_use]
+pub fn without_focus_note(mut item: Item) -> Item {
+    if let ItemBody::Message {
+        role: Role::User,
+        content,
+    } = &mut item.body
+    {
+        if let [ContentBlock::Text { text }] = content.as_mut_slice() {
+            let report = text.strip_suffix(FOCUS_NOTE).unwrap_or_default();
+            if report.starts_with(HELD_NOTICE_MARK) && report.ends_with("\n\n") {
+                text.truncate(report.len() - 2);
+            }
+        } else if let Some((at, ContentBlock::Text { text })) =
+            (content.iter().enumerate()).rfind(|(_, b)| matches!(b, ContentBlock::Text { .. }))
+            && text == FOCUS_NOTE
+        {
+            content.remove(at);
+        }
+    }
+    item
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSettings {
     pub mode: Option<CompactString>,
@@ -730,6 +756,33 @@ mod tests {
         for mark in [HELD_NOTICE_MARK, MAIL_MARK] {
             let blocks = [mark, FOCUS_NOTE].map(|text| ContentBlock::Text { text: text.into() });
             assert_eq!(split_held(&blocks), (String::new(), &blocks[..]));
+        }
+    }
+
+    #[test]
+    fn only_fleets_own_focus_note_leaves_a_user_item() {
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let (hi, note) = (text("hi"), text(FOCUS_NOTE));
+        let file = ContentBlock::resource("file:///a.txt");
+        let report = format!("{HELD_NOTICE_MARK}\ndone");
+        let noted = |t: &str| text(&format!("{t}\n\n{FOCUS_NOTE}"));
+        let quoted = vec![hi.clone(), note.clone(), hi.clone()];
+        let one_break = text(&format!("{report}\n{FOCUS_NOTE}"));
+        for (content, want) in [
+            (quoted.clone(), quoted),
+            (vec![one_break.clone()], vec![one_break]),
+            (vec![hi.clone(), note.clone(), file.clone()], vec![hi, file]),
+            (vec![note.clone(), note.clone()], vec![note.clone()]),
+            (vec![note.clone()], vec![note]),
+            (vec![noted("why?")], vec![noted("why?")]),
+            (vec![noted(&report)], vec![text(&report)]),
+        ] {
+            let mut item = Item::session_created(crate::SessionId::new(), Timestamp(0));
+            let role = Role::User;
+            item.body = ItemBody::Message { role, content };
+            let content = want;
+            let want = ItemBody::Message { role, content };
+            assert_eq!(without_focus_note(item).body, want);
         }
     }
 

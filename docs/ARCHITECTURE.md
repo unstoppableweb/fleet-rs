@@ -3003,8 +3003,10 @@ them are additive: no SQL migration, and every new field is absent when unset.
 
   Gap repair can also use the client ID that Codex records for the turn start.
   That ID selects only the start's original in memory, not a steer's original.
-  If the actor cannot prove identity or find the original blocks, the item
-  keeps the note. A restart, a cap miss, a handoff or a fork can cause a miss.
+  A user item loses the note also when the actor finds no original:
+  `handoff::without_focus_note` runs before the actor stores and publishes the
+  item, and at each decode of a stored item, so older rows are clean, too. It
+  compares the exact text: with a new wording, keep the old one as well.
   Fleet does not edit the harness's own history.
   A later import of the native transcript (`fleet-import`) can include the note.
 - **`ItemBody::FocusedResponse { text }`** is written by the daemon, never by
