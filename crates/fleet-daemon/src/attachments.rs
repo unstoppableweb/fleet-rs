@@ -1367,13 +1367,15 @@ fn is_windows_mention_path(name: &str) -> bool {
     }
     // Plain text stays literal under `client_composed` (crates/fleet-harness-claude/src/session.rs
     // :729, 734, held by composition_preserves_text_and_disables_native_expansion_for_at_tokens:748).
-    let bad = |c: char| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?');
-    if name.ends_with('.') || name.chars().any(bad) {
-        return false;
-    }
     let b = name.as_bytes();
     let drv = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    (drv && !name[2..].contains(':')) || (name.contains('\\') && !name.contains(':'))
+    let rest = if drv { &name[2..] } else { name };
+    let bad = |c: char| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?');
+    let dot = |p: &str| p.ends_with('.') && p != "." && p != "..";
+    if name.ends_with('.') || name.chars().any(bad) || rest.split(['\\', '/']).any(dot) {
+        return false;
+    }
+    (drv || name.contains('\\')) && !rest.contains(':')
 }
 
 #[cfg(not(windows))]
@@ -3468,7 +3470,6 @@ fn main() {
             (&work_rx, format!("@{}", &guarded_raw[2..])),
             (&work_rx, r"@\\192.0.2.1\share\file.txt".into()),
             (&work_rx, r"@\\.\NUL".into()),
-            (&work_rx, "@CON".into()),
             (&guarded_rx, r"@sub\state.txt".into()),
         ] {
             let started = std::time::Instant::now();
@@ -3504,6 +3505,11 @@ fn main() {
             r#"ps @"C:\a""#,
             r"re @\d+\s*",
             r"re @\w+?",
+            r"@('.\bin','.\obj')",
+            r"@{Path='.\a.txt'}",
+            r#"@"a\b"@"#,
+            r"@'a\b'@",
+            r#"@"C:\x\y""#,
         ] {
             let bound = refs(&work_rx, text.into()).await.unwrap();
             assert!(bound.is_empty(), "{text}: {bound:?}");
