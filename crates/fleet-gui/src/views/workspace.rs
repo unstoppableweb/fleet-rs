@@ -1048,7 +1048,11 @@ impl Workspace {
         }
     }
 
-    fn overlay_layer(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement + use<>> {
+    fn overlay_layer(
+        &self,
+        sidebar_width: Pixels,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let overlay = self.overlay.as_ref()?;
         let t = *cx.global::<Theme>();
         // A click away closes the overlay and, for a menu that took the
@@ -1075,7 +1079,7 @@ impl Workspace {
             Placement::SidebarHeaderRight => div()
                 .absolute()
                 .top(px(TAB_BAR_HEIGHT - 2.))
-                .left((self.sidebar_width - px(PROJECTS_MENU_WIDTH + 8.)).max(px(8.)))
+                .left((sidebar_width - px(PROJECTS_MENU_WIDTH + 8.)).max(px(8.)))
                 .child(content),
             Placement::At(at) => div().absolute().left(at.x).top(at.y).child(content),
             Placement::UnderRight { anchor, width } => div()
@@ -1121,6 +1125,7 @@ impl Render for Workspace {
         }
         let theme = *cx.global::<Theme>();
         let dragging = self.dragging;
+        let sidebar_width = ui::sidebar_width_for(self.sidebar_width, window.viewport_size().width);
 
         div()
             .id("workspace")
@@ -1214,7 +1219,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .flex_none()
-                            .w(self.sidebar_width)
+                            .w(sidebar_width)
                             .h_full()
                             .child(self.sidebar.clone()),
                     )
@@ -1238,7 +1243,7 @@ impl Render for Workspace {
                     ),
             )
             .child(self.status_bar.clone())
-            .children(self.overlay_layer(cx))
+            .children(self.overlay_layer(sidebar_width, cx))
             // Zero-size probe: its paint runs last, so it marks the end of the
             // frame's CPU work for the frame-time statistics, and every view
             // has rendered: the clock schedules the one wake its time-relative
