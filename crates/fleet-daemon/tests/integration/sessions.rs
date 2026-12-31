@@ -1079,7 +1079,7 @@ async fn a_focused_response_the_store_refuses_is_a_runtime_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn focus_unproved_echo_keeps_its_note() {
+async fn focus_note_leaves_an_unproved_and_an_old_stored_item() {
     use fleet_daemon::sessions::focus::NOTE;
 
     let rig = rig(limits(8, 4), FakeConfig::default()).await;
@@ -1104,13 +1104,25 @@ async fn focus_unproved_echo_keeps_its_note() {
         }
     };
     wait::turn_ended(&rig.kernel, session.id, turn).await;
-    let want = [vec![original.to_owned(), NOTE.to_owned()]];
-    assert_eq!(blocks_of(&[live], Role::User), want, "unproved live item");
-    assert_eq!(
-        blocks_of(&rig.items(session.id).await, Role::User),
-        want,
-        "unproved stored item"
-    );
+    let want = [vec![original.to_owned()]];
+    let shown = blocks_of(std::slice::from_ref(&live), Role::User);
+    assert_eq!(shown, want, "live item");
+    // The same item as an older fleetd stored it, with the note.
+    let mut item = live;
+    item.body = ItemBody::Message {
+        role: Role::User,
+        content: [original, NOTE]
+            .map(|text| ContentBlock::Text { text: text.into() })
+            .into(),
+    };
+    let session = session.id;
+    let write = fleet_store::WriteCmd::UpsertItem { session, item };
+    rig.kernel.deps.store.write(write).await.unwrap();
+    let page = rig.items(session).await;
+    assert_eq!(blocks_of(&page, Role::User), want, "transcript page");
+    let open = rig.kernel.sessions.open_snapshot(session, 50, false);
+    let open = open.await.unwrap().items;
+    assert_eq!(blocks_of(&open, Role::User), want, "open snapshot");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1147,7 +1159,7 @@ async fn focus_late_proof_preserves_the_original() {
         assert_eq!(live.first().unwrap().id, live.last().unwrap().id);
         assert_eq!(
             blocks_of(&live[..1], Role::User),
-            [vec![original.to_owned(), NOTE.to_owned()]],
+            [vec![original.to_owned()]],
             "unproved live item"
         );
         let want = vec![original.to_owned()];
@@ -1173,7 +1185,6 @@ async fn focus_late_proof_preserves_the_original() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn focus_large_echo_keeps_delivery_records() {
     use fleet_core::handoff::MAX_SENT_TEXT;
-    use fleet_daemon::sessions::focus::NOTE;
 
     for over_cap in [false, true] {
         let rig = rig(limits(8, 4), FakeConfig::default()).await;
@@ -1207,11 +1218,7 @@ async fn focus_large_echo_keeps_delivery_records() {
         );
         assert!(records[1].source.is_some());
         let users = blocks_of(&rig.items(id).await, Role::User);
-        assert_eq!(users[1].first(), Some(&original));
-        assert_eq!(
-            users[1].get(1).map(String::as_str),
-            over_cap.then_some(NOTE)
-        );
+        assert_eq!(users[1], [original]);
     }
 }
 
@@ -1489,11 +1496,7 @@ async fn focus_gap_repair_uses_the_start_record() {
                 .expect("repaired item");
             assert_eq!(
                 blocks_of(std::slice::from_ref(item), Role::User),
-                [if native == "missing-start" && start_focused {
-                    vec![original.clone(), NOTE.to_owned()]
-                } else {
-                    vec![original.clone()]
-                }],
+                [vec![original.clone()]],
                 "repaired {native}, start focused: {start_focused}"
             );
         }

@@ -12938,6 +12938,7 @@ impl Actor {
         }
         self.last_error = None;
         self.focus_originals.restore(item.id, &mut item);
+        item = fleet_core::handoff::without_focus_note(item);
         // The turn that carries the handoff context shows its own blocks:
         // every harness echoes, and Codex rebuilds, the whole input.
         if let ItemBody::Message {

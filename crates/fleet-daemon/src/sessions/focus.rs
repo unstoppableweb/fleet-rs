@@ -81,8 +81,7 @@ struct Original {
 
 #[derive(Debug, Default)]
 pub(super) struct Originals {
-    // shortcut: originals are in memory only (1 MiB cap); a restart, a cap miss,
-    // a handoff or a fork shows the note; upgrade if people see it often.
+    // In memory only (1 MiB cap): `without_focus_note` covers a miss.
     entries: HashMap<ItemId, Original>,
     bytes: usize,
 }
