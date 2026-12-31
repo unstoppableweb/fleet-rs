@@ -1,0 +1,23 @@
+diff -ruN a/crates/fleet-core/src/handoff.rs b/crates/fleet-core/src/handoff.rs
+--- a/crates/fleet-core/src/handoff.rs	2026-12-31 09:29:26
++++ b/crates/fleet-core/src/handoff.rs	2026-12-31 09:29:26
+@@ -456,15 +456,10 @@
+         content,
+     } = &mut item.body
+     {
+-        if let [ContentBlock::Text { text }] = content.as_mut_slice() {
+-            if text.starts_with(HELD_NOTICE_MARK)
+-                && let Some(report) = text.strip_suffix(FOCUS_NOTE)
+-            {
+-                text.truncate(report.trim_end().len());
+-            }
+-        } else if let Some(at) = content
+-            .iter()
+-            .rposition(|b| matches!(b, ContentBlock::Text { text } if text == FOCUS_NOTE))
++        if content.len() > 1
++            && let Some(at) = content
++                .iter()
++                .rposition(|b| matches!(b, ContentBlock::Text { text } if text == FOCUS_NOTE))
+         {
+             content.remove(at);
+         }
