@@ -2346,6 +2346,8 @@ async fn a_model_setting_has_the_name_that_usage_reports_use() {
         (Some("sonnet"), "claude-sonnet-5-5"),
         // Not in the list.
         (Some("claude-fable-5-1[1m]"), "claude-fable-5-1"),
+        // Not a context size.
+        (Some("opus[other]"), "opus[other]"),
     ] {
         let name = rig.session.resolved_model(set);
         assert_eq!(name.as_deref(), Some(reported), "{set:?}");

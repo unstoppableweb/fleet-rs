@@ -251,10 +251,11 @@ impl HarnessSession for ClaudeSession {
     fn resolved_model(&self, model: Option<&str>) -> Option<CompactString> {
         let name = model.unwrap_or("default");
         // `[1m]` picks a context size; usage reports leave it out.
-        let base = name.split('[').next()?;
+        let base = name.trim_end_matches("[1m]");
         let models = self.link.shared.resolved.lock();
         let full = models.get(name).or_else(|| models.get(base));
-        Some(full.map_or(base, String::as_str).split('[').next()?.into())
+        let full = full.map_or(base, String::as_str);
+        Some(full.trim_end_matches("[1m]").into())
     }
 
     fn history_turn_closed(&self, turn: TurnId) -> bool {
