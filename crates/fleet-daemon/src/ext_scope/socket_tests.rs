@@ -700,6 +700,7 @@ async fn outside_input_requires_a_grant() {
         .mark_external_root(id)
         .await
         .unwrap();
+    assert_eq!(lab.rig.run(&person(), probe_call()).await, REFUSED);
     for codec in CODECS {
         lab.person(codec, ClientKind::Cli)
             .await
@@ -731,6 +732,29 @@ async fn outside_input_is_not_reported_for_unknown_origin() {
         lab.agent(codec).await.refused(None).await;
     }
     lab.finish().await;
+}
+
+#[tokio::test]
+async fn outside_input_is_checked_until_the_first_byte() {
+    for (gate, outside_input) in [(&*FIRST_BYTE, false), (&*PARTIAL, true)] {
+        let lab = Lab::ready().await;
+        let mut wire = lab.agent(Codec::Json).await;
+        let remote = lab.rig.kernel.remote_control();
+        remote.mark_external_root(lab.rig.id).await.unwrap();
+        let reply = pending(&lab, &mut wire, gate, own_call(), async |rig| {
+            let _lock = remote.root_lock(rig.id).await;
+            let key = fleet_store::kv::external_root_key(rig.id);
+            rig.kernel
+                .deps
+                .store
+                .write(WriteCmd::DeleteKv(key))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(reply, ExtensionOutcome::Refused { outside_input });
+        lab.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -846,11 +870,35 @@ async fn unrelated_selection_change_makes_discovery_busy() {
     lab.finish().await;
 }
 
+#[tokio::test]
+async fn outside_input_takes_precedence_over_a_busy_selection() {
+    for gate in [&*BEFORE_RECHECK, &*FIRST_BYTE] {
+        let lab = Lab::ready().await;
+        let mut wire = lab.agent(Codec::Json).await;
+        let request = RunExtension {
+            session: None,
+            action: tools(),
+        };
+        let result = pending(&lab, &mut wire, gate, request, async |rig| {
+            let remote = rig.kernel.remote_control();
+            remote.mark_external_root(rig.id).await.unwrap();
+            rig.change(json!({"enable":["notes"]})).await;
+        })
+        .await;
+        assert_eq!(result, REFUSED);
+        lab.finish().await;
+    }
+}
+
 async fn stop_at_first_byte(action: ExtensionAction, expected: ExtensionOutcome) {
     for codec in CODECS {
         let lab = Lab::ready().await;
         lab.worker();
         let id = lab.rig.id;
+        if expected == REFUSED {
+            let remote = lab.rig.kernel.remote_control();
+            remote.mark_external_root(id).await.unwrap();
+        }
         let mut wire = lab.person(codec, ClientKind::Cli).await;
         let (reached, _release) = FIRST_BYTE.arm(id);
         let request = RunExtension {
@@ -906,6 +954,7 @@ async fn shutdown_replaces_the_pending_list_before_goodbye() {
 
 #[tokio::test]
 async fn shutdown_preserves_a_refused_call_before_goodbye() {
+    stop_at_first_byte(probe_call(), REFUSED).await;
     for codec in CODECS {
         let lab = Lab::ready().await;
         let mut wire = lab.agent(codec).await;

@@ -109,8 +109,11 @@ impl Target {
                 }
                 action(granted).map(Some).ok_or_else(refused)
             },
-        )?;
-        Ok(proof.unwrap_or_else(|| Err(refused())).transpose())
+        );
+        if marked && !self.explain {
+            return Ok(Some(Err(refused())));
+        }
+        Ok(proof?.unwrap_or_else(|| Err(refused())).transpose())
     }
 }
 
@@ -377,13 +380,10 @@ impl Kernel {
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
             let (_lock, marked) = ready!(budget(origin(cx), cx)).ok_or_else(queue::busy)?;
-            let Ok(Some(marked)) = marked else {
-                return Poll::Ready(Err(refused()));
-            };
+            let marked = marked.ok().flatten().ok_or_else(refused)?;
             retry.poll(cx, refused, |retry, _| {
-                target
-                    .check(self, ctx, retry, Some(epoch), marked, Some)
-                    .map(Some)
+                let proof = target.check(self, ctx, retry, Some(epoch), marked, Some)?;
+                Ok(Some(proof))
             })
         })
         .await
@@ -586,9 +586,7 @@ impl CallerCheck<'_> {
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
             let (_lock, marked) = ready!(budget(origin(cx), cx)).ok_or(WorkerError::Busy)?;
-            let Ok(Some(marked)) = marked else {
-                return Poll::Ready(Err(denied.clone()));
-            };
+            let marked = marked.ok().flatten().ok_or_else(|| denied.clone())?;
             let target = self.target;
             #[cfg(test)]
             tests::ROOT_CHECKED.signal(self.target.id);
