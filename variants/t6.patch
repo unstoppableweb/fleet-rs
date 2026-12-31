@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3683,8 +3683,7 @@
+                         && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
+                         && (sessions.ended_for_restart(&row)
+                             || row.state == SessionState::Stopped
+-                                && (super::notice::because(&entry, DAEMON_RESTARTED_LEFT)
+-                                    || super::notice::because(&entry, DAEMON_RESTARTED_UNSENT)))
++                                && super::notice::because(&entry, DAEMON_RESTARTED_LEFT))
+                     {
+                         ended.insert((entry.child, entry.generation));
+                     }

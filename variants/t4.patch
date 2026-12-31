@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -130,7 +130,6 @@
+             || because(e, DAEMON_RESTARTED_AGAIN)
+             || because(e, DAEMON_RESTARTED_ENDED)
+             || because(e, DAEMON_RESTARTED_LEFT)
+-            || because(e, DAEMON_RESTARTED_UNSENT)
+             || because(e, DAEMON_RESTARTED_NOT_STARTED))
+ }
+ 
