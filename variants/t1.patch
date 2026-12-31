@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 7a89fdae2..2e7aa8095 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1489,7 +1489,6 @@ impl Broker {
+                 silent: self.inner.shows_silence(r),
+                 ..r.rec.clone()
+             })
+-            .filter(|rec| rec.silent || rec.waiting_on.is_some())
+             .take(limit.saturating_add(1))
+             .collect();
+         drop(st);
