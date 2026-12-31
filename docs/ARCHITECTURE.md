@@ -12626,7 +12626,7 @@ one caller kind to one session ID, process identity and live generation.
 | CLI agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
 | Native agent | Bind the in-band host to the session and credential generation at open. Neither HTTP nor tool arguments supply this identity. |
 | Claude only | Require a live Claude session for all callers. A single process binding does not qualify another harness. |
-| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
+| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse remote and unverified callers and internal callers without native proof. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
 At open, the full-access Claude host lists `ext_probe__read` from the verified
@@ -12715,7 +12715,8 @@ After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
 
-Start the deadline at socket receipt, before the connection and daemon
+For native calls, start the deadline when the host calls `run_extension`.
+For socket requests, start it at receipt, before the connection and daemon
 request permits. If either permit is unavailable, return `Busy` without
 starting a task. Do not use the generic request timeout. Allow up to 5 seconds for
 discovery or 60 seconds for a call. Use a shorter client limit if present.

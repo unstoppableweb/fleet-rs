@@ -4409,18 +4409,24 @@ async fn a_pending_copy_is_refused_until_idle() {
         );
         let host = rig.driver.host.lock().clone().unwrap();
         assert!(host.tools().iter().any(|tool| tool.name == NATIVE));
-        native_refused(&host).await;
+        let (mut reading, release) = DURING_READ.arm(rig.id);
+        tokio::select! {
+            () = native_refused(&host) => {}
+            _ = &mut reading => panic!("pending approval reached the package read"),
+        }
+        drop(release);
         let denied = refused(rig.call(&rig.ctx()).await);
         publish.send(()).unwrap();
-        (denied, host)
+        (denied, host, reading)
     };
     let create = rig.create(
         HarnessKind::Claude,
         PermissionMode::FullAccess,
         Some(worktree),
     );
-    let ((), (denied, host)) = tokio::join!(Box::pin(create), Box::pin(check));
+    let ((), (denied, host, mut reading)) = tokio::join!(Box::pin(create), Box::pin(check));
     assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
+    reading.try_recv().unwrap();
     rig.call(&rig.ctx()).await.unwrap();
     rig.kernel.shutdown().await;
     assert!(denied);
