@@ -43,7 +43,26 @@ const WAIT: Duration = Duration::from_secs(90);
 // ---- fixtures ---------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let out = Command::new("git")
+    let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let hooks = if cfg!(windows) {
+        "core.hooksPath=nul"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
+    let mut cmd = Command::new("git");
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(k);
+    }
+    let out = cmd
         .args([
             "-c",
             "user.name=t",
@@ -54,14 +73,12 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
             "-c",
             "init.defaultBranch=main",
             "-c",
-            "core.hooksPath=/dev/null",
+            hooks,
         ])
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()?;
     if !out.status.success() {
         return Err(format!(
