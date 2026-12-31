@@ -5233,7 +5233,7 @@ impl HarnessSession for GatedHarness {
                 "unwind the actor in a submission"
             );
             verdict?;
-            if self.local_ack {
+            if self.local_ack || self.start_was_refused(turn) {
                 return Ok(());
             }
         }
@@ -26290,6 +26290,127 @@ async fn lose_a_saved_start(exits: bool, codex: bool) {
             "{again:?}"
         );
     }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Codex says yes to `attempt` and refuses the turn: the adapter sends these two events for an
+/// error answer to `turn/start`, and no `InputSettled`. `early`: they come before Fleet handles the
+/// yes. Else the message counts as given first (`given`).
+async fn refuse_start(rig: &Rig, attempt: DispatchAttempt, early: bool, given: impl Fn() -> bool) {
+    use fleet_core::event::{EventKind, Provenance, TurnOutcome};
+
+    let (session, turn) = (attempt.session, attempt.turn);
+    assert!(!given(), "the message waits until the yes");
+    *rig.probe.refused_start.get().unwrap().lock() = Some(turn);
+    let refuse = async || {
+        let (sink, provenance) = (rig.probe.sink(session), Provenance::Human);
+        let started = EventKind::TurnStarted { turn, provenance };
+        sink.emit(started).await.unwrap();
+        let (message, retryable) = ("thread busy".into(), false);
+        let end = TurnOutcome::Failed { message, retryable };
+        sink.emit_turn_end(turn, end, None, false).await.unwrap();
+        rig.turn_ended(session, turn).await;
+    };
+    if early {
+        refuse().await;
+    }
+    attempt.reply.send(Ok(())).unwrap();
+    wait_for("it counts as given", async || given().then_some(())).await;
+    if !early {
+        refuse().await;
+    }
+}
+
+/// A text of the person read `queued`, and Codex refuses its turn after the yes. The chat has the
+/// whole text in one notice, and Fleet does not send it again.
+#[tokio::test]
+async fn a_queued_text_refused_after_the_yes_is_in_the_chat() {
+    for early in [false, true] {
+        let (rig, [_, child, holder], mut attempts) = Box::pin(queue_rig_with(true)).await;
+        let options = fleet_protocol::request::SendOptions::default();
+        queue_texts(&rig, child, &["first\ntext"], &options).await;
+        release_retry_holder(&rig, holder).await;
+        let attempt = retry_dispatch(&mut attempts).await;
+        let key = (child, attempt.turn);
+        let given = || !rig.inner().unsent.lock().contains_key(&key);
+        Box::pin(refuse_start(&rig, attempt, early, given)).await;
+        drain_broker_events(rig.inner()).await;
+        let codes = ["queued_send_not_sent", "held_turn_not_sent"];
+        let told = stored_notices(&rig, child, &codes).await;
+        assert_eq!(told.len(), 1, "early {early}: {told:?}");
+        assert_eq!(told[0].1.split_once("\n\n").unwrap().1, "first\ntext");
+        assert!(attempts.try_recv().is_err(), "the text went a second time");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+/// The same for waiting mail, for a message to an idle session, and for a text of the person that
+/// has mail in front of it. A turn that ran and failed later has no notice.
+#[tokio::test]
+async fn a_start_refused_after_the_yes_is_told_one_time() {
+    const NO_VERDICT: &str = "CREATE TRIGGER no_verdict
+        BEFORE UPDATE ON broker_delivery_turn_owners WHEN OLD.phase = 'submitting' AND NEW.phase = 'running'
+        BEGIN SELECT RAISE(ABORT, 'no verdict'); END;";
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    rig.probe.refused_start.get_or_init(Arc::default);
+    rig.probe.no_fork.store(true, Ordering::Relaxed);
+    let sender = Box::pin(rig.root()).await;
+    let codes = ["held_turn_not_sent", "delivery_unknown"];
+    for case in 0..9 {
+        let way = ["mail", "direct", "person", "!fail late", "error"][case / 2];
+        let early = case % 2 == 1;
+        eprintln!("{way}, early {early}");
+        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let kernel = Arc::clone(&rig.kernel);
+        let sent = if way == "direct" {
+            let host = kernel.broker.tool_host(sender);
+            let args = json!({"to": root, "message": way});
+            tokio::spawn(async move {
+                let ctx = ToolCallCtx::default();
+                !host.call(ctx, "fleet_send_message", args).await.is_error
+            })
+        } else if way == "person" || way == "error" {
+            queue_peer_mail(&rig, root, "a rider");
+            tokio::spawn(async move {
+                let (ctx, input) = (RequestCtx::internal(), TurnInput::text(way));
+                kernel.sessions.send_turn(&ctx, root, input).await.is_ok()
+            })
+        } else {
+            guarded_mail(&rig, root, sender, way);
+            rig.inner().spawn_mail(root, false);
+            tokio::spawn(async { true })
+        };
+        let attempt = retry_dispatch(&mut attempts).await;
+        let (ran, error) = (way == "!fail late", way == "error");
+        if error {
+            // The start went out, but its sender reads an error: the store did not take the verdict.
+            let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+            db.execute_batch(NO_VERDICT).unwrap();
+        }
+        if ran {
+            // The agent has it, and its turn fails later.
+            attempt.reply.send(Ok(())).unwrap();
+            rig.turn_ended(root, attempt.turn).await;
+        } else {
+            let given = || sent.is_finished() && mail_queue(&rig, root).is_empty();
+            Box::pin(refuse_start(&rig, attempt, early, given)).await;
+        }
+        assert_eq!(sent.await.unwrap(), !error, "{way}");
+        let told = stored_notices(&rig, root, &codes).await;
+        assert_eq!(told.len(), usize::from(!ran && !error), "{way}: {told:?}");
+        if way == "person" {
+            // Without the mail that went in front of it.
+            assert_eq!(told[0].1.split_once("\n\n").unwrap().1, "person");
+        }
+    }
+    let told = Box::pin(all_mail_notices(&rig, sender)).await;
+    let lost = ["(mail)", "(mail)", "(direct)", "(direct)"];
+    assert_eq!(told.len(), lost.len(), "{told:?}");
+    for ((code, line), words) in told.iter().zip(lost) {
+        assert_eq!(code, "held_turn_not_sent");
+        assert!(line.contains(words), "{line}");
+    }
+    assert!(attempts.try_recv().is_err(), "a message went again");
     Box::pin(rig.kernel.shutdown()).await;
 }
 

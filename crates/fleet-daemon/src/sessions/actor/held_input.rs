@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fleet_core::event::{ContentBlock, Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::model::HarnessKind;
 use fleet_core::session_credential::cut_end;
 use fleet_core::{ItemId, SessionId, TurnId};
 use fleet_protocol::request::SendOptions;
@@ -202,6 +203,26 @@ impl Actor {
                 applied,
             });
         true
+    }
+
+    /// Keeps the text of a start that nobody holds, until the chat shows it or its turn ends.
+    pub(super) fn keep_start(&mut self, turn: TurnId, from: &Provenance, input: &TurnInput) {
+        if self.live.row.lock().harness.kind == HarnessKind::Acp {
+            return; // Its mail has a receipt. A direct text to it is a known limit.
+        }
+        let text = HeldText::of(input, from, self.id);
+        // The start of a plan has only words of Fleet, and a notice of its own.
+        if !matches!(&text, HeldText::Whole(text, 0, _) if text.is_empty()) {
+            self.held_text.insert(turn, text);
+        }
+    }
+
+    /// The turn or the session ended: tells the text of the start, unless the harness took it.
+    pub(super) async fn settle_start(&mut self, turn: TurnId) {
+        let accepted = self.accepted_start.take_if(|(id, _)| *id == turn);
+        if accepted.is_some_and(|(_, held)| held || self.held_text.contains_key(&turn)) {
+            Box::pin(self.settle_held_start(turn)).await;
+        }
     }
 
     /// The start of `turn` went out. The copy of a whole text keeps the charge of its message.

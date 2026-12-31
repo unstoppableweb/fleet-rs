@@ -1472,6 +1472,7 @@ that message. A refused start cancels later holds with a notice for each.
 
 The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
 It also names a steer that the agent did not confirm, or a Claude prompt that still waited when claude ended; `steer_dropped` names one that the agent refused or cancelled. Fleet does not send it again.
+Codex can refuse a turn after `fleet session send` said that it started. The chat then does not have the message, but a `held_turn_not_sent` notice with it: whole for a person. A session that sent it gets a notice with its first words.
 If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
 A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet

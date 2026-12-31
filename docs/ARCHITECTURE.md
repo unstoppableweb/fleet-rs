@@ -1980,6 +1980,17 @@ daemon restart without a persisted counter or deleted-child records.
     chat does not show it, else the first words. A session that sent the steer gets
     its own notice. The notice in the chat has the turn of the steer, so a fork copies it
     only with that turn. Fleet never sends a steer again.
+  - *A lost start.* Codex can refuse a `turn/start` after the start call returned: the
+    sender reads "started" or "queued", and the chat has no user message. So the actor
+    keeps the text of each start whose sender does not read the end of the turn: a text
+    of a person, a message to an idle session, and queued mail (`keep_start`). When the turn or the
+    session ends, it asks for the same verdict as for a held message and tells a loss
+    one time, in the same words. A turn that the agent took gives no notice, also when it fails
+    later. The text is one for each session, outside the pool of held messages, at
+    most as large as one input, until the chat shows it or the turn ends. A run of a
+    delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
+    A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
+    and it is never shown as a part of that text.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
