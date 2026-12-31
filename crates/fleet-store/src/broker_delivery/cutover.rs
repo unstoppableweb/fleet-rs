@@ -470,15 +470,15 @@ pub async fn recover_held_followups(store: &Store) -> Result<()> {
 
 /// Before recovery changes a session, the start writes for each run that the restart cut who tells
 /// its parent. Recovery continues a delegate only for a turn that its row still owes. In each other
-/// case the report itself is news, and it says if a follow-up for the delegate is lost: the journal
-/// still has it as `held`. A report from `since` or before is of an earlier restart.
+/// case the report itself is news, and it says if follow-ups for the delegate are lost: the journal
+/// still has them as `held`. A report from `since` or before is of an earlier restart.
 pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
     conn.prepare_cached(
         "UPDATE broker_delivery_generations INDEXED BY broker_delivery_unread
          SET data = json_set(data, '$.results[#-1].reason', iif(EXISTS (
              SELECT 1 FROM broker_delivery_owner_operations
              WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held'
-         ), 'daemon_restarted_unsent', 'daemon_restarted_left'))
+         ), 'daemon_restarted_left_unsent', 'daemon_restarted_left'))
          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
            AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
            AND data ->> '$.results[#-1].finished_at' > ?1

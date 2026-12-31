@@ -83,8 +83,9 @@ cannot grant consent or change an extension mode.
    agent showed a turn. Its notice starts your turn if you were idle. Read what it did, and send it a
    message to continue it if its session is kept. In rare cases, after an error at the start of
    Fleet, such a notice can come for a run that went on: look at `fleet_delegates` first.
-   `daemon_restarted_unsent` means the same, and that the delegate did not get the last
-   follow-up: Fleet does not keep its text, so send the follow-up again if you still need it.
+   `daemon_restarted_left_unsent` means the same, and that the delegate did not get the
+   follow-ups that still waited for it (one or more): Fleet does not keep their text, so send each of
+   them again if you still need it. One sentence is for all of them, also for those of another sender.
    You read this only of your own delegates, and not if Fleet continues the delegate by itself or
    if it waited for its own delegates: then look for the `followup_requires_new_request` notice.
    When a restarted delegate's session has ended (for example, an agent that
@@ -544,7 +545,7 @@ help. A settled delegation carries a `reason` such as `stopped_by_parent`,
 `ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_again`,
 `daemon_restarted_waiting` or
 `launch_failed: ...`. After a restart, `fleet_delegate_output` can also give
-`daemon_restarted_left`, `daemon_restarted_unsent` or `daemon_restarted_not_started` for a
+`daemon_restarted_left`, `daemon_restarted_left_unsent` or `daemon_restarted_not_started` for a
 delegate that `fleet_delegates` lists with `daemon_restarted`.
 
 ## Patterns

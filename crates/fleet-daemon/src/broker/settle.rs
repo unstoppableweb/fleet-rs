@@ -67,8 +67,8 @@ pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
 pub(super) const DAEMON_RESTARTED_NOT_STARTED: &str = "daemon_restarted_not_started";
 /// Only in the report of a cut delegate that had no turn for recovery to continue.
 pub(super) const DAEMON_RESTARTED_LEFT: &str = "daemon_restarted_left";
-/// As `DAEMON_RESTARTED_LEFT`, for a delegate that did not get a follow-up.
-pub(super) const DAEMON_RESTARTED_UNSENT: &str = "daemon_restarted_unsent";
+/// As `DAEMON_RESTARTED_LEFT`, for a delegate that did not get one or more follow-ups.
+pub(super) const DAEMON_RESTARTED_LEFT_UNSENT: &str = "daemon_restarted_left_unsent";
 /// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
 pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
 /// Rows read per store query while recovering; recovery pages through all.
@@ -3684,7 +3684,10 @@ impl Inner {
                         && (sessions.ended_for_restart(&row)
                             || row.state == SessionState::Stopped
                                 && (super::notice::because(&entry, DAEMON_RESTARTED_LEFT)
-                                    || super::notice::because(&entry, DAEMON_RESTARTED_UNSENT)))
+                                    || super::notice::because(
+                                        &entry,
+                                        DAEMON_RESTARTED_LEFT_UNSENT,
+                                    )))
                     {
                         ended.insert((entry.child, entry.generation));
                     }

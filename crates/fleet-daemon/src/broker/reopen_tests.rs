@@ -38036,17 +38036,18 @@ async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
     }
 }
 
-/// The words for a delegate whose follow-up the restart lost.
+/// The words for a delegate whose follow-ups the restart lost.
 const LOST: &str = "was interrupted before it finished: the daemon restarted, run 2; its session is \
     kept: call fleet_delegate_message to continue it, or fleet_delegate_output to see how far it \
-    got. It did not get the last follow-up, and Fleet does not keep the text: send the follow-up \
-    again if you still need it";
+    got. It did not get the follow-ups that still waited for it (one or more), and Fleet does not \
+    keep their text: send each of them again if you still need it";
 
 /// A follow-up waits in the queue of a full tree when Fleet stops or crashes. The idle tab reads one
-/// time that it did not go, its chat has one notice, and nothing sends it. The session of the
+/// time that it did not go, its chat has a notice for each, and nothing sends it. The session of the
 /// delegate can have ended: it cannot resume, or a stop stored that and Fleet crashed directly after.
 /// `opens`: it has its place, and Fleet stops while its parked delegate opens. A person's text to a
 /// parked tab meets the same stop: no report tells of it, so recovery still continues that tab.
+/// `crash`: a second follow-up joins the first, and the one sentence is for both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
     for case in ["crash", "stop", "opens", "no resume", "stopped"] {
@@ -38080,6 +38081,10 @@ async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
         }
         let sent = follow_up(&rig, tab, child, "never sent").await;
         assert_eq!(sent["delivery"] == "queued_for_slot", !opens, "{sent}");
+        if case == "crash" {
+            let more = follow_up(&rig, tab, child, "never sent, too").await;
+            assert_eq!(more["delivery"], "merged_into_queued_task", "{more}");
+        }
         rig.inner().persist.flush().await;
         if opens {
             futures::future::try_join_all(opening).await.unwrap();
@@ -38109,7 +38114,7 @@ async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
             story_turn_over(&rig, other, next.turn).await;
             rig.actor_idle(other).await;
         }
-        wait_for_unsent(&rig, tab, 1).await;
+        wait_for_unsent(&rig, tab, 1 + usize::from(case == "crash")).await;
         let ended = "was interrupted before it finished: the daemon restarted, run 2; its session has ended";
         let line = [LOST, ended][usize::from(matches!(case, "no resume" | "stopped"))];
         Box::pin(told_once(rig, tab, child, line)).await;
@@ -38126,7 +38131,7 @@ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
     Box::pin(next_daemon(&mut rig, Some(&copy))).await;
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await;
-    let lost = told[0].contains("did not get the last follow-up");
+    let lost = told[0].contains("did not get the follow-ups");
     assert_eq!(lost, line == LOST, "{told:?}");
     let line = format!("({child}) {line}");
     assert_eq!(told[0].matches(&line).count(), 1, "{line}: {told:?}");

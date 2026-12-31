@@ -54,7 +54,7 @@ use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
     CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_LEFT,
-    DAEMON_RESTARTED_NOT_STARTED, DAEMON_RESTARTED_UNSENT, DAEMON_RESTARTED_WAITING, Outcome,
+    DAEMON_RESTARTED_LEFT_UNSENT, DAEMON_RESTARTED_NOT_STARTED, DAEMON_RESTARTED_WAITING, Outcome,
     REFUSED,
 };
 use super::state::{
@@ -130,7 +130,7 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
             || because(e, DAEMON_RESTARTED_AGAIN)
             || because(e, DAEMON_RESTARTED_ENDED)
             || because(e, DAEMON_RESTARTED_LEFT)
-            || because(e, DAEMON_RESTARTED_UNSENT)
+            || because(e, DAEMON_RESTARTED_LEFT_UNSENT)
             || because(e, DAEMON_RESTARTED_NOT_STARTED))
 }
 
@@ -202,10 +202,10 @@ fn line(e: &NoticeEntry) -> String {
         if because(e, DAEMON_RESTARTED_WAITING) {
             s.push_str(". Stored reports of its delegates come first in its next turn");
         }
-        if because(e, DAEMON_RESTARTED_UNSENT) {
+        if because(e, DAEMON_RESTARTED_LEFT_UNSENT) {
             s.push_str(
-                ". It did not get the last follow-up, and Fleet does not keep the text: send the \
-                 follow-up again if you still need it",
+                ". It did not get the follow-ups that still waited for it (one or more), and Fleet \
+                 does not keep their text: send each of them again if you still need it",
             );
         }
     } else {
