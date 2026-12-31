@@ -1288,7 +1288,6 @@ async fn focus_restores_both_codex_upserts() {
 async fn focus_late_proof_without_an_item_releases_the_budget() {
     use fleet_core::ItemId;
     use fleet_core::event::Item;
-    use fleet_daemon::sessions::focus::NOTE;
 
     let probe = Arc::new(Probe {
         mcp_http: true,
@@ -1349,7 +1348,8 @@ async fn focus_late_proof_without_an_item_releases_the_budget() {
                 role: Role::User,
                 content: vec![
                     ContentBlock::Text { text: original },
-                    ContentBlock::Text { text: NOTE.into() },
+                    // Only the restored original takes this block out.
+                    ContentBlock::Text { text: "x".into() },
                 ],
             },
             order: None,

@@ -446,9 +446,10 @@ pub fn split_held(mut content: &[ContentBlock]) -> (String, &[ContentBlock]) {
     (held, content)
 }
 
-/// `item` as its sender wrote it: a user item loses the Focus Mode note, which
-/// is a block of its own (Codex puts files after it) or the end of a steered
-/// report. A block that is alone stays: it is a person's own text.
+/// `item` without the Focus Mode note, which is the last text of a user item
+/// (Codex puts files after it) or the end of a steered report. A person's note
+/// stays when it is alone or has a text after it. Their own text that looks
+/// like such a report loses the note too: one block cannot tell the two apart.
 #[must_use]
 pub fn without_focus_note(mut item: Item) -> Item {
     if let ItemBody::Message {
@@ -457,14 +458,13 @@ pub fn without_focus_note(mut item: Item) -> Item {
     } = &mut item.body
     {
         if let [ContentBlock::Text { text }] = content.as_mut_slice() {
-            if text.starts_with(HELD_NOTICE_MARK)
-                && let Some(report) = text.strip_suffix(FOCUS_NOTE)
-            {
-                text.truncate(report.trim_end().len());
+            let report = text.strip_suffix(FOCUS_NOTE).unwrap_or_default();
+            if report.starts_with(HELD_NOTICE_MARK) && report.ends_with("\n\n") {
+                text.truncate(report.len() - 2);
             }
-        } else if let Some(at) = content
-            .iter()
-            .rposition(|b| matches!(b, ContentBlock::Text { text } if text == FOCUS_NOTE))
+        } else if let Some((at, ContentBlock::Text { text })) =
+            (content.iter().enumerate()).rfind(|(_, b)| matches!(b, ContentBlock::Text { .. }))
+            && text == FOCUS_NOTE
         {
             content.remove(at);
         }
@@ -766,7 +766,11 @@ mod tests {
         let file = ContentBlock::resource("file:///a.txt");
         let report = format!("{HELD_NOTICE_MARK}\ndone");
         let noted = |t: &str| text(&format!("{t}\n\n{FOCUS_NOTE}"));
+        let quoted = vec![hi.clone(), note.clone(), hi.clone()];
+        let one_break = text(&format!("{report}\n{FOCUS_NOTE}"));
         for (content, want) in [
+            (quoted.clone(), quoted),
+            (vec![one_break.clone()], vec![one_break]),
             (vec![hi.clone(), note.clone(), file.clone()], vec![hi, file]),
             (vec![note.clone(), note.clone()], vec![note.clone()]),
             (vec![note.clone()], vec![note]),
