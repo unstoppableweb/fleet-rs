@@ -128,9 +128,13 @@ impl Rig {
         let Ok(entries) = std::fs::read_dir(self.dir(session)) else {
             return Vec::new();
         };
+        #[cfg(not(windows))]
+        let keep = |e: &std::fs::DirEntry| e.path().is_file();
+        #[cfg(windows)]
+        let keep = |e: &std::fs::DirEntry| e.path().is_file() && e.file_name() != ".staged.lock";
         let mut names: Vec<String> = entries
             .flatten()
-            .filter(|e| e.path().is_file() && e.file_name() != ".staged.lock")
+            .filter(keep)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
@@ -254,10 +258,8 @@ async fn initial_prompt_checks_references_and_copies_files_before_dispatch() {
     let protected = rig.home.join("synthetic-protected");
     std::fs::write(&protected, b"fixture").unwrap();
     let mut request = create_req(rig.files.path(), None);
-    request.initial_prompt = Some(TurnInput::blocks(vec![ContentBlock::resource(format!(
-        "file://{}",
-        protected.display()
-    ))]));
+    let uri = url::Url::from_file_path(&protected).unwrap().to_string();
+    request.initial_prompt = Some(TurnInput::blocks(vec![ContentBlock::resource(uri)]));
     let result = rig
         .kernel
         .sessions
@@ -369,8 +371,13 @@ async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
         .collect();
     assert_eq!(attached.len(), 2);
     let (path, image) = &attached[0];
-    let actual = Path::new(path.as_ref()).canonicalize().unwrap();
-    assert_eq!(actual, dir.join("screen-shot-1.png"));
+    #[cfg(not(windows))]
+    assert_eq!(Path::new(path.as_ref()), dir.join("screen-shot-1.png"));
+    #[cfg(windows)]
+    {
+        let actual = Path::new(path.as_ref()).canonicalize().unwrap();
+        assert_eq!(actual, dir.join("screen-shot-1.png"));
+    }
     assert_eq!(
         (
             image.name.as_str(),
@@ -612,8 +619,11 @@ async fn promotion_contract_batch_refusal() {
     let id = rig.create(None).await.id;
     let source = rig.file("sample", b"original");
     let dir = rig.dir(id);
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(".operations"), b"occupied").unwrap();
+    #[cfg(windows)]
+    std::fs::remove_file(rig.stage(id, "init", vec![0]).await.unwrap().path).unwrap();
+    write_private(&dir.join(".operations"), b"occupied");
     let result = rig
         .send(
             id,
@@ -668,7 +678,7 @@ async fn promotion_undo_uses_the_prepared_entries() {
     for leaf in ["copy", "note"] {
         let path = dir.join(leaf);
         std::fs::rename(&path, path.with_extension("saved")).unwrap();
-        std::fs::write(path, b"other").unwrap();
+        write_private(&path, b"other");
     }
     let result = store.undo(undo).await;
     for leaf in ["copy", "note"] {
@@ -975,7 +985,7 @@ async fn cleanup_keeps_other_names() {
         let dir = store.session_dir(id);
         let kept = [file.with_file_name("other name"), dir.join("other name")];
         for path in &kept {
-            std::fs::write(path, [2]).unwrap();
+            write_private(path, &[2]);
         }
         // A stored name that cannot be opened as a file.
         std::fs::create_dir(file.with_file_name("blocked")).unwrap();
@@ -1067,14 +1077,14 @@ async fn a_folder_that_goes_takes_no_send() {
     assert!(!note.exists() && LOCKED.load(Ordering::Relaxed));
 }
 
-// NTFS forbids renaming a directory while a handle to it is open.
+// Windows pins the open directory handle without FILE_SHARE_DELETE during the sweep.
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_session_snapshot() {
     check_cleanup_snapshot(false).await;
 }
 
-// NTFS forbids renaming a directory while a handle to it is open.
+// Windows pins the open directory handle without FILE_SHARE_DELETE during the sweep.
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_root_snapshot() {

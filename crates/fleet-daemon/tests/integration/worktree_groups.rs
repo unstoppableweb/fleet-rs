@@ -1441,12 +1441,14 @@ async fn interrupted_grouped_create_recovery_leaves_group() -> TestResult {
     loop {
         match std::fs::remove_dir_all(&creating.path) {
             Ok(()) => break,
-            Err(err)
-                if cfg!(windows)
-                    && err.raw_os_error() == Some(32)
-                    && std::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            Err(err) if cfg!(windows) && err.raw_os_error() == Some(32) => {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(err.into());
+                };
+                tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+                if std::time::Instant::now() >= deadline {
+                    return Err(err.into());
+                }
             }
             Err(err) => return Err(err.into()),
         }
