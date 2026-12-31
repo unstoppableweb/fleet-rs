@@ -596,6 +596,15 @@ impl RemoteService {
         self.inner.lock().messaging.clone()
     }
 
+    #[cfg(all(
+        test,
+        feature = "ext-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) async fn reset_test_root_import(&self) {
+        *self.slack_imported.lock().await = false;
+    }
+
     async fn import_slack_roots(&self) -> fleet_store::Result<bool> {
         let mut imported = self.slack_imported.lock().await;
         if !*imported {

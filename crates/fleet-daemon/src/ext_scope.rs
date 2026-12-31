@@ -27,6 +27,10 @@ mod state;
 pub(crate) use queue::Queue;
 pub(crate) use run::Audit;
 
+const REFUSED: ExtensionOutcome = ExtensionOutcome::Refused {
+    outside_input: false,
+};
+
 const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7cb107e19526";
 
 #[derive(Clone, Copy)]
@@ -34,6 +38,7 @@ struct Target {
     id: SessionId,
     deadline: Instant,
     binding: Binding,
+    explain: bool,
 }
 
 /// The caller kind and the live session that a tool call is bound to.
@@ -53,6 +58,7 @@ impl Target {
         ctx: &RequestCtx,
         retry: &mut ToolRetry,
         epoch: Option<u64>,
+        marked: bool,
         action: impl FnOnce(bool) -> Option<T>,
     ) -> Result<Option<ServiceResult<T>>, ToolBusy> {
         let bound = self.binding;
@@ -94,6 +100,12 @@ impl Target {
                 }
                 if granted && epoch.is_none_or(|seen| !kernel.reach.authority_settled(seen)) {
                     return Ok(None);
+                }
+                if marked != self.explain {
+                    if let Some(reason) = &ctx.outside_input_refusal {
+                        reason.store(granted && marked, Ordering::Relaxed);
+                    }
+                    return Err(refused());
                 }
                 action(granted).map(Some).ok_or_else(refused)
             },
@@ -247,18 +259,16 @@ impl Kernel {
         }
         let (id, person) = match (&ctx.caller, requested) {
             (Caller::Person, _) if !ctx.is_direct_person() || !ctx.direct_proof => {
-                return Err(ExtensionOutcome::Refused);
+                return Err(REFUSED);
             }
             (Caller::Session(_), _) if ctx.client.kind != fleet_protocol::ClientKind::Cli => {
-                return Err(ExtensionOutcome::Refused);
+                return Err(REFUSED);
             }
             (Caller::Person, Some(id)) => (id, true),
             (Caller::Person, None) => return Err(ExtensionOutcome::MissingSession),
             (Caller::Session(_), Some(_)) => return Err(ExtensionOutcome::SessionOverride),
-            (Caller::Session(agent), None) => {
-                (agent.session.ok_or(ExtensionOutcome::Refused)?, false)
-            }
-            _ => return Err(ExtensionOutcome::Refused),
+            (Caller::Session(agent), None) => (agent.session.ok_or(REFUSED)?, false),
+            _ => return Err(REFUSED),
         };
         let limit = if discovery { 5_000 } else { 60_000 };
         let ms = ctx.meta.deadline_ms.unwrap_or(limit).min(limit);
@@ -272,7 +282,7 @@ impl Kernel {
             .map_err(|_| ExtensionOutcome::Busy)?
             .map_err(|error| match error.code {
                 ErrorCode::Unavailable => ExtensionOutcome::Busy,
-                _ => ExtensionOutcome::Refused,
+                _ => REFUSED,
             })?;
         if Instant::now() >= deadline {
             return Err(ExtensionOutcome::Busy);
@@ -280,6 +290,7 @@ impl Kernel {
         Ok(Target {
             id,
             deadline,
+            explain: false,
             binding: Binding {
                 root,
                 process,
@@ -366,11 +377,13 @@ impl Kernel {
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
             let (_lock, marked) = ready!(budget(origin(cx), cx)).ok_or_else(queue::busy)?;
-            if !matches!(marked, Ok(false)) {
+            let Ok(Some(marked)) = marked else {
                 return Poll::Ready(Err(refused()));
-            }
+            };
             retry.poll(cx, refused, |retry, _| {
-                target.check(self, ctx, retry, Some(epoch), Some).map(Some)
+                target
+                    .check(self, ctx, retry, Some(epoch), marked, Some)
+                    .map(Some)
             })
         })
         .await
@@ -573,13 +586,14 @@ impl CallerCheck<'_> {
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
             let (_lock, marked) = ready!(budget(origin(cx), cx)).ok_or(WorkerError::Busy)?;
-            if !matches!(marked, Ok(false)) {
+            let Ok(Some(marked)) = marked else {
                 return Poll::Ready(Err(denied.clone()));
-            }
+            };
+            let target = self.target;
             #[cfg(test)]
             tests::ROOT_CHECKED.signal(self.target.id);
             let checked = retry.poll(cx, refused, |retry, cx| {
-                self.target.check(self.kernel, ctx, retry, epoch, |grant| {
+                target.check(self.kernel, ctx, retry, epoch, marked, |grant| {
                     let Some(gate) = self.scope.gate.try_lock() else {
                         if released.as_mut().poll(cx).is_ready() {
                             released.set(self.scope.released.notified());

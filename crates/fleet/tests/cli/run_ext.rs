@@ -258,6 +258,38 @@ async fn checklist_notice_says_that_saving_is_not_available() {
 }
 
 #[tokio::test]
+async fn outside_input_refusal_explains_how_to_start_over() {
+    let message = "Fleet refuses extension calls in chats marked as having outside input. Ask the person to start a new chat in the Fleet app.";
+    for json in [false, true] {
+        let args = if json {
+            &[&["--json"], CALL].concat()[..]
+        } else {
+            CALL
+        };
+        let answer = json!({"kind":"refused","outside_input":true});
+        let output = run_scripted_cli(args, [(call(), reply(&answer))]).await;
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(output.stdout, b"");
+        if json {
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let lines: Vec<Value> = stderr
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    json!({"code":0,"message":WARNING}),
+                    json!({"code":4,"message":message})
+                ]
+            );
+        } else {
+            assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+        }
+    }
+}
+
+#[tokio::test]
 async fn typed_failures_have_fixed_diagnostics() {
     for (kind, code, message) in [
         ("invalid_input", 2, INVALID),

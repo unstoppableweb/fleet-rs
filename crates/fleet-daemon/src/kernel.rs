@@ -58,6 +58,7 @@ use crate::sessions::SessionManager;
 use crate::setting_sources::SettingSourcesService;
 use crate::watch_source::{FsWatchSource, WatchSource};
 use crate::worktrees::WorktreeService;
+use crate::worktrees::ledger::KeyGuard;
 
 #[cfg(any(windows, test))]
 const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -726,7 +727,7 @@ impl LocalReadGuard {
             let mut _lock = None;
             if let Some(check) = &mut origin {
                 let (lock, marked) = ready!(check(cx));
-                if marked.map_err(|_| Self::github_refused())? {
+                if marked.map_err(|_| Self::github_refused())? != Some(false) {
                     let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
                     let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
                     return Poll::Ready(Ok(Err(error)));
@@ -869,15 +870,14 @@ impl Kernel {
     pub(crate) fn root_check(
         remote: Arc<crate::canopy::remote::RemoteService>,
         root: SessionId,
-    ) -> impl FnMut(&mut Context<'_>) -> Poll<(crate::worktrees::ledger::KeyGuard, ServiceResult<bool>)>
-    {
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<(KeyGuard, ServiceResult<Option<bool>>)> {
         let mut pending = None;
         move |cx| {
             let check = pending.get_or_insert_with(|| {
                 let remote = Arc::clone(&remote);
                 Box::pin(async move {
                     let lock = remote.root_lock(root).await;
-                    (lock, remote.is_external_root(root).await)
+                    (lock, remote.root_mark(root).await)
                 })
             });
             let result = ready!(check.as_mut().poll(cx));

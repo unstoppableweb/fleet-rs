@@ -12590,6 +12590,13 @@ one caller kind to one session ID, process identity and live generation.
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
+For a tool call refused before invocation, `kind: "refused"` can include
+`outside_input: true`. Only a confirmed mark and a verified caller with a
+tool grant qualify. Check both again at the first response byte. Otherwise
+send the generic refusal, including when the origin is unknown or unreadable.
+Older peers omit or ignore the flag. The CLI asks the person to start a new
+chat in the Fleet app (exit 4).
+
 Recheck the original binding after the package read, at dispatch and when
 accepting the reply. A reopened session cannot take over an earlier call.
 Check the target even if another session changes its permissions. A loss of

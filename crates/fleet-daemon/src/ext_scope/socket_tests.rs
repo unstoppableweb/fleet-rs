@@ -320,7 +320,7 @@ async fn extension_request_span_identifies_the_request_without_its_arguments() {
     let mut wire = lab.person(Codec::Json, ClientKind::Cli).await;
     assert_eq!(
         wire.request(Some(SessionId::new()), probe_call()).await,
-        ExtensionOutcome::Refused
+        REFUSED
     );
     drop(capture);
     let log = fs::read_to_string(path).unwrap();
@@ -368,15 +368,13 @@ impl Wire {
         self.send(ClientMessage::Request(request)).await;
         match self.response(7).await {
             Ok(ResponseBody::ExtensionOutcome(outcome)) => outcome,
-            Err(error) if !self.advertised && error.code == ErrorCode::Unauthorized => {
-                ExtensionOutcome::Refused
-            }
+            Err(error) if !self.advertised && error.code == ErrorCode::Unauthorized => REFUSED,
             _ => panic!("expected an extension outcome"),
         }
     }
 
     async fn refused(&mut self, session: Option<SessionId>) {
-        self.reject(session, ExtensionOutcome::Refused).await;
+        self.reject(session, REFUSED).await;
     }
 
     async fn reject(&mut self, session: Option<SessionId>, expected: ExtensionOutcome) {
@@ -672,15 +670,92 @@ async fn an_external_mark_on_the_session_or_its_root_blocks_requests() {
         rig.kernel.sessions.set_extension_test_root(rig.id, root);
         remote.mark_external_root(root).await.unwrap();
         for codec in CODECS {
-            lab.agent(codec).await.refused(None).await;
-            lab.person(codec, ClientKind::Cli)
-                .await
-                .refused(Some(rig.id))
-                .await;
+            for (mut wire, session) in [
+                (lab.agent(codec).await, None),
+                (lab.person(codec, ClientKind::Cli).await, Some(rig.id)),
+            ] {
+                for action in [ExtensionAction::List, tools()] {
+                    assert_eq!(wire.request(session, action).await, REFUSED);
+                }
+                let reply = wire.request(session, probe_call()).await;
+                assert_eq!(
+                    serde_json::to_value(reply).unwrap(),
+                    json!({"kind":"refused","outside_input":true})
+                );
+            }
         }
     }
     assert!(rig.kernel.queue().workers.get().is_none());
     lab.finish().await;
+}
+
+#[tokio::test]
+async fn outside_input_requires_a_grant() {
+    let lab = Lab::new(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+    install_probe(&lab.rig).await;
+    let id = lab.rig.id;
+    lab.rig
+        .kernel
+        .remote_control()
+        .mark_external_root(id)
+        .await
+        .unwrap();
+    for codec in CODECS {
+        lab.person(codec, ClientKind::Cli)
+            .await
+            .refused(Some(id))
+            .await;
+        lab.agent(codec).await.refused(None).await;
+    }
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn outside_input_is_not_reported_for_unknown_origin() {
+    let lab = Lab::ready().await;
+    let kernel = &lab.rig.kernel;
+    let remote = kernel.remote_control();
+    remote.mark_external_root(lab.rig.id).await.unwrap();
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::PutKv {
+            key: "remote.slack/fixture".into(),
+            value: b"[".to_vec(),
+        })
+        .await
+        .unwrap();
+    remote.reset_test_root_import().await;
+    assert_eq!(remote.root_mark(lab.rig.id).await.unwrap(), None);
+    for codec in CODECS {
+        lab.agent(codec).await.refused(None).await;
+    }
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn outside_input_is_withheld_from_a_replaced_caller_at_first_byte() {
+    for codec in CODECS {
+        let lab = Lab::ready().await;
+        let mut wire = lab.agent(codec).await;
+        lab.rig
+            .kernel
+            .remote_control()
+            .mark_external_root(lab.rig.id)
+            .await
+            .unwrap();
+        let reply = pending(&lab, &mut wire, &FIRST_BYTE, own_call(), async |rig| {
+            rig.kernel.sessions.park(rig.id).await.unwrap();
+            rig.kernel
+                .sessions
+                .resume(&person(), rig.id, fleet_protocol::StopScope::Session)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(reply, REFUSED);
+        lab.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -739,7 +814,7 @@ async fn discovery_rechecks_even_an_empty_selection_before_release() {
                 if empty {
                     ExtensionOutcome::Busy
                 } else {
-                    ExtensionOutcome::Refused
+                    REFUSED
                 }
             );
             assert!(lab.rig.kernel.queue().workers.get().is_none());
@@ -857,7 +932,7 @@ async fn shutdown_preserves_a_refused_call_before_goodbye() {
         assert_eq!(reply.id, 1);
         assert_eq!(
             reply.result.unwrap(),
-            ResponseBody::ExtensionOutcome(ExtensionOutcome::Refused)
+            ResponseBody::ExtensionOutcome(REFUSED)
         );
         assert!(matches!(
             wire.recv().await,
@@ -922,7 +997,7 @@ async fn plan_before_invoke_refuses_but_before_release_withholds_the_answer() {
             assert_eq!(
                 outcome,
                 if count == 0 {
-                    ExtensionOutcome::Refused
+                    REFUSED
                 } else {
                     ExtensionOutcome::NotReleased
                 }
@@ -954,7 +1029,7 @@ async fn a_person_cannot_follow_a_reopen_on_the_socket() {
                 .unwrap();
         })
         .await;
-        assert_eq!(outcome, ExtensionOutcome::Refused);
+        assert_eq!(outcome, REFUSED);
         assert!(lab.rig.kernel.queue().workers.get().is_none());
         lab.finish().await;
     }
@@ -990,7 +1065,7 @@ async fn a_second_binding_before_invoke_prevents_execution() {
             PermissionMode::FullAccess,
         );
         release.send(()).unwrap();
-        assert_eq!(call.await, ExtensionOutcome::Refused);
+        assert_eq!(call.await, REFUSED);
         assert!(!INVOKES.lock().contains_key(&lab.rig.id));
         lab.finish().await;
     }
@@ -999,7 +1074,15 @@ async fn a_second_binding_before_invoke_prevents_execution() {
 #[tokio::test]
 async fn hosted_input_at_invoke_or_pending_socket_write_uses_the_bound_root() {
     for codec in CODECS {
-        for (gate, count) in [(&BEFORE_WRITE, 0), (&FIRST_BYTE, 1)] {
+        for (gate, count, expected) in [
+            (
+                &*BEFORE_WRITE,
+                0,
+                json!({"kind":"refused","outside_input":true}),
+            ),
+            (&*AFTER_WRITE, 1, json!({"kind":"unknown"})),
+            (&*FIRST_BYTE, 1, json!({"kind":"not_released"})),
+        ] {
             let lab = Lab::ready().await;
             lab.worker();
             let mut wire = lab.agent(codec).await;
@@ -1020,14 +1103,7 @@ async fn hosted_input_at_invoke_or_pending_socket_write_uses_the_bound_root() {
                 remote.mark_external_root(root).await.unwrap();
             })
             .await;
-            assert_eq!(
-                outcome,
-                if count == 0 {
-                    ExtensionOutcome::Refused
-                } else {
-                    ExtensionOutcome::NotReleased
-                }
-            );
+            assert_eq!(serde_json::to_value(outcome).unwrap(), expected);
             assert_eq!(
                 INVOKES.lock().remove(&lab.rig.id).unwrap_or_default(),
                 count
@@ -1097,7 +1173,7 @@ async fn a_partial_frame_finishes_without_a_second_response() {
         wire.send(ClientMessage::Request(next)).await;
         assert_eq!(
             wire.response(8).await.unwrap(),
-            ResponseBody::ExtensionOutcome(ExtensionOutcome::Refused)
+            ResponseBody::ExtensionOutcome(REFUSED)
         );
         assert_eq!(INVOKES.lock().remove(&lab.rig.id), Some(1));
         lab.finish().await;

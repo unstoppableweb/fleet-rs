@@ -1649,16 +1649,13 @@ async fn only_direct_clients_can_act_as_a_person() {
         if eligible {
             assert!(matches!(result, ExtensionOutcome::Extensions { .. }));
         } else {
-            assert_eq!(result, ExtensionOutcome::Refused, "{kind:?}");
-            assert_eq!(rig.run(&ctx, probe_call()).await, ExtensionOutcome::Refused);
+            assert_eq!(result, REFUSED, "{kind:?}");
+            assert_eq!(rig.run(&ctx, probe_call()).await, REFUSED);
         }
         let mut agent = rig.ctx();
         agent.client.kind = kind;
         if kind != ClientKind::Cli {
-            assert_eq!(
-                rig.run(&agent, ExtensionAction::List).await,
-                ExtensionOutcome::Refused
-            );
+            assert_eq!(rig.run(&agent, ExtensionAction::List).await, REFUSED);
         }
     }
     rig.kernel.shutdown().await;
@@ -1671,10 +1668,7 @@ async fn an_inherited_proof_is_not_a_person_for_extensions() {
     ctx.direct_proof = false;
     assert!(ctx.is_direct_person());
     assert!(refused(rig.selected(&ctx, Some(rig.id)).await));
-    assert_eq!(
-        rig.run(&ctx, ExtensionAction::List).await,
-        ExtensionOutcome::Refused
-    );
+    assert_eq!(rig.run(&ctx, ExtensionAction::List).await, REFUSED);
     rig.kernel.shutdown().await;
 }
 
@@ -1702,7 +1696,7 @@ async fn discovery_refuses_an_approval_retired_while_waiting_for_the_selection_l
         ExtensionOutcome::Busy,
         "a retired approval is not busy"
     );
-    assert_eq!(outcome, ExtensionOutcome::Refused);
+    assert_eq!(outcome, REFUSED);
     assert!(rig.kernel.queue().workers.get().is_none());
     rig.kernel.shutdown().await;
 }
@@ -1731,10 +1725,11 @@ async fn service_discovery_checks_selection_and_never_starts_a_worker() {
         &no_peer,
         &mut ToolRetry::default(),
         Some(epoch),
+        false,
         Some,
     );
     assert!(matches!(proof, Ok(Some(Err(error))) if error.code == ErrorCode::Unauthorized));
-    assert_eq!(rig.run(&no_peer, List).await, ExtensionOutcome::Refused);
+    assert_eq!(rig.run(&no_peer, List).await, REFUSED);
     install_probe(&rig).await;
     for ctx in [&person, &agent] {
         assert_eq!(
@@ -1765,10 +1760,10 @@ async fn service_discovery_checks_selection_and_never_starts_a_worker() {
     assert_eq!(rig.run(&agent, List).await, empty);
     enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
     release.send(()).unwrap();
-    assert_eq!(pending.await, ExtensionOutcome::Refused);
+    assert_eq!(pending.await, REFUSED);
     rig.lower().await;
     for action in [List, tools, probe_call()] {
-        assert_eq!(rig.run(&agent, action).await, ExtensionOutcome::Refused);
+        assert_eq!(rig.run(&agent, action).await, REFUSED);
     }
     assert!(rig.kernel.queue().workers.get().is_none());
     rig.kernel.shutdown().await;
@@ -1858,7 +1853,7 @@ async fn service_audits_results_without_input_or_unchecked_names() {
     let bad = ExtensionAction::Tools {
         extension: "unchecked-marker".into(),
     };
-    assert_eq!(rig.run(&ctx, bad).await, ExtensionOutcome::Refused);
+    assert_eq!(rig.run(&ctx, bad).await, REFUSED);
     let claim = SessionId::new();
     let mut unverified = person();
     unverified.caller = Caller::Unverified {
@@ -1872,7 +1867,7 @@ async fn service_audits_results_without_input_or_unchecked_names() {
         .kernel
         .run_extension(&person(), request.clone(), Some(Instant::now()))
         .await;
-    assert_eq!(outcome, ExtensionOutcome::Refused);
+    assert_eq!(outcome, REFUSED);
     audit.delivered(&outcome);
     let _ = rig
         .kernel
@@ -2577,7 +2572,7 @@ async fn a_replaced_credential_refuses_despite_an_unrelated_authority_change() {
 
 #[tokio::test]
 async fn lost_rights_at_the_first_byte_refuse_without_an_invoke() {
-    lose_rights_at(&BEFORE_WRITE, ExtensionOutcome::Refused).await;
+    lose_rights_at(&BEFORE_WRITE, REFUSED).await;
 }
 
 #[tokio::test]
@@ -3679,7 +3674,7 @@ mod reply_mapping {
             assert_eq!(ended(true), Outcome::Unknown);
         }
         let denied = |may_have_run| failure(&WorkerError::Denied { may_have_run });
-        assert_eq!(denied(false), Outcome::Refused);
+        assert_eq!(denied(false), REFUSED);
         assert_eq!(denied(true), Outcome::Unknown);
         assert_eq!(failure(&WorkerError::ReplyBusy), Outcome::ReplyBusy);
         assert_eq!(failure(&WorkerError::Busy), Outcome::Busy);

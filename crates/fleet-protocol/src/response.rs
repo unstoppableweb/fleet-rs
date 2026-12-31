@@ -178,7 +178,10 @@ pub enum ExtensionOutcome {
     EarlierWorker,
     StartFailed,
     ComponentRefused,
-    Refused,
+    Refused {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outside_input: bool,
+    },
     MissingSession,
     SessionOverride,
     Unknown,

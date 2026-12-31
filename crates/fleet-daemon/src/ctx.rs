@@ -56,6 +56,8 @@ pub struct RequestCtx {
     pub(crate) tool_credential_generation: Option<u64>,
     pub(crate) local_repair: Option<Arc<LocalRepair>>,
     pub(crate) create_id: Option<SessionId>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) outside_input_refusal: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl RequestCtx {
@@ -83,6 +85,8 @@ impl RequestCtx {
             tool_credential_generation: None,
             local_repair: None,
             create_id: None,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            outside_input_refusal: None,
         }
     }
 

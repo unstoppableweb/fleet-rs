@@ -20,6 +20,32 @@ use tokio_util::codec::{Decoder, Encoder};
 const CODECS: [Codec; 2] = [Codec::Json, Codec::MessagePack];
 
 #[test]
+fn extension_refusal_is_compatible_in_both_directions() {
+    use fleet_protocol::response::ExtensionOutcome;
+    use serde_json::json;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Legacy {
+        Refused,
+    }
+
+    for codec in CODECS {
+        let old = Frame::encode_message(codec, &Legacy::Refused).unwrap();
+        let generic = old.decode_message::<ExtensionOutcome>().unwrap();
+        assert_eq!(
+            serde_json::to_value(generic).unwrap(),
+            json!({"kind":"refused"})
+        );
+        let flagged = json!({"kind":"refused","outside_input":true});
+        let explained: ExtensionOutcome = serde_json::from_value(flagged.clone()).unwrap();
+        let new = Frame::encode_message(codec, &explained).unwrap();
+        let Legacy::Refused = new.decode_message().unwrap();
+        assert_eq!(new.decode_message::<serde_json::Value>().unwrap(), flagged);
+    }
+}
+
+#[test]
 fn run_extension_rejects_bad_arguments_without_echoing_them() {
     use serde_json::json;
     for codec in CODECS {

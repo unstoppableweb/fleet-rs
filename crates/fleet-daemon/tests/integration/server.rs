@@ -492,6 +492,7 @@ async fn live_foreign_socket_without_lock_is_refused() {
 
 #[tokio::test]
 async fn raw_run_extension_without_a_live_target_cannot_start_a_worker() {
+    use fleet_protocol::response::ExtensionOutcome;
     use serde_json::json;
 
     let daemon = start().await;
@@ -519,9 +520,9 @@ async fn raw_run_extension_without_a_live_target_cannot_start_a_worker() {
             if enabled {
                 assert_eq!(
                     result.unwrap(),
-                    ResponseBody::ExtensionOutcome(
-                        fleet_protocol::response::ExtensionOutcome::Refused
-                    )
+                    ResponseBody::ExtensionOutcome(ExtensionOutcome::Refused {
+                        outside_input: false,
+                    })
                 );
             } else {
                 assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
