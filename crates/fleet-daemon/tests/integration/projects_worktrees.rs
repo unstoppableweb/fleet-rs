@@ -3771,6 +3771,63 @@ async fn a_change_right_after_a_restart_is_reported_for_owned_worktrees() -> Tes
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_indexes_good_worktrees_beside_fifo_and_oversized_gitdirs() -> TestResult {
+    use fleet_daemon::server::{Server, ServerOptions};
+    use rustix::fs::{Mode, OFlags};
+    use tokio::time::timeout;
+
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let good = env.create_wt(project.id).await?.worktree;
+    let bad = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&bad.path, &["rev-parse", "--absolute-git-dir"])?);
+    let stale = project.mirror_path.join("worktrees/stale");
+    std::fs::create_dir(&stale)?;
+    std::fs::rename(admin.join("gitdir"), stale.join("gitdir"))?;
+    let oversized = format!("{}/.git\n{}", bad.path.display(), "\n".repeat(32768));
+    std::fs::write(admin.join("gitdir"), oversized)?;
+    let extra = project.mirror_path.join("worktrees/extra");
+    std::fs::create_dir(&extra)?;
+    let fifo = extra.join("gitdir");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+
+    let (kernel, paths, _tmp) = restart(env).await?;
+    let server = Server::bind(kernel.clone(), ServerOptions::default()).await?;
+    let stop = server.stop_token();
+    let serving = tokio::spawn(server.run());
+    let probe = async {
+        let client = fleet_client::Client::connect_with(
+            &fleet_client::Paths::new(&paths.home),
+            &fleet_client::ConnectOptions::default(),
+        )
+        .await?;
+        client.ping().await?;
+        let indexed = kernel.worktrees.indexed_admin(good.id).await?;
+        let usable = kernel.worktrees.observe_checkout(good.id, || {}).await;
+        let refused = kernel.worktrees.indexed_admin(bad.id).await?;
+        let fifo = fleet_git::worktree::path_for_admin(&project.mirror_path, "extra").await;
+        Ok::<_, Box<dyn std::error::Error>>((indexed, usable, refused, fifo))
+    };
+    let limit = Duration::from_secs(10);
+    let result = timeout(limit, probe).await;
+    if !matches!(result, Ok(Ok(_))) {
+        drop(rustix::fs::open(
+            &fifo,
+            OFlags::RDWR | OFlags::NONBLOCK,
+            Mode::empty(),
+        ));
+    }
+    stop.cancel();
+    timeout(limit, serving).await???;
+    let (indexed, usable, refused, fifo) = result.expect("worktree index waited on a FIFO")?;
+    assert!(indexed.is_some() && usable);
+    assert!(fifo.is_err());
+    assert_eq!(refused, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listing() -> TestResult {
     let env = Env::new().await?;
