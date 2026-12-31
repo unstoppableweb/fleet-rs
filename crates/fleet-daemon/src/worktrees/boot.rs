@@ -162,6 +162,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     }
 
     let mut loaded = Vec::new();
+    let mut unnamed = Vec::new();
     // Worktrees whose status came from the snapshot (no scan needed).
     let mut restored: HashSet<WorktreeId> = HashSet::new();
     // Attached worktrees whose checkout is gone: marked, never scanned.
@@ -277,6 +278,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 };
                 let id = row.id;
                 let ready = matches!(row.state, WorktreeState::Ready);
+                unnamed.extend((ready && !attached && admin.is_none()).then_some(id));
                 st.insert(row, admin);
                 if attached && let Some(a) = git.remove(&id) {
                     st.set_attachment(id, a);
@@ -451,6 +453,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     // again and scan the worktrees that moved in between: the watchers own
     // every change from here on, this owns every change before.
     inner.recheck_adopted(&checked.held, &Scope::All).await;
+    tokio::spawn(inner.clone().retry_admins(unnamed));
     // An adopted status is never applied, so a row that records another
     // branch than its checkout is on (written before rows followed their
     // branch) follows here; scanned rows follow when their scan lands.
