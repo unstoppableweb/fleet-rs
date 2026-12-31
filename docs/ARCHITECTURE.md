@@ -4131,7 +4131,10 @@ that harness is gone or at its usage limit and costs no model call.
   row. The daemon advertises the `delegation.waiting_on` **feature**: an older
   daemon sends no field, which a client cannot tell from "waits on nothing",
   and lacks the method. Older clients ignore the field and never call the
-  method, so nothing is gated on `Hello::features`. A record's waits change at
+  method, so nothing is gated on `Hello::features`. `Delegation.silent` (no sign of
+  work for hours, §9) travels the same way: absent when false, in the event of the
+  look that changes it and in this list, never in the store. A client without it
+  finds nothing that waits in such a record and ignores it. A record's waits change at
   most twice per admission (queued, admitted), so the field is journaled like
   the rest of the record; the place in line is not (it changes with every
   admission): tools compute it when asked.
@@ -11088,7 +11091,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
     starts or ends, an approval, or output in a turn. A notice of the agent program outside a
     turn is none. At 48 equal looks, 4 hours, the row of the delegate has the mark
-    `no_sign_of_work`, until a sign comes. Fleet tells nobody and ends nothing: a turn for
+    `no_sign_of_work`, until a sign comes. The look that changes the mark publishes the
+    record with `silent`, and `list_queued_delegations` lists the marked ones, so the desktop
+    app shows it. Fleet tells no agent and ends nothing: a turn for
     such a line could take the place of the answer of a parent that waits, or end its run as
     failed. A run with a reason that Fleet knows has no mark: open work (`open_work`), an
     approval, a retry, a place in line, or a run that did not start yet. In a turn, only an

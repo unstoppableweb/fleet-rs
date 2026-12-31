@@ -977,6 +977,13 @@ fn recount(m: &Model, id: SessionId) -> (u32, u32) {
     })
 }
 
+/// Silent sessions strictly below `id`, the slow way.
+fn silent_below(m: &Model, id: SessionId) -> u32 {
+    m.children(id)
+        .map(|c| u32::from(c.silent) + silent_below(m, c.id))
+        .sum()
+}
+
 /// Whether `id` and everything below it is an idle agent, the slow way.
 fn idle_all_the_way(m: &Model, id: SessionId) -> bool {
     m.sessions[&id].is_idle_agent() && recount(m, id).0 == 0
@@ -1016,6 +1023,7 @@ fn assert_consistent(m: &Model) {
             (busy, failed),
             "load below {id}"
         );
+        assert_eq!(below.silent, silent_below(m, id), "silent below {id}");
     }
     let mut held = 0;
     let mut credited = 0;

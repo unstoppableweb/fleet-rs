@@ -10971,6 +10971,7 @@ async fn activation_pages_through_legacy_delegations_without_replaying_reports()
         results: Vec::new(),
         notified,
         waiting_on: None,
+        silent: false,
     };
     let settled = || {
         let mut d = rec(DelegationStatus::Completed, DelegationPhase::Idle, false);

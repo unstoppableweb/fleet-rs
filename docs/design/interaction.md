@@ -294,6 +294,14 @@ record: its tree is at `max_tree_concurrency`, or the daemon at
 - **Source**: `delegation_upserted` events, and on every connect and re-list
   one `list_queued_delegations` read (only from a daemon that advertises
   `delegation.waiting_on`) that replaces what the model held.
+- **No sign of work**: the same event and the same read say that a delegate has
+  shown no sign of work for hours (`silent`). Its row gets the warning mark
+  ([markers](markers.md#sidebar-row-marks)). A closed session row and a closed
+  `Idle Agents` row have it for a delegate inside, from the tallies that also
+  carry the background clock (`Model::below`). It goes with the next state of
+  the session, with a record without it, and with the session. A new listing
+  has only the marks that its read names. The header of the session says it in
+  words (`Running · no sign of work for hours`), so the keyboard gets it too.
 - **Cost**: the model keeps the waiting delegations by id and, per parent, the
   ones without a session in a sorted list. An event is a hash lookup, a
   binary-search insert or removal and the usual O(depth) ancestor walk;

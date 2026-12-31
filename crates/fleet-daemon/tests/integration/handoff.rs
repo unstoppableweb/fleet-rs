@@ -865,6 +865,7 @@ async fn queue_acp_report(
         results: Vec::new(),
         notified: false,
         waiting_on: None,
+        silent: false,
     };
     let report = GenerationId::from(&running);
     let settled = Delegation {

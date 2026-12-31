@@ -986,6 +986,7 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
                         .flatten()
                         .map(|mark| background_mark(ix, RowTip::BackgroundBelow, mark)),
                 )
+                .children(silence_mark(model, row.key, ix, theme))
                 .children((delegates > 0).then(|| {
                     // Always the row's last mark, and a single digit is
                     // narrow: its target also takes the row's end padding.
@@ -1023,6 +1024,7 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
                         .text_color(theme.fg_tertiary)
                         .child(IDLE_GROUP_LABEL),
                 )
+                .children(silence_mark(model, row.key, ix, theme))
                 .child(Count::new(
                     u32::try_from(model.child_count(row.key)).unwrap_or(u32::MAX),
                 ))
@@ -1759,6 +1761,22 @@ fn background_mark(ix: usize, tip: RowTip, mark: gpui::Div) -> gpui::Stateful<gp
         .role(Role::Image)
         .aria_label(tips::BACKGROUND_TITLE)
         .child(mark)
+}
+
+/// The mark of a delegate that shows no sign of work, named for assistive tech.
+fn silence_mark(
+    model: &Model,
+    key: NodeKey,
+    ix: usize,
+    theme: &Theme,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let icon = Icon::new(IconName::TriangleAlert).size(IconSize::Xs);
+    model.shows_silence(key).then(|| {
+        explained(("row-silence", ix), RowTip::Silence)
+            .role(Role::Image)
+            .aria_label(tips::SILENCE_TITLE)
+            .child(icon.color(theme.fg_warning))
+    })
 }
 
 fn hit_target(id: (&'static str, usize)) -> gpui::Stateful<gpui::Div> {

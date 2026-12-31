@@ -1471,7 +1471,11 @@ impl Broker {
         let mut items: Vec<Delegation> = st
             .waiting
             .range((from, std::ops::Bound::Unbounded))
-            .filter_map(|child| st.runs.get(child).map(|r| r.rec.clone()))
+            .filter_map(|child| st.runs.get(child))
+            .map(|r| Delegation {
+                silent: r.silent(),
+                ..r.rec.clone()
+            })
             .take(limit.saturating_add(1))
             .collect();
         drop(st);
