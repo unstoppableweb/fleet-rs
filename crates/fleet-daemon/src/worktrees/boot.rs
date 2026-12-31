@@ -37,10 +37,55 @@ enum TrackingTarget {
 /// One project with its rows and the admin directories found on disk.
 struct Loaded {
     project: Project,
-    admins: HashMap<PathBuf, CompactString>,
+    admins: AdminMap,
     admin_error: Option<String>,
     stale: Vec<Worktree>,
     has_owned: bool,
+}
+
+pub(super) type AdminMap = HashMap<PathBuf, Option<CompactString>>;
+
+#[cfg(not(windows))]
+pub(super) fn admin_path_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+pub(super) fn admin_path_key(path: &Path) -> PathBuf {
+    // Lexical lookup key only (never opened); on a case-sensitive folder, two
+    // distinct names can fold into one key and are treated as unknown (`None`).
+    let mut normalized =
+        fleet_core::file_uri::strip_verbatim(&path.to_string_lossy().replace('/', "\\"));
+    let root_len = match normalized.as_bytes() {
+        [b'\\', b'\\', ..] => 2,
+        [b'A'..=b'Z' | b'a'..=b'z', b':', ..] => 3,
+        _ => 1,
+    };
+    while normalized.len() > root_len && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    PathBuf::from(normalized.to_lowercase())
+}
+
+pub(super) fn index_admins(list: Vec<(CompactString, PathBuf)>, rows: &[Worktree]) -> AdminMap {
+    let mut map = AdminMap::with_capacity(list.len());
+    for (name, path) in list {
+        insert_admin(&mut map, &path, name);
+    }
+    let mut seen = HashSet::new();
+    for row in rows.iter().filter(|row| row.origin.is_owned()) {
+        let key = admin_path_key(&row.path);
+        if !seen.insert(key.clone()) {
+            map.insert(key, None);
+        }
+    }
+    map
+}
+
+fn insert_admin(map: &mut AdminMap, path: &Path, name: CompactString) {
+    map.entry(admin_path_key(path))
+        .and_modify(|slot| *slot = None)
+        .or_insert(Some(name));
 }
 
 /// What the store holds for one project at boot.
@@ -188,10 +233,10 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         let mut admin_error = None;
         // Registered checkouts straight from `<mirror>/worktrees/*/gitdir`:
         // one readdir, no git process. Only owned worktrees live there.
-        let mut admins: HashMap<PathBuf, CompactString> = if has_owned {
+        let mut admins = if has_owned {
             match worktree::discover_admin_dirs(&project.mirror_path, &mut admin_error, true).await
             {
-                Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
+                Ok(list) => index_admins(list, &rows),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
                     admin_error = Some(format!("cannot list worktree admin directories: {e}"));
@@ -204,17 +249,21 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         if admin_error.is_some() {
             let mut checks = Vec::new();
             for row in &rows {
+                let key = admin_path_key(&row.path);
                 if row.origin == WorktreeOrigin::Owned
                     && row.state == WorktreeState::Ready
-                    && admins.remove(&row.path).is_some()
+                    && matches!(admins.get(&key), Some(Some(_)))
                 {
+                    admins.remove(&key);
                     let check = link_name(&project.mirror_path, row);
                     checks.push(async move { tokio::time::timeout(CHECK_DEADLINE, check).await });
                 }
             }
             let mut results = futures::stream::iter(checks).buffer_unordered(CHECK_CONCURRENCY);
             while let Some(result) = results.next().await {
-                admins.extend(result.ok().flatten());
+                if let Some((path, name)) = result.ok().flatten() {
+                    insert_admin(&mut admins, &path, name);
+                }
             }
         }
         let mut git: HashMap<WorktreeId, Attachment> = attachments
@@ -247,7 +296,8 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                         let a = git.get(&r.id)?;
                         attach::admin_dir(&a.common, &a.admin)
                     } else {
-                        worktree::admin_dir(&project.mirror_path, admins.get(&r.path)?)
+                        let name = admins.get(&admin_path_key(&r.path))?.as_ref()?;
+                        worktree::admin_dir(&project.mirror_path, name)
                     };
                     Some((r.id, admin_dir, r.path.clone()))
                 })
@@ -279,7 +329,9 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 let admin = if attached {
                     None
                 } else {
-                    admins.get(&row.path).cloned()
+                    admins
+                        .get(&admin_path_key(&row.path))
+                        .and_then(Clone::clone)
                 };
                 let id = row.id;
                 let ready = matches!(row.state, WorktreeState::Ready);
@@ -377,7 +429,13 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     }
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
-            let admin = l.admins.get(&row.path).cloned();
+            let admin = match l.admins.get(&admin_path_key(&row.path)) {
+                Some(None) => {
+                    tracing::warn!(worktree = %row.id, "ambiguous worktree admin path; skipping recovery");
+                    continue;
+                }
+                slot => slot.and_then(Clone::clone),
+            };
             let error = l.admin_error.as_ref().filter(|_| admin.is_none());
             let admin = error.cloned().map_or(Ok(admin), Err);
             inner

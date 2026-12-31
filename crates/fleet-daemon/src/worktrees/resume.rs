@@ -537,6 +537,8 @@ impl Inner {
     }
 
     async fn restore_admins(&self, id: ProjectId, rows: Vec<Worktree>) {
+        use super::boot::{admin_path_key, index_admins};
+
         let Ok(project) = self.ready_project(id).await else {
             return;
         };
@@ -545,18 +547,19 @@ impl Inner {
         let Ok(Ok(list)) = tokio::time::timeout(CHECK_DEADLINE, listing).await else {
             return;
         };
-        let mut admins: HashMap<_, _> = list.into_iter().map(|(name, path)| (path, name)).collect();
+        let mut admins = index_admins(list, &rows);
         let mut checks = Vec::new();
         let project = &project;
         for row in rows {
-            let Some(name) = admins.remove(&row.path) else {
+            let Some(name) = admins.remove(&admin_path_key(&row.path)).flatten() else {
                 continue;
             };
             checks.push(async move {
                 let proof = self.owned_admin(project, &row);
                 let expected = worktree::admin_dir(&self.deps.paths.mirror(id), &name);
                 let result = tokio::time::timeout(CHECK_DEADLINE, proof).await;
-                if !matches!(result, Ok(Some(dir)) if dir == expected) {
+                if !matches!(result, Ok(Some(dir)) if admin_path_key(&dir) == admin_path_key(&expected))
+                {
                     return;
                 }
                 let mut st = self.state.write();
@@ -1030,5 +1033,183 @@ mod tests {
         assert_eq!(stale((md.clone(), old)), Some(Stale::Gone));
         assert!(checkout_gone(uj) && checkout_gone(md));
         kn.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_admin_path_key_matches_unc_and_missing_paths_lexically() {
+        use super::super::boot::{admin_path_key, index_admins};
+
+        assert_eq!(
+            admin_path_key(Path::new(r"\\?\UNC\Server\Share\Repo\")),
+            admin_path_key(Path::new(r"\\server\share\repo"))
+        );
+        assert_eq!(
+            admin_path_key(Path::new(r"\\?\unc\server\share\repo")),
+            admin_path_key(Path::new(r"\\server\share\repo"))
+        );
+        assert_eq!(
+            admin_path_key(Path::new(r"\\?\C:\")),
+            admin_path_key(Path::new("C:/"))
+        );
+        let missing = index_admins(vec![("wt".into(), PathBuf::from("Z:/no/such/WT/"))], &[]);
+        assert_eq!(
+            missing.get(&admin_path_key(Path::new(r"\\?\z:\no\such\wt"))),
+            Some(&Some("wt".into()))
+        );
+        let case_key = admin_path_key(Path::new(r"\\?\Z:\no\such\case"));
+        let collided = index_admins(
+            vec![
+                ("a".into(), PathBuf::from("Z:/no/such/Case")),
+                ("b".into(), PathBuf::from(r"\\?\Z:\no\such\case")),
+            ],
+            &[],
+        );
+        assert_eq!(collided.get(&case_key), Some(&None));
+        let row = |path: &str| -> Worktree {
+            let j = serde_json::json!({"id":WorktreeId::new(),"project_id":ProjectId::new(),"slug":"wt","branch":"wt","base_ref":"main","path":path,"origin":"owned","state":WorktreeState::Ready,"created_at":1});
+            serde_json::from_value(j).unwrap()
+        };
+        let row_collided = index_admins(
+            vec![("a".into(), PathBuf::from("Z:/no/such/case"))],
+            &[row(r"\\?\Z:\no\such\Case"), row(r"\\?\Z:\no\such\case")],
+        );
+        assert_eq!(row_collided.get(&case_key), Some(&None));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_boot_and_restore_admins_handle_path_forms_and_collisions() {
+        use WorktreeState::{Creating, Failed, Ready};
+
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let project_id = ProjectId::new();
+        let canon = home.path().canonicalize().unwrap();
+        let paths = crate::Paths::new(home.path());
+        let mirror = crate::Paths::new(&canon).mirror(project_id);
+        let git_slash = |path: &Path| {
+            fleet_core::file_uri::strip_verbatim(&path.to_string_lossy()).replace('\\', "/")
+        };
+        let store =
+            fleet_store::Store::open(&paths.db, fleet_store::StoreConfig::default()).unwrap();
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id": project_id, "slug": "demo", "name": "demo", "mirror_path": mirror,
+            "source": {"kind": "local", "path": &canon}, "default_branch": "main", "created_at": 1
+        }))
+        .unwrap();
+        store.write(WriteCmd::UpsertProject(project)).await.unwrap();
+
+        let mut creating_ids: [WorktreeId; 3] = std::array::from_fn(|_| WorktreeId::new());
+        creating_ids.sort();
+        let creating = || Creating {
+            op: fleet_core::OperationId::new(),
+        };
+        let specs = [
+            (creating_ids[0], "good", creating(), &["good"][..], false),
+            (creating_ids[1], "dup", creating(), &["d1", "d2"][..], false),
+            (creating_ids[2], "half", creating(), &["half"][..], true),
+            (WorktreeId::new(), "rdup", Ready, &["r1", "r2"][..], false),
+            (WorktreeId::new(), "unmatched", Ready, &[][..], false),
+        ];
+        let mut rows = Vec::new();
+        for (id, slug, state, admins, lock) in specs {
+            let checkout = canon.join("worktrees/demo").join(slug);
+            std::fs::create_dir_all(&checkout).unwrap();
+            if let Some(first) = admins.first() {
+                let first_admin = mirror.join("worktrees").join(first);
+                std::fs::write(
+                    checkout.join(".git"),
+                    format!("gitdir: {}\n", git_slash(&first_admin)),
+                )
+                .unwrap();
+            }
+            for (idx, name) in admins.iter().enumerate() {
+                let admin_dir = mirror.join("worktrees").join(name);
+                std::fs::create_dir_all(&admin_dir).unwrap();
+                let target = if idx > 0 {
+                    git_slash(&checkout).to_uppercase()
+                } else {
+                    git_slash(&checkout)
+                };
+                std::fs::write(admin_dir.join("gitdir"), format!("{target}/.git\n")).unwrap();
+                if lock {
+                    std::fs::write(admin_dir.join("locked"), "initializing").unwrap();
+                }
+            }
+            let row: Worktree = serde_json::from_value(serde_json::json!({
+                "id": id, "project_id": project_id, "slug": slug, "branch": slug,
+                "base_ref": "main", "path": checkout, "origin": "owned",
+                "state": state, "created_at": 1
+            }))
+            .unwrap();
+            store
+                .write(WriteCmd::UpsertWorktree(row.clone()))
+                .await
+                .unwrap();
+            rows.push(row);
+        }
+        std::fs::write(rows[1].path.join("keep"), "1").unwrap();
+        drop(store);
+
+        let kernel = crate::test_support::open(
+            paths,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        kernel.worktrees.wait_ready().await.unwrap();
+        let inner = &kernel.worktrees.inner;
+        let snapshot = |idx: usize| {
+            let state = inner.state.read();
+            let entry = state.get(rows[idx].id).unwrap();
+            (
+                entry.row.state.clone(),
+                entry.admin.clone(),
+                entry.status.as_ref().is_some_and(|s| s.missing),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while matches!(snapshot(0).0, Creating { .. })
+                || matches!(snapshot(2).0, Creating { .. })
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(snapshot(0), (Ready, Some("good".into()), false));
+        assert!(matches!(snapshot(2).0, Failed { .. }));
+        assert!(matches!(snapshot(1).0, Creating { .. }));
+        assert_eq!(snapshot(1).1, None);
+        assert!(rows[1].path.join("keep").exists());
+
+        let adopted_good = inner.state.read().get(rows[0].id).unwrap().row.clone();
+        inner.state.write().set_admin(rows[0].id, None);
+        inner
+            .restore_admins(
+                project_id,
+                vec![adopted_good, rows[3].clone(), rows[4].clone()],
+            )
+            .await;
+        assert_eq!(snapshot(0).1.as_deref(), Some("good"));
+        assert!(kernel.worktrees.verify_checkout(rows[0].id).await.is_some());
+        for idx in [3, 4] {
+            assert_eq!(snapshot(idx), (Ready, None, false));
+            assert!(
+                kernel
+                    .worktrees
+                    .verify_checkout(rows[idx].id)
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            crate::canopy::remote::HostedError::Missing.to_string(),
+            "This chat is not available."
+        );
+        kernel.shutdown().await;
     }
 }
