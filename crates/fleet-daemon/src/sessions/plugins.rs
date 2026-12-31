@@ -299,6 +299,8 @@ impl std::fmt::Debug for PluginState {
 
 /// What opening a harness needs from the session's selection.
 pub(super) struct OpenPlugins {
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) probe_enabled: bool,
     pub(super) roots: Vec<std::path::PathBuf>,
     pub(super) mcp_servers: Vec<fleet_harness::McpServerSpec>,
     pub(super) route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
@@ -444,6 +446,8 @@ impl Env {
         let generation = record.generation;
         let observed = if loaded { generation } else { NEVER };
         let mut out = OpenPlugins {
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            probe_enabled: claude && caps.in_band_tools && record.selection.is_enabled("probe"),
             roots: Vec::new(),
             mcp_servers: Vec::new(),
             route_guards: Vec::new(),

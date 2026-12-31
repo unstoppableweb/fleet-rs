@@ -26,6 +26,36 @@ pub(crate) fn count_invoke(id: SessionId) {
     *INVOKES.lock().entry(id).or_default() += 1;
 }
 
+#[tokio::test]
+async fn native_withdrawal_orders_the_invoke_and_the_handoff() {
+    for (gate, count, expected) in [
+        (&*BEFORE_WRITE, 0, REFUSED),
+        (&*AFTER_WRITE, 1, ExtensionOutcome::Unknown),
+        (&*FIRST_BYTE, 1, ExtensionOutcome::NotReleased),
+    ] {
+        let rig = approved().await;
+        let host = rig.native().await;
+        rig.kernel
+            .queue()
+            .workers
+            .set(crate::ext_worker::tests::built())
+            .unwrap();
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(native_read(host.as_ref()));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("early answer: {result:?}"),
+        }
+        rig.remove_probe().await;
+        let _ = release.send(());
+        let answer = call.await;
+        assert!(answer.is_error);
+        assert_eq!(answer.text, expected.error_note().unwrap().1);
+        assert_eq!(INVOKES.lock().remove(&rig.id).unwrap_or_default(), count);
+        rig.kernel.shutdown().await;
+    }
+}
+
 struct Lab {
     rig: Fixture,
     server: Server,

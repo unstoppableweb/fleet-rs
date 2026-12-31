@@ -813,6 +813,8 @@ impl Conn {
             create_id: None,
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
             outside_input_refusal: None,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            native_extension: None,
         }
     }
 

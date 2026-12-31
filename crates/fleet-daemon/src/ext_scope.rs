@@ -47,8 +47,15 @@ struct Binding {
     root: SessionId,
     process: ProcessIdentity,
     generation: u64,
-    person: bool,
+    origin: Origin,
     selection: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Person,
+    Cli,
+    Native,
 }
 
 impl Target {
@@ -63,9 +70,19 @@ impl Target {
     ) -> Result<Option<ServiceResult<T>>, ToolBusy> {
         let bound = self.binding;
         let peer = match &ctx.caller {
-            Caller::Person if bound.person && ctx.tool_credential_generation.is_none() => None,
+            Caller::Person
+                if bound.origin == Origin::Person && ctx.tool_credential_generation.is_none() =>
+            {
+                None
+            }
+            Caller::Internal
+                if bound.origin == Origin::Native
+                    && ctx.native_extension == Some((self.id, bound.generation)) =>
+            {
+                None
+            }
             Caller::Session(agent)
-                if !bound.person
+                if bound.origin == Origin::Cli
                     && agent.session == Some(self.id)
                     && agent.harness == Some(bound.process)
                     && agent.evidence == Evidence::Both
@@ -260,17 +277,18 @@ impl Kernel {
         if let Some(id) = ctx.caller.session() {
             assert!(!tests::socket::PANIC.take(*id), "test request panic");
         }
-        let (id, person) = match (&ctx.caller, requested) {
+        let (id, origin) = match (&ctx.caller, requested) {
+            (Caller::Internal, None) => (ctx.native_extension.ok_or(REFUSED)?.0, Origin::Native),
             (Caller::Person, _) if !ctx.is_direct_person() || !ctx.direct_proof => {
                 return Err(REFUSED);
             }
             (Caller::Session(_), _) if ctx.client.kind != fleet_protocol::ClientKind::Cli => {
                 return Err(REFUSED);
             }
-            (Caller::Person, Some(id)) => (id, true),
+            (Caller::Person, Some(id)) => (id, Origin::Person),
             (Caller::Person, None) => return Err(ExtensionOutcome::MissingSession),
             (Caller::Session(_), Some(_)) => return Err(ExtensionOutcome::SessionOverride),
-            (Caller::Session(agent), None) => (agent.session.ok_or(REFUSED)?, false),
+            (Caller::Session(agent), None) => (agent.session.ok_or(REFUSED)?, Origin::Cli),
             _ => return Err(REFUSED),
         };
         let limit = if discovery { 5_000 } else { 60_000 };
@@ -298,7 +316,7 @@ impl Kernel {
                 root,
                 process,
                 generation,
-                person,
+                origin,
                 selection: discovery.then_some(selection),
             },
         })
@@ -307,10 +325,9 @@ impl Kernel {
     async fn extension_authority(&self, ctx: &RequestCtx, target: Target) -> ServiceResult<u64> {
         for _ in 0..=crate::credentials::AUTHORITY_RECHECKS {
             let epoch = self.deps.credentials.authority_generation();
-            let authority = if target.binding.person {
-                self.reach.session_authority(target.id).await
-            } else {
-                self.reach.authority(&ctx.caller).await
+            let authority = match target.binding.origin {
+                Origin::Cli => self.reach.authority(&ctx.caller).await,
+                Origin::Person | Origin::Native => self.reach.session_authority(target.id).await,
             };
             if authority.tree != [target.id]
                 || authority.process != Some(target.binding.process)
@@ -412,7 +429,7 @@ impl Kernel {
         Ok(Some((plugin, scope)))
     }
 
-    fn pinned(approval: &ExtensionConsent) -> bool {
+    pub(crate) fn pinned(approval: &ExtensionConsent) -> bool {
         approval.id == "probe" && approval.digest == PROBE_ROOT
     }
 

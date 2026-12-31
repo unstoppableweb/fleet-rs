@@ -47,6 +47,8 @@ pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::defaul
 pub(crate) mod socket;
 
 struct Driver {
+    host: Mutex<Option<Arc<dyn fleet_harness::ToolHost>>>,
+    http: Mutex<Option<fleet_harness::McpHttpRoute>>,
     kind: HarnessKind,
     fake: FakeDriver,
     pid: Mutex<Option<u32>>,
@@ -60,7 +62,10 @@ impl HarnessDriver for Driver {
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        self.fake.capabilities(agent)
+        fleet_core::Capabilities {
+            mcp_http: true,
+            ..self.fake.capabilities(agent)
+        }
     }
 
     async fn open(
@@ -70,6 +75,8 @@ impl HarnessDriver for Driver {
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         spec.on_process.as_ref().unwrap()(self.pid.lock().unwrap_or_else(std::process::id));
         *self.credential.lock() = spec.credential.clone();
+        *self.host.lock() = spec.tools.as_ref().map(|tools| Arc::clone(&tools.host));
+        *self.http.lock() = spec.tools.as_ref().and_then(|tools| tools.http.clone());
         self.fake.open(spec, sink).await
     }
 }
@@ -162,6 +169,8 @@ impl Fixture {
     async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
         let driver = Arc::new(Driver {
+            host: Mutex::default(),
+            http: Mutex::default(),
             kind,
             fake: FakeDriver::new(fleet_harness::fake::FakeConfig {
                 plan: true,
@@ -1570,6 +1579,165 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
 async fn install_probe(rig: &Fixture) {
     let entry = install_unapproved_probe(rig).await;
     enable_probe(rig, &entry).await;
+}
+
+const NATIVE: &str = "ext_probe__read";
+
+impl Fixture {
+    async fn reopen_host(&self) -> Arc<dyn fleet_harness::ToolHost> {
+        let sessions = &self.kernel.sessions;
+        sessions.park(self.id).await.unwrap();
+        sessions
+            .resume(&person(), self.id, fleet_protocol::StopScope::Session)
+            .await
+            .unwrap();
+        self.driver.host.lock().clone().unwrap()
+    }
+
+    async fn native(&self) -> Arc<dyn fleet_harness::ToolHost> {
+        install_probe(self).await;
+        let host = self.reopen_host().await;
+        let tools = host.tools();
+        let probe = tools.iter().find(|tool| tool.name == NATIVE).unwrap();
+        assert_eq!(probe.description, "Return zero.");
+        assert_eq!(probe.input_schema, json!({"type":"object"}));
+        host
+    }
+
+    async fn remove_probe(&self) {
+        self.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+            .await;
+    }
+}
+
+async fn native_read(host: &dyn fleet_harness::ToolHost) -> fleet_harness::ToolOutput {
+    host.call(fleet_harness::ToolCallCtx::default(), NATIVE, json!({}))
+        .await
+}
+
+#[tokio::test]
+async fn native_only_the_current_open_can_call() {
+    use fleet_harness::ToolHostResolver;
+
+    let rig = approved().await;
+    let routes = rig.kernel.broker.routes();
+    routes.set_endpoint("http://127.0.0.1:1/s/mcp");
+    let first = rig.driver.host.lock().clone().unwrap();
+    let old = rig.native().await;
+    assert!(native_read(first.as_ref()).await.is_error);
+    let host = rig.reopen_host().await;
+    assert!(native_read(old.as_ref()).await.is_error);
+    let http = rig.driver.http.lock().clone().unwrap();
+    let route = routes.resolve(&http.bearer).unwrap();
+    assert!(!route.tools().iter().any(|item| item.name == NATIVE));
+    assert!(native_read(route.as_ref()).await.is_error);
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel
+        .queue()
+        .workers
+        .set(crate::ext_worker::tests::built())
+        .unwrap();
+    assert_eq!(
+        native_read(host.as_ref()).await,
+        fleet_harness::ToolOutput::ok("0")
+    );
+    rig.remove_probe().await;
+    assert!(native_read(host.as_ref()).await.is_error);
+    enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
+    assert_eq!(
+        native_read(host.as_ref()).await,
+        fleet_harness::ToolOutput::ok("0")
+    );
+    rig.remove_probe().await;
+    assert!(
+        !rig.reopen_host()
+            .await
+            .tools()
+            .iter()
+            .any(|tool| tool.name == NATIVE)
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_rechecks_grant_modes_and_root() {
+    for mode in [
+        PermissionMode::Plan,
+        PermissionMode::Ask,
+        PermissionMode::AcceptEdits,
+    ] {
+        let rig = approved().await;
+        let host = rig.native().await;
+        rig.kernel
+            .sessions
+            .update_settings(
+                rig.id,
+                fleet_core::Change::Keep,
+                fleet_core::Change::Keep,
+                Some(mode),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(native_read(host.as_ref()).await.is_error);
+        assert!(rig.kernel.queue().workers.get().is_none());
+        rig.kernel.shutdown().await;
+    }
+    let rig = approved().await;
+    let host = rig.native().await;
+    rig.kernel
+        .remote_control()
+        .mark_external_root(rig.id)
+        .await
+        .unwrap();
+    let answer = native_read(host.as_ref()).await;
+    assert!(answer.is_error && answer.text.contains("outside input"));
+    rig.kernel.shutdown().await;
+    let rig = approved().await;
+    let host = rig.native().await;
+    GRANT_REMOVED.arm(rig.id);
+    assert!(native_read(host.as_ref()).await.is_error);
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_requires_the_pinned_root_even_after_approval() {
+    let rig = approved().await;
+    let host = rig.native().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let mut record = rig.record().await;
+    record
+        .selection
+        .extensions
+        .iter_mut()
+        .find(|item| item.id == "probe")
+        .unwrap()
+        .grants
+        .clear();
+    rig.kernel
+        .deps
+        .store
+        .write(WriteCmd::PutPluginSelection {
+            scope: SelectionScope::Session(rig.id),
+            record,
+        })
+        .await
+        .unwrap();
+    assert!(native_read(host.as_ref()).await.is_error);
+    fs::write(rig.dir.path().join("probe/extra.txt"), "changed").unwrap();
+    plugins.update("probe").await.unwrap();
+    enable_probe(&rig, &plugins.get("probe").await.unwrap()).await;
+    assert!(native_read(host.as_ref()).await.is_error);
+    assert!(
+        !rig.reopen_host()
+            .await
+            .tools()
+            .iter()
+            .any(|tool| tool.name == NATIVE)
+    );
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
 }
 
 async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
@@ -4167,6 +4335,16 @@ async fn a_switch_alone_starts_nothing() {
 async fn a_pending_copy_is_refused_until_idle() {
     let rig = Fixture::new(HarnessKind::Claude).await;
     let (project, worktree) = rig.project().await;
+    let probe = install_unapproved_probe(&rig).await;
+    let patch = json!({"enable":["probe"],"extensions":[{
+        "op":"enable","id":"probe","mode":"declared","digest":probe.root,"grants":["tools"]
+    }]});
+    rig.kernel
+        .deps
+        .plugins
+        .change_project_selection(project, SelectionChange::Patch(from_value(patch).unwrap()))
+        .await
+        .unwrap();
     rig.kernel
         .deps
         .plugins
@@ -4186,6 +4364,10 @@ async fn a_pending_copy_is_refused_until_idle() {
                 .pending_from,
             Some(project)
         );
+        let host = rig.driver.host.lock().clone().unwrap();
+        assert!(host.tools().iter().any(|tool| tool.name == NATIVE));
+        assert!(native_read(host.as_ref()).await.is_error);
+        assert!(rig.kernel.queue().workers.get().is_none());
         let denied = refused(rig.call(&rig.ctx()).await);
         publish.send(()).unwrap();
         denied
