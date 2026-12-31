@@ -710,8 +710,9 @@ they scheduled from the app (`scheduled` with `by_person` and client `gui`,
 recorded when the send was scheduled: fleet verifies `by_person`, the person
 as the caller; the client kind is what the person's program reports, which
 is display only and gives no extra authority, since a program that holds the
-person's own token already acts as the person), and focused responses. Everything else
-hides (tool rows, assistant text, reasoning, notices, lifecycle rows, other
+person's own token already acts as the person), the notice that one of these
+messages was not delivered or may not have arrived, and focused responses. Everything else
+hides (tool rows, assistant text, reasoning, other notices, lifecycle rows, other
 senders' messages), with no turn summary rows. The composer, the banners above
 it, approvals and questions do not change. With nothing to show it is an
 `EmptyState` "No focused messages yet". It never pages back by itself:

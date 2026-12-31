@@ -253,7 +253,7 @@ impl Actor {
             if let Some(hooks) = self.env.hooks() {
                 hooks.told(self.id, REPORT_LOST.into(), true);
             }
-            let item = (ItemId::new(), Some(turn));
+            let item = (ItemId::new(), Some(turn), ItemId::new());
             Box::pin(self.tell_lost(item, None, "delivery_unknown", REPORT_LOST)).await;
         }
     }
@@ -331,7 +331,7 @@ impl Actor {
         for mut steer in std::mem::take(&mut self.open_steers) {
             let lost = echo.is_none_or(|echo| echo == steer.echo);
             if lost && steer.answered {
-                let item = (ItemId::new(), steer.turn);
+                let item = (ItemId::new(), steer.turn, steer.echo);
                 Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
                 continue;
             }
@@ -437,13 +437,16 @@ impl Actor {
     /// into this item: `post_notice` would give it to the agent of this chat.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
         let text = self.held_text.remove(&turn);
-        let item = (ItemId::from_uuid(turn.as_uuid()), Some(turn));
+        let id = ItemId::from_uuid(turn.as_uuid());
+        let item = (id, Some(turn), id);
         self.tell_lost(item, text, code, message).await;
     }
 
+    /// The notice has the sender of the lost message `sent`: Focus Mode shows a loss of the person's
+    /// own message, and no other.
     async fn tell_lost(
         &mut self,
-        (id, turn): (ItemId, Option<TurnId>),
+        (id, turn, sent): (ItemId, Option<TurnId>, ItemId),
         text: Option<HeldText>,
         code: &str,
         message: &str,
@@ -484,7 +487,7 @@ impl Actor {
             parent: None,
             order: None,
             created_at: None,
-            source: None,
+            source: self.source_of_echo(sent),
             hosted_message_id: None,
         })
         .await;
