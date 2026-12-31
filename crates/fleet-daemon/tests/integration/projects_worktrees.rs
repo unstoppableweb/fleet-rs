@@ -2688,6 +2688,18 @@ async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> Tes
     let unlinked = interrupted("missing-link").await?;
     let missing = interrupted("missing-folder").await?;
     let wrong_file = interrupted("wrong-file").await?;
+    let wrong_name = interrupted("wrong-name").await?;
+    let wrong_parent = interrupted("wrong-parent").await?;
+    let sibling = wrong_name.path.with_file_name("sibling");
+    let outside = env.root.join(wrong_parent.path.file_name().unwrap());
+    for (row, target) in [(&wrong_name, sibling), (&wrong_parent, outside)] {
+        let dir = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        let stale = dir.with_extension("stale");
+        std::fs::create_dir(&stale)?;
+        std::fs::copy(dir.join("gitdir"), stale.join("gitdir"))?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(dir.join("gitdir"), format!("{}/.git\n", target.display()))?;
+    }
     let dir = git(&wrong_file.path, &["rev-parse", "--absolute-git-dir"])?;
     let target = wrong_file.path.join("README");
     let backlink = Path::new(&dir).join("gitdir");
@@ -2701,7 +2713,7 @@ async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> Tes
     std::fs::create_dir(admin.join("gitdir"))?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
-    for row in [wt, unlinked, wrong_file] {
+    for row in [wt, unlinked, wrong_file, wrong_name, wrong_parent] {
         settled(&kernel, row.id).await?;
         let state = kernel.worktrees.get(row.id).await?.state;
         let WorktreeState::Failed { reason } = state else {
