@@ -240,6 +240,7 @@ impl Env {
         let writes = missing
             .into_iter()
             .map(|mut item| {
+                item.source = None;
                 fleet_core::session_credential::item(&mut item);
                 WriteCmd::InsertItem { session: id, item }
             })
@@ -841,6 +842,7 @@ impl ReleaseWork {
         tail: &ThreadCompactionRelease,
     ) -> Self {
         items.extend(tail.items.iter().cloned().map(|mut item| {
+            item.source = None;
             fleet_core::session_credential::item(&mut item);
             item
         }));
