@@ -346,6 +346,8 @@ The same holds for mail that went in front of another text. When the prompt of a
 `held_turn_not_sent` only if the agent showed no work. After output, a question or a stop it is `delivery_unknown`.
 If the agent refuses a start with a report of your delegate, the report does not come again. You get one line that
 tells you to look at your delegates. You get no such line while you work as a delegate: then your task ends as failed.
+A line of Fleet can come again after a start that failed. If it begins with "You may have read this before", do not act on
+it a second time.
 A message that you steered into a running turn (`steered`, or `fleet_session_steer`) has the same two
 notices when the recipient did not take it, or did not confirm it. Fleet does not send it again.
 

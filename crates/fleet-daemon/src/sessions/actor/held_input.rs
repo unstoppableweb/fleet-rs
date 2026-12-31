@@ -236,9 +236,10 @@ impl Actor {
         let verdict = self.live.handle.start_verdict(turn);
         // ACP proves no start, so there only a refusal counts. `refused_input`: an early refusal.
         let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
-        let unknown = verdict == super::StartVerdict::Unknown && !acp;
-        let lost = accepted.is_some() && (unknown || verdict == super::StartVerdict::Refused);
-        if self.report_start == Some(turn) && (lost || self.refused_input.is_some()) {
+        let unknown = accepted.is_some() && verdict == super::StartVerdict::Unknown && !acp;
+        let refused = accepted.is_some() && verdict == super::StartVerdict::Refused;
+        let refused = refused || self.refused_input.is_some();
+        if (refused || unknown) && self.unheard.take().is_some_and(|back| back(refused)) {
             if let Some(hooks) = self.env.hooks() {
                 hooks.told(self.id, REPORT_LOST.into(), true);
             }
