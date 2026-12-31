@@ -1105,10 +1105,12 @@ impl Env {
         // again, on that. Before the guard: that of a follow-up gives a `conflict` for such a row.
         let was_open = session.state.is_live() && session.state != SessionState::Starting;
         if was_open && (plan.scheduled || !matches!(provenance, Provenance::Human)) {
-            return Err(refuse(ServiceError::internal(format!(
+            // Fleet's own text, so also a pending handoff leaves it as it is.
+            return Err(ServiceError::internal(format!(
                 "Fleet could not save how session {id} ended. Not sent. Do not send it again: \
                  only a message that the person writes now opens this session"
-            ))));
+            ))
+            .not_sent());
         }
         // Check before the state-specific reopen path: a refused guarded
         // send must not announce a stopped session as reopened to the hooks.
