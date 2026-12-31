@@ -182,7 +182,7 @@ fn a_queued_row_is_selectable_and_keeps_its_owners_tab() {
 }
 
 /// The daemon's record of the running delegate `s`, with the mark or without.
-fn silence(s: &Session, silent: bool) -> Delegation {
+pub(super) fn silence(s: &Session, silent: bool) -> Delegation {
     Delegation {
         child: s.id,
         parent: s.parent.unwrap(),

@@ -490,12 +490,8 @@ impl Inner {
         if st.waits_changed.is_empty() {
             return;
         }
-        let now = fleet_core::Timestamp::now();
         for id in std::mem::take(&mut st.waits_changed) {
-            if let Some(run) = st.runs.get_mut(&id) {
-                run.rec.updated_at = now;
-                self.persist.upsert(run.rec.clone());
-            }
+            self.publish_run_update(st, id);
         }
     }
 
@@ -1466,9 +1462,10 @@ impl Broker {
         self.inner.delivery_page(parent, &page).await
     }
 
-    /// Every delegation waiting for admission (`waiting_on` set), ordered by
-    /// child id, one page at a time (the cursor is the last child id). Read
-    /// from memory, from a sorted index: O(log n + page) per page.
+    /// Every delegation waiting for admission (`waiting_on` set) or with no
+    /// sign of work now (`silent` set), ordered by child id, one page at a time
+    /// (the cursor is the last child id). Read from memory, from a sorted
+    /// index: O(log n + page) per page.
     ///
     /// # Errors
     ///
@@ -1489,9 +1486,10 @@ impl Broker {
             .range((from, std::ops::Bound::Unbounded))
             .filter_map(|child| st.runs.get(child))
             .map(|r| Delegation {
-                silent: r.silent(),
+                silent: self.inner.shows_silence(r),
                 ..r.rec.clone()
             })
+            .filter(|rec| rec.silent || rec.waiting_on.is_some())
             .take(limit.saturating_add(1))
             .collect();
         drop(st);

@@ -92,9 +92,9 @@ impl Model {
         };
         let (old, parent) = (Load::shown(row), row.parent);
         row.silent = silent;
-        let delta = Delta::between(old, Load::shown(row));
-        self.shift_direct_work(parent, delta);
-        self.shift_load_above(parent, delta, false);
+        let new = Load::shown(row);
+        self.shift_direct_work(parent, Delta::between(old, new));
+        self.load_changed(id, old, new);
         true
     }
 
@@ -107,9 +107,9 @@ impl Model {
         let closed = || self.child_count(key) > 0 && !self.is_expanded(key);
         match key.unpinned() {
             NodeKey::Session(id) => own(id) || (below(id) && closed()),
-            NodeKey::IdleGroup(id) if below(id) && closed() => {
+            NodeKey::IdleGroup(id) => {
                 let kids = self.session_children.get(&id);
-                kids.is_some_and(|kids| kids.idle.iter().any(|&(_, id)| own(id) || below(id)))
+                kids.is_some_and(|kids| kids.idle_load.silent > 0) && closed()
             }
             _ => false,
         }

@@ -2248,8 +2248,11 @@ impl Inner {
         }
     }
 
-    fn publish_run_update(&self, st: &mut State, child: SessionId) {
+    /// Persists and announces the record of an active run. It never has the mark of a silent run,
+    /// so a client drops the mark. The next look gives it again, if no sign of work came.
+    pub(super) fn publish_run_update(&self, st: &mut State, child: SessionId) {
         if let Some(run) = st.runs.get_mut(&child) {
+            run.silence.1 = run.silence.1.min(super::settle::SILENT_LOOKS - 1);
             run.rec.updated_at = Timestamp::now();
             self.persist.upsert(run.rec.clone());
             st.index_wait(child);

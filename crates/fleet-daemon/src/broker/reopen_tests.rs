@@ -34615,7 +34615,15 @@ fn told(sub: &mut crate::bus::Subscription, child: SessionId) -> Vec<bool> {
 fn listed(rig: &Rig, child: SessionId) -> bool {
     let page = rig.kernel.broker.list_queued(&PageRequest::default());
     let items = page.unwrap().items;
+    assert!(items.iter().all(|r| r.silent || r.waiting_on.is_some()));
     items.iter().any(|rec| rec.child == child && rec.silent)
+}
+
+/// As after 48 looks that saw `sign` as the last sign of work of the first run.
+fn give_mark(rig: &Rig, child: SessionId, sign: Option<Timestamp>) {
+    let mut state = rig.inner().state.lock();
+    state.runs.get_mut(&child).unwrap().silence = (Some((1, sign)), u8::MAX);
+    state.index_wait(child);
 }
 
 fn retry_wait() -> super::state::RetryWait {
@@ -34690,6 +34698,7 @@ async fn silent_run(case: &str) {
         rig.actor_idle(child).await;
     }
     assert!(!marked(&rig, root).await, "{case}: a sign of work");
+    assert!(!listed(&rig, child), "{case}: a sign, before the next look");
     looks(&rig, 1).await;
     restart_event(&mut sub, |body| {
         matches!(body, fleet_protocol::event::EventBody::DelegationUpserted(rec)
@@ -34700,6 +34709,11 @@ async fn silent_run(case: &str) {
     looks(&rig, 59).await;
     assert!(marked(&rig, root).await, "{case}: silent again");
     assert!(told(&mut sub, child).contains(&true), "{case}: told again");
+    mark_ending(&rig, child, true);
+    assert!(!listed(&rig, child), "{case}: its end is being stored");
+    rig.inner().state.lock().index_wait(child);
+    mark_ending(&rig, child, false);
+    assert!(listed(&rig, child), "{case}: the run goes on");
     if case != "a turn" {
         // A reason that comes without a turn: only the look can tell that the mark went.
         let retry = Some(retry_wait());
@@ -34715,6 +34729,36 @@ async fn silent_run(case: &str) {
         );
     }
     assert!(rig.inner().state.lock().runs.contains_key(&child), "{case}");
+    rig.kernel.shutdown().await;
+}
+
+/// A text that Fleet refuses in line is no sign of work. The record goes out without the mark, and
+/// the next look gives the mark back.
+#[tokio::test]
+async fn the_mark_of_a_silent_run_comes_back_after_a_refused_text() {
+    let (rig, [_, child, holder], mut attempts) = Box::pin(queue_rig()).await;
+    clear_background(&rig, child).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["!wait", "second"], &options).await;
+    let (hangs, go) = rig.kernel.sessions.before_owned_input_commit().arm(child);
+    release_retry_holder(&rig, holder).await;
+    mail_step("the first text hangs", hangs).await.unwrap();
+    let row = rig.kernel.sessions.live_row(child).unwrap();
+    give_mark(&rig, child, Some(row.last_active_at));
+    let filter = fleet_protocol::event::SubscriptionFilter::default();
+    let mut sub = rig.kernel.bus().subscribe(filter, None).unwrap();
+    advance_retry_time(Duration::from_mins(3)).await;
+    restart_event(&mut sub, |body| {
+        matches!(body, fleet_protocol::event::EventBody::DelegationUpserted(rec)
+            if rec.child == child && rec.waiting_on.is_none())
+    })
+    .await;
+    looks(&rig, 1).await;
+    assert_eq!(told(&mut sub, child).last(), Some(&true), "the next look");
+    assert!(listed(&rig, child), "the list on connect");
+    go.send(()).unwrap();
+    let first = retry_dispatch(&mut attempts).await;
+    first.reply.send(Ok(())).unwrap();
     rig.kernel.shutdown().await;
 }
 
@@ -34788,6 +34832,11 @@ async fn silent_with_a_reason(case: &str) {
             state.runs.get_mut(&child).unwrap().retry_wait = Some(retry_wait());
         }
         _ => {}
+    }
+    if approval {
+        // The last look gave the mark, and the request came after it.
+        give_mark(&rig, child, None);
+        assert!(!listed(&rig, child), "the mark beside a request");
     }
     looks(&rig, 60).await;
     let silence = rig.inner().state.lock().runs[&child].silence;

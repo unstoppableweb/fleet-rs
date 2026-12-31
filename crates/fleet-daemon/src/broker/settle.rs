@@ -1858,15 +1858,20 @@ impl Inner {
         }
     }
 
+    /// Whether `run` shows no sign of work now: the last look said so, no sign came since, and its
+    /// end is not being stored. `Run::silent` does not ask for the end: a run whose end is refused
+    /// goes on, so it must stay in the index.
+    pub(super) fn shows_silence(&self, run: &super::state::Run) -> bool {
+        let (id, seen) = (run.rec.child, run.silence.0.map(|(_, sign)| sign));
+        let last = || self.sessions.live_row(id).map(|row| row.last_active_at);
+        run.silent() && !run.settling && seen == Some(last())
+    }
+
     /// The delegates in `rows` whose run still shows no sign of work.
     pub(super) fn silent_delegates(&self, rows: &[Delegation]) -> HashSet<SessionId> {
         let st = self.state.lock();
         let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
-        let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
-        // A sign since the last look counts here at once.
-        let silent = runs.filter(|run| {
-            run.silent() && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
-        });
+        let silent = runs.filter(|run| self.shows_silence(run));
         silent.map(|run| run.rec.child).collect()
     }
 
