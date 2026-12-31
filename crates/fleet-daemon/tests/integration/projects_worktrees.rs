@@ -3810,6 +3810,41 @@ async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listin
 }
 
 #[tokio::test]
+async fn creation_retries_an_unreadable_registration() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let (kernel, paths, _tmp, log) = restart_logged(env).await?;
+    let admin = project.mirror_path.join("worktrees/retry");
+    let script = std::fs::read_to_string(&log.wrapper)?;
+    let (setup, git) = script.split_once("exec ").expect("git wrapper");
+    let wrapper = format!(
+        "{setup}set -e\n{git}case \" $* \" in *' worktree add '*)\n\
+         cd '{}' && mv gitdir saved && mkdir gitdir;;\nesac\n",
+        admin.display()
+    );
+    std::fs::write(&log.wrapper, wrapper)?;
+    let service = &kernel.worktrees;
+    let ctx = Env::ctx(None);
+    let create = service.create(&ctx, project.id, Slug::parse("retry"), None, None);
+    let row = create.await?.worktree;
+    assert_eq!(row.state, WorktreeState::Ready);
+    assert_eq!(service.indexed_admin(row.id).await?, None);
+    assert!(fake(&paths).delivered(&project.mirror_path));
+    std::fs::rename(admin.join("gitdir"), paths.home.join("blocked"))?;
+    std::fs::rename(admin.join("saved"), admin.join("gitdir"))?;
+    service.wait_for_status_idle().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let started = Instant::now();
+    while service.indexed_admin(row.id).await?.is_none() {
+        assert!(started.elapsed().as_secs() < 10, "creation retry");
+        tokio::task::yield_now().await;
+    }
+    assert!(service.observe_checkout(row.id, || {}).await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn boot_retries_unreadable_owned_registrations() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -3901,6 +3936,10 @@ async fn catch_up_restores_only_verified_owned_registrations() -> TestResult {
 
     std::fs::rename(&backlink, &saved)?;
     std::fs::write(&dotgit, forward)?;
+    service.catch_up_project(project.id).await;
+    assert_eq!(service.indexed_admin(wt.id).await?, None);
+
+    std::fs::write(&backlink, format!("{}/README\n", wt.path.display()))?;
     service.catch_up_project(project.id).await;
     assert_eq!(service.indexed_admin(wt.id).await?, None);
 
