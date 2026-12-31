@@ -2627,11 +2627,21 @@ async fn discard_dir(dir: PathBuf) {
     }
 }
 
+#[cfg(windows)]
+fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(not(windows))]
+fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 fn join_subdir(base: Option<&str>, rel: &Path) -> String {
-    let rel = rel.to_string_lossy();
+    let rel = slash_path(rel);
     match base {
         Some(base) if !base.is_empty() => format!("{}/{rel}", base.trim_end_matches('/')),
-        _ => rel.into_owned(),
+        _ => rel,
     }
 }
 
@@ -2735,11 +2745,7 @@ impl MarketplaceSources {
 
 fn skipped_candidate(dir: &Path, candidate: &Path, reason: String) -> SkippedPlugin {
     SkippedPlugin {
-        path: candidate
-            .strip_prefix(dir)
-            .unwrap_or(candidate)
-            .to_string_lossy()
-            .into_owned(),
+        path: slash_path(candidate.strip_prefix(dir).unwrap_or(candidate)),
         reason,
     }
 }
@@ -5225,5 +5231,31 @@ mod tests {
             k.imports.apply(&ctx, kind, &d, vec![], opt).await.unwrap();
             k.shutdown().await;
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_marketplace_paths_use_forward_slashes() {
+        let nested = Path::new("plugins").join("nested");
+        let dir = Path::new(r"C:\marketplace");
+        let candidate = dir.join("plugins").join("broken");
+        let skipped = skipped_candidate(dir, &candidate, "invalid".to_owned());
+        let actual = [
+            join_subdir(None, &nested),
+            join_subdir(Some(""), &nested),
+            join_subdir(Some("base/"), &nested),
+            skipped.path,
+        ];
+        assert_eq!(
+            actual,
+            [
+                "plugins/nested",
+                "plugins/nested",
+                "base/plugins/nested",
+                "plugins/broken",
+            ]
+        );
+        assert!(actual.iter().all(|p| !p.contains('\\')));
+        assert_eq!(skipped.reason, "invalid");
     }
 }
