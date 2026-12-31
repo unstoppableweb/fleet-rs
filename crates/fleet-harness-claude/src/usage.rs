@@ -116,7 +116,8 @@ fn aggregate(models: &Models) -> Option<TokenUsage> {
             u.output_tokens,
             u.cache_read_input_tokens,
             u.cache_creation_input_tokens,
-            u.thinking_tokens,
+            // The output includes the reasoning: without output there is none.
+            u.thinking_tokens.or(u.output_tokens),
         ]
         .iter()
         .all(|n| *n == Some(0))
@@ -256,6 +257,23 @@ mod token_usage_contract {
         assert_eq!((&one["model"], one.get("models")), (&json!("main"), None));
         let read: TokenUsage = serde_json::from_value(one).unwrap();
         assert_eq!(read.models.len(), 0);
+
+        // The next snapshot repeats the helper, and neither has a count of thinking tokens.
+        let mut tracker = Tracker::new(true, &Value::Null);
+        let mut next = |input: u64| {
+            let main = json!({"inputTokens": input, "outputTokens": 8});
+            let helper = json!({"inputTokens": 5, "outputTokens": 1,
+                "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0});
+            let result = json!({ "modelUsage": {"main": main, "helper": helper} });
+            let result: ResultMsg = serde_json::from_value(result).unwrap();
+            tracker.report(&result).unwrap()
+        };
+        assert_eq!(next(10).models.len(), 2);
+        let second = next(20);
+        assert_eq!(
+            (second.model.as_deref(), second.models.len()),
+            (Some("main"), 0)
+        );
     }
 
     #[test]
