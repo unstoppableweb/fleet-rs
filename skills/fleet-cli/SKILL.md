@@ -1642,7 +1642,8 @@ An agent cannot answer an approval or question for its own session (any session 
 process tree). It can answer another session's only from `full-access`, and only when that
 session is within its reach (see "Ground rules"). A borrowed credential does not change this.
 `fleet session approve`, `deny` and `answer` are refused otherwise. An answer is checked
-again when the session takes it. A refused answer leaves the approval open: ask the person.
+again when a running session takes it. A refused answer leaves the approval open: ask the
+person, or try again if the refusal says so.
 
 ### Questions from the agent
 

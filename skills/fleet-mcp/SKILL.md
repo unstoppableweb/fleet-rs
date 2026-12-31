@@ -454,8 +454,8 @@ Create and change things:
 - `fleet_session_approve` - answer a pending approval or question. An agent cannot answer
   requests for its own session (any session in its process tree); it answers another
   session's only from `full_access`, and only when that session is within its reach. An
-  answer is checked again when the session takes it. A refused answer leaves the approval
-  open: ask the person. The same holds for `fleet_session_answer`.
+  answer is checked again when a running session takes it. A refused answer leaves the
+  approval open: ask the person, or try again if the refusal says so. The same holds for `fleet_session_answer`.
 - `fleet_session_answer` - answer a pending request of kind `questions` (the agent's
   questions), question by question.
 - `fleet_session_set` - change a session's model, reasoning effort, speed or permission mode,
