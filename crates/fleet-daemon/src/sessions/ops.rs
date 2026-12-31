@@ -422,6 +422,7 @@ impl TurnPlan {
         ParkGuard {
             reach: self.guard.clone(),
             dispatch_fence: self.dispatch_fence.clone(),
+            chosen: None,
         }
     }
 }
@@ -2667,6 +2668,7 @@ impl Env {
         ParkGuard {
             reach,
             dispatch_fence: None,
+            chosen: None,
         }
     }
 

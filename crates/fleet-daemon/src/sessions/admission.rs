@@ -65,7 +65,7 @@ use fleet_harness::CloseMode;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-use super::actor::{CallError, CloseCmd, ClosePolicy, Command};
+use super::actor::{CallError, CloseCmd, ClosePolicy, Command, ParkGuard};
 use super::env::{Admitted, Env, Hold};
 use super::index::EvictionClaim;
 use super::pool::{Lane, LivePermit, LivePool};
@@ -551,6 +551,27 @@ impl super::SessionManager {
         assert_eq!(pool.in_flight(), 1);
         tokio::time::resume();
     }
+
+    /// Chooses `id` in `scan`, runs `between`, then parks it. Returns whether it parked.
+    pub(crate) async fn park_chosen(
+        &self,
+        id: SessionId,
+        scan: &str,
+        between: impl FnOnce(),
+    ) -> bool {
+        let index = &self.env.index;
+        let live = index.live(id).unwrap();
+        live.last_active.store(1, Ordering::Relaxed);
+        let (claim, policy) = match scan {
+            "room" => (index.pick_victim(), ClosePolicy::IdleOnly),
+            "idle" => (index.idle_candidates(1).next(), ClosePolicy::IdleTimeout),
+            _ => (index.pick_pinned_victim(1), ClosePolicy::IdleOnly),
+        };
+        let claim = claim.expect("the scan chooses the session");
+        assert_eq!(claim.live().id, id);
+        between();
+        evict(&claim, policy).await.is_ok()
+    }
 }
 
 /// Starts the reclaimer: while the pool wants room it evicts the least
@@ -684,7 +705,11 @@ async fn evict(claim: &EvictionClaim, policy: ClosePolicy) -> Result<(), CallErr
                 ancestor: false,
                 tree_stop: None,
                 accepted: None,
-                guard: None,
+                guard: Some(ParkGuard {
+                    reach: None,
+                    dispatch_fence: None,
+                    chosen: Some(claim.active),
+                }),
             }))
         })
         .await

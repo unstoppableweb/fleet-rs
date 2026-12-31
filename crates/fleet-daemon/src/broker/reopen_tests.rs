@@ -14889,6 +14889,57 @@ async fn job_line_gives_the_session_another_second() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// A job that starts and ends after a scan chose the tab keeps it open: its message starts a turn.
+/// With no new activity the same scan parks the tab.
+#[tokio::test]
+async fn a_job_message_after_the_choice_keeps_the_session_open() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    let sessions = &rig.kernel.sessions;
+    for (scan, pins) in [("room", 0), ("idle", 0), ("last resort", 1)] {
+        let tab = Box::pin(rig.root()).await;
+        rig.actor_idle(tab).await;
+        sessions.set_active_delegates(tab, pins);
+        let job = || super::SessionHooks::told(&hooks, tab, "job ended".into(), false);
+        assert!(!sessions.park_chosen(tab, scan, job).await, "{scan}");
+        let delivery = Box::pin(rig.inner().deliver_now(tab)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "{scan}");
+        assert_eq!(texts_of_turns(&rig, tab, 1).await, ["job ended"]);
+        sessions.set_active_delegates(tab, pins);
+        assert!(sessions.park_chosen(tab, scan, || {}).await, "{scan}");
+        assert_eq!(rig.state(tab).await, SessionState::Parked);
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Two updates of the pin at the same time: the newer one stays. If the broker is free between
+/// the read and the store of the older one, the newer one runs there. Else it runs after it.
+#[tokio::test]
+async fn the_newer_of_two_pin_updates_stays() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let tab = Box::pin(rig.root()).await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    let newer = std::cell::Cell::new(Some(move || {
+        super::SessionHooks::told(&hooks, tab, "job ended".into(), false);
+    }));
+    let newer = std::rc::Rc::new(newer);
+    let between = std::rc::Rc::clone(&newer);
+    let hook = move |inner: &super::Inner| {
+        let free = inner.state.try_lock().is_some();
+        if let Some(job) = free.then(|| between.take()).flatten() {
+            job();
+        }
+    };
+    super::PIN_READ.sync_scope(Box::new(hook), || rig.inner().repin(tab));
+    if let Some(job) = newer.take() {
+        job();
+    }
+    assert_eq!(rig.kernel.sessions.active_delegates(tab), Some(1));
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// 33 jobs end and a delegate does not start while the person opens the session again. A turn
 /// starts, also in plan mode, and the answer goes before the jobs. A later end starts a turn, too.
 #[tokio::test]
