@@ -623,6 +623,7 @@ pub(crate) struct Dispatch(
     Arc<AsyncMutex<Option<Running>>>,
     Arc<Mutex<Vec<compact_str::CompactString>>>,
     Arc<Notify>,
+    #[cfg(test)] Arc<Notify>,
 );
 
 struct Job {
@@ -712,6 +713,8 @@ impl Dispatch {
     fn watch_end(&self, worker: &Worker, mut last: Instant) {
         let slot = Arc::downgrade(&self.0);
         let notice = worker.end_notice();
+        #[cfg(test)]
+        let waiting = Arc::clone(&self.3);
         tokio::spawn(async move {
             tokio::pin!(notice);
             let idle = loop {
@@ -721,7 +724,18 @@ impl Dispatch {
                     () = tokio::time::sleep_until(last + IDLE_LIMIT) => false,
                 };
                 let Some(slot) = slot.upgrade() else { return };
-                let mut slot = slot.lock().await;
+                let lock = slot.lock();
+                #[cfg(test)]
+                let mut lock = std::pin::pin!(lock);
+                #[cfg(test)]
+                let lock = std::future::poll_fn(|cx| {
+                    let poll = lock.as_mut().poll(cx);
+                    if !ended && poll.is_pending() {
+                        waiting.notify_one();
+                    }
+                    poll
+                });
+                let mut slot = lock.await;
                 // A job can replace this worker while the watcher waits for the lock.
                 if ended || futures::FutureExt::now_or_never(notice.as_mut()).is_some() {
                     Self::remove_ended(&mut slot);
