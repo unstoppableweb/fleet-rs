@@ -2263,9 +2263,10 @@ impl Env {
     /// same id) and implements it there. Feedback is sent as the person's
     /// message, which resumes the session; its actor settles the plan as kept
     /// planning once that message's turn has started (it is not offered
-    /// again first). Keeping planning without feedback, or a dismissal,
-    /// settles it on the row without starting the agent, so a session that
-    /// cannot come back can still be cleared.
+    /// again first). An agent's first feedback takes the way of implementing,
+    /// unless a handoff is pending. Keeping planning without feedback, or a
+    /// dismissal, settles it on the row without starting the agent, so a
+    /// session that cannot come back can still be cleared.
     async fn answer_kept_plan(
         self: &Arc<Self>,
         id: SessionId,
