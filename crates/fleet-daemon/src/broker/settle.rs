@@ -939,15 +939,23 @@ impl Inner {
             let unknown = format!("It did not confirm it. {}", crate::scheduled::NEXT_STEP[1]);
             let why = [why, &unknown][usize::from(may_have)];
             let message = format!("Message to {to} ({words}): {end} {why}");
-            if self.closing() {
-                // The chat of the sender closes now. `Broker::shutdown` writes the line after that.
-                let mut left = self.left_mail.lock();
-                left.entry((mail.from, code)).or_default().push(message);
-                continue;
-            }
-            let inner = Arc::clone(self);
-            tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
+            self.leave_line((mail.from, code), message);
         }
+    }
+
+    /// Saves the line in the chat of its sender. At a stop that chat closes, too, and refuses it:
+    /// then `Broker::shutdown` writes it when the chats have closed.
+    pub(super) fn leave_line(self: &Arc<Self>, key: (SessionId, &'static str), line: String) {
+        if self.closing() {
+            self.left_mail.lock().entry(key).or_default().push(line);
+            return;
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            if !inner.capacity_notice(key.0, key.1, line.clone()).await && inner.closing() {
+                inner.leave_line(key, line);
+            }
+        });
     }
 
     /// Each end of a session comes here: its queue is emptied, and each sender is told. `ran`: an
