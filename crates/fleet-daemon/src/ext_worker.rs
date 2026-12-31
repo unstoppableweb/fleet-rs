@@ -620,9 +620,14 @@ impl Worker {
         self.shared.end(End::Stopped);
     }
 
-    /// Records a normal stop before dispatch releases the worker.
+    /// Checks for an exit before it records a planned stop.
     pub(crate) fn plan_stop(&self) -> End {
-        *self.shared.state.lock().ended.get_or_insert(End::Stopped)
+        *self.shared.state.lock().ended.get_or_insert_with(|| {
+            if self.shared.child.try_exit_kind().is_some() {
+                return End::WorkerEnded;
+            }
+            self.silent().err().unwrap_or(End::Stopped)
+        })
     }
 
     pub(crate) fn end_cause(&self) -> Option<End> {

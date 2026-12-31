@@ -122,6 +122,12 @@ pub(crate) async fn stalled_watchdog(
     (worker, expire, release)
 }
 
+pub(crate) fn idle_output(worker: &mut Worker) -> io::PipeWriter {
+    let (reader, writer) = io::pipe().unwrap();
+    worker.stdout = ChildStdout::from_std(std::os::fd::OwnedFd::from(reader).into()).unwrap();
+    writer
+}
+
 pub(crate) fn end_idle(worker: &mut Worker) {
     worker.stdin = None;
 }
