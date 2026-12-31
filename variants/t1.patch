@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 141df4e1f..9df78b0ed 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8184,7 +8184,7 @@ impl Actor {
+             at: Timestamp::now(),
+             cause: InterruptionCause::Shutdown,
+             // An input that the agent never got is no cut turn. A turn that runs now is one.
+-            mid_turn: self.turn.is_some() || !self.unsent && (shutdown_mid_turn || self.is_busy()),
++            mid_turn: shutdown_mid_turn || self.is_busy(),
+             cancelled_approvals: 0,
+             // The last-turn fallback covers a continuation that ended in the
+             // race with shutdown; a turn the harness started on its own after

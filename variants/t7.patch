@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 141df4e1f..4872f3216 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5110,7 +5110,7 @@ impl Actor {
+                 self.prior_last_turn = self.live.row.lock().last_turn.take();
+             }
+             self.pending_turn = Some((turn, provenance.clone()));
+-            self.unsent = false;
++            self.unsent &= self.charged_turn().is_none();
+             *self.live.replay_turn.lock() = Some(turn);
+             self.accepted_start = None;
+             #[cfg(feature = "test-support")]
