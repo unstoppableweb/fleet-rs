@@ -1033,6 +1033,11 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// The name usage reports give the model that a session set to `model` runs.
+    fn resolved_model(&self, model: Option<&str>) -> Option<CompactString> {
+        model.map(Into::into)
+    }
+
     /// The OS pid of the process serving this session: the session's own
     /// process, or the pooled process (a Codex app-server, an ACP adapter) it
     /// runs in. `None` when there is none or it is unknown.

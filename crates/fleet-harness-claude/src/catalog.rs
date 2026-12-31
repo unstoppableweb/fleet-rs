@@ -288,6 +288,13 @@ pub(crate) fn parse(models: &Value) -> Vec<ModelInfo> {
         .collect()
 }
 
+/// `value` to `resolvedModel` for each entry of the same array, `default` included.
+pub(crate) fn resolved(models: &Value) -> impl Iterator<Item = (String, String)> {
+    let text = |entry: &Value, key: &str| entry[key].as_str().map(str::to_owned);
+    let entries = models.as_array().into_iter().flatten();
+    entries.filter_map(move |entry| Some((text(entry, "value")?, text(entry, "resolvedModel")?)))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
