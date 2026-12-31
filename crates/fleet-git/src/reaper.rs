@@ -182,7 +182,7 @@ impl Reaper {
             if let Some(inner) = registry.get(
                 &probe,
                 &verified,
-                |inner| inner.root.get().map(|t| t.id),
+                |inner| inner.root.get(),
                 |inner, id| inner.root.bind_expected(id),
             ) {
                 return Self { inner };
@@ -648,12 +648,7 @@ fn shared_root_lexical(path: &Path) -> Arc<TrashRoot> {
 fn shared_root_for_probe(probe: &win_reaper::DirIdentityProbe) -> Arc<TrashRoot> {
     let verified = win_reaper::verified_pending_paths(win_roots(), probe);
     let mut roots = win_roots().lock();
-    if let Some(root) = roots.get(
-        probe,
-        &verified,
-        |r| r.get().map(|t| t.id),
-        TrashRoot::bind_expected,
-    ) {
+    if let Some(root) = roots.get(probe, &verified, TrashRoot::get, TrashRoot::bind_expected) {
         return root;
     }
     let root = Arc::new(TrashRoot::new(probe.exact_id()));
@@ -1253,16 +1248,23 @@ mod win_reaper {
             &mut self,
             probe: &DirIdentityProbe,
             verified_pending: &[PathBuf],
-            pinned_id: impl Fn(&T) -> Option<StableFileId>,
+            pinned: impl Fn(&T) -> Option<&super::PinnedTrash>,
             on_promote: impl Fn(&T, StableFileId),
         ) -> Option<Arc<T>> {
             self.entries.retain(|e| e.value.strong_count() > 0);
             for entry in &mut self.entries {
                 if let Some(val) = entry.value.upgrade()
-                    && let Some(live_id) = pinned_id(&val)
+                    && let Some(pin) = pinned(&val)
                 {
-                    entry.exact_id = Some(live_id);
+                    entry.exact_id = Some(pin.id);
                     entry.pending = None;
+                    if entry.exact_id != probe.exact_id
+                        && entry.lexical_exact.is_some()
+                        && entry.matches_lexical(probe)
+                        && is_handle_deleted(&pin.dir).unwrap_or(false)
+                    {
+                        return Some(val);
+                    }
                 }
                 if let Some(probe_id) = probe.exact_id
                     && entry.exact_id.is_some_and(|eid| eid != probe_id)
@@ -3381,6 +3383,44 @@ mod tests {
         assert!(bounded(r_pre_new.enqueue(pre_entry.clone())).await);
         bounded(r_pre_new.wait_idle()).await;
         assert!(!pre_entry.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_deleted_trash_root_stays_pinned_until_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("Trash");
+        std::fs::create_dir(&trash).unwrap();
+        let r1 = Reaper::shared(&trash, 2);
+        assert_eq!(bounded(r1.sweep_existing()).await.unwrap(), 0);
+        let weak_root = Arc::downgrade(&r1.inner.root);
+        let weak_inner = Arc::downgrade(&r1.inner);
+
+        remove_dir_all_repairing(&trash).unwrap();
+        std::fs::create_dir(&trash).unwrap();
+
+        let r2 = bounded(Reaper::shared_async(&trash, 2)).await;
+        let alias = tmp.path().join("trash");
+        let r_alias = Reaper::shared(&alias, 2);
+        let src = tmp.path().join("checkout");
+        let dst = trash.join("entry");
+        build_tree(&src);
+        assert!(bounded(rename_checked(&src, &dst, None)).await.is_err());
+        assert!(
+            bounded(rename_checked(&src, &alias.join("entry"), None))
+                .await
+                .is_err()
+        );
+        assert!(src.join("g").is_file() && !dst.exists());
+        assert!(Arc::ptr_eq(&r1.inner, &r2.inner) && Arc::ptr_eq(&r1.inner, &r_alias.inner));
+        drop((r1, r2, r_alias));
+        assert_eq!(weak_root.strong_count() + weak_inner.strong_count(), 0);
+        let r_fresh = Reaper::shared(&trash, 2);
+        bounded(rename_checked(&src, &dst, None)).await.unwrap();
+        assert!(!src.exists() && dst.join("g").is_file());
+        assert!(bounded(r_fresh.enqueue(dst.clone())).await);
+        bounded(r_fresh.wait_idle()).await;
+        assert!(!dst.exists());
     }
 
     #[cfg(windows)]
