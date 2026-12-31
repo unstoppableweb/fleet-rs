@@ -2003,14 +2003,17 @@ daemon restart without a persisted counter or deleted-child records.
     A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
     and it is never shown as a part of that text.
   - *A lost first prompt.* A create can make a chat whose initial prompt starts no turn: the
-    agent does not open, it refuses the turn, or its answer is not clear. Then the chat keeps one
-    notice, `initial_prompt_failed`, with the whole prompt and the number of its files. It says if
+    agent does not open, it exits when the create restarts it, it refuses the turn, or its answer
+    is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
+    and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
     is stored. If the agent did not open, it waits for that for 5 seconds at most, and the write
     goes on. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
     of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
+    There is also no notice after a panic of the actor, or when Fleet stops while the create
+    restarts the agent and the agent ends at that moment.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
