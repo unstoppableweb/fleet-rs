@@ -7553,8 +7553,10 @@ async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
     let diagnostic = store
         .read(move |conn| fleet_store::sessions::get(conn, id))
         .await
-        .unwrap_err();
-    assert!(diagnostic.to_string().contains(DETAIL));
+        .unwrap_err()
+        .to_string();
+    let table = "corrupt row: a row in the table `sessions` is unreadable";
+    assert_eq!(diagnostic, table);
     let refusal = rig.turn(id, "apply handoff").await.unwrap_err();
     store
         .write(fleet_store::WriteCmd::UpsertSession(prior))
@@ -7562,6 +7564,8 @@ async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
         .unwrap();
     assert_eq!(refusal.code, fleet_protocol::ErrorCode::Internal);
     assert_eq!(refusal.message, "the session could not be read; retry");
+    let shown = format!("{refusal:?}");
+    assert!(!shown.contains(DETAIL) && !shown.contains(table));
     assert!(refusal.not_sent);
     rig.kernel.shutdown().await;
 }

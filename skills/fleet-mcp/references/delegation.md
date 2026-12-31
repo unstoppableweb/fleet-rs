@@ -342,6 +342,8 @@ for each of the two answers, with a line for each message, and no turn starts fo
 look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
 for all its notices, and a stored turn that the agent refuses can lose mail too. No notice is no proof
 of a delivery.
+A message that you steered into a running turn (`steered`, or `fleet_session_steer`) has the same two
+notices when the recipient did not take it, or did not confirm it. Fleet does not send it again.
 
 **Lost messages.** You also read such a notice as one line. Lines that come close together make one
 turn if you are idle. There is no such turn after a turn that already began with a line, in plan
@@ -363,6 +365,10 @@ for a follow-up that was dropped.
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
+So does a line about a delegate whose command has very many programs while little
+memory is available. Fleet does not stop that command. This line does not resume a
+parked top-level chat. It can resume a parked delegate that has an open run. It never
+comes in the answer of a wait: it waits for the next turn.
 
 With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
 In an open run of a delegate, a line about a lost message starts no turn.

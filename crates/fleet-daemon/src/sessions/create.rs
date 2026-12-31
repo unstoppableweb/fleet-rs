@@ -10,7 +10,7 @@ use fleet_core::event::{ContentBlock, Provenance, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
-use fleet_core::session_credential::display_text;
+use fleet_core::session_credential::clean_blocks;
 use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
@@ -194,14 +194,14 @@ pub(super) fn harness_name(harness: &HarnessRef) -> CompactString {
 /// First ~60 characters of the first non-empty line of the prompt, else the
 /// harness name.
 fn default_title(harness: &HarnessRef, prompt: Option<&TurnInput>) -> CompactString {
-    let from_prompt = prompt
-        .into_iter()
-        .flat_map(|input| &input.content)
+    let content = prompt.map_or(&[] as &[ContentBlock], |input| &input.content);
+    let from_prompt = clean_blocks(content)
+        .iter()
         .find_map(|block| match block {
             ContentBlock::Text { text } => text.lines().map(str::trim).find(|l| !l.is_empty()),
             _ => None,
         })
-        .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
+        .map(|line| line.chars().take(TITLE_CHARS).collect());
     from_prompt.unwrap_or_else(|| harness_name(harness))
 }
 

@@ -6191,7 +6191,7 @@ async fn worktree_removal_refuses_held_peer_mail() {
         recipient.to_string().as_str(),
         row.title.as_str(),
         "Open the session",
-        "--force",
+        "or let the person decide",
     ] {
         assert!(error.message.contains(text), "{error}");
     }
@@ -6281,6 +6281,50 @@ async fn the_worktree_goes(way: &str) {
         wait_for("the recovery", async || waits().then_some(())).await;
         guarded_mail(&rig, to, sender, "held note");
         drop(order);
+    } else if cfg!(windows) && way == "reuse" {
+        use crate::worktrees::{ReuseRequest, creation_origin};
+        use fleet_store::{WriteCmd, delegations::count_in_tree};
+        const MSG: &str = "Fleet can't reuse a worktree on Windows yet. Create a new one.";
+        const UNSUP: fleet_protocol::ErrorCode = fleet_protocol::ErrorCode::Unsupported;
+        Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
+        assert!(!send_removal_mail(&rig, sender, to).await.is_error);
+        let (store, now) = (&rig.kernel.deps.store, Timestamp::now());
+        let op = serde_json::from_value(json!({"id": fleet_core::OperationId::new(),
+            "kind": "worktree.reuse", "idempotency_key": "worktree.reuse:k1",
+            "state": "succeeded", "data": {"worktree": id}, "created_at": now, "updated_at": now}))
+        .unwrap();
+        store.write(WriteCmd::UpsertOperation(op)).await.unwrap();
+        let mut keyed = ctx.clone();
+        keyed.meta.idempotency_key = Some("k1".into());
+        for (c, force) in [(&ctx, false), (&ctx, true), (&keyed, false)] {
+            let p = json!({"project": project, "worktree": id, "force": force});
+            let r = serde_json::from_value(json!({"method": "reuse_worktree", "params": p}));
+            let e = Box::pin(rig.kernel.handle(c, r.unwrap())).await;
+            let e = e.unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), (UNSUP, MSG));
+        }
+        let args = json!({"prompt": "work", "worktree": "reuse"});
+        let (is_err, out) = Box::pin(call_tool(&rig, sender, "fleet_delegate", args)).await;
+        let e = &out["error"];
+        assert!(is_err && e["code"] == "capability_unavailable" && e["message"] == MSG);
+        let n = store.read(move |c| count_in_tree(c, sender)).await.unwrap();
+        let req = ReuseRequest {
+            project,
+            worktree: Some(id),
+            base_ref: None,
+            branch: None,
+            label: None,
+            create_if_none: false,
+            force: false,
+        };
+        let org = creation_origin(&ctx, fleet_core::model::CreationKind::Reuse);
+        let err = worktrees.reuse(&ctx, org, req).await.unwrap_err();
+        assert_eq!((err.code, err.message.as_str()), (UNSUP, MSG));
+        assert!(worktrees.get(id).await.unwrap().recyclable_since.is_some());
+        assert_eq!((n, mail_queue(&rig, to).len()), (0, 1));
+        assert_eq!(Box::pin(all_mail_notices(&rig, sender)).await, Vec::new());
+        Box::pin(rig.kernel.shutdown()).await;
+        return;
     } else if way == "reuse" {
         Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
         assert!(!send_removal_mail(&rig, sender, to).await.is_error);
@@ -14800,6 +14844,102 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+#[tokio::test]
+async fn job_line_stays_in_the_open_that_received_it() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (tab, inner) = (rig.root().await, Arc::clone(rig.inner()));
+    let hooks = super::Hooks(Arc::downgrade(&inner));
+    super::SessionHooks::told(&hooks, tab, "first job".into(), false);
+    let (checked, go) = inner.gates.send_checked.arm(tab);
+    let first = tokio::spawn(async move { inner.deliver_now(tab).await });
+    checked.await.unwrap();
+    rig.kernel.sessions.stop(tab).await.unwrap();
+    Box::pin(rig.resume(tab)).await;
+    super::SessionHooks::told(&hooks, tab, "next job".into(), false);
+    go.send(()).unwrap();
+    assert_ne!(first.await.unwrap(), Some(Delivery::Delivered));
+    Box::pin(rig.inner().deliver_now(tab)).await;
+    assert_eq!(texts_of_turns(&rig, tab, 1).await, ["next job"]);
+
+    super::SessionHooks::told(&hooks, tab, "parked job".into(), false);
+    let inner = Arc::clone(rig.inner());
+    let (checked, go) = inner.gates.send_checked.arm(tab);
+    let parked = tokio::spawn(async move { inner.deliver_now(tab).await });
+    checked.await.unwrap();
+    Box::pin(rig.kernel.sessions.park(tab)).await.unwrap();
+    Box::pin(rig.resume(tab)).await;
+    go.send(()).unwrap();
+    assert_ne!(parked.await.unwrap(), Some(Delivery::Delivered));
+    Box::pin(rig.person_writes(tab, "continue")).await;
+    let texts = texts_of_turns(&rig, tab, 2).await;
+    assert_eq!(texts[1], "[delegate update]\nparked job\n\ncontinue");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn job_line_gives_the_session_another_second() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let tab = rig.root().await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    rig.kernel.sessions.check_room_after_job(tab, || {
+        super::SessionHooks::told(&hooks, tab, "job ended".into(), false);
+    });
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A job that starts and ends after a scan chose the tab keeps it open: its message starts a turn.
+/// With no new activity the same scan parks the tab.
+#[tokio::test]
+async fn a_job_message_after_the_choice_keeps_the_session_open() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    let sessions = &rig.kernel.sessions;
+    for (scan, pins) in [("room", 0), ("idle", 0), ("last resort", 1)] {
+        let tab = Box::pin(rig.root()).await;
+        rig.actor_idle(tab).await;
+        sessions.set_active_delegates(tab, pins);
+        let job = || super::SessionHooks::told(&hooks, tab, "job ended".into(), false);
+        assert!(!sessions.park_chosen(tab, scan, job).await, "{scan}");
+        let delivery = Box::pin(rig.inner().deliver_now(tab)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "{scan}");
+        assert_eq!(texts_of_turns(&rig, tab, 1).await, ["job ended"]);
+        sessions.set_active_delegates(tab, pins);
+        assert!(sessions.park_chosen(tab, scan, || {}).await, "{scan}");
+        assert_eq!(rig.state(tab).await, SessionState::Parked);
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Two updates of the pin at the same time: the newer one stays. If the broker is free between
+/// the read and the store of the older one, the newer one runs there. Else it runs after it.
+#[tokio::test]
+async fn the_newer_of_two_pin_updates_stays() {
+    let rig = Box::pin(Rig::with(quiet())).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let tab = Box::pin(rig.root()).await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    let newer = std::cell::Cell::new(Some(move || {
+        super::SessionHooks::told(&hooks, tab, "job ended".into(), false);
+    }));
+    let newer = std::rc::Rc::new(newer);
+    let between = std::rc::Rc::clone(&newer);
+    let hook = move |inner: &super::Inner| {
+        let free = inner.state.try_lock().is_some();
+        if let Some(job) = free.then(|| between.take()).flatten() {
+            job();
+        }
+    };
+    super::PIN_READ.sync_scope(Box::new(hook), || rig.inner().repin(tab));
+    if let Some(job) = newer.take() {
+        job();
+    }
+    assert_eq!(rig.kernel.sessions.active_delegates(tab), Some(1));
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// 33 jobs end and a delegate does not start while the person opens the session again. A turn
 /// starts, also in plan mode, and the answer goes before the jobs. A later end starts a turn, too.
 #[tokio::test]
@@ -15073,6 +15213,36 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Not with enough memory, below 200 programs, or at the first look. It comes at the
+/// second look with little memory, also after a look with enough of it. A turn starts,
+/// also for a parent that waits in a run of its own.
+#[tokio::test]
+async fn a_parent_hears_one_time_of_a_large_command_with_little_memory() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = Box::pin(rig.root()).await;
+    let waiting = Box::pin(rig.idle_waiting_delegate(root)).await;
+    let working = *rig.inner().state.lock().kids[&waiting].first().unwrap();
+    for (parent, agent) in [(root, waiting), (waiting, working)] {
+        for (looks, lines) in [
+            ([(729, 15); 4], [0; 4]),
+            ([(199, 14); 4], [0; 4]),
+            ([(200, 14), (200, 15), (200, 14), (200, 14)], [0, 0, 1, 1]),
+        ] {
+            let queued = || rig.queued(parent).len();
+            let found = rig.kernel.sessions.looks_find(agent, looks, queued);
+            assert_eq!(Box::pin(found).await, lines, "{parent}: {looks:?}");
+        }
+        let turns = rig.user_texts(parent).await.len() + 1;
+        let delivery = Box::pin(rig.inner().deliver_now(parent)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "{parent}");
+        let texts = texts_of_turns(&rig, parent, turns).await;
+        let line = format!("({agent}) had 200 programs");
+        assert!(texts[turns - 1].contains(&line), "{texts:?}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// A tab in which the person is to act, or that a usage limit stopped, gets no
 /// turn for the line. At a limit a report waits, too: the person's turn has both.
 /// A tab that recovery continues gets no turn for a line before that, either.
@@ -15231,6 +15401,8 @@ fn message_of_two_blocks() -> (TurnInput, String) {
 /// that also sent one is told, and that line stops no held message of a person.
 #[tokio::test]
 async fn a_lost_message_of_the_person_starts_no_turn() {
+    use fleet_core::session_credential::SessionCredential;
+
     use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
     use crate::sessions::TurnFrom;
 
@@ -15246,8 +15418,15 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
         evidence: Evidence::Credential,
     });
     let (input, shown) = message_of_two_blocks();
+    // The cleaned front is shorter, and the text behind it stays whole.
+    let value = SessionCredential::generate(SessionId::new()).to_env_value();
+    let front = format!("[{value}]\n");
+    let mut behind = TurnInput::text(format!("{front}behind a front"));
+    let start = std::iter::once(Some(front.len()));
+    behind.meta.prepend_authorship(start);
     for (caller, input) in [
         (Caller::Person, input),
+        (Caller::Person, behind),
         (agent, TurnInput::text("from an agent")),
     ] {
         let mut ctx = RequestCtx::internal();
@@ -15265,12 +15444,13 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
     Box::pin(wait_for("the notices", || async {
         let chat = stored_notices(&rig, busy, &codes).await.len();
         let told = stored_notices(&rig, sender, &codes).await.len();
-        ((chat, told) == (2, 1)).then_some(())
+        ((chat, told) == (3, 1)).then_some(())
     }))
     .await;
     let chat = stored_notices(&rig, busy, &codes).await;
     assert!(chat[0].1.ends_with(&shown), "{chat:?}");
-    assert!(!chat[1].1.contains("from an agent"), "{chat:?}");
+    assert!(chat[1].1.ends_with("\n\nbehind a front"), "{chat:?}");
+    assert!(!chat[2].1.contains("from an agent"), "{chat:?}");
     assert_eq!(rig.queued(busy).len(), 0, "the person has the notice");
     assert_eq!(rig.queued(sender).len(), 1);
 
@@ -25172,7 +25352,11 @@ fn person_request(
     }
     let mut input = TurnInput::text(text);
     if text == "two files" {
-        input.attachments = ["secret-a", "secret-b"]
+        #[cfg(not(windows))]
+        let paths = ["secret-a", "secret-b"];
+        #[cfg(windows)]
+        let paths = [rig.home.join("secret-a"), rig.home.join("secret-b")];
+        input.attachments = paths
             .map(fleet_core::attachment::AttachmentRequest::new)
             .into();
     }

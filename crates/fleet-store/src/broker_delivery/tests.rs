@@ -3816,6 +3816,98 @@ async fn charged_wait_fixture(
     (store, issuer, running, turn)
 }
 
+/// A bad receipt ends the run once and stays as it is. A database error ends nothing.
+#[tokio::test]
+async fn restart_ends_a_claimed_wake_without_a_readable_receipt() {
+    const ROW: &str = "SELECT hex(outcome) || hex(request_fingerprint)
+        FROM broker_delivery_owner_operations WHERE kind = 'claim_wake'";
+    const FAILING: &str = "ALTER TABLE broker_delivery_owner_operations RENAME outcome TO kept;
+        ALTER TABLE broker_delivery_owner_operations RENAME TO base;
+        CREATE VIEW broker_delivery_owner_operations AS
+            SELECT *, abs(-9223372036854775807 - 1) AS outcome FROM base;
+        CREATE TRIGGER put INSTEAD OF INSERT ON broker_delivery_owner_operations
+            BEGIN SELECT 1; END";
+    for (name, change) in [
+        ("good", "SET outcome = outcome"),
+        ("no JSON", "SET outcome = '{'"),
+        ("other JSON", "SET outcome = '{}'"),
+        ("no text", "SET outcome = x'7b7d'"),
+        ("no UTF-8", "SET outcome = CAST(x'22ff22' AS TEXT)"),
+        (
+            "changed",
+            "SET outcome = json_set(outcome, '$.predecessor.revision', 99)",
+        ),
+        ("no fingerprint", "SET request_fingerprint = NULL"),
+        ("missing", "SET kind = 'gone'"),
+        ("database error", "SET outcome = outcome"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let wait = Uuid::now_v7();
+        let (store, issuer, running, stamp) = charged_wait_fixture(&path, wait).await;
+        let id = GenerationId::from(&running);
+        let find = |conn: &Connection| owner_snapshot(conn, id.child);
+        let grant = issuer.grant(&running);
+        let wake = WakeReservation {
+            operation: Uuid::now_v7(),
+            receiver: id.child,
+            predecessor: store.read_blocking(find).unwrap().unwrap().key,
+            waiting: WaitingTurn { stamp, wait },
+            reservation: grant.id(),
+        };
+        let (proof, person) = (grant.proof(), None);
+        let claim = Write::ClaimWake {
+            wake,
+            proof,
+            person,
+        };
+        write(&store, claim).await.unwrap();
+        let reserved = store.read_blocking(find).unwrap().unwrap();
+        let live = Write::SettleUnused {
+            operation: Uuid::now_v7(),
+            record: record(id.parent, id.child, 1, DelegationStatus::Stopped),
+            owner: reserved.key,
+            report: true,
+            restart: false,
+        };
+        refused_write(&store, live).await;
+        close(store).await;
+        let db = Connection::open(&path).unwrap();
+        let change = format!(
+            "UPDATE sessions SET state = 'parked';
+             UPDATE broker_delivery_owner_operations {change} WHERE kind = 'claim_wake'"
+        );
+        db.execute_batch(&change).unwrap();
+        let row = || db.query_row(ROW, [], |row| row.get::<_, String>(0)).ok();
+        let before = row();
+        let store = open(&path);
+        let import = cutover::activate_store(&store).await.unwrap();
+        let recover =
+            || cutover::recover_generations_after_restart(&store, import, Timestamp::now(), []);
+        if name == "database error" {
+            db.execute_batch(FAILING).unwrap();
+            assert_eq!(recover().await.unwrap(), [id]);
+            assert_eq!(store.read_blocking(find).unwrap(), Some(reserved));
+            continue;
+        }
+        for _ in 0..2 {
+            assert_eq!(recover().await.unwrap(), [], "{name}");
+            let end = store.read_blocking(find).unwrap().unwrap();
+            assert!(end.phase == OwnerPhase::Idle && !end.slot_held, "{name}");
+            assert!(end.turn.is_none() && end.wait.is_none(), "{name}");
+            let reports = store.read_blocking(|conn| unread(conn, id.parent, None, 2));
+            let [Generation { record, .. }] = &reports.unwrap()[..] else {
+                panic!("{name}: not one report")
+            };
+            let failed = record.status == DelegationStatus::Failed
+                && record.reason.as_deref().unwrap().ends_with("was not sent");
+            assert_eq!(failed, name != "good", "{name}");
+        }
+        assert_eq!(row() == before, name != "good", "{name}");
+        close(store).await;
+    }
+}
+
 /// The parent hears only of a wait of the last run, and only while both
 /// sessions are in use. A turn cut under any other wait is not continued. A
 /// start that could not end a wait leaves the limit as it was for the next.

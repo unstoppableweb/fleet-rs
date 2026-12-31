@@ -556,7 +556,7 @@ async fn an_approved_session_is_admitted_once() {
     let before = rig.record().await;
     let admission = rig.call(&rig.ctx()).await.unwrap();
     assert_eq!(
-        Some(admission.target.generation),
+        Some(admission.target.binding.generation),
         rig.ctx().tool_credential_generation
     );
     assert_ne!(admission.scope.activation, 0);
@@ -959,10 +959,21 @@ async fn saved_lists_distinguish_missing_empty_and_full_transfers() {
             .unwrap()
             .unwrap()
     };
-    saved_edit(&calls, &rig, json!({"same":true}))
+    db.flush().await.unwrap();
+    let before = db.stats().ops;
+    let first = saved_edit(&calls, &rig, json!({"same":true}))
         .await
         .unwrap();
-    assert_eq!(read().await.data, b"0");
+    assert_eq!(first["output"]["tool"]["Ok"], "0");
+    assert_eq!(db.stats().ops, before);
+    assert!(
+        db.read(move |conn| extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    assert_eq!(read().await.data, b"1");
     for (revision, data) in [(1, vec![]), (2, vec![b'3'; 1_048_576])] {
         db.write(WriteCmd::SaveExtensionState(
             id,
@@ -1141,16 +1152,17 @@ async fn saved_lists_ignore_an_unchanged_edit_and_refuse_overflow() {
     let failed = saved_edit(&calls, &rig, json!({"x":1})).await;
     assert_eq!(failed, Err(WorkerError::StateTooLarge));
     assert_eq!(
+        json!(run::failure(&failed.unwrap_err())),
+        json!({"kind":"state_too_large"})
+    );
+    assert_eq!(
         saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
         "2"
     );
     rig.kernel.shutdown().await;
 }
 
-#[tokio::test]
-async fn saved_lists_refuse_migration_before_retiring_a_live_scope() {
-    use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
-
+async fn saved_wrapper() -> (Fixture, Arc<Scope>, std::path::PathBuf) {
     let rig = Fixture::with_config(
         HarnessKind::Claude,
         DaemonConfig {
@@ -1195,13 +1207,18 @@ async fn saved_lists_refuse_migration_before_retiring_a_live_scope() {
         ))
         .await
         .unwrap();
+    (rig, scope, source)
+}
+
+async fn migrate_wrapper(rig: &Fixture, source: &std::path::Path) {
+    use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
     let report = rig
         .kernel
         .imports
         .apply(
             &RequestCtx::internal(),
             ImportSourceKind::Canopy,
-            &source,
+            source,
             vec!["mcp_migration:canopy-mcp-search".into()],
             ImportOptions::default(),
         )
@@ -1210,7 +1227,84 @@ async fn saved_lists_refuse_migration_before_retiring_a_live_scope() {
     let result = &report.results[0];
     assert_eq!(result.outcome, ImportOutcome::Failed, "{result:?}");
     assert!(result.message.as_ref().unwrap().contains("1 saved list"));
+}
+
+#[tokio::test]
+async fn saved_lists_refuse_migration_before_retiring_a_live_scope() {
+    let (rig, scope, source) = saved_wrapper().await;
+    migrate_wrapper(&rig, &source).await;
     assert!(!scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_do_not_wait_for_git_but_removal_and_import_do() {
+    let (rig, scope, source) = saved_wrapper().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let plugins = &rig.kernel.deps.plugins;
+    let (reached, _release) = plugins.before_clone.arm_any();
+    let mut add = Box::pin(plugins.add(PluginSource::Git {
+        url: source.display().to_string(),
+        rev: None,
+        subdir: None,
+    }));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        _ = &mut add => panic!("Git ingestion did not start"),
+    }
+    let mut removal = Box::pin(plugins.remove("checklist"));
+    let mut import = Box::pin(migrate_wrapper(&rig, &source));
+    tokio::select! {
+        () = plugins.waiting_for_catalog.notified() => (),
+        _ = &mut removal => panic!("removal passed the clone"),
+    }
+    tokio::select! {
+        () = plugins.waiting_for_catalog.notified() => (),
+        () = &mut import => panic!("migration passed the clone"),
+    }
+    let calls = Calls::new();
+    tokio::select! {
+        edit = saved_edit(&calls, &rig, json!({})) => assert_eq!(edit.unwrap()["output"]["tool"]["Ok"], "1"),
+        _ = &mut removal => panic!("removal passed the clone"),
+        () = &mut import => panic!("migration passed the clone"),
+    }
+    drop(add);
+    assert_eq!(removal.await.unwrap_err().code, ErrorCode::Conflict);
+    import.await;
+    assert!(!scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_stop_a_marketplace_before_its_first_write() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    saved_edit(&Calls::new(), &rig, json!({})).await.unwrap();
+    let path = rig.dir.path().join("market");
+    for name in ["aaa", "checklist"] {
+        let manifest = path.join(name).join(".claude-plugin");
+        fs::create_dir_all(&manifest).unwrap();
+        fs::write(
+            manifest.join("plugin.json"),
+            json!({"name":name}).to_string(),
+        )
+        .unwrap();
+    }
+    let plugins = &rig.kernel.deps.plugins;
+    let error = plugins
+        .add_marketplace(PluginSource::Path { path, root: None }, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        plugins.get("aaa").await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert!(error.message.contains("checklist") && error.message.contains("source"));
+    assert!(!error.message.contains("--delete-lists"));
+    assert_eq!(plugins.get("checklist").await.unwrap().source, entry.source);
     rig.kernel.shutdown().await;
 }
 
@@ -1311,6 +1405,10 @@ async fn saved_lists_require_current_rights_after_snapshot_and_at_the_writer() {
         saved_edit(&calls, &rig, json!({})).await.unwrap();
         let result = pause_saved_edit(&rig, &calls, gate, async || rig.lower().await).await;
         assert_eq!(result, Err(WorkerError::StateNotSaved));
+        assert_eq!(
+            json!(run::failure(&result.unwrap_err())),
+            json!({"kind":"state_not_saved"})
+        );
         let id = rig.id;
         let row = rig
             .kernel
@@ -1438,6 +1536,10 @@ async fn saved_lists_do_not_overwrite_an_incompatible_version() {
     .unwrap();
     let result = saved_edit(&calls, &rig, json!({})).await;
     assert_eq!(result, Err(WorkerError::StateUnreadable));
+    assert_eq!(
+        json!(run::failure(&result.unwrap_err())),
+        json!({"kind":"state_unreadable"})
+    );
     let id = rig.id;
     let old = db
         .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
@@ -3470,7 +3572,7 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
     let error = invoke("error").await;
     assert_eq!(error["output"]["tool"]["Err"], "2");
     assert_eq!(
-        run::reply(error),
+        run::reply(error, true),
         ExtensionOutcome::Result {
             text: "2".into(),
             is_error: true,
@@ -3481,7 +3583,7 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
     let trap = invoke("trap").await;
     assert_eq!(trap["error"], "trap");
     assert!(matches!(
-        run::reply(trap),
+        run::reply(trap, true),
         ExtensionOutcome::Result { is_error: true, .. }
     ));
     calls.count(&rig, "1").await;
@@ -3575,7 +3677,7 @@ mod reply_mapping {
     #[test]
     fn invoke_errors_never_claim_the_tool_did_not_run() {
         for code in fleet_protocol::extension::ERRORS.split_whitespace() {
-            let result = reply(json!({"error":code}));
+            let result = reply(json!({"error":code}), true);
             let text = match code {
                 "trap" => "Extension tool trapped.",
                 "output" => "Extension reply too large.",
@@ -3591,7 +3693,10 @@ mod reply_mapping {
             };
             assert_eq!(result, expected);
             assert_eq!(
-                reply(json!({"error":code,"message":"guest-marker","invalidated":true})),
+                reply(
+                    json!({"error":code,"message":"guest-marker","invalidated":true}),
+                    true
+                ),
                 expected
             );
         }
@@ -3606,17 +3711,17 @@ fn service_discards_an_invalid_result_and_replaces_an_oversized_reply() {
         json!({"panel":[]}),
     ] {
         assert_eq!(
-            run::reply(json!({"output":output,"invalidated":false})),
+            run::reply(json!({"output":output,"invalidated":false}), true),
             ExtensionOutcome::Unknown
         );
     }
     let large = json!({"error":"output","invalidated":false,"message":"guest-marker"});
     assert_eq!(
-        run::reply(large),
+        run::reply(large, false),
         ExtensionOutcome::Result {
             text: "Extension reply too large.".into(),
             is_error: true,
-            temporary: true
+            temporary: false
         }
     );
 }
@@ -4180,7 +4285,7 @@ async fn a_second_binding_blocks_both_callers_before_start() {
     let chosen = rig.selected(&person, Some(rig.id)).await.unwrap();
     let own = rig.call(&agent).await.unwrap();
     let _binding = rig.kernel.deps.credentials.register_process(
-        own.target.process,
+        own.target.binding.process,
         SessionId::new(),
         PermissionMode::FullAccess,
     );

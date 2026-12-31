@@ -31,6 +31,7 @@ use fleet_core::event::{
     ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, ItemBody,
     Notice as EventNotice,
 };
+use fleet_core::handoff::split_held;
 use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId};
 use fleet_protocol::StopScope;
@@ -610,7 +611,7 @@ impl SessionView {
                     let ItemBody::Message { content, .. } = &item.body else {
                         return None;
                     };
-                    let full = message_text(content, "");
+                    let full = message_text(split_held(content).1, "");
                     let text = SharedString::from(
                         clamp_lines(&full, PINNED_LINES, PINNED_BYTES).0.to_owned(),
                     );
@@ -3661,6 +3662,14 @@ mod tests {
                 .read_with(cx, |v, _| v.selection_ends().is_none())
                 .unwrap()
         );
+    }
+
+    #[gpui::test]
+    fn the_pinned_copy_has_only_the_persons_words(cx: &mut gpui::TestAppContext) {
+        let asked = sample::user_blocks(&["[delegate update]\ndone\n\n", "what now?"]);
+        let window = message_window(cx, vec![asked, sample::assistant(&"on it\n\n".repeat(80))]);
+        let pinned = window.read_with(cx, |v, _| v.sticky.text.as_ref().map(|p| p.text.clone()));
+        assert_eq!(pinned.unwrap().as_deref(), Some("what now?"));
     }
 
     #[gpui::test]

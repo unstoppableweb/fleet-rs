@@ -73,6 +73,10 @@ fn run_extension_frames_hide_payloads() {
         json!({"kind":"tools","tools":[{"name":"private-name","description":"private-text","input_schema":{"type":"object"}}],"temporary":true}),
         json!({"kind":"result","text":"private-result","is_error":true,"temporary":true}),
         json!({"kind":"invalid_input"}),
+        json!({"kind":"state_unreadable"}),
+        json!({"kind":"state_too_large"}),
+        json!({"kind":"state_not_saved"}),
+        json!({"kind":"result","text":"private-result","is_error":false,"temporary":false}),
         json!({"kind":"unavailable"}),
         json!({"kind":"busy"}),
         json!({"kind":"session_busy"}),
@@ -1029,9 +1033,11 @@ fn daemon_status_build_error_is_optional_and_old_clients_ignore_it() {
         .expect("daemon status sample");
     let older = serde_json::to_value(&status).unwrap();
     assert!(older.get("agent_build_error").is_none());
+    assert!(older.get("codex_threads_problem").is_none());
     assert!(older.get("in_job").is_none());
     let decoded = serde_json::from_value::<DaemonStatus>(older).unwrap();
     assert_eq!((decoded.agent_build_error, decoded.in_job), (None, false));
+    assert_eq!(decoded.codex_threads_problem, None);
     status.in_job = true;
     let with_job = serde_json::to_value(&status).unwrap();
     assert_eq!(with_job.get("in_job"), Some(&serde_json::Value::Bool(true)));
@@ -1043,6 +1049,7 @@ fn daemon_status_build_error_is_optional_and_old_clients_ignore_it() {
     status.in_job = false;
 
     status.agent_build_error = Some("Ferric startup check failed".into());
+    status.codex_threads_problem = Some("EOF at line 1".into());
     let response = ResponseBody::DaemonStatus(status.clone());
     round_trip(&response);
     for codec in CODECS {

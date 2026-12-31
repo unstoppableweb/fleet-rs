@@ -6591,10 +6591,7 @@ async fn a_lost_held_message_is_whole_in_the_chat_once() {
         if case == "shown" {
             start.wait().await;
             let echo = probe.start_echo.lock().unwrap().unwrap();
-            let item = serde_json::json!({"id": echo, "turn": turn, "body": {"type": "message",
-                "role": "user", "content": [{"type": "text", "text": text}]}});
-            let item = serde_json::from_value(item).unwrap();
-            let message = EventKind::ItemUpserted { item };
+            let message = user_message(echo, turn, &text);
             probe.sink(session).emit(message).await.unwrap();
             wait_for("the message in the chat", || async {
                 let items = rig.items(session).await;
@@ -7314,6 +7311,41 @@ async fn held_pool_releases_after_refusal_and_actor_loss() {
         .id;
     rig.probe_turn(&probe, other).await;
     hold_turn(&rig, other, exact).await;
+}
+
+/// The start went out, but the chat does not show the message: Fleet still keeps its text.
+#[tokio::test]
+async fn a_started_message_keeps_its_charge_until_the_chat_shows_it() {
+    let (rig, probe, session, active) = hold_rig().await;
+    let create = hold_create(&rig, "antigravity");
+    let other = rig.kernel.sessions.create(&hold_person(), create).await;
+    let other = other.unwrap().id;
+    rig.probe_turn(&probe, other).await;
+    let overhead = serde_json::to_vec(&TurnInput::text("")).unwrap().len();
+    let exact = TurnInput::text("x".repeat(1024 * 1024 - overhead));
+    let turn = hold_turn(&rig, session, exact).await;
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    // Its start event must not come in one batch with that end: the session is busy then, and
+    // Fleet does not start the message.
+    wait_for("the start", || async {
+        let started = *probe.last_start.lock().unwrap() == Some(turn);
+        started.then_some(())
+    })
+    .await;
+    hold_start_event(&probe, session, turn).await;
+    rig.wait_state(session, "running", |s| *s == SessionState::Running { turn })
+        .await;
+    let request = || hold_request(other, TurnInput::text("go"));
+    let full = hold_send(&rig, hold_person(), request(), true).await;
+    assert!(full.is_err(), "{full:?}");
+    let echo = probe.start_echo.lock().unwrap().unwrap();
+    let message = user_message(echo, turn, "shown");
+    probe.sink(session).emit(message).await.unwrap();
+    wait_for("room in the pool", || async {
+        let sent = hold_send(&rig, hold_person(), request(), true).await;
+        sent.ok()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -26350,6 +26382,223 @@ async fn only_inputs_the_harness_took_are_recorded() {
     assert_eq!(sent[0].echo, echoes[1]);
 }
 
+fn user_message(id: fleet_core::ItemId, turn: TurnId, text: &str) -> EventKind {
+    let item = serde_json::json!({"id": id, "turn": turn, "body": {"type": "message",
+        "role": "user", "content": [{"type": "text", "text": text}]}});
+    let item = serde_json::from_value(item).unwrap();
+    EventKind::ItemUpserted { item }
+}
+
+async fn lost_notices(rig: &Rig, chat: SessionId) -> Vec<String> {
+    let codes = ["steer_dropped", "delivery_unknown", "held_turn_not_sent"];
+    let items = rig.items(chat).await.into_iter();
+    let texts = items.filter_map(|item| match item.body {
+        ItemBody::Notice(notice) if codes.contains(&notice.code.as_str()) => Some(notice.message),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The sender of a steer reads "sent". When the harness then says that the agent did not take it,
+/// or ends without a word, the chat has the whole text one time. `early`: the actor handles that
+/// word while `steer_gate` still holds the answer to the sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_steer_is_told_once() {
+    use HarnessEvent::{Exited, InputDeliveryUnknown, InputSettled};
+    let text = format!("first line\n{}end", "words ".repeat(20));
+    let may = "This message may have arrived. Fleet does not send it again.";
+    let dropped = format!("Not delivered: the agent did not take it.\n\n{text}");
+    let unknown = format!("{may}\n\n{text}");
+    let shown = format!("{may} It begins: {}", &text[..80]);
+    for (word, early, want) in [
+        ("refused", false, vec![&dropped]),
+        ("refused", true, vec![&dropped]),
+        ("refused, exit", true, vec![&dropped]),
+        ("unknown", false, vec![&unknown]),
+        ("unknown", true, vec![&unknown]),
+        ("shown", false, vec![&shown]),
+        ("exit", false, vec![&unknown]),
+        ("taken", false, vec![]),
+        ("not sent", true, vec![]),
+    ] {
+        let probe = Arc::new(Probe {
+            steer_gate: Some(Gate::new()),
+            steer_supported: true.into(),
+            steer_refused: (word == "not sent").into(),
+            ..Probe::default()
+        });
+        let r = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+        let id = r.create(None, None).await.id;
+        let turn = r.probe_turn(&probe, id).await;
+        let (kernel, input) = (Arc::clone(&r.kernel), TurnInput::text(&text));
+        let mut sent = tokio::spawn(async move { kernel.sessions.steer(id, input).await });
+        let (gate, sink) = (probe.steer_gate.as_ref().unwrap(), probe.sink(id));
+        // The agent program can be in a turn that Fleet does not know yet.
+        let other = TurnId::new();
+        gate.wait().await;
+        let echo = probe.steers.lock().unwrap()[0].meta.echo().unwrap();
+        if !early {
+            gate.release.add_permits(1);
+            (&mut sent).await.unwrap().unwrap();
+        }
+        if word == "shown" {
+            let message = user_message(echo, other, &text);
+            sink.emit(message).await.unwrap();
+        }
+        let event = match word {
+            "refused" | "refused, exit" | "not sent" => InputSettled { echo, item: None },
+            "taken" => InputSettled {
+                echo,
+                item: Some(echo),
+            },
+            "exit" => Exited { error: None },
+            _ => InputDeliveryUnknown {
+                echo,
+                cancelled: false,
+            },
+        };
+        sink.send(event).await.unwrap();
+        if early {
+            let mark = fleet_core::ItemId::new();
+            sink.emit(user_message(mark, turn, "mark")).await.unwrap();
+            wait_for("the word is handled", || async {
+                let items = r.items(id).await;
+                items.iter().any(|item| item.id == mark).then_some(())
+            })
+            .await;
+            if word == "refused, exit" {
+                sink.send(Exited { error: None }).await.unwrap();
+                r.wait_state(id, "over", |state| !state.is_busy()).await;
+            }
+            assert_eq!(lost_notices(&r, id).await.len(), 0, "before the answer");
+            gate.release.add_permits(1);
+            assert_eq!((&mut sent).await.unwrap().is_ok(), word != "not sent");
+        }
+        wait_for("the notice", || async {
+            (lost_notices(&r, id).await.len() == want.len()).then_some(())
+        })
+        .await;
+        // The end of the session tells it no second time.
+        let _ = r.kernel.sessions.stop(id).await;
+        let told = lost_notices(&r, id).await;
+        assert_eq!(told.iter().collect::<Vec<_>>(), want, "{word} {early}");
+        let items = r.items(id).await;
+        let notice = items.iter().find(|item| {
+            matches!(&item.body, ItemBody::Notice(notice) if want.contains(&&notice.message))
+        });
+        let of = if word == "shown" { other } else { turn };
+        assert!(notice.is_none_or(|item| item.turn == Some(of)), "{word}");
+        assert_eq!(probe.steers.lock().unwrap().len(), 1, "sent again");
+        assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// An agent hears in its own chat that its steer was lost: its first words, without the header
+/// of Fleet. The other chat has no words of it. The oldest of 65 steers may have arrived.
+#[tokio::test]
+async fn an_agent_hears_of_its_lost_steer() {
+    let probe = Arc::new(Probe {
+        steer_supported: true.into(),
+        ..Probe::default()
+    });
+    let r = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let (from, to) = (r.create(None, None).await.id, r.create(None, None).await.id);
+    let turn = r.probe_turn(&probe, to).await;
+    for n in 0..65 {
+        let mut input = TurnInput::text(format!("[header] {n:02}{}", "a".repeat(90)));
+        input.meta.prepend_authorship(std::iter::once(Some(9)));
+        let agent = Provenance::Agent { from };
+        let sent = r.kernel.sessions.steer_guarded(to, input, agent, None);
+        sent.await.unwrap();
+    }
+    let echo = probe.steers.lock().unwrap()[1].meta.echo().unwrap();
+    let refused = HarnessEvent::InputSettled { echo, item: None };
+    probe.sink(to).send(refused).await.unwrap();
+    let mut told = wait_for("the notices", || async {
+        let told = [lost_notices(&r, from).await, lost_notices(&r, to).await].concat();
+        (told.len() == 4).then_some(told)
+    })
+    .await;
+    // The two notices of the agent can change places.
+    told[..2].sort();
+    let may = "This message may have arrived. Fleet does not send it again.";
+    let not = "Not delivered: the agent did not take it.";
+    for (n, end) in [(0, may), (1, not)] {
+        let start = format!(
+            "Message to {to}, turn {turn} (0{n}{}): {end} ",
+            "a".repeat(78)
+        );
+        assert!(told[n].starts_with(&start), "{told:?}");
+        assert_eq!(told[n + 2], end);
+    }
+}
+
+/// A fork goes back to the last turn with a native end. Without its turn, a lost steer has no
+/// text in the fork.
+#[tokio::test]
+async fn a_fork_has_a_lost_steer_only_with_its_turn() {
+    let probe = Arc::new(Probe {
+        steer_supported: true.into(),
+        ..Probe::default()
+    });
+    let (rig, probe, source, route) = fork_with_probe_route_gate(probe).await;
+    let sessions = &rig.kernel.sessions;
+    route.release.add_permits(2);
+    // Fleet ends the first turn itself. The second end is native, and later than both steers.
+    for (local, lost, copied) in [(true, 1, 0), (false, 2, 2)] {
+        let turn = start_fork_source_turn(&rig, &probe, source).await;
+        let input = TurnInput::text("lost words");
+        sessions.steer(source, input).await.unwrap();
+        let steer = probe.steers.lock().unwrap().last().unwrap().clone();
+        let echo = steer.meta.echo().unwrap();
+        let refused = HarnessEvent::InputSettled { echo, item: None };
+        probe.sink(source).send(refused).await.unwrap();
+        if local {
+            let mut events = rig.subscribe();
+            probe.unconfirmed_native_end.store(true, Ordering::Release);
+            hold_end(&probe, source, turn, TurnOutcome::Interrupted).await;
+            collect_until(&mut events, |event| event == "state:idle").await;
+            probe.unconfirmed_native_end.store(false, Ordering::Release);
+        }
+        finish_fork_source_turn(&rig.kernel, &probe, source, turn).await;
+        let child = sessions.fork(&RequestCtx::internal(), source).await;
+        let child = child.unwrap().id;
+        assert_eq!(lost_notices(&rig, source).await.len(), lost);
+        assert_eq!(lost_notices(&rig, child).await.len(), copied);
+    }
+}
+
+/// Together the open steers keep 1 MiB of text: the oldest goes for a new one. A steered report
+/// is not in the list, because the broker gives it again.
+#[tokio::test]
+async fn open_steers_keep_a_bounded_text_and_no_report() {
+    let probe = Arc::new(Probe {
+        steer_supported: true.into(),
+        ..Probe::default()
+    });
+    let r = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let id = r.create(None, None).await.id;
+    r.probe_turn(&probe, id).await;
+    let report = Provenance::DelegateNotice { child: id };
+    let sessions = &r.kernel.sessions;
+    let input = TurnInput::text("report");
+    sessions.steer_as(id, input, report, None).await.unwrap();
+    let echo = probe.steers.lock().unwrap()[0].meta.echo().unwrap();
+    let refused = HarnessEvent::InputSettled { echo, item: None };
+    probe.sink(id).send(refused).await.unwrap();
+    for name in ["one", "two", "three"] {
+        let text = format!("{}{name}", "x".repeat(400 * 1024));
+        sessions.steer(id, TurnInput::text(text)).await.unwrap();
+    }
+    let told = wait_for("the oldest text", || async {
+        let told = lost_notices(&r, id).await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await;
+    let whole = format!("send it again.\n\n{}one", "x".repeat(400 * 1024));
+    assert!(told.len() == 1 && told[0].ends_with(&whole));
+}
+
 #[tokio::test]
 async fn conditional_send_serializes_against_an_accepted_turn_before_started_event() {
     let probe = Arc::new(Probe::default());
@@ -26671,6 +26920,50 @@ async fn the_sender_of_a_lost_held_message_is_told_once() {
                 assert_eq!(got, code, "{case}");
                 assert!(message.contains(text) && message.contains(&turn.to_string()));
             }
+        }
+    }
+}
+
+/// Each start stops, so the row is still there for the second one.
+#[tokio::test]
+async fn a_start_that_stops_on_an_unreadable_row_names_only_its_table() {
+    let id = SessionId::new().as_uuid().simple().to_string();
+    let job = SessionId::from_uuid(id.parse().unwrap());
+    let row = "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at) VALUES (x'ID', x'ID', 'fake'";
+    let bad = format!("{row}, 'idle', '\"stored\"', 1, 1)");
+    let stopped = format!("{row}, 'stopped', '\"stored\"', 1, 1)");
+    let owner = format!("{stopped}; UPDATE broker_delivery_turn_owners SET");
+    for (table, damage) in [
+        ("sessions", bad),
+        ("sessions", format!("{stopped}; INSERT INTO kv (key, value) VALUES ('agent-job:{job}:1', x'0500000000000000')")),
+        ("turns", "INSERT INTO turns (session_id, turn_id, started_at, ended_at, outcome) SELECT id, id, 1, 2, '\"stored\"' FROM sessions; UPDATE sessions SET state = 'idle'".into()),
+        ("broker_delivery_generations", "INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state, data) VALUES (x'ID', x'ID', 1, 'active', '\"stored\"')".into()),
+        ("broker_delivery_steers", format!("{stopped}; INSERT INTO broker_delivery_steers VALUES (x'ID', x'ID', NULL, '\"stored\"', 1, x'ID', 1, x'ID', 'native_wait', 'reserved')")),
+        ("broker_delivery_turn_owners", format!("{owner} reopening = 1, wait_id = 'stored'")),
+        ("broker_delivery_owner_operations", format!("{owner} provider_fence_id = x'ID'; INSERT INTO broker_delivery_owner_operations (operation_id, session_id, session_incarnation, kind, outcome) SELECT x'ID', session_id, session_incarnation, 'provider_fence', '{{\"life\":\"stored\"}}' FROM broker_delivery_turn_owners WHERE session_id = x'ID'")),
+        ("delegations", "INSERT INTO delegations (child_id, parent_id, root_id, status, data, updated_at) VALUES (x'ID', x'ID', x'ID', 'queued', 'stored', 1)".into()),
+        ("acp_session_operations", "INSERT INTO acp_session_operations (namespace, native_id, session_id, generation, attempt_id, kind, status) VALUES ('[\"a\",\"stored\"]', 'n', x'ID', x'ID', x'ID', 'detach', 'pending')".into()),
+    ] {
+        let rig = rig(limits(4, 4), FakeConfig::default()).await;
+        rig.create(None, None).await;
+        rig.kernel.shutdown().await;
+        let paths = Paths::new(rig.home.path());
+        let db = rusqlite::Connection::open(&paths.db).unwrap();
+        db.execute_batch(&damage.replace("ID", &id)).unwrap();
+        let lock = fleet_daemon::server::InstanceLock::acquire(&paths).await.unwrap();
+        for _ in 0..2 {
+            let config = DaemonConfig { vault_keys: fleet_daemon::secrets::sealed::VaultKeys::Ephemeral, ..DaemonConfig::default() };
+            let opened = Kernel::open_after_sweep(
+                Paths::new(rig.home.path()),
+                config,
+                fake(FakeConfig::default()),
+                Supervisor::new(),
+                fleet_daemon::endpoints::RoutingConfig::default(),
+                &fleet_proc::SweepReport::default(),
+                &lock,
+            ).await;
+            let error = opened.unwrap_err().message;
+            assert_eq!(error, format!("corrupt row: a row in the table `{table}` is unreadable"));
         }
     }
 }

@@ -213,7 +213,7 @@ pub use nav_filter::NavFilter;
 pub use plugin_manager::{
     EnableOffer, Finished, ManagerModel, Outcome, PluginDone, PluginRequest, Review, Running,
     SourceError, SourceForm, SourceKind, UpdateChange, describe_update, effect_label, layout_label,
-    provides_summary, redact_url, source_kind, source_summary, usage_summary,
+    provides_summary, redact_url, saved_lists, source_kind, source_summary, usage_summary,
 };
 pub use plugins::{MemberKind, MemberView, PluginTarget, PluginView, PluginsModel};
 pub use project_input::{

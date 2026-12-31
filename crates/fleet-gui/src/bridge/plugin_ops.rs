@@ -77,8 +77,10 @@ async fn execute(
             PluginDone::MarketplaceAdded(client.add_marketplace_only(source, only).await?)
         }
         PluginRequest::Update { name } => PluginDone::Updated(client.update_plugin(name).await?),
-        PluginRequest::Remove { name } => {
-            client.remove_plugin(name.as_str()).await?;
+        PluginRequest::Remove { name, delete_lists } => {
+            client
+                .remove_plugin_with_lists(name.clone(), delete_lists)
+                .await?;
             PluginDone::Removed(name)
         }
     })
@@ -133,6 +135,45 @@ mod tests {
     use fleet_protocol::ProtoError;
 
     use super::*;
+
+    /// The request as a daemon gets it: the bit is on only when it was given.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_removal_sends_the_delete_bit_only_when_it_was_given() {
+        use fleet_protocol::{Codec, Manifest, Nonce, ProtocolRange};
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        for delete_lists in [false, true] {
+            let (near, mut far) = tokio::io::duplex(64 * 1024);
+            let daemon = tokio::spawn(async move {
+                let (range, all) = (ProtocolRange::CURRENT, Manifest::current());
+                let hello = json!({"nonce": Nonce::random(), "server_protocol": range});
+                let info = json!({"pid": 4242, "version": "fake", "started_at": 0});
+                let welcome = json!({"protocol": 1, "epoch": 1, "daemon": info, "manifest": all});
+                let mut frame = Vec::new();
+                for (kind, data) in [("challenge", hello), ("welcome", welcome), ("", json!(0))] {
+                    frame = vec![0; far.read_u32().await.unwrap() as usize];
+                    far.read_exact(&mut frame).await.unwrap();
+                    // A frame is its length, the codec tag (1 is JSON) and the text.
+                    let reply = format!("\u{1}{}", json!({"type": kind, "data": data}));
+                    let size = u32::try_from(reply.len()).unwrap().to_be_bytes();
+                    let reply = [&size, reply.as_bytes()].concat();
+                    far.write_all(&reply).await.unwrap();
+                }
+                serde_json::from_slice::<Value>(&frame[1..]).unwrap()
+            });
+            let mut options = fleet_client::ConnectOptions::default();
+            (options.codec, options.session_credential) = (Codec::Json, None);
+            let client = Client::handshake_over(near, b"t", &options).await.unwrap();
+            let name = "notes".into();
+            let request = PluginRequest::Remove { name, delete_lists };
+            let _ = execute(&client, &Mailbox::new(8), &Reads::default(), request).await;
+            let sent = daemon.await.unwrap()["data"]["body"].take();
+            assert_eq!(sent["method"], "remove_plugin");
+            assert_eq!(sent["params"]["delete_lists"] == true, delete_lists);
+        }
+    }
 
     #[test]
     fn a_daemon_refusal_is_shown_as_its_own_words() {
