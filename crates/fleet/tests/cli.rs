@@ -7295,6 +7295,13 @@ fn consent_json() {
     assert!(fleet.ok(&["project", "plugins", "demo"]).contains(reason));
     let text = list();
     assert!(text.contains("Stale extension approvals: 2"), "{text}");
+    let label = "notes (tools_only) · project demo";
+    let project_id = project["id"].as_str().unwrap();
+    assert!(text.contains(&format!("{label} {project_id}")), "{text}");
+    let session = copy["id"].as_str().unwrap();
+    let prefix = format!("{label} · session \"");
+    let named = text.lines().find(|line| line.starts_with(&prefix)).unwrap();
+    assert!(named.ends_with(session), "{text}");
     assert!(text.contains("0 on, 0 off"), "{text}");
     // The commands that the notice names show and clear a project's and a session's approval.
     for step in [

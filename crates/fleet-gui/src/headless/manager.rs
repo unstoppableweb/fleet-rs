@@ -549,6 +549,13 @@ fn approval_shots(
     {
         let empty = app.cx.capture_screenshot(app.window.into())?;
         page.stale_count = Some(2);
+        page.stale_labels = vec![
+            format!("notes (tools_only) · project demo {}", ProjectId::new()),
+            format!(
+                "notes (tools_only) · project demo · session \"Draft notes\" {}",
+                SessionId::new()
+            ),
+        ];
         capture(app, "stale", &page)?;
         let stale = app.cx.capture_screenshot(app.window.into())?;
         let changed = empty
@@ -556,6 +563,7 @@ fn approval_shots(
             .any(|(col, row, pixel)| col > empty.width() / 2 && pixel != stale.get_pixel(col, row));
         expect(changed, "stale approvals must change the empty page")?;
         page.stale_count = None;
+        page.stale_labels.clear();
     }
     let row = |scope: ApprovalScope, origin: &str| -> serde_json::Result<ApprovalRow> {
         let label = match scope {
