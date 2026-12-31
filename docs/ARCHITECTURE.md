@@ -1997,7 +1997,15 @@ daemon restart without a persisted counter or deleted-child records.
     one time, in the same words. A turn that the agent took gives no notice, also when it fails
     later. The text is one for each session, outside the pool of held messages, at
     most as large as one input, until the chat shows it or the turn ends. A run of a
-    delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
+    delegate has its report, and a plan has `plan_not_started`. For an ACP agent the actor keeps
+    only a text of another session: its chat shows each text at once, also when the prompt fails,
+    and its queued mail has a receipt. The store has a report of a delegate as given from the
+    start on, also when the agent refuses the start, early or late. Fleet does not give it again.
+    The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
+    a delegate gets no line in its run, which ends as failed. For an ACP
+    agent only a refusal counts here: without one, there is no proof of a loss.
+    The claim says if a report is in the start (`TurnClaim::has_report`). A line of Fleet alone,
+    such as this one or the end of a job, has no notice when its start is refused.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice, and a panic of the actor gives none for its start.
@@ -10839,7 +10847,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  reason in `note`. The `note` of each answer `queued` or `held_until_next_turn`
+  reason in `note`. If the row of the recipient says busy or starting and the tool
+  finds no actor, it does not queue on that look alone: the send reads the row again
+  under its claim. A busy one is then refused, because its end was not saved. One that
+  was starting counts as parked. If the session changes between the two looks, the
+  message can still be queued. The `note` of each answer `queued` or `held_until_next_turn`
   ends with "A restart of Fleet can lose this message." The actor of a new
   session without a first turn asks the queue when the session leaves
   `starting`. A hosted chat gets its first turn from its maker.

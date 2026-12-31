@@ -11511,7 +11511,12 @@ async fn cutover_committed_dispatch_retries_and_ends_on_its_original_turn() {
                     assert!(matches!(record.outcome, Some(TurnOutcome::Completed)));
                 }
                 assert_eq!(accepted_test_report(store, report).await, Some(receipt));
-                assert_eq!(inner.deliver_now(parent).await, None);
+                // The report does not wait again. After a refusal, a line of Fleet does.
+                let lines = usize::from(exhaust && !charged);
+                assert_eq!(rig.queued(parent), vec![parent; lines]);
+                if lines == 0 {
+                    assert_eq!(inner.deliver_now(parent).await, None);
+                }
             }
             rig.kernel.shutdown().await;
         }),
@@ -26578,7 +26583,10 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
                 !host.call(ctx, "fleet_send_message", args).await.is_error
             })
         } else if way == "person" || case > 6 {
-            // Also a turn that ran: its riders have no notice.
+            // Also a turn that ran: its riders and its report have no notice.
+            let child = Box::pin(rig.root()).await;
+            Box::pin(commit_test_report(rig.inner(), root, child)).await;
+            rig.report(root, child);
             guarded_mail(&rig, root, sender, &format!("rider {case}"));
             // The ID of a session, as a credential begins, goes over the end of the first words.
             guarded_mail(&rig, root, other, &format!("rider {case} {tail}{other}"));
@@ -26619,7 +26627,10 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
         }
         assert_eq!(sent.await.unwrap(), !error, "{way}");
         let told = stored_notices(&rig, root, &codes).await;
-        assert_eq!(told.len(), usize::from(!ran && !error), "{way}: {told:?}");
+        let update = |(_, text): &&(String, String)| text.starts_with("A report of");
+        let updates = told.iter().filter(update).count();
+        assert_eq!(updates, usize::from(case > 3 && !ran), "{way}: {told:?}");
+        assert_eq!(told.len() - updates, usize::from(!ran && !error), "{way}");
         if way == "person" {
             // Without the mail that went in front of it.
             assert_eq!(told[0].1.split_once("\n\n").unwrap().1, "person");
@@ -26640,6 +26651,48 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
     }
     assert!(attempts.try_recv().is_err(), "a message went again");
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Codex refuses a turn with a report, and then the turn with the line about that. The store has the
+/// report as given, so it does not come again. A line of Fleet alone, as at the end of a job, is no
+/// report: its refusal gives no notice and no other line.
+#[tokio::test]
+async fn a_report_in_a_refused_start_gives_one_turn_with_a_line() {
+    for case in ["late", "early", "job"] {
+        let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+        rig.probe.refused_start.get_or_init(Arc::default);
+        rig.probe.no_fork.store(true, Ordering::Relaxed);
+        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let (inner, child) = (rig.inner(), Box::pin(rig.root()).await);
+        let mut texts = vec!["", "fleet_delegate_output."];
+        if case == "job" {
+            texts = vec!["the job ended"];
+            inner.tell(root, texts[0].into(), true, true);
+        } else {
+            Box::pin(commit_test_report(inner, root, child)).await;
+            rig.report(root, child);
+        }
+        for text in texts {
+            let broker = Arc::clone(inner);
+            let sent = tokio::spawn(async move { broker.deliver_now(root).await });
+            let mut attempt = retry_dispatch(&mut attempts).await;
+            assert_acp_mail(&attempt, text);
+            if case == "early" {
+                attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+                attempt = retry_dispatch(&mut attempts).await;
+                attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+            } else {
+                Box::pin(refuse_start(&rig, attempt, false, || sent.is_finished())).await;
+            }
+            assert_eq!(sent.await.unwrap(), Some(Delivery::Delivered));
+            rig.actor_idle(root).await;
+            drain_broker_events(inner).await;
+            let told = stored_notices(&rig, root, &["delivery_unknown"]).await;
+            assert_eq!(told.len(), usize::from(case != "job"), "{case}: {told:?}");
+        }
+        assert_eq!(rig.queued(root).len(), 0, "{case}: all is quiet");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 /// The store has a text before the agent. If the agent never gets it, its sender reads that.
@@ -40428,5 +40481,61 @@ async fn cutover_a_stop_ends_a_message_that_waits_for_earlier_writes() {
         rig.person_writes(tab, "later").await;
     }
     assert_eq!(rig.user_texts(tab).await, ["later", "later"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The row says running or starting, and no agent is there. The message of another agent does not
+/// wait in the queue. A park that waits in the queue of the store is healthy: the session opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_an_agent_writes_to_a_busy_row_without_an_actor() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (from, tab, moves) = (rig.root().await, rig.root().await, rig.root().await);
+    let (sessions, store) = (&rig.kernel.sessions, &rig.inner().deps.store);
+    let says = async |id: SessionId, state: SessionState| {
+        let mut row = sessions.get(id).await.unwrap();
+        row.state = state;
+        fleet_store::WriteCmd::UpsertSession(row)
+    };
+    let send = async |to: SessionId, wake: bool| {
+        let args = json!({"to": to, "message": "go on", "wake": wake});
+        call_tool(&rig, from, "fleet_send_message", args).await
+    };
+    let turn = TurnId::new();
+    for id in [tab, moves] {
+        sessions.park(id).await.unwrap();
+        if id == moves {
+            queue_handoff(&rig, id, HarnessKind::Codex).await;
+        }
+        let running = says(id, SessionState::Running { turn }).await;
+        store.write(running).await.unwrap();
+        let (refused, answer) = send(id, true).await;
+        let text = answer.to_string();
+        assert!(refused && text.contains("could not save how"), "{text}");
+        assert_eq!(mail_queue(&rig, id).len(), 0);
+    }
+
+    let parked = says(tab, SessionState::Parked).await;
+    let db = store_takes_no_write(&rig);
+    store.write_nowait(parked).await.unwrap();
+    let mut sent = Box::pin(send(tab, true));
+    let waits = async || sessions.is_opening(tab).then_some(());
+    tokio::select! {
+        answer = &mut sent => panic!("the message did not wait: {answer:?}"),
+        () = wait_for("the message has the session", waits) => {}
+    }
+    db.execute_batch("COMMIT").unwrap();
+    let (_, answer) = sent.await;
+    assert_eq!(answer["delivery"], "started_turn", "{answer}");
+    texts_of_turns(&rig, tab, 1).await;
+
+    // An open that did not come to its end leaves such a row.
+    sessions.park(tab).await.unwrap();
+    let starting = says(tab, SessionState::Starting).await;
+    store.write(starting).await.unwrap();
+    for (wake, delivery) in [(false, "held_until_next_turn"), (true, "started_turn")] {
+        let (_, answer) = send(tab, wake).await;
+        assert_eq!(answer["delivery"], delivery, "{answer}");
+    }
     rig.kernel.shutdown().await;
 }
