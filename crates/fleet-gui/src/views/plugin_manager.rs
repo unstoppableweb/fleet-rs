@@ -663,7 +663,7 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         let tooltip = format!("{}{copies}", row.scope_label);
         list = list.entry(entry.action(remove.tooltip(Some(tooltip))));
     }
-    let warning = "Removing a project approval does not remove session copies.";
+    let warning = "Removing a project approval removes its pending session copies, not other session approvals.";
     page.push(Notice::new(NoticeIntent::Neutral, warning).into_any_element());
     let mut links = div().flex().justify_end().gap(px(space::TIGHT));
     let newest = manager.after.as_ref().map(|_| ("Newest", None));
