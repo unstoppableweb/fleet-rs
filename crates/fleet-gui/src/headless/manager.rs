@@ -754,5 +754,17 @@ fn approval_shots(
         expect(named, "a result names its row and its time")?;
         capture(app, if result.is_ok() { "seen" } else { "failed" }, &page)?;
     }
-    Ok(())
+    let mut gone = key;
+    gone.generation += 1;
+    app.with_state(|s, cx| s.edit_approval(gone.clone(), ApprovalAction::Seen, cx));
+    let command = Command::EditApproval(gone, ApprovalAction::Seen);
+    let sent = app.with_state(|s, _| s.commands.last() == Some(&command));
+    app.push(&mut vec![Update::ApprovalEdited(Err("changed".into()))]);
+    app.settle();
+    let note = app.with_state(|s, _| s.manager.approval_note.clone());
+    let named = matches!(note, Some(Err(text)) if text.starts_with("Approval for notes, "));
+    expect(
+        sent && named,
+        "a click on a row that left the list says why",
+    )
 }

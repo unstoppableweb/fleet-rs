@@ -2544,12 +2544,11 @@ impl AppState {
         }
         if !self.manager.is_busy() {
             let staged = self.manager.disable.as_ref().filter(|row| row.key == key);
-            let Some(row) = staged.or_else(|| self.manager.approval(&key)) else {
-                return;
-            };
+            let row = staged.or_else(|| self.manager.approval(&key));
+            let subject = row.map_or_else(|| format!("Approval for {}", key.id), approval_subject);
             let project_removal =
                 action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_));
-            self.manager.editing = Some((approval_subject(row), project_removal));
+            self.manager.editing = Some((subject, project_removal));
             self.manager.approval_note = None;
             self.send_command(Command::EditApproval(key, action), cx);
             cx.notify();
