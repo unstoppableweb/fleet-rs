@@ -39154,10 +39154,12 @@ async fn a_notice_at_a_stop_comes_after_the_one_that_holds_the_chat() {
     let (sender, codes) = (rig.root().await, ["held_turn_not_sent"]);
     rig.kernel.sessions.park(sender).await.unwrap();
     // Without a stop, a notice for a deleted session ends, and nothing tries again.
-    let tasks = Arc::strong_count(rig.inner());
-    lose_now(&rig, SessionId::new(), "deleted");
-    let over = async || (Arc::strong_count(rig.inner()) <= tasks).then_some(());
-    wait_for("the end of the lost notice", over).await;
+    let deleted = SessionId::new();
+    lose_now(&rig, deleted, "nobody");
+    // Each try adds one line for the agent, and it holds the chat until it ends.
+    let tries = || own_lines(&rig, deleted).len();
+    let over = async || (tries() > 0 && !rig.kernel.sessions.has_slot(deleted)).then_some(());
+    wait_for("the end of the first try", over).await;
 
     let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -39175,6 +39177,7 @@ async fn a_notice_at_a_stop_comes_after_the_one_that_holds_the_chat() {
     db.execute_batch("ROLLBACK").unwrap();
     let all = async || stored_notices(&rig, sender, &codes).await.get(2).cloned();
     wait_for("all three notices", all).await;
+    assert_eq!(tries(), 1, "no second try for a deleted session");
     Box::pin(rig.kernel.shutdown()).await;
 }
 
