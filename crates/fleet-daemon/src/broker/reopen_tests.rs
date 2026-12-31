@@ -26597,7 +26597,7 @@ async fn first_prompts_with_no_known_start(
         }
     };
     let refused = "the initial prompt was not started: ";
-    let unknown = "Fleet does not know yet if this was sent. Look at the chat first. If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why. Reason: ";
+    let unknown = "Fleet does not know yet if this was sent. Look at the chat first. If it is not there, or only in a notice, park the session and look again: send it again only if the chat shows neither the message itself nor any work of the agent. If Fleet refuses the park, read why. Reason: ";
     for (answer, words) in [
         (HarnessError::Unsupported("no"), refused),
         (HarnessError::Timeout("no"), unknown),
@@ -26615,8 +26615,10 @@ async fn first_prompts_with_no_known_start(
             attempt.reply.send(Err(answer))
         });
         attempt.unwrap();
-        created.unwrap();
+        let id = created.unwrap().id;
         let told = mail_step("the notice", notice(events.unwrap())).await;
+        let stored = stored_notices(rig, id, &["initial_prompt_failed"]).await;
+        assert_eq!(stored.len(), 1, "{words}");
         assert_eq!(told, format!("{words}no{shown}"));
         assert!(attempts.try_recv().is_err(), "a second try: {words}");
     }
@@ -26629,6 +26631,105 @@ async fn first_prompts_with_no_known_start(
     assert!(out.await.is_error);
     let told = mail_step("the notice of the delegate", notice(events.unwrap())).await;
     assert!(told.starts_with(refused), "{told}");
+}
+
+/// The first message of a new chat that did not start its turn. A person who opens the chat later
+/// finds its whole text one time, and Fleet does not send it again.
+#[tokio::test]
+async fn a_first_message_is_in_the_chat_when_the_agent_does_not_open() {
+    for way in ["no open", "a delegate"] {
+        Box::pin(lose_a_first_message(way)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_first_message_is_in_the_chat_when_the_second_open_fails() {
+    Box::pin(lose_a_first_message("a second open")).await;
+}
+
+#[tokio::test]
+async fn a_first_message_is_in_the_chat_when_the_agent_refuses_it() {
+    Box::pin(lose_a_first_message("refused")).await;
+}
+
+async fn lose_a_first_message(way: &str) {
+    use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
+
+    eprintln!("way: {way}");
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let sessions = &rig.kernel.sessions;
+    let root = Box::pin(rig.root()).await;
+    let (mut input, shown) = message_of_two_blocks();
+    if way == "refused" {
+        let file = rig.home.with_file_name("note.txt");
+        std::fs::write(&file, "note").unwrap();
+        let file = fleet_core::attachment::AttachmentRequest::new(file);
+        input.attachments.push(file);
+    }
+    let request = json!({
+        "harness": {"kind": "fake", "agent": "fake:dispatch_gate=1"},
+        "worktree": rig.worktree, "initial_prompt": input,
+    });
+    let request: CreateSession = serde_json::from_value(request).unwrap();
+    let ctx = RequestCtx::internal();
+    if way == "a second open" {
+        sessions.reopen_first_turn().arm_any();
+    }
+    let (starting, open) = sessions.starting_gate().arm_any();
+    let (parked, reopen) = sessions.reopen_gate().arm_any();
+    let create = Box::pin(async {
+        if way == "a delegate" {
+            let args = json!({"agent": "fake:chunks=1", "prompt": "hello"});
+            let host = rig.kernel.broker.tool_host(root);
+            let out = host.call(ToolCallCtx::default(), "fleet_delegate", args);
+            !out.await.is_error
+        } else {
+            Box::pin(sessions.create(&ctx, request)).await.is_ok()
+        }
+    });
+    let lose = async {
+        mail_step("the start", starting).await.unwrap();
+        let filter = SessionFilter {
+            states: vec![Starting],
+            ..SessionFilter::default()
+        };
+        let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        let id = page.items[0].id;
+        if way == "a second open" {
+            open.send(()).unwrap();
+            mail_step("the park", parked).await.unwrap();
+            *rig.probe.refuse_open_auth.lock() = Some(id);
+            reopen.send(()).unwrap();
+        } else if way == "refused" {
+            open.send(()).unwrap();
+            let attempt = retry_dispatch(&mut attempts).await;
+            let refusal = Err(HarnessError::Unsupported("no"));
+            attempt.reply.send(refusal).unwrap();
+        } else {
+            *rig.probe.fail_open.lock() = Some(id);
+            open.send(()).unwrap();
+        }
+        id
+    };
+    let both = Box::pin(async { tokio::join!(create, lose) });
+    let (created, id) = mail_step("the create", both).await;
+    assert_eq!(created, ["refused", "a second open"].contains(&way));
+    let told = stored_notices(&rig, id, &["initial_prompt_failed"]).await;
+    if way == "a delegate" {
+        assert_eq!(told.len(), 0, "its parent has the report: {told:?}");
+    } else {
+        assert_eq!(told.len(), 1, "{way}: {told:?}");
+        let line = &told[0].1;
+        let words = "the initial prompt was not started: ";
+        assert!(line.starts_with(words), "{line}");
+        assert!(line.ends_with(&shown), "{line}");
+        let files = line.contains("\n(with 1 file(s); add them again)\n");
+        assert_eq!(files, way == "refused", "{line}");
+    }
+    assert_eq!(rig.user_texts(id).await.len(), 0, "the agent has it");
+    assert!(attempts.try_recv().is_err(), "it went a second time");
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// A queued compaction ends with its turn, too. It has exactly one end.

@@ -2002,6 +2002,15 @@ daemon restart without a persisted counter or deleted-child records.
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
     and it is never shown as a part of that text.
+  - *A lost first prompt.* A create can make a chat whose initial prompt starts no turn: the
+    agent does not open, it refuses the turn, or its answer is not clear. Then the chat keeps one
+    notice, `initial_prompt_failed`, with the whole prompt and the number of its files. It says if
+    the agent can have the prompt. Fleet never sends it again. The create answers after the notice
+    is stored. If the agent did not open, it waits for that for 5 seconds at most, and the write
+    goes on. A delegate that did not open has only its report. Known limits, with no notice in the
+    chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
+    and a store that fails after the chat was made. An ACP agent that fails before it has a session
+    of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
@@ -3767,9 +3776,8 @@ that harness is gone or at its usage limit and costs no model call.
     the session bound it): that turn sent nothing, so the opener parks the
     session and opens it again with the same turn, once (`Env::open_cold`,
     `Env::reopen_first_turn`). A second restart is not tried,
-    and a create's initial prompt that still does not start is announced
-    with `initial_prompt_failed`, which has the whole prompt and says if the
-    result is unknown. A raise above both the process's floor and the session's own
+    and a create's initial prompt that still does not start gets the notice
+    `initial_prompt_failed` (see "A lost first prompt"). A raise above both the process's floor and the session's own
     mode is `Unsupported` in place, so the session restarts on a process for
     its new mode before its next turn. Any other change, a lowering on a
     drained process included, applies in place at once. The ACP harness
@@ -6701,7 +6709,7 @@ For a standalone create with the built-in Antigravity preset, Fleet confirms
 explicit effort against the agent's options before it sends the initial
 prompt. An effort refusal fails the create. Fleet records the prompt as not
 dispatched and rolls back its attachment copies. Other initial prompt
-refusals are announced on the session and do not make the session create fail.
+refusals stay in the chat as a notice and do not make the session create fail.
 
 Model/speed admission is checked against a snapshot, then compared again under
 the actor or cold-row claim before saving. Fleet returns a retryable conflict

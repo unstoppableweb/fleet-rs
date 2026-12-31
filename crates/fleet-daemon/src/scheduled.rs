@@ -126,6 +126,7 @@ pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
             | "delivery_unknown"
             | "delegate_not_started"
             | "scheduled_send_failed"
+            | "initial_prompt_failed"
             | QUEUED_NOT_SENT
     )
 }
