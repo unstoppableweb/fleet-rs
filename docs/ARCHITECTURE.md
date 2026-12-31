@@ -2027,13 +2027,16 @@ daemon restart without a persisted counter or deleted-child records.
     is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
     and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
-    is stored. If the agent did not open, it waits for that for 5 seconds at most, and the write
-    goes on. A delegate that did not open has only its report. Known limits, with no notice in the
+    is stored. It waits for that for 5 seconds at most, and the write goes on. In two cases the
+    wait has no limit. After a turn that the agent refused, or did not answer clearly, the actor
+    writes the notice, after its other records. And Fleet can stop at the moment in which the
+    create asks for the restart. If the agent did not open and the notice is stored in that
+    time, the error names the session and the command that shows its chat. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
     of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
-    There is also no notice after a panic of the actor, or when Fleet stops while the create
-    restarts the agent and the agent ends at that moment.
+    There is also no notice after a panic of the actor. There can be none when Fleet stops while
+    the create restarts the agent and the agent ends at that moment.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
@@ -5590,7 +5593,14 @@ updates instead:
   those URI checks; use the direct git URL instead.
   Non-file URLs require a host immediately after `://`; extra leading slashes
   are refused so curl cannot interpret a hidden authority differently.
-  SSH usernames alone are allowed; authentication uses credential helpers / SSH agents.
+  A plain user name alone is allowed; authentication uses credential helpers / SSH agents.
+  `fleet_core::address::check_no_key` is the one check for a new address, on each system: an
+  add, an import, a source switch, a plugin and a marketplace. A fetch, a new worktree,
+  `set-repo` and a plugin update do not check a stored address again, so what exists goes on.
+  A retry and a restart do not, either, on macOS and Linux. On Windows they check the stored
+  address of a project that failed or is not ready, and refuse one with a key.
+  Where a name and a token look the same,
+  40 characters or a known token start make it a token.
   Every answer and event of the daemon shows an address without its password, query and
   fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
   `***` stands for the hidden part. With an `@` only after the host,
@@ -10848,7 +10858,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  reason in `note`. The `note` of each answer `queued` or `held_until_next_turn`
+  reason in `note`. If the row of the recipient says busy or starting and the tool
+  finds no actor, it does not queue on that look alone: the send reads the row again
+  under its claim. A busy one is then refused, because its end was not saved. One that
+  was starting counts as parked. If the session changes between the two looks, the
+  message can still be queued. The `note` of each answer `queued` or `held_until_next_turn`
   ends with "A restart of Fleet can lose this message." The actor of a new
   session without a first turn asks the queue when the session leaves
   `starting`. A hosted chat gets its first turn from its maker.
@@ -10924,9 +10938,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   refuse, so a message that comes after that stays in line. A delegate
   whose close runs ends its run with its session, not with the last of its own
   delegates. This is also so when the store still writes the wait of its last turn: after
-  that write the broker first looks if the session has ended (`State::ends`). A resume of
-  the session during that write, refused or not, can remove what this look reads: the run
-  then waits on, as it did before this look.
+  that write the broker first looks if the session has ended (`State::ends`).
   When the named session does
   not close for another reason, the sessions below it are stopped all the same. From
   then on it is only their parent: its own start and what waits for it go on. When Fleet

@@ -201,14 +201,14 @@ pub(super) async fn spawn_open_guarded(
     params: OpenParams,
     launch_guard: Option<SendGuard>,
 ) -> ServiceResult<Opened> {
-    let scheduled = params
-        .first_turn
-        .as_ref()
-        .is_some_and(|turn| turn.scheduled);
+    // An error of the open comes before its actor, so nothing was sent. The second open of a
+    // create says so, too. Its first open keeps the rule for a repeat with the same key.
+    let first = params.first_turn.as_ref();
+    let unsent = first.is_some_and(|t| t.scheduled || (t.announce_failure && !params.is_new));
     let opened = tokio::spawn(open_session(params, launch_guard))
         .await
         .map_err(|e| ServiceError::internal(format!("session open task failed: {e}")))?;
-    if scheduled {
+    if unsent {
         opened.map_err(ServiceError::not_sent)
     } else {
         opened
@@ -236,14 +236,20 @@ pub(super) async fn open_session(
     let new = p.is_new && p.session.parent.is_none();
     let first = p.first_turn.as_ref().filter(|_| new);
     let prompt = first.map(|turn| (Arc::clone(&p.env), turn.preflight_input.clone()));
-    let result = Box::pin(open_session_inner(p, launch_guard, direct.clone())).await;
-    if let Some(((env, prompt), error)) = prompt.zip(result.as_ref().err().cloned()) {
+    let mut result = Box::pin(open_session_inner(p, launch_guard, direct.clone())).await;
+    if let Some(((env, prompt), error)) = prompt.zip(result.as_mut().err()) {
         // No actor came up, so the agent never got it.
-        let notice = initial_prompt_failed(&error.not_sent(), &prompt);
+        let notice = initial_prompt_failed(&error.clone().not_sent(), &prompt);
         let tell = tokio::spawn(async move { env.post_notice(id, notice).await });
         // If the store hangs, the sender reads the error first, and the write goes on.
         let told = tokio::time::timeout(Duration::from_secs(5), tell).await;
-        if !matches!(told, Ok(Ok(Ok(())))) {
+        if matches!(told, Ok(Ok(Ok(())))) {
+            // Only now is it sure that the chat exists: an ACP agent can fail before that.
+            let why = error.message.trim_end_matches('.');
+            error.message = format!(
+                "{why}. The agent did not get the prompt. The chat of session {id} has it: `fleet session transcript {id} --all`."
+            );
+        } else {
             tracing::warn!(session = %id, ?told, "a lost first prompt is not in the chat yet");
         }
     }

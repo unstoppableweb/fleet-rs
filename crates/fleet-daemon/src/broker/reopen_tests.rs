@@ -4262,6 +4262,63 @@ async fn a_stop_while_the_wait_for_a_job_is_written_ends_the_run() {
     Box::pin(a_stop_while_the_wait_is_written(true)).await;
 }
 
+/// A person resumes a stopped delegate while the store still writes the wait of its last turn. The
+/// old run ends, also when a stop ends the resume. The end does not touch the next run.
+#[tokio::test]
+async fn a_resume_while_the_wait_is_written_ends_the_old_run() {
+    for refused in [false, true] {
+        let rig = Rig::with(quiet()).await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        let refuse = "CREATE TRIGGER no_wait BEFORE UPDATE OF phase ON broker_delivery_turn_owners
+             WHEN NEW.phase = 'waiting' BEGIN SELECT RAISE(ABORT, 'full'); END;";
+        db.execute_batch(refuse).unwrap();
+        let (kept, again) = inner.gates.wait_write_failed.arm_any();
+        let args = json!({"agent": "fake:chunks=1", "prompt": "!background shell job"});
+        let out = Box::pin(rig.tool(root, "fleet_delegate", args)).await;
+        let child: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
+        mail_step("the write of the wait", kept).await.unwrap();
+        sessions.stop(child).await.unwrap();
+        drain_broker_events(inner).await;
+
+        // The resume has read the end of the session. It waits, or it goes on to the store.
+        let (opening, open) = inner.gates.reopen_before_begin.arm(child);
+        let ctx = RequestCtx::internal();
+        let mut resume = Box::pin(sessions.resume(&ctx, child, StopScope::Session));
+        let waiters = || inner.state.lock().runs[&child].settlement_waiters.len();
+        let waits = async || (waiters() > 0).then_some(());
+        tokio::select! {
+            _ = &mut resume => panic!("the resume is over"),
+            _ = opening => {}
+            () = wait_for("the resume", waits) => {}
+        }
+        // Without its sender the gate is open.
+        let open = (!refused).then_some(open);
+        if refused {
+            assert!(tokio::join!(sessions.stop(child), &mut resume).1.is_err());
+        }
+        db.execute_batch("DROP TRIGGER no_wait").unwrap();
+        again.send(()).unwrap();
+        let settling = || inner.state.lock().runs.get(&child).map(|run| run.settling);
+        let written = async || (settling() != Some(true)).then_some(());
+        wait_for("the written wait", written).await;
+        assert_eq!(settling(), None, "the old run is open, refused: {refused}");
+        drop(open);
+        if !refused {
+            resume.await.unwrap();
+        }
+        rig.resume(child).await;
+        follow_up(&rig, root, child, "!background shell job").await;
+        owned_wait(&rig, child).await;
+        let next = inner.state.lock().runs[&child].rec.generation;
+        assert_eq!((next, settling()), (2, Some(false)), "the next run");
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn cutover_person_can_supersede_an_uncharged_delegate_timeout() {
     use fleet_core::event::{EventKind, TurnOutcome};
@@ -26852,7 +26909,9 @@ async fn a_first_message_is_in_the_chat_when_the_agent_does_not_open() {
 
 #[tokio::test]
 async fn a_first_message_is_in_the_chat_when_the_second_open_fails() {
-    Box::pin(lose_a_first_message("a second open")).await;
+    for way in ["a second open", "a time limit"] {
+        Box::pin(lose_a_first_message(way)).await;
+    }
 }
 
 #[tokio::test]
@@ -26865,11 +26924,20 @@ async fn a_first_message_is_in_the_chat_when_the_agent_refuses_it() {
     Box::pin(lose_a_first_message("refused")).await;
 }
 
+/// The store hangs when Fleet tells the message. The create still answers in time, and the notice
+/// comes one time when the store goes on. If Fleet stops then, the stop waits for the notice.
+#[tokio::test]
+async fn a_lost_first_message_is_told_when_the_store_hangs_or_fleet_stops() {
+    for way in ["a stop, it hangs", "an exit, it hangs", "a Fleet stop"] {
+        Box::pin(lose_a_first_message(way)).await;
+    }
+}
+
 async fn lose_a_first_message(way: &str) {
     use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
 
     eprintln!("way: {way}");
-    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let (mut rig, mut attempts) = Box::pin(retry_rig(1)).await;
     let sessions = &rig.kernel.sessions;
     let root = Box::pin(rig.root()).await;
     let (mut input, shown) = message_of_two_blocks();
@@ -26885,7 +26953,8 @@ async fn lose_a_first_message(way: &str) {
     });
     let request: CreateSession = serde_json::from_value(request).unwrap();
     let ctx = RequestCtx::internal();
-    let restarts = ["a second open", "an exit"].contains(&way);
+    let (hangs, stops) = (way.ends_with("it hangs"), way == "a Fleet stop");
+    let restarts = hangs || stops || ["a second open", "a time limit", "an exit"].contains(&way);
     if restarts {
         sessions.reopen_first_turn().arm_any();
     }
@@ -26896,12 +26965,15 @@ async fn lose_a_first_message(way: &str) {
             let args = json!({"agent": "fake:chunks=1", "prompt": "hello"});
             let host = rig.kernel.broker.tool_host(root);
             let out = host.call(ToolCallCtx::default(), "fleet_delegate", args);
-            !out.await.is_error
+            let out = out.await;
+            out.is_error.then_some(out.text)
         } else {
-            Box::pin(sessions.create(&ctx, request)).await.is_ok()
+            let made = Box::pin(sessions.create(&ctx, request)).await;
+            made.err().map(|error| error.message)
         }
     });
     let lose = async {
+        let (mut held, mut store, mut stop) = (None, None, None);
         mail_step("the start", starting).await.unwrap();
         let filter = SessionFilter {
             states: vec![Starting],
@@ -26913,13 +26985,45 @@ async fn lose_a_first_message(way: &str) {
         if restarts {
             open.send(()).unwrap();
             mail_step("the park", parked).await.unwrap();
-            let fault = if way == "an exit" {
-                &rig.probe.exit_on_open
+            if hangs || stops {
+                // Up to the last step before the notice: nothing else is left to write.
+                let mut go = reopen;
+                if way == "a stop, it hangs" {
+                    sessions.stop(id).await.unwrap();
+                } else {
+                    *rig.probe.exit_on_open.lock() = Some(id);
+                    let (exit, end) = rig.probe.history_process_exit.arm(id);
+                    std::mem::replace(&mut go, end).send(()).unwrap();
+                    mail_step("the exit", exit).await.unwrap();
+                }
+                if stops {
+                    // The actor stays at its closed mailbox until the create has its answer.
+                    let (_, leave) = sessions.mailbox_closed_gate().arm(id);
+                    let kernel = Arc::clone(&rig.kernel);
+                    stop = Some((tokio::spawn(async move { kernel.shutdown().await }), leave));
+                    let stopping = || rig.kernel.is_shutting_down().then_some(());
+                    wait_for("the stop", async || stopping()).await;
+                } else {
+                    store = Some((store_takes_no_write(&rig), tokio::time::Instant::now()));
+                    // The clock jumps when nothing runs: only a limit ends the wait for the store.
+                    tokio::time::pause();
+                }
+                go.send(()).unwrap();
+            } else if way == "a time limit" {
+                let (opening, late) = rig.probe.opening.arm(id);
+                reopen.send(()).unwrap();
+                mail_step("the second open", opening).await.unwrap();
+                advance_retry_time(Duration::from_secs(121)).await;
+                held = Some(late);
             } else {
-                &rig.probe.refuse_open_auth
-            };
-            *fault.lock() = Some(id);
-            reopen.send(()).unwrap();
+                let fault = if way == "an exit" {
+                    &rig.probe.exit_on_open
+                } else {
+                    &rig.probe.refuse_open_auth
+                };
+                *fault.lock() = Some(id);
+                reopen.send(()).unwrap();
+            }
         } else if way == "refused" {
             open.send(()).unwrap();
             let attempt = retry_dispatch(&mut attempts).await;
@@ -26929,11 +27033,29 @@ async fn lose_a_first_message(way: &str) {
             *rig.probe.fail_open.lock() = Some(id);
             open.send(()).unwrap();
         }
-        id
+        (id, held, store, stop)
     };
+    // Longer than the time limit of an open.
     let both = Box::pin(async { tokio::join!(create, lose) });
-    let (created, id) = mail_step("the create", both).await;
-    assert_eq!(created, restarts || way == "refused");
+    let both = tokio::time::timeout(Duration::from_mins(5), both).await;
+    let (error, (id, _held, store, stop)) = both.expect("the create answers");
+    if let Some((store, start)) = store {
+        tokio::time::resume();
+        assert!(start.elapsed() < Duration::from_secs(9), "{way}: too late");
+        store.execute_batch("COMMIT").unwrap();
+        // The notice has the slot of the chat, or the actor that writes it has it.
+        let over = || !sessions.is_opening(id) && sessions.mail_actor(id).is_none();
+        wait_for("the end of the write", async || over().then_some(())).await;
+    }
+    if let Some((stop, leave)) = stop {
+        leave.send(()).unwrap();
+        stop.await.unwrap();
+        Box::pin(rig.restart()).await;
+    }
+    assert_eq!(error.is_none(), restarts || way == "refused", "{error:?}");
+    let error = error.unwrap_or_default();
+    let named = format!(" session {id} has it: `fleet session transcript {id} --all`.");
+    assert_eq!(error.ends_with(&named), way == "no open", "{error}");
     let told = stored_notices(&rig, id, &["initial_prompt_failed"]).await;
     if way == "a delegate" {
         assert_eq!(told.len(), 0, "its parent has the report: {told:?}");
@@ -26943,6 +27065,7 @@ async fn lose_a_first_message(way: &str) {
         let words = "the initial prompt was not started: ";
         assert!(line.starts_with(words), "{line}");
         assert!(line.ends_with(&shown), "{line}");
+        assert!(!line.contains("fleet session"), "it names itself: {line}");
         let files = line.contains("\n(with 1 file(s); add them again)\n");
         assert_eq!(files, way == "refused", "{line}");
     }
@@ -40488,5 +40611,61 @@ async fn cutover_a_stop_ends_a_message_that_waits_for_earlier_writes() {
         rig.person_writes(tab, "later").await;
     }
     assert_eq!(rig.user_texts(tab).await, ["later", "later"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The row says running or starting, and no agent is there. The message of another agent does not
+/// wait in the queue. A park that waits in the queue of the store is healthy: the session opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_an_agent_writes_to_a_busy_row_without_an_actor() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (from, tab, moves) = (rig.root().await, rig.root().await, rig.root().await);
+    let (sessions, store) = (&rig.kernel.sessions, &rig.inner().deps.store);
+    let says = async |id: SessionId, state: SessionState| {
+        let mut row = sessions.get(id).await.unwrap();
+        row.state = state;
+        fleet_store::WriteCmd::UpsertSession(row)
+    };
+    let send = async |to: SessionId, wake: bool| {
+        let args = json!({"to": to, "message": "go on", "wake": wake});
+        call_tool(&rig, from, "fleet_send_message", args).await
+    };
+    let turn = TurnId::new();
+    for id in [tab, moves] {
+        sessions.park(id).await.unwrap();
+        if id == moves {
+            queue_handoff(&rig, id, HarnessKind::Codex).await;
+        }
+        let running = says(id, SessionState::Running { turn }).await;
+        store.write(running).await.unwrap();
+        let (refused, answer) = send(id, true).await;
+        let text = answer.to_string();
+        assert!(refused && text.contains("could not save how"), "{text}");
+        assert_eq!(mail_queue(&rig, id).len(), 0);
+    }
+
+    let parked = says(tab, SessionState::Parked).await;
+    let db = store_takes_no_write(&rig);
+    store.write_nowait(parked).await.unwrap();
+    let mut sent = Box::pin(send(tab, true));
+    let waits = async || sessions.is_opening(tab).then_some(());
+    tokio::select! {
+        answer = &mut sent => panic!("the message did not wait: {answer:?}"),
+        () = wait_for("the message has the session", waits) => {}
+    }
+    db.execute_batch("COMMIT").unwrap();
+    let (_, answer) = sent.await;
+    assert_eq!(answer["delivery"], "started_turn", "{answer}");
+    texts_of_turns(&rig, tab, 1).await;
+
+    // An open that did not come to its end leaves such a row.
+    sessions.park(tab).await.unwrap();
+    let starting = says(tab, SessionState::Starting).await;
+    store.write(starting).await.unwrap();
+    for (wake, delivery) in [(false, "held_until_next_turn"), (true, "started_turn")] {
+        let (_, answer) = send(tab, wake).await;
+        assert_eq!(answer["delivery"], delivery, "{answer}");
+    }
     rig.kernel.shutdown().await;
 }
