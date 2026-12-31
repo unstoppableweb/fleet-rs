@@ -37940,9 +37940,23 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
     tokio::join!(biased; cut, async { drop(go_on.take()) });
     rig.wait_state(tab, &SessionState::Idle).await;
     assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
+    // A later run of the first one, with its own title, was cut after this start (its end is far in
+    // the future). Both reports are unread, and each keeps its own word and its own text.
+    let run = "INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state,
+        data, report) SELECT parent_id, child_id, 2, state, json_set(replace(data, '_not_started',
+        ''), '$.description', 'again', '$.generation', 2, '$.results[0].generation', 2,
+        '$.results[0].finished_at', 1 << 43), 1 FROM broker_delivery_generations WHERE child_id=?1";
+    let open = |rig: &Rig| rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    assert_eq!(open(&rig).execute(run, [child.as_bytes()]).unwrap(), 1);
     Box::pin(next_daemon(&mut rig, Some(&copies[1]))).await;
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await.concat();
+    let words = "SELECT replace(group_concat(data ->> '$.results[0].reason'), 'daemon_restarted_',
+        '') FROM broker_delivery_generations WHERE child_id = ?1";
+    let words = open(&rig).query_row(words, [child.as_bytes()], |row| row.get::<_, String>(0));
+    assert_eq!(words.unwrap(), "not_started,left");
+    let again = format!("delegate again ({child}) was interrupted before");
+    assert_eq!(told.matches(&again).count(), 1, "{told}");
     assert!(!told.contains("the task"), "{told}");
     for (title, child) in [("one", child), ("two", queued[1])] {
         let name = format!("delegate {title} ({child}) ");
