@@ -4120,6 +4120,7 @@ async fn a_start_ends_the_run_of_a_delegate_whose_process_no_list_names() {
         if ended {
             assert_eq!(run.state, GenerationState::Settled);
             assert_eq!(run.record.reason.as_deref(), Some("daemon_restarted"));
+            assert_eq!(run.record.results[1].reason, run.record.reason);
             let told = run.report || run.accepted_by.is_some();
             assert!(told, "the parent hears of it");
         } else {
@@ -37955,10 +37956,10 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
 }
 
 /// The store accepted the first input, and Fleet stops before its agent answers. The delegate has
-/// its task, so it was interrupted.
+/// its task, so it was interrupted. The store tests have the crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
-    for (crash, r) in [(false, 1), (true, 1), (false, 0), (true, 0)] {
+    for r in [1, 0] {
         Box::pin(async {
             let (mut rig, mut attempts) = retry_rig(2).await;
             let tab = rig.root().await;
@@ -37970,14 +37971,13 @@ async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
             });
             let first = retry_dispatch(&mut attempts).await;
             *rig.probe.dispatch.lock() = None;
-            let copy = crash.then(|| TempDir::new().unwrap());
-            let cut = Box::pin(next_daemon(&mut rig, copy.as_ref()));
+            let cut = Box::pin(next_daemon(&mut rig, None));
             let _ = tokio::join!(biased; cut, async { first.reply.send(Ok(())) });
             rig.wait_state(tab, &SessionState::Idle).await;
             rig.person_writes(tab, "go on").await;
             let text = rig.user_texts(tab).await.concat();
-            assert!(text.contains(") was interrupted before"), "{text}");
-            assert!(!text.contains("did not start"), "{text}");
+            assert!(text.contains(") was interrupted before"), "{r}: {text}");
+            assert!(!text.contains("did not start"), "{r}: {text}");
             rig.kernel.shutdown().await;
         })
         .await;
