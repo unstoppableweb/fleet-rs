@@ -11485,8 +11485,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       agent whose `fleet_delegate_stop` runs has no line. A successful stop answer
       names the follow-up (`unsent_followups`). After a stop that failed, only the
       notice in the transcript names a follow-up that was dropped.
-      There is also no line after a restart, or for a retry that waits in the
-      queue: the agent had its text. A tree stop tells the senders as each other
+      There is also no line after a restart: the report of the run says it (see
+      "Held follow-up at restart"). A retry that waits in the queue has no line,
+      because the agent had its text. A tree stop tells the senders as each other
       stop does. Fleet sends nothing again by itself.
     - A line about a lost message starts a turn in an idle tab only if Fleet
       did not start the last turn of the tab with a line, and only if the tab is
@@ -11597,7 +11598,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     (status `stopped` for interrupted turns), `daemon_restarted_again` for a turn
     that was itself a restart continuation, or `daemon_restarted_waiting` for
     one that waited with no turn of its own (the report alone can say
-    `daemon_restarted_not_started` or `daemon_restarted_left`, see below); a child
+    `daemon_restarted_not_started`, `daemon_restarted_left` or
+    `daemon_restarted_unsent`, see below); a child
     that could not start `launch_failed: …`. While Fleet stops, `launch_failed` is
     no reason for the end of a session: a delegate whose first input was accepted settles
     `daemon_restarted`, and one without it stays open for the next start (see
@@ -11644,10 +11646,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     store accepted the input, the delegate was interrupted, also if its agent never
     got it. An older start settled such a run without this word. If it is sure that
     the agent never got the input of a run, a stop does not mark that turn as cut, so
-    recovery does not continue the delegate. The next input takes this away. If Fleet
+    recovery does not continue the delegate. The next input takes this away. In one
+    order the early mark of the stop stays: the agent sends another event after the stop
+    began and before its refusal. Then the delegate gets the continuation without its
+    task, and the parent hears of it only after that turn. If Fleet
     is not sure, or if the agent works in a turn of its own, the stop marks it as
-    before. A turn without a run, such as the report turn of a tab, is always marked:
-    its report counts as read, so only recovery can give that session a turn.
+    before. A turn without a run, such as the report turn of a tab, is marked as before.
     *Who tells the parent.* Before recovery changes a session, the start writes for
     each cut run who tells its parent: the recovery, or the report
     (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
@@ -11657,10 +11661,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     this covers an input that was accepted and not sent, a start of which the agent gave
     no sign, and a turn that was over before its end was stored. After a stop it covers a
     turn that the agent surely never got, and a delegate whose launch failed and stopped
-    its session: then the text says that the session has ended. After a crash, and after a
-    stop if the session was open, it covers a follow-up with a slot and no input. If a stop
-    comes while such a follow-up opens a parked session, recovery still sends the
-    continuation without the text. If the agent took the input and showed no turn
+    its session: then the text says that the session has ended. After both it covers a
+    follow-up that waited in the queue, or that had its place and no accepted input. If a
+    stop comes while such a follow-up opens a parked delegate, and its text was surely not
+    sent, the stop writes no mark. Each other text at this point keeps the mark, for example
+    a person's text to a parked tab, because no report tells of it. If the journal still has
+    a follow-up for the delegate as `held`, the word is `daemon_restarted_unsent`: it is news
+    as well, and the text adds that the delegate did not get the last follow-up.
+    If the agent took the input and showed no turn
     before a stop, Fleet is not sure, so recovery continues the delegate. The
     pass reads only unread reports from after the last recorded start, so an update
     wakes no tab for old losses. If the pass fails, Fleet starts and writes one log
@@ -11671,8 +11679,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the older time: a delegate that went on meanwhile can then give its tab one turn too
     many, or old advice for its first run. A delegate whose row has an open
     `usage_limit` record is not continued, and its report still waits for the next turn
-    of the tab. A follow-up that still waited in the queue
-    gives no report (see "Held follow-up at restart").
+    of the tab. The parent does not read of a lost follow-up if recovery continues the
+    delegate, if the run ends with another word (a delegate that waited for its own
+    delegates), or if Fleet crashed before the row of the new run was stored. A sender that is
+    not the parent never does. In these cases only the notice in the transcript says it.
     Recovery also ends every other open wait, because no run in memory would
     hear the reports it waits for. The waited-for delegates are not stopped, and
     their reports lead the next turn that its parent or a person starts. The
@@ -11680,7 +11690,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
     that was idle at the restart gets one turn for these reports, for a
-    `daemon_restarted_again`, for a `daemon_restarted_left`, and for a restart
+    `daemon_restarted_again`, for a `daemon_restarted_left`, for a
+    `daemon_restarted_unsent`, and for a restart
     report whose delegate session has ended (`Stopped` or `Failed`) and cannot be
     continued automatically.
     The report of a delegate that recovery should continue waits as
@@ -12155,7 +12166,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | Release, replace, settle, or quarantine (i21) | CAS `K` and phase; replacement requires a proved unused claim or resolved turn. Cancel an unused reservation only with a matching reserved owner and no turn, wait or submission attempt. A held provider fence is not affected by this cancellation. Settlement or quarantine checks exact ownership and proof. Recording `storage_error` alone is not an end or release. | Free capacity only after the matching commit. Keep one terminal generation receipt. A late receipt reconciles the exact unread report, not the successor's settlement. |
     | Receiver lookup, wake scan, or persister reconciliation fails (i21) | A read error or timeout never proves absence, stopped state, an empty page or non-commit. Retry receiver lookup and scans with the same life, batch and last applied cursor, or re-read for the successor without dropping durable IDs. If an activation read prevents submission, retain the exact command and retry submission with bounded backoff, even after repeated read errors; do not poll for a receipt for a command that was never submitted. For a submitted write with unknown verdict, reconcile the exact operation and receipt; a missing receipt cannot decide an in-flight write. Keep the verdict unknown, without finalizing settlement or releasing the slot. | Keep the batch, scan, report debt and exact owner or charge. On budget exhaustion expose `storage_error` and reconcile the affected wait; retry until the exact outcome is known or ownership ends with proof. A definitive refusal stays definitive on read failure. Only a successful, matching terminal verdict permits effects. |
     | Post-commit effect replay (i23) | Commit the effect keys with the owner transition and receipt. Key release, projection, report publication, wake and follow-up admission by `(operation_id, effect_kind)` and the exact target stamp. Reconcile until acknowledged; consumers apply each key idempotently and revalidate the current owner or batch before changing live state. A settlement projection consumes its pending key in the same transaction as the exact-generation update, including after a person releases a stale owner. A normal acknowledgement can arrive late too: both normal and recovered receipts check the exact unread ID against the current batch life and read revision before publishing. | Replay may repeat reconciliation, never an effect: derive charges from committed state, upsert reports by generation, use one wake claim and consume a held request under its own admission CAS. Publish projection events from the committed projection, including its current `notified` value, not from the pre-projection receipt snapshot. A failed projection retries independently of settlement and unrelated trees; a newer generation retires the old projection without overwriting it. Preserve a held-only batch for a stopped receiver when the child continues, without arming a wake. Late or duplicate receipts do not return a successor's slot, launch work twice, or present a second report. |
-    | Held follow-up at restart (ruling 17) | Before adding a follow-up to live work, journal only its request ID, sender incarnation and target. Input acceptance consumes the exact target's pending request in the same transaction, including a message merged into the first task of a new delegate. A refusal cannot consume the request. | Before readiness, a held request with no committed admission becomes `requires_new_request`. Write one sender transcript notice keyed by its request ID, naming the ID and target, in the same transaction. If the sender incarnation is gone, record `sender_deleted` instead. Closing a session with an unadmitted queued follow-up on shutdown does not create a report. Do not persist the prompt or recover its authority. A new request is required; restart dispatches nothing from this journal. |
+    | Held follow-up at restart (ruling 17) | Before adding a follow-up to live work, journal only its request ID, sender incarnation and target. Input acceptance consumes the exact target's pending request in the same transaction, including a message merged into the first task of a new delegate. A refusal cannot consume the request. | Before readiness, a held request with no committed admission becomes `requires_new_request`. Write one sender transcript notice keyed by its request ID, naming the ID and target, in the same transaction. If the sender incarnation is gone, record `sender_deleted` instead. If a restart or a shutdown ends a run while a follow-up for its delegate is still held, the run keeps its report. If recovery does not continue the delegate, the start marks the report `daemon_restarted_unsent`: the parent reads one time that the delegate did not get the follow-up and that Fleet does not keep its text. The notice in the transcript of the sender stays, for the person. Do not persist the prompt or recover its authority. A new request is required; restart dispatches nothing from this journal. |
     | Session deletion, including a parent with live children (i22, i24) | `DeleteOwnedSession` checks the exact session incarnation and `K`. The low-level `DeleteSession` names the current row by ID and takes `K` inside the same writer transaction; there is no daemon deletion request. If deletion wins before any input commitment and the charge is already resolved, later acceptance refuses. If the owner has committed input, an unresolved submission or a live provider turn, refuse or defer deletion as `dispatch_in_flight` until an independent end, confirmed cessation or non-submission resolves it. Find unmaterialized grants by the pending-only journal index on `(parent_id, parent_incarnation)` and cancel each with its exact grant CAS in the deletion transaction. A grant requires non-null `parent_id`, `parent_incarnation`, `root_id`, `root_incarnation` and `generation` in the journal; other operations can omit these fields. | Deletion cleans up only the exact incarnation and records a minimal receipt; it is not End, settlement or release proof. Exact replay never touches a recreated row. Each cancelled grant releases once through its own receipt. Existing child owners and charges remain until their own exact outcomes. Each child settles normally but writes no report if its recorded parent incarnation is gone. Do not reparent, admit new grants to the deleted incarnation or deliver its reports to a recreated parent with the same ID. |
     | Fork open, publication and retirement (ruling #21) | Before opening the adapter, the writer journals one `provisional_fork_life` for the exact private fork reservation. Migration `0028` adds the nullable `fork_reservation_id` to the operations journal, requires it for that kind, and links it to the reservation's private child ID. The journal sequence is the incarnation; revision and initial life are both one. Publication checks the exact operation and the committed copy, then registers the session, materializes that incarnation and life, publishes the copied inputs and removes the reservation in one transaction. | Before publication there is no session row, owner, send or report authority, or slot charge. A repeat publication cannot install a second life. Cancellation and restart retire the provisional life with the reservation; if native cleanup still needs the reservation, it remains private and grants no authority. |
     | Upgrade and first activation (i25) | `0028` seeds a fresh incarnation at revision zero for every existing session, without inventing a life, turn or grant. For each unambiguous legacy active generation, capture `legacy_harness_session` once: harness family and agent, endpoint ID, and native session ID. Never copy a URL, credential, or provider extra data. The snapshot is immutable. A generation-bound `recovery_only` owner must have it; a missing native ID is not proof. Treat a `session_history_pending` checkpoint that can represent submitted work as potentially executing, even if the session row is `Idle` and there is no open turn. Bind potentially executing admitted work by exact child, parent and active generation, never by an admission-history grant. Preserve its charge when one was held. Keep orphan refusals and refuse ambiguous ownership such as multiple active generations for one child. | Retire legacy work for inspection and reconcile each parent's wait. Do not replay prompts or import runnable legacy reports. An owner without a potentially executing legacy turn stays idle. Ordinary turns and compactions without a generation stay uncharged in `recovery_only` and have no generation snapshot. An ordinary `recovery_only` owner may block resume or automatic restart continuation until exact proof or a person Stop. After activation, rebuild from durable owners, not from legacy rows. |

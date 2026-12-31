@@ -77,18 +77,6 @@ pub fn held(conn: &Connection, target: SessionId, until: Uuid) -> Result<Vec<Uui
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(in crate::broker_delivery) fn pending_for(
-    conn: &Connection,
-    target: SessionId,
-) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations
-         WHERE followup_target = ?1 AND kind = 'held_followup' AND outcome = 'held')",
-        )?
-        .query_row([target.as_uuid()], |row| row.get(0))?)
-}
-
 pub(in crate::broker_delivery) fn recover(
     conn: &Connection,
     id: Uuid,
