@@ -5748,6 +5748,7 @@ async fn every_way_in_refuses_an_address_with_a_key() -> TestResult {
         "http://ghp_made-up-key@127.0.0.1:1/r",
         "http://127.0.0.1:1/r?made-up-key",
         "http://made/up-key@127.0.0.1:1/r",
+        "ghp_made-up-key@h.invalid:o/r",
     ] {
         let remote = ProjectSource::Remote { url: url.into() };
         let plugin = || PluginSource::Git {

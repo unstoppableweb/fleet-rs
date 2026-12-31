@@ -1271,7 +1271,8 @@ or may still do it. `idempotency_key` (a short unique string, 1 to 128 bytes) ma
 safe for `fleet_project_add`, `fleet_worktree_create`, `fleet_worktree_reuse`,
 `fleet_worktree_recycle`, `fleet_session_create`, and `fleet_session_send` when it starts or
 queues a turn. Reuse the key of the first call: the daemon replays the first outcome instead of
-repeating the action (`fleet_project_add` twice with one key returns the same project). A
+repeating the action (`fleet_project_add` twice with one key returns the same project, when the
+`url` passes the check of today). A
 different key means a new action, so do not generate fresh keys on retries. With the other tools
 that take a key, a repeat acts again: a second steer adds its text again, and a second interrupt
 can cut a newer turn.

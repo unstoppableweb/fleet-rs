@@ -95,10 +95,15 @@ pub const HOLDS_KEY: &str = "the address of a repository must not hold a passwor
     (https://host/owner/repo)";
 
 /// Refuses a new address that holds a key: what [`shown`] hides, but a plain
-/// user name goes on. Not for a stored address: a project that exists goes on.
+/// user name goes on. Not for a stored address, so what exists goes on; only Windows
+/// checks it again, when a project is tried again.
 pub fn check_no_key(url: &str) -> Result<(), &'static str> {
     check_full(url)?;
     let url = url.trim();
+    // `user@host:path`, the short form of SSH, also `[user@host:port]:path`.
+    let mut parts = url.trim_start_matches('[').split([':', '/']);
+    let front = parts.next().and_then(|front| front.rsplit_once('@'));
+    let short = front.is_some_and(|(user, _)| is_key(user));
     let key = if let Some((scheme, rest)) = url.split_once("://") {
         let (user, rest) = match authority(rest).rsplit_once('@') {
             Some((user, _)) => (user, &rest[user.len() + 1..]),
@@ -117,7 +122,7 @@ pub fn check_no_key(url: &str) -> Result<(), &'static str> {
                 || (host.len() > 1 && !host.contains(['@', '/', '\\']) && key)
         })
     };
-    if key { Err(HOLDS_KEY) } else { Ok(()) }
+    if key || short { Err(HOLDS_KEY) } else { Ok(()) }
 }
 
 /// Starts of tokens, from "About authentication to GitHub" and "Token overview" of GitLab.
@@ -168,7 +173,8 @@ mod tests {
             https://u%3Amade-up-key@h/r https://u:made/up-key@h/r https://made/up-key@h/r \
             https:///u:made-up-key@h/r https://ghp_made-up-key@h/r https://glpat-made-up-key@h/r \
             https://kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk@h/r https://h/r?made-up-key \
-            https://h/r#made-up-key ssh://u:made-up-key@h/r user:made-up-key@h/r https:/u:p@h/r";
+            https://h/r#made-up-key ssh://u:made-up-key@h/r user:made-up-key@h/r https:/u:p@h/r \
+            ghp_made-up-key@h:o/r.git [ghp_made-up-key@h:22]:o/r ghp_made-up-key@h:o/r://x";
         for url in refused.split(' ') {
             assert_eq!(check_no_key(url), Err(HOLDS_KEY), "{url}");
         }
@@ -178,7 +184,8 @@ mod tests {
         let accepted = "https://h/o/r.git https://name@h:8443/o/r.git https://x-token-auth@h/o/r \
             https://me%40work.test@h/o/r http://h/r git://h/r ssh://git@h:22/o/r git@h:o/r.git \
             git@h:~me/r@2 host:o/c# file:///a/b@c/r#1? /a/u:p@c/r?# C:\\a@b\\r.git \
-            git@h:/o/r?x#y h:/o/r?x#y C:/o/r?x#y /o/https:/r?x#y https:/h/r";
+            git@h:/o/r?x#y h:/o/r?x#y C:/o/r?x#y /o/https:/r?x#y https:/h/r \
+            name@h:o/r [git@h:22]:o/r";
         for url in accepted.split(' ') {
             assert_eq!(check_no_key(url), Ok(()), "{url}");
         }

@@ -5568,8 +5568,11 @@ updates instead:
   are refused so curl cannot interpret a hidden authority differently.
   A plain user name alone is allowed; authentication uses credential helpers / SSH agents.
   `fleet_core::address::check_no_key` is the one check for a new address, on each system: an
-  add, an import, a source switch, a plugin and a marketplace. A stored address is not checked
-  again, so a project or a plugin that exists goes on. Where a name and a token look the same,
+  add, an import, a source switch, a plugin and a marketplace. A fetch, a new worktree,
+  `set-repo` and a plugin update do not check a stored address again, so what exists goes on.
+  A retry and a restart do not, either, on macOS and Linux. On Windows they check the stored
+  address of a project that failed or is not ready, and refuse one with a key.
+  Where a name and a token look the same,
   40 characters or a known token start make it a token.
   Every answer and event of the daemon shows an address without its password, query and
   fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
