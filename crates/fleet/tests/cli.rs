@@ -7259,7 +7259,7 @@ fn consent_json() {
         serde_json::json!(["notes"])
     );
     let repo = temp_repo();
-    fleet.ok(&[
+    let project = fleet.json(&[
         "project",
         "add",
         repo.path().to_str().unwrap(),
@@ -7268,7 +7268,7 @@ fn consent_json() {
     ]);
     let member = fleet.json(&["plugin", "skills", "notes"]);
     let digest = member["root"].as_str().unwrap();
-    let approval = format!("notes:{digest}:tools:declared");
+    let approval = format!("notes:{digest}:tools:tools_only");
     let approve = [
         "project",
         "plugins",
@@ -7297,19 +7297,30 @@ fn consent_json() {
     assert!(text.contains("fleet plugin skills <plugin>"), "{text}");
     let member = fleet.ok(&["plugin", "skills", "notes"]);
     let (_, review) = member.split_once("extension review: ").unwrap();
-    let review = review.lines().next().unwrap();
+    let review = review.lines().next().unwrap().strip_suffix("declared");
     for (kind, id) in [
-        ("project", "demo"),
+        ("project", project["id"].as_str().unwrap()),
         ("session", copy["id"].as_str().unwrap()),
     ] {
         assert!(
             text.contains(&format!("fleet {kind} plugins <{kind}>")),
             "{text}"
         );
-        assert!(fleet.ok(&[kind, "plugins", id]).contains("stale"));
-        fleet.ok(&[kind, "plugins", id, "--enable-extension", review]);
+        let shown = fleet.ok(&[kind, "plugins", id]);
+        let stale = shown.lines().find(|line| line.contains("stale")).unwrap();
+        let mode = stale.rsplit_once(':').unwrap().1;
+        assert_eq!(mode, "tools_only");
+        let review = format!("{}{mode}", review.unwrap());
+        fleet.ok(&[kind, "plugins", id, "--enable-extension", &review]);
     }
-    assert!(!list().contains("Stale"));
+    let text = list();
+    assert!(!text.contains("Stale") && text.contains("tools_only"));
+    assert!(!text.contains("declared"), "{text}");
+    for (kind, id) in [("session", &copy["id"]), ("project", &project["id"])] {
+        let id = id.as_str().unwrap();
+        fleet.ok(&[kind, "plugins", id, "--disable-extension", "notes"]);
+    }
+    assert!(list().contains("No current extension approvals"));
 }
 
 #[test]

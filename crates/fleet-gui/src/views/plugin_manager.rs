@@ -623,9 +623,9 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         let by = match (origin, caller) {
             ("inheritance", _) => "Copied from the project approval".to_owned(),
             (_, "session") if stamp.session.map(ApprovalScope::Session) == Some(row.key.scope) => {
-                "Approved by this session (an agent)".to_owned()
+                "Last changed by this session (an agent)".to_owned()
             }
-            (_, "session") => format!("Approved by session {name} (an agent)"),
+            (_, "session") => format!("Last changed by session {name} (an agent)"),
             (_, "person") => "Approved by you".to_owned(),
             _ => "Approver unknown".to_owned(),
         };
