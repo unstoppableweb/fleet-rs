@@ -1550,10 +1550,10 @@ pub(super) struct Actor {
     /// [`ECHO_PROOF_DEADLINE`] passes with no proof. A proof may come after
     /// the input's turn ended (a queued steer the agent takes next turn).
     echoes_owed: Vec<Owed>,
-    /// The sources of the newest stored records, by the user item each names
-    /// (at most [`MAX_RECENT_SOURCES`]): a harness can upsert its user item
-    /// again after the record is stored, and the live upsert keeps its
-    /// "Sent from" source. Older items get theirs from transcript pages.
+    /// The sources of the newest inputs, by echo and by the user item that a
+    /// proof names (at most [`MAX_RECENT_SOURCES`]): a harness can upsert its
+    /// user item again after the record is stored or dropped, and the item
+    /// keeps its "Sent from" source, live and stored.
     recent_sources: std::collections::VecDeque<(ItemId, SentSource)>,
     /// The ids of the newest user items sent live with no source (at most
     /// [`MAX_UNSOURCED`]): a harness may emit its user item before the proof
@@ -6130,6 +6130,14 @@ impl Actor {
         // based, so it stays above the `n` of records stored before a restart.
         let now = u64::try_from(Timestamp::now().as_millis()).unwrap_or(0);
         self.last_input_n = now.max(self.last_input_n + 1);
+        // Kept from here, not from the proof: an item can come again when its record is gone.
+        // Also under the id that the notice of a lost start has (`held_input_notice`).
+        let start = (kind == EchoKind::Start).then(|| ItemId::from_uuid(turn.as_uuid()));
+        let ids = [Some(record.echo), start].into_iter().flatten();
+        let sources = ids.filter_map(|id| Some((id, record.source.clone()?)));
+        self.recent_sources.extend(sources);
+        let over = self.recent_sources.len().saturating_sub(MAX_RECENT_SOURCES);
+        self.recent_sources.drain(..over);
         self.echoes_owed.push(Owed {
             sent: Instant::now(),
             after_seq: self.emitter.seq(),
@@ -8519,7 +8527,8 @@ impl Actor {
                     .await;
                 }
             }
-            HarnessEvent::Event(EventKind::ItemUpserted { item }) => {
+            HarnessEvent::Event(EventKind::ItemUpserted { mut item }) => {
+                item.source = None; // Only Fleet says who sent it.
                 self.on_item_with_display(item, None, None).await;
             }
             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {
@@ -13404,8 +13413,9 @@ const fn default_origin(provenance: &Provenance) -> InputOrigin {
 /// the steers waiting in one turn).
 const MAX_ECHOES_OWED: usize = 64;
 
-/// Most stored records whose source an actor keeps for live re-upserts.
-const MAX_RECENT_SOURCES: usize = 64;
+/// Most sources an actor keeps for live re-upserts and notices of a loss: those of 64 inputs,
+/// each under its echo, its turn (a start) and the item that its proof names.
+const MAX_RECENT_SOURCES: usize = 192;
 
 /// Most ids of user items with no source an actor keeps to correct on a
 /// proof.

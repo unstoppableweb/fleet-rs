@@ -189,8 +189,9 @@ fn is_head(item: &Item) -> bool {
 }
 
 /// Whether `item` shows in Focus Mode: the person's own messages from the
-/// desktop app (typed in the composer, or scheduled there by the person) and
-/// the agent's focused responses. O(1). A scheduled send counts only when the
+/// desktop app (typed in the composer, or scheduled there by the person), the
+/// notice that one of them was lost (it has its sender; no other notice has one)
+/// and the agent's focused responses. O(1). A scheduled send counts only when the
 /// daemon recorded that the person scheduled it from the app.
 #[must_use]
 pub fn in_focus(item: &Item) -> bool {
@@ -198,7 +199,8 @@ pub fn in_focus(item: &Item) -> bool {
         ItemBody::FocusedResponse { .. } => true,
         ItemBody::Message {
             role: Role::User, ..
-        } => item.source.as_ref().is_some_and(|s| {
+        }
+        | ItemBody::Notice(_) => item.source.as_ref().is_some_and(|s| {
             matches!(
                 s.source,
                 MessageSource::Gui
@@ -1414,5 +1416,19 @@ mod tests {
         let (shown, turns) = shown(&items);
         assert_eq!(shown.len(), 3);
         assert_eq!(turns.heads(), [0usize; 0]);
+    }
+
+    /// The sender decides, whoever it is: a stored one shows nothing more.
+    #[test]
+    fn focus_mode_shows_only_what_the_person_sent_in_the_app() {
+        for via in "gui cli mcp remote agent parent delegate fleet scheduled".split(' ') {
+            let mut message = sample::user("x");
+            message.source = serde_json::from_value(serde_json::json!({ "via": via })).unwrap();
+            assert_eq!(in_focus(&message), via == "gui", "{via}");
+            let mut loss = sample::notice(fleet_core::event::Severity::Warning, "x", "x");
+            assert!(!in_focus(&loss));
+            loss.source = message.source;
+            assert_eq!(in_focus(&loss), via == "gui", "the loss: {via}");
+        }
     }
 }

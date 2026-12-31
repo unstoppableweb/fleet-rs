@@ -6518,11 +6518,14 @@ async fn a_lost_held_message_is_whole_in_the_chat_once() {
         let notice = wait_for("the notice", || async {
             let mut items = rig.items(session).await.into_iter();
             items.find_map(|item| match item.body {
-                ItemBody::Notice(notice) if item.turn == Some(turn) => Some(notice),
+                ItemBody::Notice(notice) if item.turn == Some(turn) => Some((notice, item.source)),
                 _ => None,
             })
         })
         .await;
+        let (notice, sender) = notice;
+        // One that never went out has none: the app holds no message.
+        assert_eq!(sender.is_some(), case != "canceled", "{case}");
         let end = match case {
             "shown" => format!(
                 "may have arrived. Fleet does not send it again. It begins: {}",
@@ -26312,6 +26315,79 @@ async fn lost_notices(rig: &Rig, chat: SessionId) -> Vec<String> {
         _ => None,
     });
     texts.collect()
+}
+
+/// A view that opens now has the messages `text` of the app and of the command line, each with its
+/// sender.
+async fn opens_with_senders(rig: &Rig, id: SessionId, text: &str) {
+    wait_for("the messages with their senders", || async {
+        let open = rig.kernel.sessions.open_snapshot(id, 50, false);
+        let mut items = open.await.unwrap().items;
+        items.retain(|item| blocks_of(std::slice::from_ref(item), Role::User) == [[text]]);
+        let senders = items.into_iter().map(|item| item.source);
+        senders.eq(app_and_cli()).then_some(())
+    })
+    .await;
+}
+
+fn app_and_cli() -> [Option<fleet_core::source::SentSource>; 2] {
+    use fleet_core::source::{MessageSource, SentSource};
+    let cli = MessageSource::Cli { session: None };
+    [MessageSource::Gui, cli].map(|source| Some(SentSource::of(source)))
+}
+
+/// Focus Mode and the "Sent from" line need the sender of a message before the harness proves
+/// that it took it (Claude: at the end of the turn). A view that opens again has it, also after a
+/// restart. So has a message that comes again when no record of it is left (`again`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unproved_message_keeps_its_sender() {
+    use fleet_protocol::ClientKind::{Cli, Gui};
+    for text in ["mine", "again"] {
+        let probe = Arc::new(Probe::default());
+        probe.steer_supported.store(true, Ordering::Relaxed);
+        let mut rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+        let id = rig.create(None, None).await.id;
+        let turn = rig.probe_turn(&probe, id).await;
+        let sink = probe.sink(id);
+        for (n, kind) in [Gui, Cli].into_iter().enumerate() {
+            let mut person = hold_person();
+            person.client.kind = kind;
+            let steer = RequestBody::Steer {
+                session: id,
+                input: TurnInput::text("mine"),
+                source_label: None,
+            };
+            rig.kernel.handle(&person, steer).await.unwrap();
+            let echo = probe.steers.lock().unwrap()[n].meta.echo().unwrap();
+            sink.emit(user_message(echo, turn, "mine")).await.unwrap();
+            if text == "again" {
+                let refused = HarnessEvent::InputSettled { echo, item: None };
+                sink.send(refused).await.unwrap();
+                sink.emit(user_message(echo, turn, "again")).await.unwrap();
+            }
+        }
+        opens_with_senders(&rig, id, text).await;
+        if text == "again" {
+            // An agent cannot name a sender: its notice has none.
+            let last = fleet_core::ItemId::new();
+            let item = serde_json::json!({"id": last, "source": {"via": "gui"}, "body":
+                {"type": "notice", "severity": "warning", "code": "last", "message": ""}});
+            let item = serde_json::from_value(item).unwrap();
+            sink.emit(EventKind::ItemUpserted { item }).await.unwrap();
+            wait_for("the notices with their senders", || async {
+                let mut items = rig.items(id).await;
+                items.retain(|item| matches!(item.body, ItemBody::Notice(_)));
+                let senders = items.into_iter().map(|item| item.source);
+                let want = app_and_cli().into_iter().chain([None]);
+                senders.eq(want).then_some(())
+            })
+            .await;
+        }
+        rig.kernel.shutdown().await;
+        let drivers = probe_registry(&Arc::default(), true);
+        rig.kernel = open_kernel(rig.home.path(), limits(4, 4), drivers).await;
+        opens_with_senders(&rig, id, text).await;
+    }
 }
 
 /// The sender of a steer reads "sent". When the harness then says that the agent did not take it,

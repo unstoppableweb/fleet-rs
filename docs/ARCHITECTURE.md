@@ -2970,9 +2970,17 @@ them are additive: no SQL migration, and every new field is absent when unset.
   characters and Unicode bidi controls, trims it and cuts it to 40
   characters. Nothing in the daemon or a client decides anything from it.
 - **Store.** The send record (`turn_inputs.data`, `SentInput.source`) keeps
-  the source. `Item.source` is wire-only, like `order` and `created_at`: the
-  store clears it before it encodes an item, and reads attach it again from
-  the send record of the item's echo id.
+  the source, and so does the stored item (`Item.source`). A read takes the
+  record's source first and the item's only when no record is stored: the
+  harness has not proved the input yet, the record got too old (30 minutes),
+  or fleetd restarted before the proof. Without it, a view opened in that time
+  did not know the person's own message, and Focus Mode hid it. The item's
+  source is display only. It says who sent the message, not that the agent
+  took it: what needs that proof (the handoff text, the check for an input
+  already sent) reads the send record, never `Item.source`. No permission
+  reads either. The daemon drops a source that comes from an adapter.
+  The notice item that a message was lost, or may be, has the source of that
+  message, so Focus Mode shows it for the person's own messages only.
 - **Focus Mode** is `Session.focus` in the session row's JSON, set with
   `update_session { focus }` (`fleet session focus <id> on|off`), which
   takes the same reach rule as `update_session_settings` for every field. An
@@ -3067,8 +3075,8 @@ them are additive: no SQL migration, and every new field is absent when unset.
   `[message from agent session ...]` framing inside the message, and the
   send record keeps each block's own origin.
 - **Live and paged.** The actor fills `Item.source` on the harness's user
-  item while it holds the item's send record (owed, or among the newest 64
-  stored), so a re-upsert keeps it. A harness can send its user item before
+  item while it holds the item's send record or its source (the newest 64
+  inputs), so a re-upsert keeps it. A harness can send its user item before
   the proof that names it (Claude does): the actor keeps the ids of the
   newest 64 user items sent with no source. When a proof names one, the
   actor waits until the send record is committed, reads the item back from

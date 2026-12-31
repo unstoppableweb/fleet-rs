@@ -1699,9 +1699,6 @@ impl WriteCmd {
                 // The creation time lives in its own column (set on the first
                 // insert only); the body never carries one.
                 item.created_at = None;
-                // The source lives in the send record (`turn_inputs`); reads
-                // re-attach it.
-                item.source = None;
                 // The hosted message ID lives in `kv`, never in `items.data`.
                 item.hosted_message_id = None;
                 let blob = crate::items::blob_digest(&item).map(str::to_owned);
