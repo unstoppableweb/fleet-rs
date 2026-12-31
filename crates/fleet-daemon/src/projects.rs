@@ -3191,6 +3191,20 @@ async fn canonicalize_local_windows_async(
     .map_err(std::io::Error::other)?
 }
 
+#[cfg(windows)]
+pub(crate) fn canonicalize_local_sync(p: &Path, fixed: bool) -> std::io::Result<PathBuf> {
+    use fleet_core::win_fs::{self as w, ensure_local_drive_letter as el};
+    let d = windows_local_drive_letter(p).and_then(|d| el(d).err());
+    let nf = d.filter(|e| e.to_string() == "drive not mounted");
+    nf.map_or(Ok(()), |_| Err(std::io::ErrorKind::NotFound))?;
+    let mut ok = |d| (fixed && is_local_windows_drive(d)) || (!fixed && el(d).is_ok());
+    w::handle_final_path(&w::resolve_local_reparse_handle_with(p, &mut ok)?)
+}
+#[cfg(windows)]
+pub(crate) async fn canonicalize_any_local(p: PathBuf) -> std::io::Result<bool> {
+    let r = tokio::task::spawn_blocking(move || canonicalize_local_sync(&p, false)).await;
+    r.map_err(std::io::Error::other)?.map(|_| true)
+}
 pub(crate) async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {

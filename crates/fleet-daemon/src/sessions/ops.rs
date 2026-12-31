@@ -2730,9 +2730,7 @@ pub(super) async fn cwd_exists(session: &Session, applying_handoff: bool) -> Ser
         })
     };
     #[cfg(windows)]
-    let exists = crate::projects::canonicalize_path(&session.cwd)
-        .await
-        .map(|_| true);
+    let exists = crate::projects::canonicalize_any_local(session.cwd.clone()).await;
     #[cfg(not(windows))]
     let exists = tokio::fs::try_exists(&session.cwd).await;
     match exists {

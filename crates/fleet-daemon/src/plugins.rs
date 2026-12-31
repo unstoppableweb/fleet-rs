@@ -3107,7 +3107,7 @@ async fn local_source(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let r = crate::projects::canonicalize_path(p).await;
-        r.map_err(|e| e.to_string())?;
+        r.map_err(|e| format!("{}: {e}", path.display()))?;
     }
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_dir() => Ok(()),
@@ -5046,14 +5046,22 @@ mod tests {
         assert!(ce.kind() == std::io::ErrorKind::InvalidInput && e1.code == inv);
         assert_eq!(s1.cwd, cp(&sd).await.unwrap());
         let (up, lp, um, lm) = (uj.join("p"), lo.join("p"), uj.join("m"), lo.join("m"));
-        assert!(local_source(&up).await.is_err() && local_source(&lp).await.is_ok());
-        let e2 = pl.add(ps(up, None)).await.unwrap_err();
+        let lse = local_source(&up).await.unwrap_err();
+        let lp_ok = local_source(&lp).await.is_ok();
+        let ok_l = |s: &str| s.contains("local drive") && !s.contains("192.0.2.1");
+        assert!(lse.contains(&up.display().to_string()) && ok_l(&lse) && lp_ok);
+        let e2 = pl.add(ps(up.clone(), None)).await.unwrap_err();
         let e3 = pl.add(ps(um.join("p"), Some(um))).await.unwrap_err();
+        let (mut u0, mut l0) = (ps(up, None), ps(lp.clone(), None));
+        let e4 = pl.resolve_source(&mut u0, false).await.unwrap_err();
+        let (uc, _) = pl.resolve_source(&mut l0, false).await.unwrap();
+        assert_eq!(uc, cp(&real.join("p")).await.unwrap());
         pl.add(ps(lp, None)).await.unwrap();
         pl.add(ps(lm.join("p"), Some(lm))).await.unwrap();
         let bg = fleet_protocol::request::BackgroundAction::Start { argv: vec![] };
         let bge = sm.background_job(&k.reach, &ctx, s1.id, bg).await;
-        assert!(e2.code == inv && e3.code == inv && bge.is_err());
+        let bad = |e: &ServiceError| e.code == inv && ok_l(&e.message);
+        assert!(bad(&e1) && bad(&e2) && bad(&e3) && bad(&e4) && bge.is_err());
         let (git, repo) = (&k.deps.git, tp.join("r"));
         fs::create_dir(&repo).unwrap();
         let g = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x|worktree add -q -b b1 ../wl|worktree add -q -b b2 ../wu";
@@ -5074,16 +5082,22 @@ mod tests {
         let eu = sm.send_turn(&ctx, s1.id, Ti::text("u")).await.unwrap_err();
         let _ = (fs::remove_dir(&sd).unwrap(), lj(&sd, &real).unwrap());
         sm.send_turn(&ctx, s1.id, Ti::text("ok")).await.unwrap();
-        let fx = wf::ensure_fixed_local_drive_letter;
-        let drv = (b'M'..=b'Z').rev().find(|&d| fx(d).is_err()).unwrap();
+        let el = wf::ensure_local_drive_letter;
+        let drv = (b'M'..=b'Z').rev().find(|&d| el(d).is_err()).unwrap();
         let mut s3 = sm.get(s1.id).await.unwrap();
         (s3.id, s3.state) = (SessionId::new(), SessionState::Stopped);
         s3.cwd = PathBuf::from(format!(r"{}:\missing-drive-folder", char::from(drv)));
+        let nf = crate::projects::canonicalize_local_sync(&s3.cwd, false)
+            .unwrap_err()
+            .kind();
+        assert!(nf == std::io::ErrorKind::NotFound && wf::is_local_drive_type(wf::DRIVE_REMOVABLE));
         let w = WriteCmd::UpsertSession(s3.clone());
         k.deps.store.write(w).await.unwrap();
         let lst = sm.list(Sf::default(), Pr::default()).await.unwrap();
         let eg = sm.send_turn(&ctx, s3.id, Ti::text("g")).await.unwrap_err();
-        assert!(lst.items.iter().any(|x| x.id == s3.id) && eu.code == inv && eg.code == inv);
+        let gone = eg.code == fleet_protocol::error::ErrorCode::Conflict;
+        assert!(lst.items.iter().any(|x| x.id == s3.id) && eu.code == inv && ok_l(&eu.message));
+        assert!(gone && eg.message.contains("no longer exists"));
         assert_eq!(sm.get(s3.id).await.unwrap().cwd, s3.cwd);
         k.deps.shutdown.cancel();
     }
