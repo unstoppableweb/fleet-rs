@@ -11,7 +11,7 @@ use fleet_client::Client;
 use fleet_core::plugins::{
     CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MarketplacePreview, PluginEntry,
     PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage,
-    STALE_APPROVAL_REASON, SessionPluginsInfo,
+    STALE_APPROVAL_REASON, STALE_APPROVAL_STEPS, SessionPluginsInfo,
 };
 use fleet_core::{ProjectId, SessionId};
 use serde::Serialize;
@@ -86,6 +86,7 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
                 }
                 if let Some(notice) = stale {
                     line(&notice)?;
+                    line(STALE_APPROVAL_STEPS)?;
                 }
             }
             if let Some(notice) = notice {

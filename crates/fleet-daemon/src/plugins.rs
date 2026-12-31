@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use data_encoding::HEXLOWER;
-use fleet_core::address::{check_full, shown as redact};
+use fleet_core::address::{check_full, check_no_key, shown as redact};
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
@@ -1024,7 +1024,9 @@ impl PluginService {
                 Ok((canonical, None))
             }
             PluginSource::Git { url, rev, subdir } => {
-                check_full(url).map_err(ServiceError::invalid)?;
+                // An update reads a stored address, which goes on.
+                let check = if refreshing { check_full } else { check_no_key };
+                check(url).map_err(ServiceError::invalid)?;
                 if url.trim().is_empty()
                     || url.starts_with('-')
                     || (cfg!(windows) && url.chars().any(char::is_control))

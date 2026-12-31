@@ -325,7 +325,8 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 
 Create and change things:
 
-- `fleet_project_add` - register a repository by absolute `path` or git `url`.
+- `fleet_project_add` - register a repository by absolute `path` or git `url`. Fleet refuses
+  a `url` with a password, a token, a query or a fragment: the person signs in with Git first.
   Answers show `***` in `url` in place of a password, a query, a fragment or an `https://`
   user name. With an `@` only after the host you see `https://***`. Do not clone from or send
   back such a `url`: Fleet refuses it as input. If a step needs the full address, ask the person.
@@ -1270,7 +1271,8 @@ or may still do it. `idempotency_key` (a short unique string, 1 to 128 bytes) ma
 safe for `fleet_project_add`, `fleet_worktree_create`, `fleet_worktree_reuse`,
 `fleet_worktree_recycle`, `fleet_session_create`, and `fleet_session_send` when it starts or
 queues a turn. Reuse the key of the first call: the daemon replays the first outcome instead of
-repeating the action (`fleet_project_add` twice with one key returns the same project). A
+repeating the action (`fleet_project_add` twice with one key returns the same project, when the
+`url` passes the check of today). A
 different key means a new action, so do not generate fresh keys on retries. With the other tools
 that take a key, a repeat acts again: a second steer adds its text again, and a second interrupt
 can cut a newer turn.
@@ -1360,5 +1362,7 @@ usage fields cover only the main loop. A cumulative-only resume without a
 baseline keeps its first interval unknown. A fork at an earlier message also
 needs a new baseline. Claude effort describes the selected main loop when its
 model matches the report. This also works for a model that is set by a short
-name such as `opus`, or not set. Mixed models stay unknown. Native counts are
-estimates, not billing statements.
+name such as `opus`, or not set. When a Claude turn used several models,
+`model` stays unknown and `models` lists one report per model. Otherwise
+`models` is absent, as in every total.
+Native counts are estimates, not billing statements.

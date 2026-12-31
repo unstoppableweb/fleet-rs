@@ -858,7 +858,6 @@ async fn final_record(kernel: &Kernel, id: ScheduledSendId) -> ScheduledSend {
 
 // A record from before Fleet stored the creator does not say who made it. With
 // a file it is refused, and the reason says what to do. Without one it is sent.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheduled_file_without_a_recorded_creator_is_refused() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -1334,6 +1333,12 @@ async fn review3_retired_accepted_turn_stays_known_across_restart() {
 async fn review3_forced_removal_during_reopen_does_not_erase_acceptance() {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
+    let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let hooks = if cfg!(windows) {
+        "core.hooksPath=nul"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
     for args in [
         &["init", "-q", "-b", "main"][..],
         &[
@@ -1347,10 +1352,25 @@ async fn review3_forced_removal_during_reopen_does_not_erase_acceptance() {
             "--allow-empty",
         ],
     ] {
+        let mut cmd = std::process::Command::new("git");
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+            "GIT_NAMESPACE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            cmd.env_remove(k);
+        }
         assert!(
-            std::process::Command::new("git")
+            cmd.args(["-c", "commit.gpgsign=false", "-c", hooks])
                 .args(args)
                 .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", null)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .status()
                 .unwrap()
                 .success()
@@ -2045,7 +2065,12 @@ async fn a_stale_revision_or_a_past_time_is_refused() {
         )
         .await
         .unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused:?}");
+    let expected = if cfg!(windows) {
+        ErrorCode::Unsupported
+    } else {
+        ErrorCode::InvalidRequest
+    };
+    assert_eq!(refused.code, expected, "{refused:?}");
     kernel.shutdown().await;
 }
 
@@ -2178,6 +2203,8 @@ fn gated(driver: &Arc<GatedResume>) -> DriverRegistry {
     DriverRegistry::new().with(Arc::clone(driver) as Arc<dyn fleet_harness::HarnessDriver>)
 }
 
+// Uses the Unix-only endpoints test recorder module.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduled_compact_steers_keep_preflight_and_compaction_paths_separate() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());

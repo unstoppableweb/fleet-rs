@@ -93,8 +93,7 @@ pub(crate) fn absolute_path(name: &str, value: &str) -> Result<PathBuf, ToolErro
         Ok(path)
     } else {
         Err(ToolError::invalid(format!(
-            "`{name}` must be an absolute path; got `{}`",
-            crate::format::clip(value, 80)
+            "`{name}` must be an absolute path"
         )))
     }
 }
@@ -217,6 +216,7 @@ mod tests {
         assert!(project_source(Some("  "), None).is_err());
         let err = project_source(Some("relative/dir"), None).unwrap_err();
         assert!(err.message().contains("absolute"));
+        assert!(!err.message().contains("relative/dir"));
 
         #[cfg(windows)]
         {

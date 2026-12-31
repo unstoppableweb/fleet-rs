@@ -69,11 +69,7 @@ mod reorder_persistence;
 // Uses Unix symlink and permission test helpers.
 #[cfg(unix)]
 mod reuse;
-// Shares helpers from the Unix-only endpoints module.
-#[cfg(unix)]
 mod scheduled_sends;
-// Helper module used only by Unix-only modules.
-#[cfg(unix)]
 mod send_records;
 mod server;
 mod session_tools;
@@ -81,8 +77,6 @@ mod session_tools;
 #[cfg(unix)]
 mod sessions;
 mod setting_sources;
-// Uses Unix permission and symlink test helpers.
-#[cfg(unix)]
 mod settings;
 mod shutdown_resume;
 // The fixture sets Unix permissions.
@@ -97,8 +91,6 @@ mod waits;
 // Uses Unix shell and /tmp test helpers.
 #[cfg(unix)]
 mod worktree_groups;
-// Uses Unix permission test helpers.
-#[cfg(unix)]
 mod worktree_labels;
 
 use ::tempfile as test_tempdir;

@@ -220,7 +220,8 @@ pub fn usage_total(
         let usage = usage_col(row, 0)?;
         recorded += 1;
         reported += u64::from(usage.is_some());
-        let usage = usage.unwrap_or_default();
+        let mut usage = usage.unwrap_or_default();
+        usage.models.clear();
         if let Some(total) = &mut total {
             total.accumulate(&usage);
         } else {
