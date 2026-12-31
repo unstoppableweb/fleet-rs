@@ -453,7 +453,10 @@ impl ManagerModel {
         let row = self.disable.as_ref().filter(|row| row.key == *key)?;
         let copies = row.session_copies.as_ref()?;
         let scope = &row.scope_label;
-        Some(format!("{scope} · Session copies stay approved: {copies}."))
+        Some(format!(
+            "{scope} · Session approvals: {copies}. Removal deletes only the pending copies. \
+             The other session approvals stay."
+        ))
     }
 
     /// The plugin staged for removal.
