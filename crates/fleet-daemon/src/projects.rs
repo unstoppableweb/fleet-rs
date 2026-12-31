@@ -2441,6 +2441,7 @@ fn remote_source_path(url: &str) -> ServiceResult<Option<(PathBuf, bool)>> {
 }
 
 fn remote_source_path_for(url: &str, windows: bool) -> ServiceResult<Option<(PathBuf, bool)>> {
+    fleet_core::address::check_full(url).map_err(ServiceError::invalid)?;
     if windows {
         validate_source_syntax_for(url, true)?;
         if let Some((scheme, _)) = url.split_once("://")

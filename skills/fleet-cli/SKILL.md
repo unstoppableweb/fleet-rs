@@ -1101,6 +1101,10 @@ fleet project rm app                              # refused while only Fleet has
   source without the flag. Fleet records the caller on a successful change.
   If an old worktree has no merge base with the new base, its committed diff reports zero.
   Its uncommitted diff still measures changes against its own `HEAD`.
+- Text, `--json` and `watch` show the address of a project or plugin with `***` in place of
+  a password, a query and a fragment. An `https://` user name is hidden too; an `ssh://` one
+  stays. With an `@` only after the host you see `https://***`. Fleet refuses an address with
+  `***` as input. If a step needs the full address, ask the person.
 - `project rm` deletes the project's mirror. It refuses when the mirror has work that no known
   remote branch has: commits of a branch, a tag, the stash or a detached worktree `HEAD`, and
   files staged in an offline worktree. It also refuses when it cannot read the mirror or all of its
