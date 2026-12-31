@@ -329,7 +329,7 @@ impl fmt::Display for ApprovalRow {
 }
 
 pub const STALE_APPROVAL_REASON: &str = "approved before the update, or the extension changed";
-pub const STALE_APPROVAL_STEPS: &str = "Find it: fleet project plugins <project> or fleet session plugins <session>, with the full ID. In that output, the stale line ends with the mode. Review it: fleet plugin skills <plugin>. Approve it: add --enable-extension <extension review> to the project or session command, but keep the mode of the stale line instead of declared. If the review no longer lists what that mode needs, Fleet refuses it. Then use declared, which approves only what the review lists, or remove the approval. Remove it: add --disable-extension <plugin>.";
+pub const STALE_APPROVAL_STEPS: &str = "Find it: fleet project plugins <project> or fleet session plugins <session>, with the full ID. In that output, the stale line ends with the mode. Review it: fleet plugin skills <plugin>. Approve it: add --enable-extension <extension review> to the project or session command, but keep the mode of the stale line instead of declared. If the review no longer lists what that mode needs, Fleet refuses it. In that case, use declared, which approves everything the review lists, also what the old mode did not allow, or remove the approval. If there is no extension review, remove the approval. Remove it: add --disable-extension <plugin>.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPage {
