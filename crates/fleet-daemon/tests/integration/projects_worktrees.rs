@@ -2558,10 +2558,40 @@ async fn restart_keeps_registrations_after_linking_a_moved_project_directory() -
     let entry = service.create(&ctx, project.id, None, None, None).await?;
     let creating = entry.worktree;
     rewind_create(&env.kernel, "moved", &creating).await?;
+    let relative_links = |row: &Worktree| -> TestResult<PathBuf> {
+        let dir = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        let forward = dir.strip_prefix(&env.paths.home)?;
+        let back = row.path.strip_prefix(&env.paths.home)?;
+        let link = format!("gitdir: ../../../{}\n", forward.display());
+        std::fs::write(row.path.join(".git"), link)?;
+        let link = format!("../../../../{}/.git\n", back.display());
+        std::fs::write(dir.join("gitdir"), link)?;
+        Ok(dir)
+    };
+    let interrupted = async |key: &str| -> TestResult<(Worktree, PathBuf)> {
+        let ctx = Env::ctx(Some(key));
+        let entry = service.create(&ctx, project.id, None, None, None).await?;
+        let dir = relative_links(&entry.worktree)?;
+        rewind_create(&env.kernel, key, &entry.worktree).await?;
+        Ok((entry.worktree, dir))
+    };
+    let relative_ready = env.create_wt(project.id).await?.worktree;
+    let ready_dir = relative_links(&relative_ready)?;
+    let (relative, relative_dir) = interrupted("relative").await?;
+    let (redirected, redirected_dir) = interrupted("redirected").await?;
     let folder = creating.path.parent().unwrap();
     let moved = folder.with_extension("moved");
     std::fs::rename(folder, &moved)?;
     std::os::unix::fs::symlink(&moved, folder)?;
+    let other = folder.with_extension("other");
+    std::fs::create_dir(&other)?;
+    let target = other.join(redirected.path.file_name().unwrap());
+    std::fs::rename(&redirected.path, &target)?;
+    std::os::unix::fs::symlink(&target, &redirected.path)?;
+    assert_eq!(
+        fleet_git::attach::resolve_link(&redirected.path),
+        fleet_git::attach::CheckoutLink::GitDir(redirected_dir)
+    );
     std::fs::create_dir_all(project.mirror_path.join("worktrees/other/gitdir"))?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
@@ -2570,6 +2600,16 @@ async fn restart_keeps_registrations_after_linking_a_moved_project_directory() -
     assert_eq!(recovered.state, WorktreeState::Ready);
     let name = kernel.worktrees.indexed_admin(ready.id).await?;
     assert_eq!(name.as_deref(), admin.file_name().unwrap().to_str());
+    settled(&kernel, redirected.id).await?;
+    let state = kernel.worktrees.get(redirected.id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }), "{state:?}");
+    settled(&kernel, relative.id).await?;
+    let state = kernel.worktrees.get(relative.id).await?.state;
+    assert_eq!(state, WorktreeState::Ready);
+    for (row, dir) in [(relative, relative_dir), (relative_ready, ready_dir)] {
+        let name = kernel.worktrees.indexed_admin(row.id).await?;
+        assert_eq!(name.as_deref(), dir.file_name().unwrap().to_str());
+    }
     Ok(())
 }
 

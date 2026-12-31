@@ -70,6 +70,11 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
     }
     let parent = back.parent()?;
     let same = parent == row.path || tokio::fs::canonicalize(parent).await.ok()? == row.path;
+    let same = same
+        || (parent.file_name()? == row.path.file_name()?
+            && tokio::fs::symlink_metadata(parent).await.ok()?.is_dir()
+            && tokio::fs::canonicalize(parent.parent()?).await.ok()?
+                == tokio::fs::canonicalize(row.path.parent()?).await.ok()?);
     same.then(|| (row.path.clone(), name.into()))
 }
 
