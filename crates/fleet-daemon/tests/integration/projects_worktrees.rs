@@ -3810,8 +3810,7 @@ async fn restart_indexes_good_worktrees_beside_fifo_and_oversized_gitdirs() -> T
         let fifo = fleet_git::worktree::path_for_admin(&project.mirror_path, "extra").await;
         Ok::<_, Box<dyn std::error::Error>>((indexed, usable, refused, fifo))
     };
-    let limit = Duration::from_secs(10);
-    let result = timeout(limit, probe).await;
+    let result = timeout(WAIT, probe).await;
     if !matches!(result, Ok(Ok(_))) {
         drop(rustix::fs::open(
             &fifo,
@@ -3820,7 +3819,7 @@ async fn restart_indexes_good_worktrees_beside_fifo_and_oversized_gitdirs() -> T
         ));
     }
     stop.cancel();
-    timeout(limit, serving).await???;
+    timeout(WAIT, serving).await???;
     let (indexed, usable, refused, fifo) = result.expect("worktree index waited on a FIFO")?;
     assert!(indexed.is_some() && usable);
     assert!(fifo.is_err());
