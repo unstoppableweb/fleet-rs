@@ -29,7 +29,10 @@ use fleet_protocol::error::ErrorCode;
 use fleet_protocol::event::{EventBody, SubscriptionFilter};
 use fleet_protocol::page::PageRequest;
 use fleet_protocol::request::RequestBody;
-use fleet_protocol::response::{AttachOutcome, ResponseBody, WorktreeEntry};
+// Used only by Unix-only Canopy symlink tests.
+#[cfg(unix)]
+use fleet_protocol::response::AttachOutcome;
+use fleet_protocol::response::{ResponseBody, WorktreeEntry};
 use tempfile::TempDir;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -93,6 +96,8 @@ struct Env {
     _tmp: TempDir,
     paths: Paths,
     /// The user's directory under which everything else is made.
+    // Used only by Unix-only Canopy symlink tests.
+    #[cfg(unix)]
     dir: PathBuf,
     kernel: Arc<Kernel>,
     /// The user's repository (main checkout) and its two linked worktrees.
@@ -111,6 +116,15 @@ impl Env {
     async fn with(configure: impl FnOnce(&Self) -> TestResult<DaemonConfig>) -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = {
+            let plain = root
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+                .map(PathBuf::from);
+            plain.unwrap_or(root)
+        };
         let repo = root.join("work").join("repo");
         make_repo(&repo)?;
         let wt_a = root.join("work").join("repo-feature-a");
@@ -134,6 +148,8 @@ impl Env {
         let mut env = Self {
             _tmp: tmp,
             paths,
+            // Used only by Unix-only Canopy symlink tests.
+            #[cfg(unix)]
             dir: root,
             kernel,
             repo,
@@ -460,6 +476,8 @@ async fn the_wire_method_answers_the_updated_worktree() -> TestResult {
 /// A Canopy data root whose alpha workspace has one worktree, `hare`, named
 /// `label`, whose checkout directory is a link to `target` (so the label is
 /// found by the canonical path attach looks up).
+// Creates a Canopy symlink fixture; used only by Unix-only tests.
+#[cfg(unix)]
 fn canopy_root(dir: &Path, target: &Path, label: &str) -> TestResult<PathBuf> {
     let root = dir.join("canopy-home").join(".canopy");
     let ws = root.join("workspaces").join("alpha");
@@ -477,7 +495,6 @@ fn canopy_root(dir: &Path, target: &Path, label: &str) -> TestResult<PathBuf> {
         "worktrees": [{ "id": "hare", "branchName": "feature-a", "label": label }],
     });
     std::fs::write(ws.join("worktrees.json"), rows.to_string())?;
-    #[cfg(unix)]
     std::os::unix::fs::symlink(target, ws.join("worktrees/hare"))?;
     Ok(root)
 }

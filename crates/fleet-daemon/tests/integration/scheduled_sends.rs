@@ -1960,6 +1960,8 @@ async fn cancel_and_update_racing_the_fire_have_one_winner() {
     kernel.shutdown().await;
 }
 
+// Scheduled-send attachments return Unsupported on Windows.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_revision_or_a_past_time_is_refused() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -2178,6 +2180,8 @@ fn gated(driver: &Arc<GatedResume>) -> DriverRegistry {
     DriverRegistry::new().with(Arc::clone(driver) as Arc<dyn fleet_harness::HarnessDriver>)
 }
 
+// Uses the Unix-only endpoints test recorder module.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduled_compact_steers_keep_preflight_and_compaction_paths_separate() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
