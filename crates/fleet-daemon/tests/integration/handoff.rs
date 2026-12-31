@@ -4668,25 +4668,52 @@ async fn acp_mail_with_an_error(message: &str, sends: usize) {
     .await;
     rig.turn(peer, "the person asks").await.unwrap();
     assert_eq!(log().matches(message).count(), sends, "{}", log());
+    // The same message to the idle session, after one that works: the sender hears of it, too.
+    let mut last = None;
+    for text in ["works", message] {
+        // A row stays idle until the agent shows the turn: only a new last turn proves an end.
+        let over = |row: &Session| {
+            row.state == SessionState::Idle && row.last_turn.is_some() && row.last_turn != last
+        };
+        last = rig.wait(peer, "the end of the turn", over).await.last_turn;
+        let args = serde_json::json!({"to": peer, "message": format!("direct {text}")});
+        let call = fleet_harness::ToolCallCtx::default();
+        let out = host.call(call, "fleet_send_message", args).await.text;
+        assert!(out.contains("started_turn"), "{text}: {out}");
+    }
     let start = Instant::now();
     let told = loop {
-        let mut told = rig.items(sender).await;
-        told.retain(|item| {
-            matches!(&item.body, ItemBody::Notice(notice) if notice.code == "delivery_unknown"
-            && notice.message.ends_with("Look into its chat before you send it again."))
+        let items = rig.items(sender).await.into_iter();
+        let told = items.filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.message.starts_with("Message to ") => {
+                let look = notice
+                    .message
+                    .ends_with("Look into its chat before you send it again.");
+                let words = notice.message.split(['(', ')']).nth(1)?;
+                Some(format!("{}: {words}, look {look}", notice.code))
+            }
+            _ => None,
         });
-        if told.len() + sends >= 2 {
-            break told.len();
+        let told: Vec<_> = told.collect();
+        if told.iter().any(|line| line.contains(": direct ")) {
+            break told;
         }
         assert!(start.elapsed() < WAIT, "{message}: no notice");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(told, 2 - sends, "{message}");
+    // None for the message that works, and none for mail that goes again.
+    let mut want = vec![format!("held_turn_not_sent: direct {message}, look false")];
+    if sends == 1 {
+        want = ["", "direct "]
+            .map(|way| format!("delivery_unknown: {way}{message}, look true"))
+            .to_vec();
+    }
+    assert_eq!(told, want, "{message}");
     rig.kernel.shutdown().await;
     let log = log();
-    assert_eq!(log.lines().count(), 3, "{log}");
+    assert_eq!(log.lines().count(), 5, "{log}");
     // A refused message keeps its place: before the text of the person.
-    let last = log.lines().last().unwrap();
+    let last = log.lines().nth(2).unwrap();
     assert!(last.find(message) < last.find("the person asks"), "{last}");
 }
 

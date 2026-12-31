@@ -22,6 +22,9 @@ const ONE_ENTRY: u64 = 1 << 32;
 /// Most steers of a session that wait for the word of the harness.
 const OPEN_STEERS: usize = 64;
 
+/// For the person and for the agent. It does not say that the agent did not get the report.
+const REPORT_LOST: &str = "A report of a delegate in this turn may not have arrived. Fleet does not give it again. Look at your delegates: fleet_delegates, fleet_delegate_output.";
+
 /// What the notice of a lost message says of its text.
 pub(super) enum HeldText {
     /// The session that sent it hears its first words.
@@ -207,10 +210,11 @@ impl Actor {
 
     /// Keeps the text of a start that nobody holds, until the chat shows it or its turn ends.
     pub(super) fn keep_start(&mut self, turn: TurnId, from: &Provenance, input: &TurnInput) {
-        if self.live.row.lock().harness.kind == HarnessKind::Acp {
-            return; // Its mail has a receipt. A direct text to it is a known limit.
-        }
         let text = HeldText::of(input, from, self.id);
+        let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
+        if acp && !matches!(text, HeldText::Agent(..)) {
+            return; // Its chat shows the text of a person, also when the prompt fails.
+        }
         // The start of a plan has only words of Fleet, and a notice of its own.
         if !matches!(&text, HeldText::Whole(text, 0, _) if text.is_empty()) {
             self.held_text.insert(turn, text);
@@ -228,6 +232,18 @@ impl Actor {
         }
         if accepted.is_some_and(|(_, held)| held || self.held_text.contains_key(&turn)) {
             Box::pin(self.settle_held_start(turn)).await;
+        }
+        let verdict = self.live.handle.start_verdict(turn);
+        // ACP proves no start, so there only a refusal counts. `refused_input`: an early refusal.
+        let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
+        let unknown = verdict == super::StartVerdict::Unknown && !acp;
+        let lost = accepted.is_some() && (unknown || verdict == super::StartVerdict::Refused);
+        if self.report_start == Some(turn) && (lost || self.refused_input.is_some()) {
+            if let Some(hooks) = self.env.hooks() {
+                hooks.told(self.id, REPORT_LOST.into(), true);
+            }
+            let item = (ItemId::new(), Some(turn));
+            Box::pin(self.tell_lost(item, None, "delivery_unknown", REPORT_LOST)).await;
         }
     }
 

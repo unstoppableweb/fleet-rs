@@ -11511,7 +11511,12 @@ async fn cutover_committed_dispatch_retries_and_ends_on_its_original_turn() {
                     assert!(matches!(record.outcome, Some(TurnOutcome::Completed)));
                 }
                 assert_eq!(accepted_test_report(store, report).await, Some(receipt));
-                assert_eq!(inner.deliver_now(parent).await, None);
+                // The report does not wait again. After a refusal, a line of Fleet does.
+                let lines = usize::from(exhaust && !charged);
+                assert_eq!(rig.queued(parent), vec![parent; lines]);
+                if lines == 0 {
+                    assert_eq!(inner.deliver_now(parent).await, None);
+                }
             }
             rig.kernel.shutdown().await;
         }),
@@ -26578,7 +26583,10 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
                 !host.call(ctx, "fleet_send_message", args).await.is_error
             })
         } else if way == "person" || case > 6 {
-            // Also a turn that ran: its riders have no notice.
+            // Also a turn that ran: its riders and its report have no notice.
+            let child = Box::pin(rig.root()).await;
+            Box::pin(commit_test_report(rig.inner(), root, child)).await;
+            rig.report(root, child);
             guarded_mail(&rig, root, sender, &format!("rider {case}"));
             // The ID of a session, as a credential begins, goes over the end of the first words.
             guarded_mail(&rig, root, other, &format!("rider {case} {tail}{other}"));
@@ -26619,7 +26627,10 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
         }
         assert_eq!(sent.await.unwrap(), !error, "{way}");
         let told = stored_notices(&rig, root, &codes).await;
-        assert_eq!(told.len(), usize::from(!ran && !error), "{way}: {told:?}");
+        let update = |(_, text): &&(String, String)| text.starts_with("A report of");
+        let updates = told.iter().filter(update).count();
+        assert_eq!(updates, usize::from(case > 3 && !ran), "{way}: {told:?}");
+        assert_eq!(told.len() - updates, usize::from(!ran && !error), "{way}");
         if way == "person" {
             // Without the mail that went in front of it.
             assert_eq!(told[0].1.split_once("\n\n").unwrap().1, "person");
@@ -26640,6 +26651,48 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
     }
     assert!(attempts.try_recv().is_err(), "a message went again");
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Codex refuses a turn with a report, and then the turn with the line about that. The store has the
+/// report as given, so it does not come again. A line of Fleet alone, as at the end of a job, is no
+/// report: its refusal gives no notice and no other line.
+#[tokio::test]
+async fn a_report_in_a_refused_start_gives_one_turn_with_a_line() {
+    for case in ["late", "early", "job"] {
+        let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+        rig.probe.refused_start.get_or_init(Arc::default);
+        rig.probe.no_fork.store(true, Ordering::Relaxed);
+        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let (inner, child) = (rig.inner(), Box::pin(rig.root()).await);
+        let mut texts = vec!["", "fleet_delegate_output."];
+        if case == "job" {
+            texts = vec!["the job ended"];
+            inner.tell(root, texts[0].into(), true, true);
+        } else {
+            Box::pin(commit_test_report(inner, root, child)).await;
+            rig.report(root, child);
+        }
+        for text in texts {
+            let broker = Arc::clone(inner);
+            let sent = tokio::spawn(async move { broker.deliver_now(root).await });
+            let mut attempt = retry_dispatch(&mut attempts).await;
+            assert_acp_mail(&attempt, text);
+            if case == "early" {
+                attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+                attempt = retry_dispatch(&mut attempts).await;
+                attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+            } else {
+                Box::pin(refuse_start(&rig, attempt, false, || sent.is_finished())).await;
+            }
+            assert_eq!(sent.await.unwrap(), Some(Delivery::Delivered));
+            rig.actor_idle(root).await;
+            drain_broker_events(inner).await;
+            let told = stored_notices(&rig, root, &["delivery_unknown"]).await;
+            assert_eq!(told.len(), usize::from(case != "job"), "{case}: {told:?}");
+        }
+        assert_eq!(rig.queued(root).len(), 0, "{case}: all is quiet");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 /// The store has a text before the agent. If the agent never gets it, its sender reads that.
