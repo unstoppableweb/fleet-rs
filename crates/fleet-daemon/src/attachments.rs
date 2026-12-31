@@ -451,6 +451,7 @@ impl Attachments {
                                         && name.bytes().all(|byte| {
                                             byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
                                         }))
+                                    || is_windows_mention_path(name)
                             }) {
                                 name
                             } else {
@@ -1353,6 +1354,19 @@ fn local_reference(block: &ContentBlock, claude_text: bool) -> Option<&str> {
 pub(crate) fn is_local_reference(block: &ContentBlock) -> bool {
     local_reference(block, true).is_some()
         || matches!(block, ContentBlock::Text { text } if text.contains('@') || text.contains("file://"))
+}
+
+#[cfg(windows)]
+fn is_windows_mention_path(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    name.starts_with('\\')
+        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || name.contains('\\')
+}
+
+#[cfg(not(windows))]
+fn is_windows_mention_path(_name: &str) -> bool {
+    false
 }
 
 fn refused_reference() -> ServiceError {
@@ -3387,5 +3401,95 @@ fn main() {
         let disc = RB::DiscardStagedUploads { session: s2 };
         assert!(k.handle(&ctx, disc).await.unwrap() == Res::Ok && !bu.path.exists());
         k.deps.shutdown.cancel();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_text_mentions_check_paths_and_keep_normal_text() {
+        use fleet_core::file_uri::strip_verbatim;
+        use fleet_core::model::HarnessKind::Claude;
+        use fleet_protocol::ErrorCode::InvalidRequest;
+
+        let base = tempfile::tempdir().unwrap();
+        let (home, work) = (base.path().join("fleet"), base.path().join("work"));
+        let (sub, home_sub) = (work.join("sub"), home.join("sub"));
+        fs::create_dir_all(&sub).unwrap();
+        let (kernel, _lock) = test_claude_kernel(&home).await;
+        fs::create_dir_all(&home_sub).unwrap();
+        let (guarded, guarded_sub) = (home.join("state.txt"), home_sub.join("state.txt"));
+        let (note, nested) = (work.join("note.txt"), sub.join("nested.txt"));
+        for file in [&guarded, &guarded_sub, &note, &nested] {
+            fs::write(file, b"synthetic").unwrap();
+        }
+        let guarded_raw = strip_verbatim(&guarded.canonicalize().unwrap().to_string_lossy());
+        let note_canon = note.canonicalize().unwrap();
+        let nested_canon = nested.canonicalize().unwrap();
+        let note_raw = strip_verbatim(&note_canon.to_string_lossy());
+        let drive = &guarded_raw[..1];
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let mk_rx = |cwd: &Path| {
+            let scope = ReferenceScope {
+                kind: Claude,
+                owner: None,
+                cwd: cwd.to_path_buf(),
+            };
+            Some((Arc::clone(&kernel.worktrees), scope))
+        };
+        let (work_rx, guarded_rx) = (mk_rx(&work), mk_rx(&home));
+        let refs = |rx: &Option<ReferenceReceiver>, text: String| {
+            let (store, rx) = (attachments.clone(), rx.clone());
+            async move {
+                store
+                    .reference_blocks(&TurnInput::text(text), rx, false)
+                    .await
+            }
+        };
+        let (upper, lower) = (guarded_raw.to_uppercase(), guarded_raw.to_lowercase());
+
+        for (rx, token) in [
+            (&work_rx, format!("@{upper}")),
+            (&work_rx, format!("@{lower}")),
+            (&work_rx, format!("@{}", upper.replace('\\', "/"))),
+            (&work_rx, format!("@{}", lower.replace('\\', "/"))),
+            (&work_rx, format!("@{drive}:state.txt")),
+            (&work_rx, format!(r"@{drive}:..\fleet\state.txt")),
+            (&work_rx, format!(r"@\\?\{guarded_raw}")),
+            (&work_rx, format!("@{}", &guarded_raw[2..])),
+            (&work_rx, r"@\\192.0.2.1\share\file.txt".into()),
+            (&work_rx, r"@..\fleet\state.txt".into()),
+            (&work_rx, r"@.\..\fleet\state.txt".into()),
+            (&guarded_rx, r"@.\state.txt".into()),
+            (&guarded_rx, r"@sub\state.txt".into()),
+        ] {
+            let started = std::time::Instant::now();
+            let err = refs(rx, format!("read {token}")).await.unwrap_err();
+            assert_eq!(err.code, InvalidRequest, "{token}");
+            assert!(started.elapsed() < Duration::from_secs(2), "{token}");
+        }
+
+        for (token, expected) in [
+            (format!("@{note_raw}"), &note_canon),
+            (format!("@{}", note_raw.replace('\\', "/")), &note_canon),
+            (r"@.\note.txt".into(), &note_canon),
+            (r"@sub\nested.txt".into(), &nested_canon),
+        ] {
+            let bound = refs(&work_rx, format!("see {token}")).await.unwrap();
+            let want = ContentBlock::Text {
+                text: format!("see @{}", expected.display()),
+            };
+            assert_eq!(bound, vec![(0, want)], "{token}");
+        }
+
+        for text in [
+            "hi @alice",
+            "mail user@example.com",
+            "visit @https://example.com/a",
+            r"acct @DOMAIN\user",
+            "drive @C:",
+        ] {
+            let bound = refs(&work_rx, text.into()).await.unwrap();
+            assert!(bound.is_empty(), "{text}: {bound:?}");
+        }
+        kernel.deps.shutdown.cancel();
     }
 }
