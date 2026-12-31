@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/legacy.rs b/crates/fleet-store/src/broker_delivery/legacy.rs
+index 187b15a76..8cf3e09bf 100644
+--- a/crates/fleet-store/src/broker_delivery/legacy.rs
++++ b/crates/fleet-store/src/broker_delivery/legacy.rs
+@@ -223,7 +223,7 @@ pub(super) fn report_not_started(conn: &Connection, child: SessionId) -> Result<
+                 json_set(data, '$.results', json_array(json_object(
+                     'generation', data ->> '$.generation', 'status', data ->> '$.status',
+                     'reason', 'daemon_restarted_not_started',
+-                    'finished_at', data ->> '$.updated_at'))), 1
++                    'finished_at', data ->> '$.updated_at'))), 0
+          FROM (SELECT parent_id, child_id, data FROM delegations
+                UNION ALL SELECT parent_id, child_id, data FROM broker_delivery_terminal_launches)
+          WHERE child_id = ?1 AND data ->> '$.reason' = 'daemon_restarted'

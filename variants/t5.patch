@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index 30b05b7b0..31300eca2 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -800,9 +800,7 @@ async fn interrupt(
+                 if let Some(result) = record.results.last_mut() {
+                     (result.status, result.reason) = (record.status, record.reason.clone());
+                 }
+-            } else if record.generation == 1
+-                && let Some(result) = record.results.last_mut()
+-            {
++            } else if let Some(result) = record.results.last_mut() {
+                 // Its first slot is unused, so no input was accepted.
+                 result.reason = Some("daemon_restarted_not_started".into());
+             }

@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index d7905fec7..a6730e818 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -793,6 +793,9 @@ async fn interrupt(
+         // The phase alone proves that the agent did not get the input of this slot.
+         let Some(wake) = wake else {
+             let mut record = interrupted_record(record, now, unresolved, again);
++            if let Some(result) = record.results.last_mut() {
++                result.reason = Some("daemon_restarted_not_started".into());
++            }
+             if turn.is_some() {
+                 tracing::error!(%session, "storage_error: a wake receipt in broker_delivery_owner_operations is missing or unreadable");
+                 record.status = DelegationStatus::Failed;

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index 30b05b7b0..511dfc282 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -1049,7 +1049,7 @@ fn interrupted_record(
+         status: record.status,
+         item: None,
+         excerpt: unresolved.unwrap_or_default(),
+-        reason: record.reason.clone(),
++        reason: Some("daemon_restarted_not_started".into()),
+         finished_at: now,
+     });
+     record

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/ownership/end.rs b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+index fa3a9614d..745f8e116 100644
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -134,7 +134,7 @@ pub(in crate::broker_delivery) fn settle_unused(
+         // Its first run had no input: no turn was cut, so nothing can continue it without a task.
+         conn.prepare_cached(
+             "UPDATE sessions SET data = json_remove(data, '$.interrupted.mid_turn')
+-             WHERE id = ?1 AND ?2 = 1",
++             WHERE id = ?1 AND ?2 = 0",
+         )?
+         .execute(params![session.as_bytes(), record.generation])?;
+     }
