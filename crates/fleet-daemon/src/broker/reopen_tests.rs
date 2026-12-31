@@ -39177,6 +39177,13 @@ async fn a_notice_at_a_stop_comes_after_the_one_that_holds_the_chat() {
     db.execute_batch("ROLLBACK").unwrap();
     let all = async || stored_notices(&rig, sender, &codes).await.get(2).cloned();
     wait_for("all three notices", all).await;
+    let told = stored_notices(&rig, sender, &codes).await;
+    let lines = told.iter().flat_map(|(_, text)| text.lines());
+    let mut words: Vec<_> = lines
+        .filter_map(|line| line.split(['(', ')']).nth(1))
+        .collect();
+    words.sort_unstable();
+    assert_eq!(words, ["at the stop", "holds the chat", "waits"]);
     assert_eq!(tries(), 1, "no second try for a deleted session");
     Box::pin(rig.kernel.shutdown()).await;
 }
