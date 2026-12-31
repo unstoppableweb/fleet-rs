@@ -5165,7 +5165,8 @@ impl HarnessSession for GatedHarness {
     }
 
     fn history_turn_started(&self, turn: TurnId) -> bool {
-        !self.start_was_refused(turn)
+        // Codex shows its start later than its yes. After a `local_ack` it never comes.
+        !(self.start_was_refused(turn) || self.local_ack && self.refused_start.is_some())
     }
 
     fn native_ref(&self) -> fleet_core::model::NativeRef {
@@ -38690,6 +38691,54 @@ async fn a_stop_of_fleet_tells_who_wrote_to_a_session() {
         lines.sort_unstable();
         want.sort();
         assert_eq!(lines, want, "early={early}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+/// Codex said yes to a message, and Fleet stops before the turn shows. The chat of the sender
+/// closes first: it is at its end and takes nothing (`closing`), or it was parked before.
+#[tokio::test]
+async fn a_stop_tells_the_sender_of_a_start_without_a_proof() {
+    for closing in [true, false] {
+        let (mut rig, mut attempts) = Box::pin(retry_rig(1)).await;
+        rig.probe.refused_start.get_or_init(Arc::default);
+        rig.probe.no_fork.store(true, Ordering::Relaxed);
+        let sender = Box::pin(rig.root()).await;
+        let to = Box::pin(rig.root_with("fake:dispatch_gate=1,local_ack=1")).await;
+        let args = json!({"to": to, "message": "note"});
+        let yes = async {
+            let attempt = retry_dispatch(&mut attempts).await;
+            attempt.reply.send(Ok(())).unwrap();
+        };
+        tokio::join!(Box::pin(rig.tool(sender, "fleet_send_message", args)), yes);
+        let sessions = &rig.kernel.sessions;
+        // The interrupt of the stop fails at once: no wait for the end of the turn.
+        *rig.probe.interrupt.lock() = Some(tokio::sync::oneshot::channel().0);
+        let (closed, end_sender) = sessions.mailbox_closed_gate().arm(sender);
+        let mut end_sender = Some(end_sender);
+        let (stops, settle) = sessions.close_pauses().job_closing.arm(to);
+        if !closing {
+            end_sender.take().unwrap().send(()).unwrap();
+            Box::pin(sessions.park(sender)).await.unwrap();
+        }
+        let kernel = Arc::clone(&rig.kernel);
+        let stop = tokio::spawn(async move { kernel.shutdown().await });
+        mail_step("the sender is closed", closed).await.unwrap();
+        mail_step("the receiver stops", stops).await.unwrap();
+        settle.send(()).unwrap();
+        let gone = async || (!sessions.has_slot(to)).then_some(());
+        wait_for("the end of the receiver", gone).await;
+        if let Some(end_sender) = end_sender {
+            end_sender.send(()).unwrap();
+        }
+        stop.await.unwrap();
+        Box::pin(rig.restart()).await;
+        let codes = ["held_turn_not_sent", "delivery_unknown"];
+        let told = stored_notices(&rig, sender, &codes).await;
+        assert_eq!(told.len(), 1, "closing {closing}: {told:?}");
+        assert_eq!(told[0].0, "delivery_unknown");
+        assert!(told[0].1.contains("(note)"), "{told:?}");
+        assert!(attempts.try_recv().is_err(), "the message went again");
         Box::pin(rig.kernel.shutdown()).await;
     }
 }
