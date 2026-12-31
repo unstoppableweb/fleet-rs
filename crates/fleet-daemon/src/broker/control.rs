@@ -1296,14 +1296,19 @@ impl Inner {
             return Err(ToolError::from(refusal).retryable());
         }
         let mut note = None;
+        // Without an actor a busy row is no proof: the send reads it again under its claim.
+        // `Starting` is then as `Parked`: an open did not come to its end.
+        let no_actor = !self.sessions.has_slot(to);
+        let parked = target.state == SessionState::Parked
+            || no_actor && target.state == SessionState::Starting;
         let delivery = match target.state {
             // A parked top-level session is resumed as an explicit send resumes
             // it (same guard) unless `wake: false`; a parked delegate is held.
-            SessionState::Parked if !wake => {
+            _ if parked && !wake => {
                 self.hold_for_parked(&target, me.id, &text, &authority)
                     .await?
             }
-            SessionState::Idle | SessionState::Parked => {
+            _ if parked || no_actor || target.state == SessionState::Idle => {
                 #[cfg(test)]
                 self.gates.peer_sending.pause(to).await;
                 match self

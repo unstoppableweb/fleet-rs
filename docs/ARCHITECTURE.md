@@ -10836,7 +10836,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  reason in `note`. The `note` of each answer `queued` or `held_until_next_turn`
+  reason in `note`. If the row of the recipient says busy or starting and the tool
+  finds no actor, it does not queue on that look alone: the send reads the row again
+  under its claim. A busy one is then refused, because its end was not saved. One that
+  was starting counts as parked. If the session changes between the two looks, the
+  message can still be queued. The `note` of each answer `queued` or `held_until_next_turn`
   ends with "A restart of Fleet can lose this message." The actor of a new
   session without a first turn asks the queue when the session leaves
   `starting`. A hosted chat gets its first turn from its maker.
