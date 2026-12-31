@@ -44,7 +44,7 @@
 //! The row also says when a failure is folded into it. The walk keeps a second
 //! tally, the failed sessions below each session (`Load::failed`), and each
 //! parent's `Kids` sums it over the members of its idle list
-//! (`Kids::idle_failed`, read by [`Model::failed_in_group`]). A member's share
+//! (`Kids::idle_load`, read by [`Model::failed_in_group`]). A member's share
 //! of that sum is remembered in `credited`, so a state flip, a move or an
 //! arrival adjusts it in O(1) per ancestor. The row is closed by
 //! default, its state is an ordinary expansion that outlives its members, and
@@ -468,9 +468,9 @@ pub struct Model {
     /// subtree is idle (the "Idle Agents" group).
     session_children: IdMap<SessionId, Kids>,
     /// What each member of an idle list currently adds to its parent's
-    /// `Kids::idle_failed`: the failed sessions in its subtree. Absent means
-    /// nothing (it is not a member, or no failure is in it).
-    credited: IdMap<SessionId, u32>,
+    /// `Kids::idle_load`: the failed and the silent sessions in its subtree.
+    /// Absent means nothing (it is not a member, or none is in it).
+    credited: IdMap<SessionId, Load>,
     /// The "Other Sessions" section: shown top-level sessions with no project
     /// or worktree, by working directory.
     dirs: dirs::Dirs,
@@ -678,10 +678,10 @@ impl Model {
             list.away.dedup();
             list.partition(|id| m.idle_subtree(id));
             for &(_, id) in &list.idle {
-                let failed = m.subtree_failed(id);
-                if failed > 0 {
-                    m.credited.insert(id, failed);
-                    list.idle_failed += failed;
+                let load = m.subtree_load(id);
+                if !load.is_zero() {
+                    m.credited.insert(id, load);
+                    list.idle_load = list.idle_load.plus(load);
                 }
             }
         }
@@ -1495,10 +1495,10 @@ impl Model {
             .is_some_and(|row| !row.hidden && row.is_idle_agent() && self.below_of(id).busy == 0)
     }
 
-    /// Failed sessions in `id`'s subtree, itself included.
-    fn subtree_failed(&self, id: SessionId) -> u32 {
-        let own = self.sessions.get(&id).map_or(0, |row| Load::of(row).failed);
-        own + self.below_of(id).failed
+    /// The load of `id`'s subtree, itself included.
+    fn subtree_load(&self, id: SessionId) -> Load {
+        let own = self.sessions.get(&id).map(Load::of);
+        own.unwrap_or_default().plus(self.below_of(id))
     }
 
     /// Failed sessions inside the "Idle Agents" row of `parent`: its members
@@ -1507,11 +1507,11 @@ impl Model {
     pub fn failed_in_group(&self, parent: SessionId) -> u32 {
         self.session_children
             .get(&parent)
-            .map_or(0, |kids| kids.idle_failed)
+            .map_or(0, |kids| kids.idle_load.failed)
     }
 
-    /// Brings `id`'s share of its parent's `idle_failed` in line with its
-    /// subtree now: its failed sessions while it is a member of the idle list,
+    /// Brings `id`'s share of its parent's `idle_load` in line with its
+    /// subtree now: its load while it is a member of the idle list,
     /// nothing otherwise. O(1). Call it after anything that can change either.
     fn recredit(&mut self, id: SessionId) {
         let Some(row) = self.sessions.get(&id) else {
@@ -1527,26 +1527,30 @@ impl Model {
             .session_children
             .get(&parent)
             .is_some_and(|kids| kids.idle.binary_search(&key).is_ok());
-        let now = if member { self.subtree_failed(id) } else { 0 };
-        let before = if now == 0 {
+        let now = if member {
+            self.subtree_load(id)
+        } else {
+            Load::default()
+        };
+        let before = if now.is_zero() {
             self.credited.remove(&id)
         } else {
             self.credited.insert(id, now)
         }
-        .unwrap_or(0);
+        .unwrap_or_default();
         if before != now
             && let Some(kids) = self.session_children.get_mut(&parent)
         {
-            kids.idle_failed = (kids.idle_failed + now).saturating_sub(before);
+            kids.idle_load = kids.idle_load.apply(Delta::between(before, now));
         }
     }
 
-    /// Takes `id`'s share back from `parent`'s `idle_failed`: it is leaving
+    /// Takes `id`'s share back from `parent`'s `idle_load`: it is leaving
     /// the parent's lists.
     fn uncredit(&mut self, id: SessionId, parent: SessionId) {
-        let share = self.credited.remove(&id).unwrap_or(0);
+        let share = self.credited.remove(&id).unwrap_or_default();
         if let Some(kids) = self.session_children.get_mut(&parent) {
-            kids.idle_failed = kids.idle_failed.saturating_sub(share);
+            kids.idle_load = kids.idle_load.apply(Delta::leave(share));
         }
     }
 

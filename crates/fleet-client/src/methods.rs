@@ -2247,13 +2247,13 @@ impl Client {
     }
 
     /// One page of the delegations waiting for admission across the daemon
-    /// (`waiting_on` set), by child id. Only for a daemon that advertises
-    /// `delegation.waiting_on`.
+    /// (`waiting_on` set) or with no sign of work (`silent` set), by child id.
+    /// Only for a daemon that advertises `delegation.waiting_on`.
     pub async fn list_queued_delegations(&self, page: PageRequest) -> Result<Page<Delegation>> {
         expect!(self, RequestBody::ListQueuedDelegations { page }, ResponseBody::Delegations(page) => page.map_items(|row| row.delegation))
     }
 
-    /// Every delegation waiting for admission across the daemon.
+    /// Every delegation waiting for admission or with no sign of work across the daemon.
     pub async fn all_queued_delegations(&self) -> Result<Vec<Delegation>> {
         collect_pages(|page| self.list_queued_delegations(page)).await
     }

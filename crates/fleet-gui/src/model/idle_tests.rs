@@ -220,8 +220,8 @@ fn tally_snapshot(
         below: (below.busy, below.failed, below.needs),
         work,
         idle_failed: m.failed_in_group(parent),
-        active_credit: m.credited.get(&active).copied(),
-        failed_credit: m.credited.get(&failed).copied(),
+        active_credit: m.credited.get(&active).map(|load| load.failed),
+        failed_credit: m.credited.get(&failed).map(|load| load.failed),
         children: kids.map_or((0, 0, 0), |kids| {
             (kids.active.len(), kids.idle.len(), kids.closed.len())
         }),
@@ -1037,17 +1037,16 @@ fn assert_consistent(m: &Model) {
         for list in [&kids.active, &kids.idle] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "sorted, no repeats");
         }
-        let mut failed = 0;
+        let (mut failed, mut silent) = (0, 0);
         for &(_, id) in &kids.idle {
             assert!(idle_all_the_way(m, id), "{id} under {parent} is busy");
-            let share = failed_in(m, id);
-            failed += share;
-            assert_eq!(
-                m.credited.get(&id).copied().unwrap_or(0),
-                share,
-                "{id}'s share of the failures under {parent}"
-            );
-            credited += usize::from(share > 0);
+            let own = u32::from(m.sessions[&id].silent);
+            let share = (failed_in(m, id), own + silent_below(m, id));
+            (failed, silent) = (failed + share.0, silent + share.1);
+            let held = m.credited.get(&id).copied().unwrap_or_default();
+            let held = (held.failed, held.silent);
+            assert_eq!(held, share, "{id}'s share of the group under {parent}");
+            credited += usize::from(share != (0, 0));
         }
         for &(_, id) in &kids.active {
             assert!(
@@ -1059,7 +1058,8 @@ fn assert_consistent(m: &Model) {
                 "{id} is credited, not a member"
             );
         }
-        assert_eq!(kids.idle_failed, failed, "failed in {parent}'s group");
+        assert_eq!(kids.idle_load.failed, failed, "failed in {parent}'s group");
+        assert_eq!(kids.idle_load.silent, silent, "silent in {parent}'s group");
         assert_eq!(m.failed_in_group(parent), failed);
         // Nested, or listed by its own place (a delegate seen before its
         // parent): every delegate is held exactly once.
@@ -1182,6 +1182,10 @@ fn tallies_and_groups_survive_random_churn_and_match_a_snapshot() {
             8 => {
                 let key = f.m.rows()[rng.below(f.m.rows().len())].key;
                 f.m.toggle(key);
+                if all[ix].parent.is_some() {
+                    let mark = queued::silence(&all[ix], rng.below(2) == 0);
+                    f.m.apply(EventBody::DelegationUpserted(mark));
+                }
             }
             _ => {
                 let ix = rng.below(f.m.rows().len());
@@ -1217,7 +1221,7 @@ fn tallies_and_groups_survive_random_churn_and_match_a_snapshot() {
                 let other = &listed.session_children[parent];
                 assert_eq!(kids.idle, other.idle);
                 assert_eq!(kids.active, other.active);
-                assert_eq!(kids.idle_failed, other.idle_failed);
+                assert_eq!(kids.idle_load, other.idle_load);
             }
         }
     }

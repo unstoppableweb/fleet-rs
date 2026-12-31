@@ -121,9 +121,9 @@ pub(super) struct Kids {
     pub(super) active: Vec<OrderKey>,
     /// Delegates whose whole subtree is idle: the "Idle Agents" row's members.
     pub(super) idle: Vec<OrderKey>,
-    /// Failed sessions inside the members of `idle` (the members and
-    /// everything below them), kept by the model as members change.
-    pub(super) idle_failed: u32,
+    /// The load of the members of `idle` (the members and everything below
+    /// them), kept by the model as members change.
+    pub(super) idle_load: Load,
     /// Closed (hidden) delegates: in neither list, never shown or counted,
     /// kept so removing the parent's tree still finds them.
     pub(super) closed: Vec<OrderKey>,
