@@ -122,6 +122,15 @@ pub enum PluginSource {
     },
 }
 
+impl PluginSource {
+    /// Leaves the address as it may be shown.
+    pub fn hide_key(&mut self) {
+        if let Self::Git { url, .. } = self {
+            *url = crate::address::shown(url);
+        }
+    }
+}
+
 impl fmt::Display for PluginSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

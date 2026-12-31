@@ -4937,6 +4937,8 @@ struct ControlledFake {
     probe_env: Mutex<Vec<String>>,
     opening: crate::test_gate::Gate,
     fail_open: Mutex<Option<SessionId>>,
+    /// The agent of this session opens, and its exit is the first thing that Fleet reads.
+    exit_on_open: Mutex<Option<SessionId>>,
     open_floor_change: Mutex<Option<(Arc<crate::credentials::Credentials>, bool)>>,
     refuse_open_launch: Mutex<Option<SessionId>>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
@@ -5121,6 +5123,11 @@ impl HarnessDriver for ControlledFake {
         let fail_peer_steer = (*self.fail_peer_steer.lock() == Some(session))
             .then(|| Arc::clone(&self.fail_peer_steer));
         let handle = self.driver.open(spec, sink).await?;
+        let exits = self.exit_on_open.lock().take_if(|id| *id == session);
+        if exits.is_some() {
+            let exit = HarnessEvent::Exited { error: None };
+            self.sink(session).send(exit).await.unwrap();
+        }
         *self.last_open.lock() = Some(Arc::downgrade(&handle));
         if dispatch.is_some()
             || self.refused_start.get().is_some()
@@ -26718,6 +26725,11 @@ async fn a_first_message_is_in_the_chat_when_the_second_open_fails() {
 }
 
 #[tokio::test]
+async fn a_first_message_is_in_the_chat_when_the_second_agent_exits() {
+    Box::pin(lose_a_first_message("an exit")).await;
+}
+
+#[tokio::test]
 async fn a_first_message_is_in_the_chat_when_the_agent_refuses_it() {
     Box::pin(lose_a_first_message("refused")).await;
 }
@@ -26742,7 +26754,8 @@ async fn lose_a_first_message(way: &str) {
     });
     let request: CreateSession = serde_json::from_value(request).unwrap();
     let ctx = RequestCtx::internal();
-    if way == "a second open" {
+    let restarts = ["a second open", "an exit"].contains(&way);
+    if restarts {
         sessions.reopen_first_turn().arm_any();
     }
     let (starting, open) = sessions.starting_gate().arm_any();
@@ -26766,10 +26779,15 @@ async fn lose_a_first_message(way: &str) {
         let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
         assert_eq!(page.items.len(), 1);
         let id = page.items[0].id;
-        if way == "a second open" {
+        if restarts {
             open.send(()).unwrap();
             mail_step("the park", parked).await.unwrap();
-            *rig.probe.refuse_open_auth.lock() = Some(id);
+            let fault = if way == "an exit" {
+                &rig.probe.exit_on_open
+            } else {
+                &rig.probe.refuse_open_auth
+            };
+            *fault.lock() = Some(id);
             reopen.send(()).unwrap();
         } else if way == "refused" {
             open.send(()).unwrap();
@@ -26784,7 +26802,7 @@ async fn lose_a_first_message(way: &str) {
     };
     let both = Box::pin(async { tokio::join!(create, lose) });
     let (created, id) = mail_step("the create", both).await;
-    assert_eq!(created, ["refused", "a second open"].contains(&way));
+    assert_eq!(created, restarts || way == "refused");
     let told = stored_notices(&rig, id, &["initial_prompt_failed"]).await;
     if way == "a delegate" {
         assert_eq!(told.len(), 0, "its parent has the report: {told:?}");

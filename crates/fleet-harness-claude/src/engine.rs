@@ -2245,6 +2245,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     );
                     if let Some(models) = payload.as_ref().and_then(|p| p.get("models")) {
                         self.models.learn(models);
+                        *self.shared.resolved.lock() = crate::catalog::resolved(models).collect();
                     }
                     // Before the open completes: a session has its list
                     // before its first turn. The rest of the answer (account

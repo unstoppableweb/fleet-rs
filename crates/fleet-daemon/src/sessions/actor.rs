@@ -2248,9 +2248,17 @@ impl Actor {
             for event in events {
                 self.on_event(event).await;
                 if self.finished {
-                    let _ = startup.ready.send(Err(FirstTurnFailed::Error(
-                        ServiceError::unavailable("the harness exited during open").not_sent(),
-                    )));
+                    let error =
+                        ServiceError::unavailable("the harness exited during open").not_sent();
+                    // A create restarted its agent. No later step tells its prompt.
+                    if let Some(turn) = startup.first_turn.filter(|turn| turn.announce_failure) {
+                        let notice = initial_prompt_failed(&error, &turn.preflight_input);
+                        let stored = self.emitter.retain_notice(self.env.store(), notice);
+                        if let Err(error) = stored.await {
+                            tracing::warn!(session = %self.id, %error, "a lost first prompt is not in the chat");
+                        }
+                    }
+                    let _ = startup.ready.send(Err(FirstTurnFailed::Error(error)));
                     return;
                 }
             }
@@ -10567,7 +10575,11 @@ impl Actor {
         {
             // A missing native model can mean several pipeline models. Keep
             // that ambiguity instead of relabeling consumption as one model.
-            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == active.model {
+            // A helper, a fallback or a refused change ran another model: no effort.
+            // An endpoint can rename the selected model: the name that was sent counts.
+            let sent = active.model.as_ref().map(|name| self.model_sent(name));
+            let set = self.live.handle.resolved_model(sent.as_deref());
+            if tokens.effort.is_none() && tokens.model.is_some() && tokens.model == set {
                 tokens.effort.clone_from(&active.effort);
             }
         }
