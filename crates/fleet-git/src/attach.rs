@@ -508,6 +508,10 @@ pub(crate) fn read_gitdir(path: &Path) -> Option<String> {
 /// regular file). For the small state files git keeps in a repository the
 /// user owns: a FIFO is never waited on and a huge file is never read.
 pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    try_read_small_file(path).ok()
+}
+
+fn try_read_small_file(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
     let mut options = std::fs::OpenOptions::new();
@@ -519,15 +523,21 @@ pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
         // must not wait for a writer.
         options.custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0));
     }
-    let file = options.open(path).ok()?;
+    let file = options.open(path)?;
     // Judge what was actually opened, not what the path was a moment ago.
-    let meta = file.metadata().ok()?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
-        return None;
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_GITFILE_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    file.take(MAX_GITFILE_BYTES + 1).read_to_end(&mut bytes)?;
+    let fits = bytes.len() as u64 <= MAX_GITFILE_BYTES;
+    fits.then_some(bytes)
+        .ok_or(std::io::ErrorKind::InvalidData.into())
+}
+
+pub async fn read_git_file(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || try_read_small_file(&path)).await?
 }
 
 async fn canon(path: &str, what: &str) -> Result<PathBuf, GitError> {

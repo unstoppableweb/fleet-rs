@@ -397,6 +397,13 @@ impl EventBody {
 }
 
 impl EventBody {
+    /// Hides the key in the address of a repository.
+    pub fn hide_keys(&mut self) {
+        if let Self::ProjectUpserted(project) = self {
+            project.source.hide_key();
+        }
+    }
+
     /// Downgrades lifecycle items without changing their identity or ordering.
     #[must_use]
     pub fn downgraded_for_lifecycle(&self) -> Option<Self> {

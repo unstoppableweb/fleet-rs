@@ -2753,11 +2753,21 @@ pub(super) async fn cwd_exists(session: &Session, applying_handoff: bool) -> Ser
             ))
         })
     };
-    match tokio::fs::try_exists(&session.cwd).await {
+    #[cfg(windows)]
+    let exists = crate::projects::canonicalize_any_local(session.cwd.clone()).await;
+    #[cfg(not(windows))]
+    let exists = tokio::fs::try_exists(&session.cwd).await;
+    match exists {
         Ok(true) => Ok(()),
         Ok(false) => gone(),
         Err(error) if applying_handoff => Err(handoff_cwd_refusal(error.kind())),
         Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => gone(),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone(),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(ServiceError::invalid(
+            format!("working directory {}: {e}", session.cwd.display()),
+        )),
         Err(error) => Err(ServiceError::unavailable(format!(
             "working directory {} of session {} could not be checked ({error}); try again",
             session.cwd.display(),

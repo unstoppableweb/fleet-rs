@@ -2173,7 +2173,14 @@ impl Kernel {
                 _ => "other",
             },
         };
-        let work = Box::pin(self.dispatch(ctx, body, create_id, lifecycle_caller, list));
+        let answer = Box::pin(self.dispatch(ctx, body, create_id, lifecycle_caller, list));
+        let work = async move {
+            let mut answer = answer.await;
+            if let Ok(answer) = &mut answer {
+                answer.hide_keys();
+            }
+            answer
+        };
         crate::plugins::attributed(ctx, None, origin, work)
     }
 
