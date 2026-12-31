@@ -1,0 +1,22 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index e6705af04..40c258ba0 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3683,7 +3683,7 @@ impl Inner {
+                             || row.state == SessionState::Stopped
+                                 && super::notice::because(&entry, DAEMON_RESTARTED_LEFT))
+                     {
+-                        ended.insert((entry.child, entry.generation));
++                        ended.insert(entry.child);
+                     }
+                 }
+                 Ok((page, ended))
+@@ -3710,7 +3710,7 @@ impl Inner {
+             let now = tokio::time::Instant::now().into_std();
+             for mut entry in page.iter().filter_map(durable_entry) {
+                 Self::mark_released(&mut st, parent, &mut entry);
+-                if ended.contains(&(entry.child, entry.generation)) {
++                if super::notice::restarted(&entry) && ended.contains(&entry.child) {
+                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
+                 }
+                 // A result of the last day that came too late for a turn before the restart.
