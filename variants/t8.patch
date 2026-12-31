@@ -1,0 +1,14 @@
+diff -ruN a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 10:10:33
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 10:10:33
+@@ -6218,9 +6218,7 @@
+                 tracing::warn!(session = %self.id, %error, "reading a user item for its source failed");
+             }
+         }
+-        if let Some(echo) = late_echo {
+-            self.focus_originals.forget(echo);
+-        }
++        let _ = late_echo;
+     }
+ 
+     /// The harness refused the input whose echo is `echo`: never recorded.

@@ -1,0 +1,11 @@
+diff -ruN a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 10:10:32
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 10:10:32
+@@ -12938,7 +12938,6 @@
+         }
+         self.last_error = None;
+         self.focus_originals.restore(item.id, &mut item);
+-        item = fleet_core::handoff::without_focus_note(item);
+         // The turn that carries the handoff context shows its own blocks:
+         // every harness echoes, and Codex rebuilds, the whole input.
+         if let ItemBody::Message {
