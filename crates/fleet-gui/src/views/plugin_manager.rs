@@ -13,7 +13,7 @@
 
 use compact_str::CompactString;
 use fleet_core::ProjectId;
-use fleet_core::plugins::{PluginEntry, PluginInventory, PluginUsage};
+use fleet_core::plugins::{ApprovalRow, ApprovalScope, PluginEntry, PluginInventory, PluginUsage};
 use gpui::{
     AnyElement, App, ClickEvent, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
     px,
@@ -22,7 +22,7 @@ use gpui::{
 use crate::format;
 use crate::model::{
     EnableOffer, Finished, NodeKey, Outcome, PluginRequest, PluginTarget, UpdateChange,
-    layout_label, provides_summary, source_kind, source_summary, usage_summary,
+    approval_scope, layout_label, provides_summary, source_kind, source_summary, usage_summary,
 };
 use crate::state::{AppState, OverlayRequest};
 use crate::theme::Theme;
@@ -556,8 +556,25 @@ fn catalog(
     list.into_any_element()
 }
 
+/// Who a row names. An agent never approves: its switch-on only updates the stamp.
+fn attribution(row: &ApprovalRow) -> String {
+    let stamp = &row.approval.stamp;
+    let origin = stamp.origin.as_deref().unwrap_or("unknown source");
+    let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
+    let name = row.requester.as_deref().unwrap_or("untitled");
+    match (origin, caller) {
+        ("inheritance", _) => "Copied from the project approval".to_owned(),
+        (_, "session") if stamp.session.map(ApprovalScope::Session) == Some(row.key.scope) => {
+            "Last changed by this session (an agent)".to_owned()
+        }
+        (_, "session") => format!("Last changed by session {name} (an agent)"),
+        (_, "person") => "Approved by you".to_owned(),
+        _ => "Approver unknown".to_owned(),
+    }
+}
+
 fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
-    use fleet_core::plugins::{ApprovalAction, ApprovalScope, STALE_APPROVAL_STEPS};
+    use fleet_core::plugins::{ApprovalAction, STALE_APPROVAL_STEPS};
     let manager = &app.manager;
     if let Some(result) = &manager.approval_note {
         let notice = match result {
@@ -612,23 +629,8 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         let stamp = &row.approval.stamp;
         let time = stamp.changed_at.map(format::approval_time);
         let time = time.as_deref().unwrap_or("Unknown time");
-        let origin = stamp.origin.as_deref().unwrap_or("unknown source");
-        let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
-        let name = row.requester.as_deref().unwrap_or("untitled");
-        let scope = row.scope_label.as_str();
-        let scope = match row.key.scope {
-            ApprovalScope::Project(_) => scope,
-            ApprovalScope::Session(_) => scope.rsplit_once(' ').map_or(scope, |pair| pair.0),
-        };
-        let by = match (origin, caller) {
-            ("inheritance", _) => "Copied from the project approval".to_owned(),
-            (_, "session") if stamp.session.map(ApprovalScope::Session) == Some(row.key.scope) => {
-                "Last changed by this session (an agent)".to_owned()
-            }
-            (_, "session") => format!("Last changed by session {name} (an agent)"),
-            (_, "person") => "Approved by you".to_owned(),
-            _ => "Approver unknown".to_owned(),
-        };
+        let scope = approval_scope(row);
+        let by = attribution(row);
         let action = |label: &'static str, edit| {
             let state = state.clone();
             let key = row.key.clone();
@@ -736,6 +738,28 @@ mod tests {
 
     fn text(f: &Finished) -> NoticeText {
         notice_text(f, |_| Some("fleet".to_owned())).expect("has a notice")
+    }
+
+    #[test]
+    fn a_row_names_who_changed_it_and_never_says_an_agent_approved() {
+        let (own, other) = (SessionId::new(), SessionId::new());
+        let check = |origin, by, session: Option<SessionId>, expected| {
+            let row = serde_json::from_value(serde_json::json!({
+                "key":{"scope":ApprovalScope::Session(own),"id":"notes","generation":1},
+                "approval":{"id":"notes","digest":"","grants":["tools"],"mode":"declared",
+                    "origin":origin,"changed_by":by,"session":session},
+                "enabled":true,"scope_label":"","requester":"Lead"
+            }));
+            assert_eq!(attribution(&row.unwrap()), expected);
+        };
+        let agent = "Last changed by this session (an agent)";
+        check("mcp", "session", Some(own), agent);
+        let agent = "Last changed by session Lead (an agent)";
+        check("mcp", "session", Some(other), agent);
+        let copy = "Copied from the project approval";
+        check("inheritance", "session", Some(other), copy);
+        check("cli", "person", None, "Approved by you");
+        check("catalog", "internal", None, "Approver unknown");
     }
 
     #[test]

@@ -7297,7 +7297,14 @@ fn consent_json() {
     assert!(text.contains("Stale extension approvals: 2"), "{text}");
     assert!(text.contains("0 on, 0 off"), "{text}");
     // The commands that the notice names show and clear a project's and a session's approval.
-    assert!(text.contains("fleet plugin skills <plugin>"), "{text}");
+    for step in [
+        "fleet plugin skills <plugin>",
+        "--enable-extension <extension review>",
+        "keep the mode of the stale line instead of declared",
+        "--disable-extension <plugin>",
+    ] {
+        assert!(text.contains(step), "{text}");
+    }
     let member = fleet.ok(&["plugin", "skills", "notes"]);
     let (_, review) = member.split_once("extension review: ").unwrap();
     let review = review.lines().next().unwrap().strip_suffix("declared");

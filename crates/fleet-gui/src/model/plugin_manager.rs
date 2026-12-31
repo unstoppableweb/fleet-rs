@@ -25,7 +25,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use compact_str::CompactString;
-use fleet_core::plugins::{ApprovalKey, ApprovalRow};
+use fleet_core::plugins::{ApprovalKey, ApprovalRow, ApprovalScope};
 use fleet_core::plugins::{
     CatalogEffect, MarketplacePreview, PluginEntry, PluginInventory, PluginLayoutKind,
     PluginMember, PluginSource, PluginUpdate, PluginUsage,
@@ -241,6 +241,20 @@ pub struct EnableOffer {
 
 // -- the model ----------------------------------------------------------------
 
+/// The scope label without the session ID at its end.
+pub(crate) fn approval_scope(row: &ApprovalRow) -> &str {
+    let label = row.scope_label.as_str();
+    match row.key.scope {
+        ApprovalScope::Project(_) => label,
+        ApprovalScope::Session(_) => label.rsplit_once(' ').map_or(label, |pair| pair.0),
+    }
+}
+
+/// What a kept result is about: the list below it can change.
+pub(crate) fn approval_subject(row: &ApprovalRow) -> String {
+    format!("Approval for {} in {}", row.key.id, approval_scope(row))
+}
+
 /// The manager page's data. Lives in `AppState`.
 #[derive(Debug, Default)]
 pub struct ManagerModel {
@@ -249,8 +263,8 @@ pub struct ManagerModel {
     pub(crate) after: Option<fleet_core::plugins::ApprovalCursor>,
     pub(crate) approval_floor: u64,
     pub(crate) approval_read: u64,
-    pub(crate) editing: bool,
-    pub(crate) project_change: Option<String>,
+    /// The approval that the running action changes, and whether it removes a project's.
+    pub(crate) editing: Option<(String, bool)>,
     pub(crate) approval_note: Option<Result<String, String>>,
     pub(crate) refresh_note: Option<&'static str>,
     usage: Option<Vec<PluginUsage>>,
@@ -343,7 +357,7 @@ impl ManagerModel {
     /// Whether an operation is in flight.
     #[must_use]
     pub const fn is_busy(&self) -> bool {
-        self.running.is_some() || self.editing
+        self.running.is_some() || self.editing.is_some()
     }
 
     /// The operation that ended last.

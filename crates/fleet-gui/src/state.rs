@@ -25,7 +25,7 @@ use crate::model::{
     Applied, CatalogRefetch, CatalogsShowing, EndpointDone, ExpandDefaults, HarnessCatalog,
     ImportFlow, ImportPhase, ImportRetry, InterruptedFilter, ManagerModel, McpServersModel, Model,
     NodeKey, PinPlace, PluginDone, PluginRequest, PluginTarget, PluginsModel, PrefsState,
-    ScanModel, SessionRow, SettingsModel, SettingsSection,
+    ScanModel, SessionRow, SettingsModel, SettingsSection, approval_subject,
 };
 use crate::perf::Perf;
 use crate::prefs::{Locks, Prefs};
@@ -1204,9 +1204,12 @@ impl AppState {
                                 .iter()
                                 .find(|row| row.key.scope == key.scope && row.key.id == key.id);
                             if current.map_or(page.next.is_none(), |row| row != staged) {
+                                let subject = approval_subject(staged);
+                                let time = crate::format::approval_time(crate::clock::now(cx));
                                 self.clear_approval_confirmation();
-                                let reason = "Approval changed. Check it again.";
-                                self.manager.approval_note = Some(Ok(reason.into()));
+                                let reason =
+                                    format!("{subject}, {time}: Approval changed. Check it again.");
+                                self.manager.approval_note = Some(Ok(reason));
                             }
                         }
                     }
@@ -1215,17 +1218,20 @@ impl AppState {
                     true
                 }
                 Update::ApprovalEdited(mut result) => {
-                    self.manager.editing = false;
-                    let change = self.manager.project_change.take();
-                    if let (Some(change), Ok(text)) = (change, &mut result) {
+                    let edited = self.manager.editing.take();
+                    if let (Some((subject, true)), Ok(text)) = (&edited, &mut result) {
                         let copies = text
                             .split_once(": session approvals: ")
                             .and_then(|(_, rest)| rest.split_once('.'))
                             .map_or("count unavailable", |(counts, _)| counts);
                         let time = crate::format::approval_time(crate::clock::now(cx));
                         *text = format!(
-                            "{change} was removed at {time}. Session copies at removal: {copies}. You can remove their approvals below."
+                            "{subject} was removed at {time}. Session copies at removal: {copies}. You can remove their approvals below."
                         );
+                    } else if let Some((subject, _)) = edited {
+                        let time = crate::format::approval_time(crate::clock::now(cx));
+                        let (Ok(text) | Err(text)) = &mut result;
+                        *text = format!("{subject}, {time}: {text}");
                     }
                     self.manager.approval_note = Some(result);
                     if self.plugins_page_open() {
@@ -2537,13 +2543,12 @@ impl AppState {
             return;
         }
         if !self.manager.is_busy() {
-            if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
-                let row = self.manager.disable.as_ref();
-                let scope = row.map_or("this project", |row| row.scope_label.as_str());
-                let change = format!("Approval for {} in {scope}", key.id);
-                self.manager.project_change = Some(change);
-            }
-            self.manager.editing = true;
+            let staged = self.manager.disable.as_ref().filter(|row| row.key == key);
+            let row = staged.or_else(|| self.manager.approval(&key));
+            let subject = row.map_or_else(|| format!("Approval for {}", key.id), approval_subject);
+            let project_removal =
+                action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_));
+            self.manager.editing = Some((subject, project_removal));
             self.manager.approval_note = None;
             self.send_command(Command::EditApproval(key, action), cx);
             cx.notify();
