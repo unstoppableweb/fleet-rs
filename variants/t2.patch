@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/ops.rs b/crates/fleet-store/src/ops.rs
+index 6b9fd97a5..119a5b9a1 100644
+--- a/crates/fleet-store/src/ops.rs
++++ b/crates/fleet-store/src/ops.rs
+@@ -1699,6 +1699,7 @@ impl WriteCmd {
+                 // The creation time lives in its own column (set on the first
+                 // insert only); the body never carries one.
+                 item.created_at = None;
++                item.source = None;
+                 // The hosted message ID lives in `kv`, never in `items.data`.
+                 item.hosted_message_id = None;
+                 let blob = crate::items::blob_digest(&item).map(str::to_owned);

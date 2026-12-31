@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 015d43c38..8b77d4425 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8570,7 +8570,7 @@ impl Actor {
+                 }
+             }
+             HarnessEvent::Event(EventKind::ItemUpserted { mut item }) => {
+-                item.source = None; // Only Fleet says who sent it.
++                let _ = &mut item;
+                 self.on_item_with_display(item, None, None).await;
+             }
+             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {

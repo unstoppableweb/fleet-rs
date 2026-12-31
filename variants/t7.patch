@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+index c2f3ca645..f08e8229c 100644
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -331,7 +331,7 @@ impl Actor {
+         for mut steer in std::mem::take(&mut self.open_steers) {
+             let lost = echo.is_none_or(|echo| echo == steer.echo);
+             if lost && steer.answered {
+-                let item = (ItemId::new(), steer.turn, steer.echo);
++                let item = (ItemId::new(), steer.turn, ItemId::new());
+                 Box::pin(self.tell_lost(item, Some(steer.text), code, said)).await;
+                 continue;
+             }
