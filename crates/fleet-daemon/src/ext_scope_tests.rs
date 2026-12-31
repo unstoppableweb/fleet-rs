@@ -5,7 +5,8 @@ use fleet_core::model::{HarnessKind, PermissionMode, ProjectSource};
 use fleet_core::plugins::{ExtensionMode, PluginEntry, PluginSource, SelectionRecord};
 use fleet_core::{ProjectId, SessionId, WorktreeId};
 use fleet_harness::{
-    EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec, fake::FakeDriver,
+    EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec, ToolHost, ToolOutput,
+    fake::FakeDriver,
 };
 use fleet_protocol::request::{ExtensionAction, RunExtension};
 use fleet_protocol::{ClientKind, CreateSession, ErrorCode};
@@ -1584,7 +1585,7 @@ async fn install_probe(rig: &Fixture) {
 const NATIVE: &str = "ext_probe__read";
 
 impl Fixture {
-    async fn reopen_host(&self) -> Arc<dyn fleet_harness::ToolHost> {
+    async fn reopen_host(&self) -> Arc<dyn ToolHost> {
         let sessions = &self.kernel.sessions;
         sessions.park(self.id).await.unwrap();
         sessions
@@ -1594,13 +1595,23 @@ impl Fixture {
         self.driver.host.lock().clone().unwrap()
     }
 
-    async fn native(&self) -> Arc<dyn fleet_harness::ToolHost> {
+    fn native_worker(&self) {
+        self.kernel
+            .queue()
+            .workers
+            .set(crate::ext_worker::tests::built())
+            .unwrap();
+    }
+
+    async fn native(&self) -> Arc<dyn ToolHost> {
         install_probe(self).await;
         let host = self.reopen_host().await;
         let tools = host.tools();
         let probe = tools.iter().find(|tool| tool.name == NATIVE).unwrap();
         assert_eq!(probe.description, "Return zero.");
         assert_eq!(probe.input_schema, json!({"type":"object"}));
+        self.native_worker();
+        assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
         host
     }
 
@@ -1610,9 +1621,28 @@ impl Fixture {
     }
 }
 
-async fn native_read(host: &dyn fleet_harness::ToolHost) -> fleet_harness::ToolOutput {
+async fn native_read(host: &Arc<dyn ToolHost>) -> ToolOutput {
     host.call(fleet_harness::ToolCallCtx::default(), NATIVE, json!({}))
         .await
+}
+
+async fn native_refused(host: &Arc<dyn ToolHost>) {
+    let expected = ToolOutput::error("Extension tool call refused.");
+    assert_eq!(native_read(host).await, expected);
+}
+
+async fn unlisted(host: &Arc<dyn ToolHost>) {
+    let tools = host.tools();
+    assert!(!tools.iter().any(|tool| tool.name == NATIVE));
+    let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let expected = format!(
+        "unknown tool `{NATIVE}`; the fleet tools are: {}",
+        names.join(", ")
+    );
+    let answer = native_read(host).await;
+    assert!(answer.is_error);
+    let error = serde_json::from_str::<Value>(&answer.text).unwrap();
+    assert_eq!(error["error"]["message"], expected);
 }
 
 #[tokio::test]
@@ -1622,67 +1652,72 @@ async fn native_only_the_current_open_can_call() {
     let rig = approved().await;
     let routes = rig.kernel.broker.routes();
     routes.set_endpoint("http://127.0.0.1:1/s/mcp");
-    let first = rig.driver.host.lock().clone().unwrap();
     let old = rig.native().await;
-    assert!(native_read(first.as_ref()).await.is_error);
     let host = rig.reopen_host().await;
-    assert!(native_read(old.as_ref()).await.is_error);
+    native_refused(&old).await;
+    assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
     let http = rig.driver.http.lock().clone().unwrap();
     let route = routes.resolve(&http.bearer).unwrap();
-    assert!(!route.tools().iter().any(|item| item.name == NATIVE));
-    assert!(native_read(route.as_ref()).await.is_error);
-    assert!(rig.kernel.queue().workers.get().is_none());
-    rig.kernel
-        .queue()
-        .workers
-        .set(crate::ext_worker::tests::built())
-        .unwrap();
-    assert_eq!(
-        native_read(host.as_ref()).await,
-        fleet_harness::ToolOutput::ok("0")
-    );
+    unlisted(&route).await;
     rig.remove_probe().await;
-    assert!(native_read(host.as_ref()).await.is_error);
+    native_refused(&host).await;
     enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
-    assert_eq!(
-        native_read(host.as_ref()).await,
-        fleet_harness::ToolOutput::ok("0")
-    );
+    assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
     rig.remove_probe().await;
-    assert!(
-        !rig.reopen_host()
-            .await
-            .tools()
-            .iter()
-            .any(|tool| tool.name == NATIVE)
+    let bare = rig.reopen_host().await;
+    enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
+    unlisted(&bare).await;
+    assert_eq!(
+        native_read(&rig.reopen_host().await).await,
+        ToolOutput::ok("0")
     );
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
-async fn native_rechecks_grant_modes_and_root() {
-    for mode in [
-        PermissionMode::Plan,
-        PermissionMode::Ask,
-        PermissionMode::AcceptEdits,
-    ] {
-        let rig = approved().await;
-        let host = rig.native().await;
-        rig.kernel
-            .sessions
-            .update_settings(
-                rig.id,
-                fleet_core::Change::Keep,
-                fleet_core::Change::Keep,
-                Some(mode),
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(native_read(host.as_ref()).await.is_error);
-        assert!(rig.kernel.queue().workers.get().is_none());
-        rig.kernel.shutdown().await;
-    }
+async fn native_plan() {
+    lower_mode(PermissionMode::Plan).await;
+}
+
+#[tokio::test]
+async fn native_ask() {
+    lower_mode(PermissionMode::Ask).await;
+}
+
+#[tokio::test]
+async fn native_accept_edits() {
+    lower_mode(PermissionMode::AcceptEdits).await;
+}
+
+async fn lower_mode(mode: PermissionMode) {
+    let rig = approved().await;
+    let host = rig.native().await;
+    rig.kernel
+        .sessions
+        .update_settings(
+            rig.id,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(mode),
+            None,
+        )
+        .await
+        .unwrap();
+    native_refused(&host).await;
+    unlisted(&rig.reopen_host().await).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_codex_has_only_the_base_tools() {
+    let rig = Fixture::approved(HarnessKind::Codex, PermissionMode::FullAccess, true).await;
+    install_probe(&rig).await;
+    unlisted(&rig.reopen_host().await).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_requires_local_input() {
     let rig = approved().await;
     let host = rig.native().await;
     rig.kernel
@@ -1690,22 +1725,28 @@ async fn native_rechecks_grant_modes_and_root() {
         .mark_external_root(rig.id)
         .await
         .unwrap();
-    let answer = native_read(host.as_ref()).await;
-    assert!(answer.is_error && answer.text.contains("outside input"));
-    rig.kernel.shutdown().await;
-    let rig = approved().await;
-    let host = rig.native().await;
-    GRANT_REMOVED.arm(rig.id);
-    assert!(native_read(host.as_ref()).await.is_error);
-    assert!(rig.kernel.queue().workers.get().is_none());
+    let refusal = ExtensionOutcome::Refused {
+        outside_input: true,
+    };
+    let expected = ToolOutput::error(refusal.error_note().unwrap().1);
+    assert_eq!(native_read(&host).await, expected);
+    unlisted(&rig.reopen_host().await).await;
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
-async fn native_requires_the_pinned_root_even_after_approval() {
+async fn native_requires_the_fleet_grant() {
     let rig = approved().await;
     let host = rig.native().await;
-    let plugins = &rig.kernel.deps.plugins;
+    GRANT_REMOVED.arm(rig.id);
+    native_refused(&host).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_requires_the_tools_grant() {
+    let rig = approved().await;
+    let host = rig.native().await;
     let mut record = rig.record().await;
     record
         .selection
@@ -1724,19 +1765,20 @@ async fn native_requires_the_pinned_root_even_after_approval() {
         })
         .await
         .unwrap();
-    assert!(native_read(host.as_ref()).await.is_error);
+    native_refused(&host).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_requires_the_pinned_root_even_after_approval() {
+    let rig = approved().await;
+    let host = rig.native().await;
+    let plugins = &rig.kernel.deps.plugins;
     fs::write(rig.dir.path().join("probe/extra.txt"), "changed").unwrap();
     plugins.update("probe").await.unwrap();
     enable_probe(&rig, &plugins.get("probe").await.unwrap()).await;
-    assert!(native_read(host.as_ref()).await.is_error);
-    assert!(
-        !rig.reopen_host()
-            .await
-            .tools()
-            .iter()
-            .any(|tool| tool.name == NATIVE)
-    );
-    assert!(rig.kernel.queue().workers.get().is_none());
+    native_refused(&host).await;
+    unlisted(&rig.reopen_host().await).await;
     rig.kernel.shutdown().await;
 }
 
@@ -4334,6 +4376,7 @@ async fn a_switch_alone_starts_nothing() {
 #[tokio::test]
 async fn a_pending_copy_is_refused_until_idle() {
     let rig = Fixture::new(HarnessKind::Claude).await;
+    rig.native_worker();
     let (project, worktree) = rig.project().await;
     let probe = install_unapproved_probe(&rig).await;
     let patch = json!({"enable":["probe"],"extensions":[{
@@ -4366,18 +4409,18 @@ async fn a_pending_copy_is_refused_until_idle() {
         );
         let host = rig.driver.host.lock().clone().unwrap();
         assert!(host.tools().iter().any(|tool| tool.name == NATIVE));
-        assert!(native_read(host.as_ref()).await.is_error);
-        assert!(rig.kernel.queue().workers.get().is_none());
+        native_refused(&host).await;
         let denied = refused(rig.call(&rig.ctx()).await);
         publish.send(()).unwrap();
-        denied
+        (denied, host)
     };
     let create = rig.create(
         HarnessKind::Claude,
         PermissionMode::FullAccess,
         Some(worktree),
     );
-    let ((), denied) = tokio::join!(Box::pin(create), Box::pin(check));
+    let ((), (denied, host)) = tokio::join!(Box::pin(create), Box::pin(check));
+    assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
     rig.call(&rig.ctx()).await.unwrap();
     rig.kernel.shutdown().await;
     assert!(denied);

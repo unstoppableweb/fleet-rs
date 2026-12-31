@@ -2192,7 +2192,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
 
 ## Delegation (agents starting agents)
 
-Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
+The daemon supplies eleven base tools for sessions with a Fleet tool grant (`fleet_delegate`,
 `fleet_delegate_output`, `fleet_delegates`, `fleet_delegate_message`,
 `fleet_delegate_stop`, `fleet_send_message`, `fleet_sessions`, `fleet_get_base_branch`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`

@@ -699,6 +699,14 @@ async fn open_session_inner(
         if plugins.probe_enabled
             && session.permission_mode == fleet_core::model::PermissionMode::FullAccess
             && let Some(tools) = &mut grant.tools
+            && matches!(
+                env.deps
+                    .canopy
+                    .remote_control()
+                    .is_external_root(session.root)
+                    .await,
+                Ok(false)
+            )
             && let Some(host) = env
                 .deps
                 .extension_host(session.id, credential_generation, &tools.host)

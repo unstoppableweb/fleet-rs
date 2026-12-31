@@ -12629,10 +12629,11 @@ one caller kind to one session ID, process identity and live generation.
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
-At open, the full-access Claude host adds `ext_probe__read` from the verified
-manifest. A pending copy can supply the description but cannot authorize a call.
-The list stays fixed until reopen. Withdrawal blocks calls immediately.
-A new approval of the same pinned content with tool access permits the next call.
+At open, the full-access Claude host lists `ext_probe__read` from the verified
+manifest only for a known local root. A pending copy gives no right to call.
+Each call checks current rights. Withdrawal blocks calls immediately. Approval
+of the same pinned content with tool access restores a listed tool. A tool
+absent at open stays unknown until reopen.
 For native replies, check release at handoff to the adapter, not at its later
 write. Record the handoff as delivery with caller `native`.
 

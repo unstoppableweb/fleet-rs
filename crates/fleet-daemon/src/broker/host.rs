@@ -158,10 +158,12 @@ mod native {
                 })
                 .await
             {
-                Ok(()) => answer,
+                Ok(()) => {
+                    audit.delivered(&answer);
+                    answer
+                }
                 Err(error) => error,
             };
-            audit.delivered(&answer);
             match answer {
                 ExtensionOutcome::Result { text, is_error, .. } => ToolOutput { text, is_error },
                 error => ToolOutput::error(
