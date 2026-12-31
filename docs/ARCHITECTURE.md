@@ -2753,7 +2753,10 @@ approval.
   message's turn has started, without offering it again first (a client
   following that turn never mistakes the old plan for it; if the message
   fails to start, the plan is offered again); nothing is cleared before the
-  message is taken, so a failed send loses neither. While a session is
+  message is taken, so a failed send loses neither. An agent's first feedback
+  goes the way of an implement instead: the session opens, offers the plan
+  again and takes the answer. With a pending handoff it is sent as a message,
+  which applies the handoff. While a session is
   ending, its kept plan stays listed by the live entry until the entry is
   gone, so a read in between never misses it.
 - **Implement** (an offered allowing option), all in the session actor, so a
