@@ -53,7 +53,8 @@ use fleet_store::broker_delivery::{
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
-    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome, REFUSED,
+    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_NOT_STARTED,
+    DAEMON_RESTARTED_WAITING, Outcome, REFUSED,
 };
 use super::state::{
     Away, Continuation, GrantedJob, Guard, Job, Key, Life, Mail, NoticeEntry, Notices, State,
@@ -126,13 +127,21 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
     e.status == DelegationStatus::Stopped
         && (because(e, DAEMON_RESTARTED_WAITING)
             || because(e, DAEMON_RESTARTED_AGAIN)
-            || because(e, DAEMON_RESTARTED_ENDED))
+            || because(e, DAEMON_RESTARTED_ENDED)
+            || because(e, DAEMON_RESTARTED_NOT_STARTED))
 }
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
     if let Some((told, _)) = &e.told {
         return told.clone();
+    }
+    if restarted(e) && because(e, DAEMON_RESTARTED_NOT_STARTED) {
+        return format!(
+            "delegate {} ({}) did not start: the daemon restarted while it waited. \
+             Start it again with fleet_delegate if you still need it",
+            e.title, e.child
+        );
     }
     let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
         format!(
@@ -229,7 +238,7 @@ pub(super) fn notice_text(entries: &[NoticeEntry]) -> String {
             let interrupted = many.iter().filter(|e| restarted(e)).count();
             let mut s = if interrupted == many.len() {
                 format!(
-                    "The daemon restarted; {} delegates were interrupted before they finished:",
+                    "The daemon restarted; {} delegates did not finish:",
                     many.len()
                 )
             } else if many.iter().any(|e| e.told.is_some()) {
@@ -1036,7 +1045,10 @@ impl Inner {
                     let lines = entries.iter().filter(|e| e.told.is_some());
                     n.park_lines = lines.cloned().collect();
                     // A second steer could end without an echo, too: a repeat waits for a turn.
-                    let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
+                    // So does a delegate without a session, which the store refuses in a steer.
+                    let repeat = |e: &mut NoticeEntry| {
+                        steer.is_some() && (e.retried || because(e, DAEMON_RESTARTED_NOT_STARTED))
+                    };
                     n.restore(entries.extract_if(.., repeat).collect());
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
@@ -2726,7 +2738,7 @@ mod tests {
         let done = entry("other", DelegationStatus::Completed, 1);
         let text = notice_text(&[e.clone(), e.clone()]);
         assert!(
-            text.starts_with("The daemon restarted; 2 delegates were interrupted"),
+            text.starts_with("The daemon restarted; 2 delegates did not finish:"),
             "{text}"
         );
         let cut = e.clone();

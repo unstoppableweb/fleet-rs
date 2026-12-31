@@ -209,6 +209,29 @@ pub(super) fn settle_rowless(conn: &Connection, record: &Delegation, data: &str)
         data,
         record.updated_at.as_millis(),
     ])?;
+    report_not_started(conn, record.child)
+}
+
+/// The report of a delegate that a restart ended before it had a session, which is proved here, in
+/// the transaction that ends it. While Fleet runs, a line tells its parent. It has no operation,
+/// because the pending record is its receipt.
+pub(super) fn report_not_started(conn: &Connection, child: SessionId) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO broker_delivery_generations
+            (parent_id, child_id, generation, state, data, report)
+         SELECT parent_id, child_id, data ->> '$.generation', 'settled',
+                json_set(data, '$.results', json_array(json_object(
+                    'generation', data ->> '$.generation', 'status', data ->> '$.status',
+                    'reason', 'daemon_restarted_not_started',
+                    'finished_at', data ->> '$.updated_at'))), 1
+         FROM (SELECT parent_id, child_id, data FROM delegations
+               UNION ALL SELECT parent_id, child_id, data FROM broker_delivery_terminal_launches)
+         WHERE child_id = ?1 AND data ->> '$.reason' = 'daemon_restarted'
+           AND parent_id IN (SELECT id FROM sessions)
+           AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
+         ON CONFLICT DO NOTHING",
+    )?
+    .execute([child.as_bytes()])?;
     Ok(())
 }
 
