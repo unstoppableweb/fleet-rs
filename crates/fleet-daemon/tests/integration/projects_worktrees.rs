@@ -3769,7 +3769,7 @@ async fn boot_retries_unreadable_owned_registrations() -> TestResult {
         Ok(admin)
     };
     let admins = [hide(&first)?, hide(&second)?];
-    let (kernel, _paths, _tmp) = restart(env).await?;
+    let (kernel, paths, _tmp) = restart(env).await?;
     tokio::time::pause();
     let service = &kernel.worktrees;
     let started = Instant::now();
@@ -3777,9 +3777,19 @@ async fn boot_retries_unreadable_owned_registrations() -> TestResult {
         assert!(started.elapsed() < WAIT, "initial scans");
         tokio::task::yield_now().await;
     }
+    let mut idle = std::pin::pin!(service.wait_for_status_idle());
+    while futures::poll!(&mut idle).is_pending() {
+        assert!(started.elapsed() < WAIT, "startup scans idle");
+        tokio::task::yield_now().await;
+    }
+    assert!(fake(&paths).delivered(&project.mirror_path));
     for (admin, row, seconds) in [(&admins[0], first, 6), (&admins[1], second, 25)] {
         assert!(!service.observe_checkout(row.id, || {}).await);
         std::fs::rename(admin.join("saved"), admin.join("gitdir"))?;
+        assert_eq!(service.indexed_admin(row.id).await?, None);
+        std::fs::write(row.path.join("staged.txt"), "s")?;
+        git(&row.path, &["add", "staged.txt"])?;
+        assert_eq!(service.status(row.id).unwrap().staged, 0);
         tokio::time::advance(Duration::from_secs(seconds)).await;
         let started = Instant::now();
         while !service.observe_checkout(row.id, || {}).await {
@@ -3787,6 +3797,10 @@ async fn boot_retries_unreadable_owned_registrations() -> TestResult {
                 started.elapsed() < Duration::from_secs(10),
                 "retry {seconds}"
             );
+            tokio::task::yield_now().await;
+        }
+        while service.status(row.id).is_none_or(|s| s.staged != 1) {
+            assert!(started.elapsed() < WAIT, "retry did not find staged file");
             tokio::task::yield_now().await;
         }
     }

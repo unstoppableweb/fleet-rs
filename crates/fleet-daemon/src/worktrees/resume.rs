@@ -508,7 +508,17 @@ impl Inner {
                 delays.next();
                 for (id, mut rows) in groups {
                     rows.retain(|row| row.state == WorktreeState::Ready);
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let mut targets: Vec<_> = rows.iter().map(|r| (r.id, r.path.clone())).collect();
                     self.restore_admins(id, rows).await;
+                    targets.retain(|(id, _)| {
+                        let st = self.state.read();
+                        st.get(*id)
+                            .is_some_and(|e| e.admin.is_some() && e.fingerprint.is_none())
+                    });
+                    self.mark_group("unverified", 0, targets);
                 }
             }
         };
