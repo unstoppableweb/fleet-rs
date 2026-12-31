@@ -3851,6 +3851,26 @@ async fn repository_sources_are_added_updated_and_leave_no_clone_behind() {
     );
 }
 
+/// A plugin from before the refusal: its stored address still goes to Git.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_does_not_refuse_a_stored_address_with_a_key() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let source = path_source(&codeword_dir("claude"));
+    let (mut entry, _) = plugins.add(source).await.unwrap();
+    entry.source = PluginSource::Git {
+        url: "http://u:made-up-key@127.0.0.1:1/r".into(),
+        rev: None,
+        subdir: None,
+    };
+    let row = fleet_store::WriteCmd::UpsertPlugin(entry);
+    rig.kernel.deps.store.write(row).await.unwrap();
+    let text = plugins.update(CODEWORD).await.unwrap_err().message;
+    let shown = "cloning http://***@127.0.0.1:1/r: ";
+    assert!(text.contains(shown), "{text}");
+    assert!(!text.contains("made-up-key"), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_marketplace_repository_is_previewed_added_and_updated_through_its_subdirectory() {
     let rig = rig().await;

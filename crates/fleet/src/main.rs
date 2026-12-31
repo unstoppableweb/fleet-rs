@@ -241,6 +241,10 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     }
     let own = error.downcast_ref::<ProtoError>();
     let mut message = own.map_or_else(|| format!("{error:#}"), |e| e.message.clone());
+    // Only a shell keeps what was typed.
+    if message.contains(fleet_core::address::HOLDS_KEY) {
+        message.push_str(". If you typed a key, replace it: your shell history can hold it");
+    }
     let code = match client_error {
         Some(fleet_client::ClientError::Daemon(e)) => e.code,
         Some(fleet_client::ClientError::Timeout { method, .. })
@@ -286,6 +290,16 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::refusal;
+
+    #[test]
+    fn a_refused_address_names_the_shell_history() {
+        let refused = ProtoError::new(ErrorCode::InvalidRequest, fleet_core::address::HOLDS_KEY);
+        let error = anyhow::Error::new(fleet_client::ClientError::Daemon(refused));
+        for json in [false, true] {
+            let (_, text) = super::report(&error, json, false);
+            assert!(text.unwrap().contains("your shell history can hold it"));
+        }
+    }
 
     #[test]
     fn broken_pipe_in_client_error_reports_the_reason() {
