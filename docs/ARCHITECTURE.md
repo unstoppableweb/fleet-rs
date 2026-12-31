@@ -11596,9 +11596,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
     (status `stopped` for interrupted turns), `daemon_restarted_again` for a turn
     that was itself a restart continuation, or `daemon_restarted_waiting` for
-    one that waited with no turn of its own; a child that could not
-    start `launch_failed: …`. While Fleet stops, `launch_failed` is no reason for the
-    end of a session: a delegate whose first input was accepted settles
+    one that waited with no turn of its own (the report alone can say
+    `daemon_restarted_not_started` or `daemon_restarted_left`, see below); a child
+    that could not start `launch_failed: …`. While Fleet stops, `launch_failed` is
+    no reason for the end of a session: a delegate whose first input was accepted settles
     `daemon_restarted`, and one without it stays open for the next start (see
     "Before the first task"). The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
@@ -11641,7 +11642,28 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     takes `mid_turn` off the interruption record, so no recovery, also not a manual
     one, continues it without a task. Its session stays as the stop left it. If the
     store accepted the input, the delegate was interrupted, also if its agent never
-    got it. An older start settled such a run without this word.
+    got it. An older start settled such a run without this word. If it is sure that
+    the agent never got the input of its last turn, a stop does not mark that turn as
+    cut, so recovery does not continue the delegate. If Fleet is not sure, or if the
+    agent worked in a turn of its own, the stop marks it as before.
+    *Who tells the parent.* Before recovery changes a session, the start writes for
+    each cut run who tells its parent: the recovery, or the report
+    (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
+    row of the delegate still owes a turn: its state is a running turn, or its
+    `interrupted` record has `mid_turn` and not `continued`. In each other case the
+    result gets the word `daemon_restarted_left`, and the report is news. This covers
+    an input that was accepted and not sent, a start of which the agent gave no sign, a
+    turn that was over before its end was stored, and a follow-up with a slot and no
+    input. If the session was stopped meanwhile, the text says that it has ended. The
+    pass reads only unread reports from after the last recorded start, so an update
+    wakes no tab for old losses. If the pass fails, Fleet starts and writes one log
+    line; it records no start time, so the next start does the pass again, and until
+    then such a report waits for the next turn of the tab. Known limits: if a person
+    stops the delegate before its tab opens, the tab still gets this turn. If no start
+    time was recorded, because the pass or the end of a run failed, the next start uses
+    the older time: a delegate that went on meanwhile can then give its tab one turn too
+    many, or old advice for its first run. A follow-up that still waited in the queue
+    gives no report (see "Held follow-up at restart").
     Recovery also ends every other open wait, because no run in memory would
     hear the reports it waits for. The waited-for delegates are not stopped, and
     their reports lead the next turn that its parent or a person starts. The
@@ -11649,8 +11671,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
     that was idle at the restart gets one turn for these reports, for a
-    `daemon_restarted_again`, and for a restart report whose delegate session
-    has ended (`Stopped` or `Failed`) and cannot be continued automatically.
+    `daemon_restarted_again`, for a `daemon_restarted_left`, and for a restart
+    report whose delegate session has ended (`Stopped` or `Failed`) and cannot be
+    continued automatically.
     The report of a delegate that recovery should continue waits as
     `Hold::UntilRecovered`. When the hold of the start ends, it is news if Fleet
     gave up on the delegate (`SessionManager::gave_up`): its row has an open

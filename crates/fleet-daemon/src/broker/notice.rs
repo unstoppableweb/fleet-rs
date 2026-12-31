@@ -53,8 +53,8 @@ use fleet_store::broker_delivery::{
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
-    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_NOT_STARTED,
-    DAEMON_RESTARTED_WAITING, Outcome, REFUSED,
+    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_LEFT,
+    DAEMON_RESTARTED_NOT_STARTED, DAEMON_RESTARTED_WAITING, Outcome, REFUSED,
 };
 use super::state::{
     Away, Continuation, GrantedJob, Guard, Job, Key, Life, Mail, NoticeEntry, Notices, State,
@@ -121,13 +121,14 @@ pub(super) fn because(e: &NoticeEntry, word: &str) -> bool {
 }
 
 /// Whether recovery does not continue it: it waited, with no turn of its own,
-/// this restart cut the turn that the last one had continued, or its session
-/// has ended.
+/// this restart cut the turn that the last one had continued, its row owed no
+/// turn, or its session has ended.
 pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
     e.status == DelegationStatus::Stopped
         && (because(e, DAEMON_RESTARTED_WAITING)
             || because(e, DAEMON_RESTARTED_AGAIN)
             || because(e, DAEMON_RESTARTED_ENDED)
+            || because(e, DAEMON_RESTARTED_LEFT)
             || because(e, DAEMON_RESTARTED_NOT_STARTED))
 }
 

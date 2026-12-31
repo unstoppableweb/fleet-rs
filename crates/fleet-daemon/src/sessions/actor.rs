@@ -1515,6 +1515,8 @@ pub(super) struct Actor {
     riders: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
+    /// The last turn whose input the agent surely never got, if it had no turn of its own then.
+    unsent: Option<TurnId>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1839,6 +1841,7 @@ impl Actor {
             writer: None,
             riders: None,
             refused_input: None,
+            unsent: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -5592,6 +5595,7 @@ impl Actor {
     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
         let writer_owned = self.owns_committed_turn(turn);
         self.refused_input = Some(error.clone());
+        self.unsent = self.provider_turn.is_none().then_some(turn);
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,
@@ -8175,10 +8179,12 @@ impl Actor {
             .last_turn
             .as_ref()
             .map(|turn| turn.turn);
+        // The agent never got the last turn, so the stop cuts nothing.
+        let unsent = self.unsent.is_some() && active_turn.or(last_turn) == self.unsent;
         let record = Interruption {
             at: Timestamp::now(),
             cause: InterruptionCause::Shutdown,
-            mid_turn: shutdown_mid_turn || self.is_busy(),
+            mid_turn: !unsent && (shutdown_mid_turn || self.is_busy()),
             cancelled_approvals: 0,
             // The last-turn fallback covers a continuation that ended in the
             // race with shutdown; a turn the harness started on its own after

@@ -328,6 +328,8 @@ pub enum Write {
     DiscardHeldFollowup(Uuid),
     RecoverHeldFollowup(Uuid),
     FailHeldFollowup(Uuid),
+    /// Marks the reports of cut runs that recovery does not continue (`cutover::tell_left`).
+    TellLeft(Timestamp),
     DeleteOwnedSession {
         operation: Uuid,
         session: SessionId,
@@ -1148,6 +1150,10 @@ impl Prepared {
                         .prepare(Timestamp::now())?
                         .apply(conn, seqs, close_deadline, delivery);
                 }
+            }
+            Write::TellLeft(since) => {
+                require_active(conn)?;
+                cutover::tell_left(conn, *since)?;
             }
             Write::DeleteOwnedSession {
                 operation,

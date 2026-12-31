@@ -4120,7 +4120,9 @@ async fn a_start_ends_the_run_of_a_delegate_whose_process_no_list_names() {
         if ended {
             assert_eq!(run.state, GenerationState::Settled);
             assert_eq!(run.record.reason.as_deref(), Some("daemon_restarted"));
-            assert_eq!(run.record.results[1].reason, run.record.reason);
+            // Its agent showed no turn, so recovery does not continue it.
+            let word = run.record.results[1].reason.as_deref();
+            assert_eq!(word, Some("daemon_restarted_left"));
             let told = run.report || run.accepted_by.is_some();
             assert!(told, "the parent hears of it");
         } else {
@@ -27869,7 +27871,8 @@ async fn restart_during_delegate_retry_wait_reports_failure_to_parent() {
     rig.kernel.worktrees.wait_ready().await.unwrap();
     rig.resume(parent).await;
     rig.person_writes(parent, "what happened?").await;
-    assert_retry_report(&rig, parent, child, DelegationStatus::Failed, "failed").await;
+    let failed = "failed (daemon_restarted);";
+    assert_retry_report(&rig, parent, child, DelegationStatus::Failed, failed).await;
     assert!(rig.inner().deliver_now(parent).await.is_none());
     rig.kernel.shutdown().await;
 }
@@ -37982,6 +37985,115 @@ async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
             rig.kernel.shutdown().await;
         })
         .await;
+    }
+}
+
+/// Fleet crashes when a delegate has a run, but no turn that recovery can continue: its input is
+/// saved and not sent, its slot has no input yet, or its turn is over and the end is not stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
+    for case in ["first task", "follow-up", "turn over"] {
+        let (mut rig, _) = retry_rig(1).await;
+        let tab = rig.root().await;
+        let first = rig.long_delegate(tab).await;
+        let mut child = first;
+        if case == "first task" {
+            let ask = json!({"prompt": "x", "agent": LONG});
+            let out = rig.tool(tab, "fleet_delegate", ask).await;
+            child = out["delegate"].as_str().unwrap().parse().unwrap();
+        }
+        let (reached, go_on) = match case {
+            "first task" => rig.kernel.sessions.dispatch_pause().arm(child),
+            "follow-up" => rig.kernel.sessions.before_owned_input_commit().arm(child),
+            _ => rig.inner().gates.turn.arm(child),
+        };
+        rig.kernel.sessions.interrupt(first).await.unwrap();
+        if case == "follow-up" {
+            settled_record(&rig, tab, first).await;
+            follow_up(&rig, tab, first, "go on").await;
+        }
+        reached.await.unwrap();
+        let copy = TempDir::new().unwrap();
+        // The first poll makes the cut, and only then the old Fleet goes on.
+        tokio::join!(biased; Box::pin(next_daemon(&mut rig, Some(&copy))), async { drop(go_on) });
+        Box::pin(told_once(rig, tab, child, "was interrupted before")).await;
+    }
+}
+
+/// Fleet crashes again before `tab` has its turn. Then it gets one turn with one `line` about
+/// `child`, and the next start adds nothing.
+async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
+    rig.wait_state(tab, &SessionState::Idle).await;
+    short_notices(&mut rig);
+    let copy = TempDir::new().unwrap();
+    Box::pin(next_daemon(&mut rig, Some(&copy))).await;
+    rig.kernel.release_startup_wakes().await;
+    let told = turn_texts(&rig, tab, 1).await;
+    let line = format!("({child}) {line}");
+    assert_eq!(told[0].matches(&line).count(), 1, "{line}: {told:?}");
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    assert_eq!(turn_texts(&rig, tab, 1).await, told);
+    rig.kernel.shutdown().await;
+}
+
+/// Fleet stops while a task is on its way. The program refuses it, its answer is lost, or it takes
+/// the task and shows no turn, as an ACP agent. Recovery sends the delegate nothing. It continues a
+/// later turn, whose start was not refused, and a turn that the agent started itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
+    for case in ["refused", "lost", "silent", "later turn", "own turn"] {
+        let (mut rig, mut attempts) = retry_rig(2).await;
+        // Without a fork there is no checkpoint, as with Codex.
+        rig.probe.no_fork.store(case != "silent", Ordering::Relaxed);
+        rig.probe.refused_start.get_or_init(Arc::default);
+        let tab = rig.root().await;
+        let ask = json!({"prompt": "x", "agent": format!("{LONG},dispatch_gate=1,local_ack=1")});
+        let (host, ctx) = (rig.kernel.broker.tool_host(tab), ToolCallCtx::default());
+        let (launched, _) = rig.inner().gates.launched.arm(tab);
+        tokio::spawn(async move { host.call(ctx, "fleet_delegate", ask).await });
+        let mut start = retry_dispatch(&mut attempts).await;
+        let child = start.session;
+        if case == "own turn" {
+            let (turn, provenance) = (TurnId::new(), fleet_core::event::Provenance::System);
+            let own = fleet_core::EventKind::TurnStarted { turn, provenance };
+            let (seen, _) = crate::sessions::BEFORE_FENCE_WRITE.arm(child);
+            rig.probe.sink(child).emit(own).await.unwrap();
+            seen.await.unwrap();
+        }
+        if case == "later turn" {
+            start.reply.send(Err(HarnessError::Busy)).unwrap();
+            start = retry_dispatch(&mut attempts).await;
+            start.reply.send(Err(HarnessError::Busy)).unwrap();
+            settled_record(&rig, tab, child).await;
+            follow_up(&rig, tab, child, "go on").await;
+            start = retry_dispatch(&mut attempts).await;
+        }
+        let (answer, end) = match case {
+            "refused" | "own turn" => (Err(HarnessError::Busy), "its session is kept"),
+            "lost" => (Err(HarnessError::Closed), "its session has ended"),
+            _ => (Ok(()), "its session is kept"),
+        };
+        // The stop looks at all sessions, and only then it closes the tab. It waits for the launch.
+        let (closing, close) = rig.kernel.sessions.close_started_gate().arm(tab);
+        let answered = async {
+            closing.await.unwrap();
+            start.reply.send(answer).unwrap();
+            launched.await.unwrap();
+            drop(close);
+        };
+        tokio::join!(Box::pin(next_daemon(&mut rig, None)), answered);
+        if case.ends_with("turn") {
+            let sent = dispatch_text(&retry_dispatch(&mut attempts).await);
+            assert!(sent.contains(crate::sessions::RESTART_CONTINUATION));
+            rig.kernel.shutdown().await;
+            continue;
+        }
+        let cut = format!("was interrupted before it finished: the daemon restarted; {end}");
+        tokio::select! {
+            sent = attempts.recv() => panic!("{case}: it got {}", dispatch_text(&sent.unwrap())),
+            () = Box::pin(told_once(rig, tab, child, &cut)) => {}
+        }
     }
 }
 

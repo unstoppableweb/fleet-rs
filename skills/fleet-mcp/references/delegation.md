@@ -78,7 +78,12 @@ cannot grant consent or change an extension mode.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
-   continue it. When a restarted delegate's session has ended (for example, an agent that
+   continue it. In `fleet_delegate_output`, `daemon_restarted_left` means that the restart cut
+   the run at a moment that Fleet does not continue by itself, for example before the agent
+   showed a turn. Its notice starts your turn if you were idle. Read what it did, and send it a
+   message to continue it if its session is kept. In rare cases, after an error at the start of
+   Fleet, such a notice can come for a run that went on: look at `fleet_delegates` first.
+   When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
    `fleet_delegate_message`. If you were idle and Fleet could not continue a delegate, its
    notice starts your turn. When the notice says that a delegate did not start, it never
@@ -534,7 +539,9 @@ descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying a
 help. A settled delegation carries a `reason` such as `stopped_by_parent`,
 `ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_again`,
 `daemon_restarted_waiting` or
-`launch_failed: ...`.
+`launch_failed: ...`. After a restart, `fleet_delegate_output` can also give
+`daemon_restarted_left` or `daemon_restarted_not_started` for a delegate that
+`fleet_delegates` lists with `daemon_restarted`.
 
 ## Patterns
 
