@@ -2014,8 +2014,8 @@ daemon restart without a persisted counter or deleted-child records.
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
     of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
-    There is also no notice after a panic of the actor, or when Fleet stops while the create
-    restarts the agent and the agent ends at that moment.
+    There is also no notice after a panic of the actor. There can be none when Fleet stops while
+    the create restarts the agent and the agent ends at that moment.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
@@ -2567,7 +2567,8 @@ remain unknown. Process-local result indices reject duplicate delivery. Late res
 abandoned Claude turns persist the baseline without ending another turn. These
 native estimates exclude helper calls outside the query pipeline. Mixed models
 remain unknown. Effort is the selected main-loop effort when the reported model
-matches the selected model. Codex computes per-turn differences from
+matches the selected model. The `initialize` answer of the running process gives the
+full name of a model that is selected by a short name, or by none. Codex computes per-turn differences from
 native cumulative counters. It suppresses duplicate snapshots, rejects stale
 turn reports while advancing the cumulative baseline, and uses the latest response after a native counter reset or on
 the first report after resume. Its session actor captures resolved model and
@@ -2580,6 +2581,7 @@ Unacknowledged model or effort changes make both attribution fields unknown.
 After an unsuccessful setting request, including a selection during session
 open, attribution stays unknown until the session restarts and obtains
 authoritative settings.
+When an endpoint renames the selected model, the session actor compares the name that Fleet sent.
 It reads prompt-response usage and retains context size from `usage_update`. A context-only update does not imply measured zero tokens.
 ACP output remains the native output count, even when thought usage is absent.
 
@@ -5570,6 +5572,12 @@ updates instead:
   Non-file URLs require a host immediately after `://`; extra leading slashes
   are refused so curl cannot interpret a hidden authority differently.
   SSH usernames alone are allowed; authentication uses credential helpers / SSH agents.
+  Every answer and event of the daemon shows an address without its password, query and
+  fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
+  `***` stands for the hidden part. With an `@` only after the host,
+  the scheme alone stays (`https://***`): that text can be a path or a key.
+  The store and the mirror's `remote.origin.url` keep the
+  full address, and all comparisons use that one. An address with `***` is refused as input.
   The seed's URL/known-HEAD shortcut
   is insufficient here: even matching URL text must not bypass history validation.
   Refusal leaves the mirror's config and refs untouched. Local file URLs are vetted

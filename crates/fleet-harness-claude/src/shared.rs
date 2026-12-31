@@ -141,6 +141,9 @@ pub(crate) struct Shared {
     /// an `AskUserQuestion` answer may say how a question went unanswered.
     pub(crate) ask_unanswered: AtomicBool,
     pub(crate) supports_composed: Mutex<Option<bool>>,
+    /// The full name behind each name `--model` accepts, from this process's
+    /// `initialize` answer.
+    pub(crate) resolved: Mutex<HashMap<String, String>>,
     /// `HarnessEvent::Exited` was (or is being) sent.
     exited: AtomicBool,
     /// What the adapter knows of the last `/compact` it sent (review re-check,
@@ -188,6 +191,7 @@ impl Shared {
             background: AtomicBool::new(false),
             ask_unanswered: AtomicBool::new(false),
             supports_composed: Mutex::new(None),
+            resolved: Mutex::default(),
             exited: AtomicBool::new(false),
             compaction: Mutex::new(CompactionState::None),
             tail_pending: AtomicBool::new(false),

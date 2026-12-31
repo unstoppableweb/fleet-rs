@@ -18,7 +18,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::diffstat::{
     CommittedCache, DiffBase, DiffCache, DiffInputs, UncommittedCache, parse_shortstat,
 };
-use crate::error::GitError;
+use crate::error::{GitError, redact, stderr_excerpt};
 use crate::parse::{
     TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, path_from_bytes, status_paths,
 };
@@ -109,9 +109,7 @@ pub async fn refuse_ignored_files(
     let out = out.map_err(|e| failed(e.to_string()))?;
     // 0: some are ignored. 1: none is.
     if !matches!(out.code, 0 | 1) {
-        return Err(failed(
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ));
+        return Err(failed(stderr_excerpt(&out.stderr)));
     }
     let names = out.stdout.split(|byte| *byte == 0);
     let names = names.filter_map(|name| name.strip_prefix(b"./"));
@@ -489,7 +487,7 @@ async fn status_snapshot(
             Some(("warning", why)) => why.starts_with("could not open directory"),
             found => found.is_some_and(|(path, _)| path != "hint"),
         };
-        let errors = String::from_utf8_lossy(&out.stderr);
+        let errors = redact(&String::from_utf8_lossy(&out.stderr));
         let line = errors.lines().find(unread);
         let line = line.map(|line| format!("Git cannot read a folder or a file in it: {line}"));
         // The rest of a text that was cut can name one.

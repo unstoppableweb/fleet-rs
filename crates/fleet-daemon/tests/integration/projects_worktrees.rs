@@ -3771,6 +3771,62 @@ async fn a_change_right_after_a_restart_is_reported_for_owned_worktrees() -> Tes
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_indexes_good_worktrees_beside_fifo_and_oversized_gitdirs() -> TestResult {
+    use fleet_daemon::server::{Server, ServerOptions};
+    use rustix::fs::{Mode, OFlags};
+    use tokio::time::timeout;
+
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let good = env.create_wt(project.id).await?.worktree;
+    let bad = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&bad.path, &["rev-parse", "--absolute-git-dir"])?);
+    let stale = project.mirror_path.join("worktrees/stale");
+    std::fs::create_dir(&stale)?;
+    std::fs::rename(admin.join("gitdir"), stale.join("gitdir"))?;
+    let oversized = format!("{}/.git\n{}", bad.path.display(), "\n".repeat(32768));
+    std::fs::write(admin.join("gitdir"), oversized)?;
+    let extra = project.mirror_path.join("worktrees/extra");
+    std::fs::create_dir(&extra)?;
+    let fifo = extra.join("gitdir");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+
+    let (kernel, paths, _tmp) = restart(env).await?;
+    let server = Server::bind(kernel.clone(), ServerOptions::default()).await?;
+    let stop = server.stop_token();
+    let serving = tokio::spawn(server.run());
+    let probe = async {
+        let client = fleet_client::Client::connect_with(
+            &fleet_client::Paths::new(&paths.home),
+            &fleet_client::ConnectOptions::default(),
+        )
+        .await?;
+        client.ping().await?;
+        let indexed = kernel.worktrees.indexed_admin(good.id).await?;
+        let usable = kernel.worktrees.observe_checkout(good.id, || {}).await;
+        let refused = kernel.worktrees.indexed_admin(bad.id).await?;
+        let fifo = fleet_git::worktree::path_for_admin(&project.mirror_path, "extra").await;
+        Ok::<_, Box<dyn std::error::Error>>((indexed, usable, refused, fifo))
+    };
+    let result = timeout(WAIT, probe).await;
+    if !matches!(result, Ok(Ok(_))) {
+        drop(rustix::fs::open(
+            &fifo,
+            OFlags::RDWR | OFlags::NONBLOCK,
+            Mode::empty(),
+        ));
+    }
+    stop.cancel();
+    timeout(WAIT, serving).await???;
+    let (indexed, usable, refused, fifo) = result.expect("worktree index waited on a FIFO")?;
+    assert!(indexed.is_some() && usable);
+    assert!(fifo.is_err());
+    assert_eq!(refused, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listing() -> TestResult {
     let env = Env::new().await?;
@@ -5679,10 +5735,45 @@ async fn a_key_in_the_address_is_in_no_name_and_no_refusal() -> TestResult {
     let env = Env::new().await?;
     let s = env.seeded()?;
     let url = "http://127.0.0.1:1/o/r.git?token=made-up-key";
+    let mut sub = env.subscribe()?;
     git(&s.seed, &["remote", "set-url", "origin", url])?;
     let project = env.add_seeded(url, &s.seed, false).await?;
     assert_eq!(project.name, "r");
     assert_eq!(project.slug.as_str(), "r");
+    let hidden = "http://127.0.0.1:1/o/r.git?***";
+    let shown = ProjectSource::Remote { url: hidden.into() };
+    let event = expect(&mut sub, "the added project", upserted(project.id)).await?;
+    assert!(matches!(&*event, EventBody::ProjectUpserted(p) if p.source == shown));
+    let url_2 = "http://127.0.0.1:1/o/r.git?other-key";
+    git(&s.seed, &["remote", "set-url", "origin", url_2])?;
+    env.add_seeded(url_2, &s.seed, false).await?;
+    let ctx = Env::ctx(None);
+    let ask = |body| env.kernel.handle(&ctx, body);
+    let page = PageRequest::default();
+    let listed = ask(RequestBody::ListProjects { page }).await?;
+    // Two projects that differ only in the hidden part stay two.
+    let fleet_protocol::ResponseBody::Projects(listed) = listed else {
+        return Err("not a list".into());
+    };
+    assert_eq!(listed.items.len(), 2);
+    assert!(listed.items.iter().all(|p| p.source == shown));
+    // A shown address does not come back in.
+    let source = fleet_core::plugins::PluginSource::Git {
+        url: hidden.into(),
+        rev: None,
+        subdir: None,
+    };
+    let refused = [
+        env.add_seeded(hidden, &s.seed, true).await.err(),
+        ask(RequestBody::AddPlugin { source }).await.err(),
+    ];
+    for error in refused {
+        let text = error.ok_or("a hidden part was taken")?.message;
+        assert!(text.contains("give the full address again"), "{text}");
+    }
+    // Git needs the stored address.
+    let stored = env.kernel.projects.get(project.id).await?.source;
+    assert_eq!(stored, ProjectSource::Remote { url: url.into() });
     let other = env.source("other", 3)?;
     let refused = env.kernel.projects.update(project.id, Some(other)).await;
     let text = refused.expect_err("another repository").message;

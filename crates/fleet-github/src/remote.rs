@@ -96,6 +96,7 @@ mod tests {
         for input in [
             "https://github.com/Acme/Widgets",
             "https://user@github.com/acme/widgets.git/",
+            "https://***@github.com/acme/widgets",
             "git@github.com:acme/widgets.git",
             "ssh://git@github.com:22/acme/widgets.git",
             "ssh://git@github.com/acme/widgets",
