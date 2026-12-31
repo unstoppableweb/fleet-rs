@@ -1999,13 +1999,18 @@ daemon restart without a persisted counter or deleted-child records.
     most as large as one input, until the chat shows it or the turn ends. A run of a
     delegate has its report, and a plan has `plan_not_started`. For an ACP agent the actor keeps
     only a text of another session: its chat shows each text at once, also when the prompt fails,
-    and its queued mail has a receipt. The store has a report of a delegate as given from the
+    and its queued mail has a receipt. An answer "cancelled" counts as taken for the direct text,
+    and as unknown for the queued mail. The store has a report of a delegate as given from the
     start on, also when the agent refuses the start, early or late. Fleet does not give it again.
     The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
-    a delegate gets no line in its run, which ends as failed. For an ACP
+    a delegate gets no line in its run, which ends as failed, or as stopped after an interrupt. For an ACP
     agent only a refusal counts here: without one, there is no proof of a loss.
-    The claim says if a report is in the start (`TurnClaim::has_report`). A line of Fleet alone,
-    such as this one or the end of a job, has no notice when its start is refused.
+    A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
+    or in front of another text. After a refusal it starts one turn more, if it may start one.
+    Then it waits for the next turn that takes reports. After an end without a proof it only
+    waits. Its first words then say that the agent may have read it, and for an ACP agent always:
+    an error without output is no proof that it did not read. A line about a lost message only
+    waits. An end of the session drops each line.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice, and a panic of the actor gives none for its start.
@@ -7208,7 +7213,8 @@ or the time limit (`Record::tell`).
   park the idle session first, and a parked tab gets no turn. The line also counts as
   activity, so the last resort for room waits one more second. If the turn does not
   start in this time, the line waits for the next message of the person.
-- *One time.* The line is in memory only. After an unknown result it is not sent again.
+- *One time.* The line is in memory only. After a start that the agent did not take, it comes
+  again (see "A lost start"); it then says if the agent may have read it.
   A stop of the session or a restart of Fleet loses it, and the job record does not show this.
 - *None* when `stop`, the end of the session or a lower mode ended the job, when the exit
   proof is missing or comes late, and when delegation is off. A line that waits when the
@@ -11507,7 +11513,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn
-      took; the notices stay in the transcript.
+      took; the notices stay in the transcript. A line whose start was refused comes back
+      (see "A lost start").
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

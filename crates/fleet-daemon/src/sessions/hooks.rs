@@ -159,9 +159,10 @@ pub trait TurnClaim: Send {
         Box::pin(std::future::ready(Ok(false)))
     }
 
-    /// Whether this input has a report of a delegate, not only a line of Fleet.
-    fn has_report(&self) -> bool {
-        false
+    /// For a start that the agent did not take: gives the lines of Fleet back (`true`: the agent
+    /// refused it), and says if a report of a delegate was in it.
+    fn unheard(&self) -> Option<Box<dyn FnOnce(bool) -> bool + Send + Sync>> {
+        None
     }
 
     /// Tells the senders of the mail in this input that it is lost (`true`: it may have arrived).
@@ -208,8 +209,8 @@ impl PendingTurnClaim {
         self.state.claim.lock().as_ref()?.mail_claim()
     }
 
-    pub(super) fn has_report(&self) -> bool {
-        (self.state.claim.lock().as_ref()).is_some_and(|claim| claim.has_report())
+    pub(super) fn unheard(&self) -> Option<Box<dyn FnOnce(bool) -> bool + Send + Sync>> {
+        self.state.claim.lock().as_ref()?.unheard()
     }
 
     pub(super) fn set_mail_attempt(&self, mail: crate::broker::MailAttempt) {

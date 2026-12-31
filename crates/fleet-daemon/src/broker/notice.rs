@@ -67,6 +67,8 @@ use crate::sessions::{
 };
 use fleet_protocol::error::ErrorCode;
 
+/// In front of a line that the agent may have read: nothing in it is to be done two times.
+const MAYBE_READ: &str = "You may have read this before. If you acted on it, do not do so again. ";
 /// Notices listed individually in one message.
 const MAX_NOTICE_LINES: usize = 32;
 const REPORT_INSPECTION: &str = "Counts cover active delegates only. For other reports, call fleet_delegates with status: delivery.";
@@ -1857,7 +1859,8 @@ impl Inner {
             return notice_text(entries);
         }
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));
-        if entries.iter().any(|entry| entry.retried) {
+        let repeat = |entry: &NoticeEntry| entry.retried && entry.told.is_none();
+        if entries.iter().any(repeat) {
             text.insert_str(0, "This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.\n");
         }
         if self.delivery.get().is_some() {
@@ -2565,8 +2568,39 @@ impl TurnClaim for Claim {
         })
     }
 
-    fn has_report(&self) -> bool {
-        self.entries.iter().any(|entry| entry.told.is_none())
+    fn unheard(&self) -> Option<Box<dyn FnOnce(bool) -> bool + Send + Sync>> {
+        let (inner, session) = (Arc::clone(&self.inner), self.session);
+        let mut lines = self.entries.clone();
+        lines.retain(|entry| entry.told.is_some());
+        let report = lines.len() < self.entries.len();
+        Some(Box::new(move |refused| {
+            // After an end of the session, a new batch would stay for ever.
+            let here = |row: &Session| row.state.is_live() && !lines.is_empty();
+            let Some(row) = inner.sessions.live_row(session).filter(here) else {
+                return report;
+            };
+            // An ACP agent can have read a line without a sign.
+            let unread = refused && row.harness.kind != fleet_core::model::HarnessKind::Acp;
+            for line in &mut lines {
+                // One more turn at most: then it waits for a turn that starts for another reason.
+                let lost = line.hold == super::state::Hold::Lost;
+                if std::mem::replace(&mut line.retried, true) || !refused || lost {
+                    line.hold = super::state::Hold::ForPerson;
+                }
+                let told = line.told.as_mut().filter(|_| !unread);
+                if let Some((text, _)) = told.filter(|told| !told.0.starts_with(MAYBE_READ)) {
+                    text.insert_str(0, MAYBE_READ);
+                }
+            }
+            let now = tokio::time::Instant::now().into_std();
+            let mut st = inner.state.lock();
+            st.notices_of(session, now).restore(lines);
+            inner.interest_changed(&st, session);
+            inner.arm_notice_locked(&mut st, session);
+            drop(st);
+            inner.repin(session);
+            report
+        }))
     }
 
     fn riders(&self) -> Option<Box<dyn FnOnce(bool) + Send + Sync>> {

@@ -26659,44 +26659,95 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// Codex refuses a turn with a report, and then the turn with the line about that. The store has the
-/// report as given, so it does not come again. A line of Fleet alone, as at the end of a job, is no
-/// report: its refusal gives no notice and no other line.
+/// Codex refuses each turn that Fleet starts. A report does not come again, but one line about it. A
+/// line of Fleet, as at the end of a job, comes one time more. Then it waits for the next turn of
+/// the person. After an end without a proof it only waits, and says that it can be a repeat. For an
+/// ACP agent it always says so.
 #[tokio::test]
-async fn a_report_in_a_refused_start_gives_one_turn_with_a_line() {
-    for case in ["late", "early", "job"] {
-        let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+async fn a_line_in_a_refused_start_comes_one_time_more_and_then_waits() {
+    for case in ["late", "early", "job", "acp", "unknown"] {
+        let acp = case == "acp";
+        let (rig, mut attempts) = if acp {
+            let fixture = Box::pin(acp_mail_fixture_with_agent(true, "fake:chunks=1")).await;
+            (fixture.0, fixture.2)
+        } else {
+            Box::pin(retry_rig(1)).await
+        };
         rig.probe.refused_start.get_or_init(Arc::default);
         rig.probe.no_fork.store(true, Ordering::Relaxed);
-        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let unknown = case == "unknown";
+        let agent = format!("fake:dispatch_gate=1,local_ack={}", u8::from(unknown));
+        let kind = [HarnessKind::Fake, HarnessKind::Acp][usize::from(acp)];
+        let root = Box::pin(rig.root_with_harness(kind, &agent)).await;
         let (inner, child) = (rig.inner(), Box::pin(rig.root()).await);
+        let report = matches!(case, "late" | "early");
         let mut texts = vec!["", "fleet_delegate_output."];
-        if case == "job" {
-            texts = vec!["the job ended"];
-            inner.tell(root, texts[0].into(), true, true);
-        } else {
+        if report {
             Box::pin(commit_test_report(inner, root, child)).await;
             rig.report(root, child);
+        } else {
+            texts = vec!["the job ended"; if unknown { 1 } else { 2 }];
+            inner.tell(root, texts[0].into(), true, true);
         }
-        for text in texts {
+        let line = texts[texts.len() - 1];
+        for (round, text) in texts.into_iter().enumerate() {
             let broker = Arc::clone(inner);
-            let sent = tokio::spawn(async move { broker.deliver_now(root).await });
+            // The second turn of the job line comes from the timer of the batch itself.
+            let timer = case == "job" && round == 1;
+            if timer {
+                rig.set_notice_quiet(0).await;
+            }
+            let sent = tokio::spawn(async move {
+                let sent = Some(Delivery::Delivered);
+                if timer {
+                    sent
+                } else {
+                    broker.deliver_now(root).await
+                }
+            });
             let mut attempt = retry_dispatch(&mut attempts).await;
             assert_acp_mail(&attempt, text);
-            if case == "early" {
+            if case == "early" || timer {
                 attempt.reply.send(Err(HarnessError::Busy)).unwrap();
                 attempt = retry_dispatch(&mut attempts).await;
                 attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+            } else if unknown {
+                attempt.reply.send(Ok(())).unwrap();
             } else {
                 Box::pin(refuse_start(&rig, attempt, false, || sent.is_finished())).await;
             }
             assert_eq!(sent.await.unwrap(), Some(Delivery::Delivered));
-            rig.actor_idle(root).await;
+            if unknown {
+                let exit = HarnessEvent::Exited { error: None };
+                rig.probe.sink(root).send(exit).await.unwrap();
+                rig.wait_state(root, &SessionState::Parked).await;
+            } else {
+                rig.actor_idle(root).await;
+            }
             drain_broker_events(inner).await;
             let told = stored_notices(&rig, root, &["delivery_unknown"]).await;
-            assert_eq!(told.len(), usize::from(case != "job"), "{case}: {told:?}");
+            assert_eq!(told.len(), usize::from(report), "{case}: {told:?}");
         }
-        assert_eq!(rig.queued(root).len(), 0, "{case}: all is quiet");
+        let over = async || (!inner.state.lock().notices[&root].delivering).then_some(());
+        wait_for("the end of the delivery", over).await;
+        let rest = mail_step("no turn too much", inner.deliver_now(root)).await;
+        assert_eq!(rest, Some(Delivery::Held), "{case}");
+        let kernel = Arc::clone(&rig.kernel);
+        let sent = tokio::spawn(async move {
+            let (ctx, input) = (RequestCtx::internal(), TurnInput::text("person"));
+            kernel.sessions.send_turn(&ctx, root, input).await.is_ok()
+        });
+        let attempt = retry_dispatch(&mut attempts).await;
+        let input = format!("{:?}", attempt.input.content);
+        assert_eq!(input.matches(line).count(), 1, "{case}: {input}");
+        let repeat = input.matches("You may have read this before.").count();
+        assert_eq!(repeat, usize::from(unknown || acp), "{case}: {input}");
+        attempt.reply.send(Ok(())).unwrap();
+        assert!(sent.await.unwrap(), "{case}");
+        if !unknown {
+            rig.turn_ended(root, attempt.turn).await;
+        }
+        assert_eq!(rig.queued(root).len(), 0, "{case}: the agent took it");
         Box::pin(rig.kernel.shutdown()).await;
     }
 }
