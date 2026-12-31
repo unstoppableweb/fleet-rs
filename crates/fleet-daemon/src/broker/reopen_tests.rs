@@ -40177,10 +40177,19 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
     let alarm = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
     let closed = Box::pin(rig.root()).await;
     rig.kernel.sessions.park(closed).await.unwrap();
+    // A credential alone may not act on a session in the mode ask. So this process is proved as the
+    // harness of both writers.
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let credentials = &rig.kernel.deps.credentials;
+    let bind = |id| credentials.bind_process(pid, start_time, id, PermissionMode::Ask);
+    let _bound = [alarm, closed].map(bind);
     for writer in [alarm, closed] {
-        if let crate::ctx::Caller::Session(caller) = &mut ctx.caller {
-            caller.session = Some(writer);
-        }
+        ctx.caller = crate::ctx::Caller::Session(crate::ctx::SessionCaller {
+            session: Some(writer),
+            harness: Some(crate::ctx::ProcessIdentity { pid, start_time }),
+            evidence: crate::ctx::Evidence::Both,
+        });
         let (text, due) = ("wake up", Timestamp(Timestamp::now().0 + 1_000));
         let (input, options) = (TurnInput::text(text), SendOptions::default());
         let send = scheduled.schedule(&ctx, alarm, input, options, due, None);
