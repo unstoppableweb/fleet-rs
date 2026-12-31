@@ -17,13 +17,11 @@ use fleet_harness::{
 use fleet_proc::Supervisor;
 #[cfg(windows)]
 use fleet_proc::{Child, SpawnSpec, StdioMode};
-#[cfg(unix)]
-use fleet_protocol::CallerKind;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::{
-    Auth, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, GoodbyeReason, Hello, Nonce,
-    Proof, ProtoError, ProtocolRange, Request, RequestBody, ResponseBody, ServerMessage,
-    SessionProof, StopScope,
+    Auth, CallerKind, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, GoodbyeReason,
+    Hello, Nonce, Proof, ProtoError, ProtocolRange, Request, RequestBody, ResponseBody,
+    ServerMessage, SessionProof, StopScope,
 };
 use futures::{SinkExt as _, StreamExt as _};
 use std::collections::HashMap;
@@ -2147,27 +2145,11 @@ async fn an_http_client_outside_an_agent_counts_as_plan() {
     fixture.finish().await;
 }
 
-// Uses a POSIX `/bin/sh` grandchild wrapper.
-#[cfg(unix)]
 #[tokio::test]
 async fn admission_follows_authenticated_evidence() {
     let fixture = Fixture::new().await;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
-    let mut command = Command::new("/bin/sh");
-    command
-        .args(["-c", r#""$@" & wait $!"#, "sh"])
-        .arg(std::env::current_exe().unwrap());
-    for (kind, command) in [
-        (ClientKind::Cli, None),
-        (ClientKind::McpStdio, None),
-        (ClientKind::McpHttp, None),
-        (ClientKind::McpHttp, Some(command)),
-    ] {
-        let mut agent = if let Some(command) = command {
-            fixture.spawn_agent(command, &owner, kind, owner.id).await
-        } else {
-            fixture.agent_with_kind(&owner, kind).await
-        };
+    let check = async |mut agent: Agent, kind: ClientKind| {
         let ResponseBody::DaemonStatus(status) = call(&mut agent.io, RequestBody::DaemonStatus)
             .await
             .unwrap()
@@ -2181,6 +2163,21 @@ async fn admission_follows_authenticated_evidence() {
         };
         assert_eq!(status.caller.unwrap().kind, expected);
         assert_socket_bounds(&fixture, &mut agent.io, PermissionMode::Ask, "ask").await;
+    };
+    for kind in [ClientKind::Cli, ClientKind::McpStdio, ClientKind::McpHttp] {
+        check(fixture.agent_with_kind(&owner, kind).await, kind).await;
+    }
+    // Uses a POSIX `/bin/sh` grandchild wrapper.
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#""$@" & wait $!"#, "sh"])
+            .arg(std::env::current_exe().unwrap());
+        let agent = fixture
+            .spawn_agent(command, &owner, ClientKind::McpHttp, owner.id)
+            .await;
+        check(agent, ClientKind::McpHttp).await;
     }
     fixture.finish().await;
 }

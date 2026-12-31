@@ -1011,6 +1011,8 @@ async fn only_full_access_attaches_a_file_by_path() {
     }
     let upload = kernel.attachments.stage(target, "up.txt".into(), vec![1]);
     let staged = upload.await.expect("upload").path;
+    #[cfg(windows)]
+    let staged = strip(staged);
     let staged = staged.parent().expect("upload folder");
 
     let mut children = Vec::new();
@@ -1063,6 +1065,13 @@ async fn only_full_access_attaches_a_file_by_path() {
         climb(&absent, &gone),
         gone.clone(),
     ];
+    for path in [&paths[6], &paths[7], &paths[8]] {
+        assert!(
+            path.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "{path:?}"
+        );
+    }
     for path in [&paths[6], &paths[8]] {
         assert!(path.is_file(), "{path:?}");
     }
