@@ -1307,6 +1307,9 @@ impl Model {
             new.handoff.clone_from(&old.handoff);
             keep_routing(&mut new, old);
         }
+        // Its delegation says whether it is silent. A new state is a sign of work.
+        let old = self.sessions.get(&id);
+        new.silent = old.is_some_and(|old| old.silent && old.state == new.state);
         // A row the daemon sent again unchanged changes nothing shown.
         if self.sessions.get(&id) == Some(&new) {
             return Applied::Ignored;
@@ -1438,6 +1441,7 @@ impl Model {
         let old_counts = Counts::of_row(row);
         let old_load = Load::shown(row);
         row.state = state;
+        row.silent = false;
         let new_counts = Counts::of_row(row);
         let new_load = Load::shown(row);
         row.last_active_at = at;

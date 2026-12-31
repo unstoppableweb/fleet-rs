@@ -452,6 +452,7 @@ pub(crate) fn delegation() -> Delegation {
         }],
         notified: false,
         waiting_on: None,
+        silent: false,
     }
 }
 

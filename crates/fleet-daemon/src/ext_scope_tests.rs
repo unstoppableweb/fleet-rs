@@ -2848,30 +2848,43 @@ async fn check_stalled_read(replace: bool) {
 }
 
 #[tokio::test]
-async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
+async fn an_idle_stop_counts_only_an_earlier_worker_failure() {
+    check_idle_stop(false, End::Stopped).await;
+    check_idle_stop(true, End::WorkerEnded).await;
+}
+
+async fn check_idle_stop(failure_first: bool, expected: End) {
     use tokio::time::{Duration, advance, pause, resume, timeout};
 
     let rig = approved().await;
     let mut calls = Calls::new();
-    // `advance` moves only the Tokio clock, so the last start needs a later limit.
+    // Advancing Tokio time moves the test clock ahead of the worker's clock.
     crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
     calls.count(&rig, "1").await;
     let (last, watcher) = calls.watch_idle_store().await;
-    let (attempt, recorded, released) = {
-        let slot = calls.dispatch.0.lock().await;
-        let running = slot.as_ref().unwrap();
+    let (attempt, recorded, released, output) = {
+        let mut slot = calls.dispatch.0.lock().await;
+        let running = slot.as_mut().unwrap();
         (
             Arc::clone(&running.attempt),
             crate::ext_worker::tests::recorded_end(&running.worker),
             crate::ext_worker::tests::released(&running.worker),
+            crate::ext_worker::tests::idle_output(&mut running.worker),
         )
     };
     pause();
     advance((last + Duration::from_secs(59)).saturating_duration_since(Instant::now())).await;
     let alive_before_deadline = calls.dispatch.0.lock().await.is_some();
+    let slot = calls.dispatch.0.lock().await;
     advance(Duration::from_secs(1)).await;
+    resume();
+    let end = last + Duration::from_secs(65);
+    timeout_at(end, calls.dispatch.3.notified()).await.unwrap();
+    pause();
+    let output = (!failure_first).then_some(output);
+    drop(slot);
     let closed = timeout(Duration::from_millis(100), watcher).await;
-    // The stop is recorded before the stores go, so before the process can end.
+    drop(output);
     let planned = recorded();
     let blocked = rig.kernel.queue().backoff.blocked(&attempt);
     resume();
@@ -2889,11 +2902,13 @@ async fn an_idle_worker_stops_after_sixty_seconds_without_backoff() {
         .expect("the idle worker kept its store after 60 s")
         .unwrap();
     assert!(removed, "the idle worker kept its dispatch place");
-    assert_eq!(planned, Some(End::Stopped), "the stop was not recorded");
-    assert_eq!(cause, End::Stopped);
-    assert!(attempt.failure.get().is_none());
-    assert!(!blocked, "a planned idle stop delayed the next start");
-    calls.count(&rig, "1").await;
+    assert_eq!(planned, Some(expected));
+    assert_eq!(cause, expected);
+    assert_eq!(attempt.failure.get().is_some(), failure_first);
+    assert_eq!(blocked, failure_first);
+    if !failure_first {
+        calls.count(&rig, "1").await;
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -2929,13 +2944,22 @@ async fn a_job_resets_the_idle_worker_timer() {
 }
 
 #[tokio::test]
-async fn a_job_that_takes_dispatch_at_idle_expiry_keeps_the_worker() {
+async fn a_job_that_takes_dispatch_at_idle_expiry_keeps_its_worker() {
+    job_at_idle_expiry_keeps_its_worker(false).await;
+    job_at_idle_expiry_keeps_its_worker(true).await;
+}
+
+async fn job_at_idle_expiry_keeps_its_worker(replace: bool) {
     use tokio::time::{Duration, advance, pause, resume};
 
     let rig = approved().await;
-    let calls = Calls::new();
+    let mut calls = Calls::new();
+    crate::ext_worker::tests::set_start_limit(&mut calls.workers, IDLE_LIMIT * 3);
     calls.count(&rig, "1").await;
     let last = calls.dispatch.0.lock().await.as_ref().unwrap().last;
+    if replace {
+        rig.update_and_approve().await;
+    }
     let ctx = rig.ctx();
     let mut admission = rig.call(&ctx).await.unwrap();
     admission.target.deadline = last + Duration::from_secs(90);
@@ -2943,17 +2967,17 @@ async fn a_job_that_takes_dispatch_at_idle_expiry_keeps_the_worker() {
     let mut job = std::pin::pin!(calls.workers.invoke(&rig.kernel, &ctx, admission));
 
     pause();
-    advance((last + Duration::from_millis(59_999)).saturating_duration_since(Instant::now())).await;
-    assert!(futures::poll!(&mut job).is_pending());
-    assert!(calls.dispatch.0.try_lock().is_err());
-    advance(Duration::from_millis(2)).await;
+    advance((last + Duration::from_secs(55)).saturating_duration_since(Instant::now())).await;
     resume();
-    reached.await.unwrap();
+    let gated = futures::future::select(&mut job, reached).await;
+    assert!(matches!(gated, futures::future::Either::Right((Ok(()), _))));
+    let end = last + Duration::from_secs(70);
+    timeout_at(end, calls.dispatch.3.notified()).await.unwrap();
     release.send(()).unwrap();
 
-    assert_eq!(job.await.unwrap()["output"]["tool"]["Ok"], "2");
-    // The old timer gets the lock after the job. It must leave the worker.
-    calls.count(&rig, "3").await;
+    let (first, next) = if replace { ("1", "2") } else { ("2", "3") };
+    assert_eq!(job.await.unwrap()["output"]["tool"]["Ok"], first);
+    calls.count(&rig, next).await;
     rig.kernel.shutdown().await;
 }
 

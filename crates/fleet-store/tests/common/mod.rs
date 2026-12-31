@@ -170,6 +170,7 @@ pub(crate) fn delegation(
         results: Vec::new(),
         notified: true,
         waiting_on: None,
+        silent: false,
     }
 }
 

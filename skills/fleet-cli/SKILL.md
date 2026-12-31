@@ -67,6 +67,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   nothing: an approved plan that had not started is offered again. A message, a scheduled
   send and an agent's resume do not open it. A person's `--tree` opens the failed session
   that it names, but no failed session below it. A stop keeps it `failed`.
+  If Fleet could not save how a session ended, only a message that the person writes now
+  opens it. Any other, also each scheduled one, gets `internal`. Nothing is sent. Do not
+  send it again: tell the person. This is also so for a park that Fleet could not save. An
+  answer with a message to its waiting plan opens it, as it opens a stopped session. A
+  session that was still starting is not affected.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -394,6 +399,7 @@ input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
 means the tool may have run. Do not repeat the call.
 If Fleet cannot check or release the answer after the call, it also exits `5`.
 This differs from a busy service before the call, which gives exit `3`.
+A worker failure can delay the next start and give exit `3`.
 If Fleet cannot write the result to stdout, it reports the write failure on
 stderr and keeps the tool's exit code. Do not repeat the call in this case.
 
@@ -1095,6 +1101,10 @@ fleet project rm app                              # refused while only Fleet has
   source without the flag. Fleet records the caller on a successful change.
   If an old worktree has no merge base with the new base, its committed diff reports zero.
   Its uncommitted diff still measures changes against its own `HEAD`.
+- Text, `--json` and `watch` show the address of a project or plugin with `***` in place of
+  a password, a query and a fragment. An `https://` user name is hidden too; an `ssh://` one
+  stays. With an `@` only after the host you see `https://***`. Fleet refuses an address with
+  `***` as input. If a step needs the full address, ask the person.
 - `project rm` deletes the project's mirror. It refuses when the mirror has work that no known
   remote branch has: commits of a branch, a tag, the stash or a detached worktree `HEAD`, and
   files staged in an offline worktree. It also refuses when it cannot read the mirror or all of its
@@ -1397,15 +1407,20 @@ fleet session new --harness claude --worktree app/fix-x \
   on reopen, never to a running session. Omit the flag to inherit the setting.
   `true` survives all handoffs. A harness without native subagents drops `false`.
 - `fleet session new --prompt` ends when the agent accepted or refused the first prompt. If the
-  prompt has no known start, the command exits 1. The session exists: its ID is on stdout and in
-  the reason on stderr (with `--wait` only on stderr). Never run `session new` a second time.
+  prompt has no known start, the command exits 1. If the reason has one of the two texts below,
+  the session exists: its ID is on stdout and in the reason on stderr (with `--wait` only on stderr).
+  Then never run `session new` a second time.
   - "the initial prompt was not started": use `fleet session send <ses> "<prompt>"`.
   - "Fleet does not know yet if this was sent": look at `fleet session transcript <ses> --all`
-    first. If the prompt is not there, run `fleet session park <ses>` and look again: an idle
-    session can still get a late entry. Send it again only if the chat shows neither the prompt nor
+    first. If the prompt is not there, or only in a notice, run `fleet session park <ses>` and look
+    again: an idle session can still get a late entry. Send it again only if the chat shows neither the prompt nor
     any work of the agent (an answer, a thought, a tool call or a failed turn; notices and session
     states are no work). If Fleet refuses the park, read why. Wait only while a turn runs or the
     session starts. In each other case do not send it again: tell the person.
+  - If the agent did not open (it is not signed in, for example), the command also exits 1, but the
+    reason names no session. The agent never got the prompt. Look for the session with
+    `fleet session list --state failed`: a notice in its transcript has the whole prompt. An ACP
+    agent can leave no session. Remove the cause, then start a new session.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list
@@ -1472,6 +1487,7 @@ that message. A refused start cancels later holds with a notice for each.
 
 The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
 It also names a steer that the agent did not confirm, or a Claude prompt that still waited when claude ended; `steer_dropped` names one that the agent refused or cancelled. Fleet does not send it again.
+Codex can refuse a turn after `fleet session send` said that it started. The chat then does not have the message, but a `held_turn_not_sent` notice with it: whole for a person. A session that sent it gets a notice with its first words.
 If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
 A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet

@@ -159,6 +159,7 @@ the daemon computes.
 | Worktree | `N live` | Live sessions | Sessions holding a harness process (starting, idle, running or needing you); parked, stopped and failed are not counted |
 | Project | `N wt · N live` | Worktrees and live sessions | Its worktrees in fleet and its live sessions, as above |
 | Project, worktree | orange capsule | Needs you | Sessions waiting for the user to answer an approval, a question or a proposed plan |
+| Session, `Idle Agents` | `TriangleAlert`, `fg_warning` | No sign of work | The delegate of the row has shown no sign of work for hours and Fleet knows no reason. A closed row has it for a delegate inside. The state glyph stays, because the state is still true. Not the orange `NeedsYou`: there is no question to answer |
 | Session | `Count` | Delegates | How many sessions it handed work to (direct delegates only) |
 
 A pull request's glyph has a rich tooltip whose words are cached in the model,

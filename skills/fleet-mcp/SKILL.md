@@ -326,6 +326,9 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
+  Answers show `***` in `url` in place of a password, a query, a fragment or an `https://`
+  user name. With an `@` only after the host you see `https://***`. Do not clone from or send
+  back such a `url`: Fleet refuses it as input. If a step needs the full address, ask the person.
   On Linux and macOS, a remote `url` can also be a plain absolute path or
   `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
   local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows
@@ -600,6 +603,11 @@ Destructive (confirm with the user first):
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
   A failed session stays `failed` after a Stop, and only the person can resume it.
+  If Fleet could not save how a session ended, only a message that the person writes now
+  opens it. Any other, also each scheduled one, gets `internal` (`runtime_error` from a broker
+  tool). Nothing is sent. Do not send it again: tell the person. This is also so for a park
+  that Fleet could not save. An answer with a message to its waiting plan opens it, as it opens
+  a stopped session. A session that was still starting is not affected.
   A session with a higher permission mode than yours is refused, also a parked one. With
   `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
   the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.

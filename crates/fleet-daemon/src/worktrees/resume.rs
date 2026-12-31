@@ -848,7 +848,12 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
         std::fs::write(admin.join("gitdir"), path.join(".git").to_str().unwrap()).unwrap();
-        let mut refused = std::pin::pin!(inner.clone().retry_admins(vec![id]));
+        let mut last = inner.state.read().get(id).unwrap().row.clone();
+        last.id = WorktreeId::new();
+        last.slug = fleet_core::Slug::parse("last").unwrap();
+        last.path.set_file_name("last");
+        inner.state.write().insert(last.clone(), None);
+        let mut refused = std::pin::pin!(inner.clone().retry_admins(vec![id, last.id]));
         assert!(futures::poll!(&mut refused).is_pending());
         inner.state.write().get_mut(id).unwrap().row.state = WorktreeState::Removing {
             op: fleet_core::OperationId::new(),
@@ -858,12 +863,26 @@ mod tests {
         inner.state.write().get_mut(id).unwrap().row.state = WorktreeState::Ready;
         tokio::time::advance(Duration::from_secs(25)).await;
         let started = Instant::now();
+        while inner.state.read().get(id).unwrap().admin.is_none() {
+            assert!(futures::poll!(&mut refused).is_pending(), "third retry due");
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::task::yield_now().await;
+        }
+        let dir = mirror.join("worktrees/last");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&last.path).unwrap();
+        let dotgit = last.path.join(".git");
+        std::fs::write(&dotgit, format!("gitdir: {}", dir.display())).unwrap();
+        std::fs::write(dir.join("gitdir"), dotgit.to_str().unwrap()).unwrap();
+        tokio::time::advance(Duration::from_secs(90)).await;
         while futures::poll!(&mut refused).is_pending() {
             assert!(started.elapsed() < Duration::from_secs(10));
             tokio::task::yield_now().await;
         }
         let (restored, _) = inner.state.write().remove(id).unwrap();
         assert_eq!(restored.admin.as_deref(), Some("test"));
+        let (last, _) = inner.state.write().remove(last.id).unwrap();
+        assert_eq!(last.admin.as_deref(), Some("last"));
 
         let id = insert();
         let mut exhausted = std::pin::pin!(inner.clone().retry_admins(vec![id]));

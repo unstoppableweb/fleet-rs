@@ -755,7 +755,16 @@ daemon restart without a persisted counter or deleted-child records.
     label may be left, and an open turn must have ended. The row is stored as
     `failed` until the harness is open, and a failed start keeps it so:
     `parked` would open it to agents. A Stop keeps `failed` and its reason, also
-    when it confirms an ACP native close. `scope: tree` also reopens the
+    when it confirms an ACP native close. When the store refuses the write of a
+    `stopped`, `failed` or `parked` end, the actor writes the row once more, alone, for at
+    most 5 seconds and before it gives up its slot. When the store refuses both
+    writes, also those of a park, the row still looks open and has no actor: the
+    end was not saved. A message opens such a session only when the person writes
+    it now. Any other, also each scheduled one, gets `internal`, not sent. An
+    answer with a message to its waiting plan opens it, as it opens a stopped
+    session. A session that was still starting is not affected. A message that
+    finds no actor first waits for the writes queued before it. `scope: tree`
+    also reopens the
     stopped descendants, but only as `parked`: starting a process per
     delegate of a large tree at once is what admission exists to prevent, and
     a parked delegate resumes on its first message anyway; those that cannot
@@ -1980,6 +1989,28 @@ daemon restart without a persisted counter or deleted-child records.
     chat does not show it, else the first words. A session that sent the steer gets
     its own notice. The notice in the chat has the turn of the steer, so a fork copies it
     only with that turn. Fleet never sends a steer again.
+  - *A lost start.* Codex can refuse a `turn/start` after the start call returned: the
+    sender reads "started" or "queued", and the chat has no user message. So the actor
+    keeps the text of each start whose sender does not read the end of the turn: a text
+    of a person, a message to an idle session, and queued mail (`keep_start`). When the turn or the
+    session ends, it asks for the same verdict as for a held message and tells a loss
+    one time, in the same words. A turn that the agent took gives no notice, also when it fails
+    later. The text is one for each session, outside the pool of held messages, at
+    most as large as one input, until the chat shows it or the turn ends. A run of a
+    delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
+    At a normal stop, the line for a session that sent a start, a steer or a held message goes
+    the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
+    A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
+    and it is never shown as a part of that text.
+  - *A lost first prompt.* A create can make a chat whose initial prompt starts no turn: the
+    agent does not open, it refuses the turn, or its answer is not clear. Then the chat keeps one
+    notice, `initial_prompt_failed`, with the whole prompt and the number of its files. It says if
+    the agent can have the prompt. Fleet never sends it again. The create answers after the notice
+    is stored. If the agent did not open, it waits for that for 5 seconds at most, and the write
+    goes on. A delegate that did not open has only its report. Known limits, with no notice in the
+    chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
+    and a store that fails after the chat was made. An ACP agent that fails before it has a session
+    of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
@@ -3748,9 +3779,8 @@ that harness is gone or at its usage limit and costs no model call.
     the session bound it): that turn sent nothing, so the opener parks the
     session and opens it again with the same turn, once (`Env::open_cold`,
     `Env::reopen_first_turn`). A second restart is not tried,
-    and a create's initial prompt that still does not start is announced
-    with `initial_prompt_failed`, which has the whole prompt and says if the
-    result is unknown. A raise above both the process's floor and the session's own
+    and a create's initial prompt that still does not start gets the notice
+    `initial_prompt_failed` (see "A lost first prompt"). A raise above both the process's floor and the session's own
     mode is `Unsupported` in place, so the session restarts on a process for
     its new mode before its next turn. Any other change, a lowering on a
     drained process included, applies in place at once. The ACP harness
@@ -4134,7 +4164,10 @@ that harness is gone or at its usage limit and costs no model call.
   row. The daemon advertises the `delegation.waiting_on` **feature**: an older
   daemon sends no field, which a client cannot tell from "waits on nothing",
   and lacks the method. Older clients ignore the field and never call the
-  method, so nothing is gated on `Hello::features`. A record's waits change at
+  method, so nothing is gated on `Hello::features`. `Delegation.silent` (no sign of
+  work for hours, §9) travels the same way: absent when false, in the event of the
+  look that changes it and in this list, never in the store. A client without it
+  finds nothing that waits in such a record and ignores it. A record's waits change at
   most twice per admission (queued, admitted), so the field is journaled like
   the rest of the record; the place in line is not (it changes with every
   admission): tools compute it when asked.
@@ -5535,6 +5568,12 @@ updates instead:
   Non-file URLs require a host immediately after `://`; extra leading slashes
   are refused so curl cannot interpret a hidden authority differently.
   SSH usernames alone are allowed; authentication uses credential helpers / SSH agents.
+  Every answer and event of the daemon shows an address without its password, query and
+  fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
+  `***` stands for the hidden part. With an `@` only after the host,
+  the scheme alone stays (`https://***`): that text can be a path or a key.
+  The store and the mirror's `remote.origin.url` keep the
+  full address, and all comparisons use that one. An address with `***` is refused as input.
   The seed's URL/known-HEAD shortcut
   is insufficient here: even matching URL text must not bypass history validation.
   Refusal leaves the mirror's config and refs untouched. Local file URLs are vetted
@@ -6679,7 +6718,7 @@ For a standalone create with the built-in Antigravity preset, Fleet confirms
 explicit effort against the agent's options before it sends the initial
 prompt. An effort refusal fails the create. Fleet records the prompt as not
 dispatched and rolls back its attachment copies. Other initial prompt
-refusals are announced on the session and do not make the session create fail.
+refusals stay in the chat as a notice and do not make the session create fail.
 
 Model/speed admission is checked against a snapshot, then compared again under
 the actor or cold-row claim before saving. Fleet returns a retryable conflict
@@ -10834,14 +10873,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   closes (`StopIntent`), and the end of the session takes the note. When the session
   goes on, the note goes with the last call that holds it, also when a caller left
   during the stop: it refuses no message and holds back no end after that.
+  After the session has closed, the tool waits up to 2 seconds for the end of the run
+  (`Inner::run_stays_open`). If the run is still open then, the answer has the field
+  `run_open` with a text for the agent. It is about the named delegate, also in a tree
+  stop. A slow store can cause it, too: that run then ends by itself.
   Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
-  Each stop that an agent session asks for first compares the agent with the session:
-  with the mode that a live harness runs, else with the mode that the row shows. A
+  A stop by `fleet session stop` first compares an agent that asks for it with the session.
+  `fleet_delegate_stop` does not: the parent started this work, and a stop only takes
+  something away. The comparison is
+  with the mode that a live harness runs, else with the mode that the row shows. Such a
   tree stop compares each session of the tree before the first one changes, a tree
   interrupt each live one, so a refusal changes nothing. The named session is asked
   first. When its close begins, the sessions below it close beside it, at most 256 at a
@@ -11091,7 +11136,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     saw nothing new (`look_for_silence`). A sign is what moves `last_active_at`: a turn that
     starts or ends, an approval, or output in a turn. A notice of the agent program outside a
     turn is none. At 48 equal looks, 4 hours, the row of the delegate has the mark
-    `no_sign_of_work`, until a sign comes. Fleet tells nobody and ends nothing: a turn for
+    `no_sign_of_work`, until a sign comes. The look that changes the mark publishes the
+    record with `silent`, and `list_queued_delegations` lists the marked ones, so the desktop
+    app shows it. Fleet tells no agent and ends nothing: a turn for
     such a line could take the place of the answer of a parent that waits, or end its run as
     failed. A run with a reason that Fleet knows has no mark: open work (`open_work`), an
     approval, a retry, a place in line, or a run that did not start yet. In a turn, only an
@@ -12594,6 +12641,7 @@ the old ID, wake the queue head. Check again after each wake.
 Keep the selected place locked from the choice through the job. Thus another
 job cannot use a worker between the idle check and replacement.
 After 60 seconds without a job, remove the worker under the same lock.
+An idle stop skips the one-second drain before it requests a kill.
 A job that takes the lock first can use the worker and reset its idle time.
 The worker permit stays taken until the supervisor confirms exit.
 

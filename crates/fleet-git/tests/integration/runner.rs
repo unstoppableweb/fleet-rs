@@ -355,6 +355,21 @@ async fn dropping_a_call_kills_the_process_group() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_failed_look_for_ignored_files_shows_no_key() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let body = r#"cat >/dev/null; echo 'fatal: https://h/r?made-up-key' >&2
+case "$*" in *"status "*) printf '# branch.oid x\0';; *) exit 128;; esac"#;
+    let runner = runner_with_script(tmp.path(), body, 2)?;
+    let looked = fleet_git::status::refuse_ignored_files(&runner, tmp.path(), &[]).await;
+    let text = looked.expect_err("git failed").to_string();
+    assert!(text.ends_with("fatal: https://h/r?***"), "{text}");
+    let status = fleet_git::status::status_for_removal(&runner, tmp.path()).await;
+    let text = status.expect_err("an unread file").to_string();
+    assert!(text.ends_with("fatal: https://h/r?***"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn failure_is_typed_truncated_and_redacted() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let body = r#"i=0; while [ $i -lt 600 ]; do echo "padding padding padding" >&2; i=$((i+1)); done

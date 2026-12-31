@@ -29,6 +29,15 @@ pub enum ProjectSource {
     },
 }
 
+impl ProjectSource {
+    /// Leaves the address as it may be shown.
+    pub fn hide_key(&mut self) {
+        if let Self::Remote { url } = self {
+            *url = crate::address::shown(url);
+        }
+    }
+}
+
 /// How far along fleet is with a project's bare mirror (ARCHITECTURE section
 /// 6, "Project add").
 ///
@@ -1570,6 +1579,11 @@ pub struct Delegation {
     /// tells the two apart).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<DelegationWait>,
+    /// Fleet saw no sign of work of the child for hours and knows no reason. Only the event of the
+    /// change and `list_queued_delegations` carry it: the broker counts it in memory and the store
+    /// never has it. Absent when false, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 impl Delegation {

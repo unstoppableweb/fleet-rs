@@ -689,6 +689,7 @@ async fn guarded_park_rechecks_authority_under_the_row_lock() {
                 Some(&super::super::actor::ParkGuard {
                     reach: Some(guard),
                     dispatch_fence: None,
+                    chosen: None,
                 }),
             )),
         )
@@ -754,6 +755,7 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
                     guard: ParkGuard {
                         reach: None,
                         dispatch_fence: None,
+                        chosen: None,
                     },
                     reply,
                 }))

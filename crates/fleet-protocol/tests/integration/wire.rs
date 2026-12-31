@@ -2722,6 +2722,35 @@ fn select_catalog_keeps_the_second_select_on_the_advertising_route() {
     assert_eq!(serde_json::to_value(decoded).unwrap(), catalog);
 }
 
+/// Puts a key into the address of each sample that has the shared project or plugin.
+/// An answer with no such sample is not checked here: give a new one that sample.
+#[test]
+fn no_answer_and_no_event_shows_a_key() {
+    fn check<T: Serialize + DeserializeOwned>(bodies: Vec<T>, hide: fn(&mut T)) -> usize {
+        let key = "https://made-up-key@h/r";
+        let path = r#""kind":"path","path":"/src/agent-plugins/plugins/ud-perf""#;
+        let git = format!(r#""kind":"git","url":"{key}""#);
+        let mut found = 0;
+        for body in bodies {
+            let text = serde_json::to_string(&body).unwrap().replace(path, &git);
+            let text = text.replace("https://example.com/demo.git", key);
+            if !text.contains(key) {
+                continue;
+            }
+            found += 1;
+            let mut body: T = serde_json::from_str(&text).unwrap();
+            hide(&mut body);
+            assert!(
+                !serde_json::to_string(&body).unwrap().contains(key),
+                "{text}"
+            );
+        }
+        found
+    }
+    assert_eq!(check(all_responses(), ResponseBody::hide_keys), 7);
+    assert_eq!(check(all_events(), EventBody::hide_keys), 1);
+}
+
 #[test]
 fn golden_json_responses() {
     let lines: Vec<String> = all_server_messages()
@@ -3979,10 +4008,18 @@ fn a_waiting_delegation_names_the_limit_it_waits_on() {
     tree.waiting_on = Some(DelegationWait::TreeConcurrency);
     assert!(json(&tree).contains(r#""waiting_on":"tree_concurrency""#));
 
+    // The mark of a delegate with no sign of work: absent when it is off.
+    assert!(plain.get("silent").is_none(), "{plain}");
+    let mut silent = delegation();
+    silent.silent = true;
+    assert_eq!(serde_json::to_value(&silent).unwrap()["silent"], true);
+    round_trip(&EventBody::DelegationUpserted(silent));
+
     // A record from a daemon that predates the field decodes with none; a
     // limit newer than this build reads as `other`.
     let back: fleet_core::model::Delegation = serde_json::from_value(plain).unwrap();
     assert_eq!(back.waiting_on, None);
+    assert!(!back.silent);
     let mut newer = serde_json::to_value(&tree).unwrap();
     newer["waiting_on"] = "gpu_hours".into();
     let back: fleet_core::model::Delegation = serde_json::from_value(newer).unwrap();

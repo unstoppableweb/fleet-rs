@@ -741,6 +741,16 @@ async fn codex_latest_visible_outcome_reports_a_refused_start() {
     assert!(
         matches!(outcome.outcome, fleet_core::event::TurnOutcome::Failed { message, .. } if message.contains("turn refused"))
     );
+    // The first turn ran, so only the refused one has a notice, with the whole text.
+    let page = fleet_protocol::page::PageRequest::first(500);
+    let items = sessions.transcript(source, page).await.unwrap().items;
+    let told = items.iter().filter_map(|item| match &item.body {
+        ItemBody::Notice(notice) => {
+            Some((item.turn, notice.message.ends_with("\n\nrefused start")))
+        }
+        _ => None,
+    });
+    assert_eq!(told.collect::<Vec<_>>(), [(Some(refused), true)]);
     let point = rig
         .kernel
         .deps

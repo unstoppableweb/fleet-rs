@@ -7,8 +7,11 @@ use fleet_core::model::SessionState;
 use fleet_core::model::{Delegation, DelegationPhase, DelegationStatus, DelegationWait, Session};
 use fleet_protocol::EventBody;
 
-use super::super::tests::{child_of, running, session};
-use super::{Applied, Fam, NodeKey, assert_consistent, layout, node};
+use super::super::tests::{child_of, running, session, state_event};
+use super::{
+    Applied, ExpandDefaults, Fam, Model, NodeKey, SessionRow, Snapshot, WorktreeEntry,
+    assert_consistent, group, layout, node,
+};
 
 /// A delegation of `parent` titled `title`, waiting on `wait` (or not).
 fn delegation(parent: &Session, title: &str, wait: Option<DelegationWait>) -> Delegation {
@@ -33,6 +36,7 @@ fn delegation(parent: &Session, title: &str, wait: Option<DelegationWait>) -> De
         results: Vec::new(),
         notified: true,
         waiting_on: wait,
+        silent: false,
     }
 }
 
@@ -175,6 +179,134 @@ fn a_queued_row_is_selectable_and_keeps_its_owners_tab() {
     s.id = d.child;
     f.push(&s);
     assert!(f.m.selection().is_some());
+}
+
+/// The daemon's record of the running delegate `s`, with the mark or without.
+fn silence(s: &Session, silent: bool) -> Delegation {
+    Delegation {
+        child: s.id,
+        parent: s.parent.unwrap(),
+        silent,
+        ..delegation(s, "task", None)
+    }
+}
+
+/// The rows with the mark "no sign of work", by title (`G`: an "Idle Agents" row).
+fn marks(m: &Model) -> String {
+    let rows = m.rows().iter().filter(|row| m.shows_silence(row.key));
+    let label = |key| match key {
+        NodeKey::Session(id) => m.session(id).unwrap().title.to_string(),
+        NodeKey::IdleGroup(_) => "G".to_owned(),
+        key => format!("{key:?}"),
+    };
+    rows.map(|row| label(row.key)).collect::<Vec<_>>().join(",")
+}
+
+#[test]
+fn a_silent_delegate_is_marked_on_its_row_or_on_the_closed_row_above() {
+    let mut f = Fam::new();
+    let root = f.root("Root", running());
+    let work = f.kid(&root, "work", running());
+    let idle = f.kid(&root, "idle", SessionState::Idle);
+    let deep = f.kid(&idle, "deep", SessionState::Parked);
+    assert_eq!(layout(&f.m), "Root,.work,.G1");
+    assert_eq!(delegated(&mut f, &silence(&work, true)), Applied::Content);
+    assert_eq!(delegated(&mut f, &silence(&work, true)), Applied::Ignored);
+    // It is in the open list, so the closed group below it has no mark.
+    assert_eq!(marks(&f.m), "work");
+    assert_eq!(layout(&f.m), "Root,.work,.G1", "no row of its own");
+    let row = f.m.session(work.id).unwrap();
+    assert!(f.m.state_text(row).contains("no sign of work for hours"));
+    f.m.set_expanded(node(&root), false);
+    assert_eq!(marks(&f.m), "Root", "the closed parent");
+    f.m.set_expanded(node(&root), true);
+    // One that is idle all the way down is folded into the closed group.
+    delegated(&mut f, &silence(&deep, true));
+    assert_eq!(marks(&f.m), "work,G", "the closed group");
+    f.m.set_expanded(group(&root), true);
+    f.m.set_expanded(node(&idle), false);
+    assert_eq!(marks(&f.m), "work,idle", "the closed member");
+    f.m.set_expanded(node(&idle), true);
+    assert_eq!(marks(&f.m), "work,deep");
+    assert_consistent(&f.m);
+    // The daemon says that it is over.
+    assert_eq!(delegated(&mut f, &silence(&deep, false)), Applied::Content);
+    assert_eq!(marks(&f.m), "work");
+    assert_consistent(&f.m);
+}
+
+#[test]
+fn the_mark_of_a_silent_delegate_goes_with_a_new_state_and_with_its_session() {
+    let mut f = Fam::new();
+    let root = f.root("Root", running());
+    let mut kid = f.kid(&root, "kid", running());
+    let mark = |f: &mut Fam, kid: &Session| {
+        delegated(f, &silence(kid, true));
+        assert_eq!(marks(&f.m), "kid");
+        assert_consistent(&f.m);
+    };
+    // A row with the same state says nothing about it.
+    mark(&mut f, &kid);
+    kid.pinned = true;
+    f.push(&kid);
+    kid.pinned = false;
+    f.push(&kid);
+    assert_eq!(marks(&f.m), "kid", "another change of its row");
+    // A state event, then a row with a new state.
+    f.m.apply_all([state_event(&kid, SessionState::Idle)]);
+    assert_eq!(marks(&f.m), "", "a state event");
+    assert_consistent(&f.m);
+    f.set(&mut kid, running());
+    mark(&mut f, &kid);
+    f.set(&mut kid, SessionState::Stopped);
+    f.m.set_expanded(node(&root), false);
+    assert_eq!(marks(&f.m), "", "a row with a new state");
+    f.m.set_expanded(node(&root), true);
+    // Closed, it leaves the rows above; removed, it takes the mark with it.
+    f.set(&mut kid, running());
+    mark(&mut f, &kid);
+    let grandchild = f.kid(&kid, "grandchild", running());
+    delegated(&mut f, &silence(&grandchild, true));
+    kid.hidden = true;
+    f.push(&kid);
+    assert_eq!(f.m.below_of(root.id).silent, 0, "closed");
+    assert_eq!(f.m.below_of(kid.id).silent, 1, "the one below keeps it");
+    f.m.apply_all([EventBody::WorktreeRemoved {
+        id: f.w.id,
+        project: f.p.id,
+    }]);
+    assert_eq!(f.m.below_of(root.id).silent, 0, "removed");
+    assert!(f.m.session(kid.id).is_none());
+}
+
+#[test]
+fn a_new_listing_has_only_the_marks_that_the_read_on_connect_names() {
+    let f = Fam::new();
+    let root = session(Some(&f.p), Some(&f.w), running());
+    let mut kid = child_of(&root, running());
+    kid.title = "kid".into();
+    let listing = || Snapshot {
+        projects: vec![f.p.clone()],
+        worktrees: vec![WorktreeEntry {
+            worktree: f.w.clone(),
+            status: None,
+            pull_request: None,
+            diff_provenance: None,
+        }],
+        sessions: [&root, &kid].map(|s| SessionRow::from(s.clone())).into(),
+    };
+    let mut old = Model::from_snapshot(listing(), ExpandDefaults::default());
+    old.set_queued(&[silence(&kid, true)]);
+    let row = old.session(kid.id).unwrap();
+    assert!(row.silent && old.waiting_on(kid.id).is_none());
+    assert_eq!(old.below_of(root.id).silent, 1);
+    assert_consistent(&old);
+    // The next listing does not name it: an end, a sign or a restart meanwhile.
+    let mut new = Model::from_snapshot(listing(), ExpandDefaults::default());
+    new.set_queued(&[]);
+    new.inherit_view_state(&mut old);
+    assert!(!new.session(kid.id).unwrap().silent);
+    assert_eq!(new.below_of(root.id).silent, 0);
 }
 
 #[test]
