@@ -10831,14 +10831,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   closes (`StopIntent`), and the end of the session takes the note. When the session
   goes on, the note goes with the last call that holds it, also when a caller left
   during the stop: it refuses no message and holds back no end after that.
+  After the session has closed, the tool waits up to 2 seconds for the end of the run
+  (`Inner::run_stays_open`). If the run is still open then, the answer has the field
+  `run_open` with a text for the agent. It is about the named delegate, also in a tree
+  stop. A slow store can cause it, too: that run then ends by itself.
   Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
-  Each stop that an agent session asks for first compares the agent with the session:
-  with the mode that a live harness runs, else with the mode that the row shows. A
+  A stop by `fleet session stop` first compares an agent that asks for it with the session.
+  The stop of an own delegate does not: the parent started this work, and a stop only takes
+  something away. The comparison is
+  with the mode that a live harness runs, else with the mode that the row shows. Such a
   tree stop compares each session of the tree before the first one changes, a tree
   interrupt each live one, so a refusal changes nothing. The named session is asked
   first. When its close begins, the sessions below it close beside it, at most 256 at a
