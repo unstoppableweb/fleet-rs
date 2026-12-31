@@ -3539,14 +3539,28 @@ async fn reopen_marker_clears_when_exact_settlement_wins_before_install() {
 
 #[tokio::test]
 async fn restart_settles_an_unused_charged_start_once() {
+    restart_settles_unused(1, "daemon_restarted_not_started", None).await;
+    restart_settles_unused(2, "daemon_restarted", Some(true)).await;
+}
+
+/// Only run 1 had no task before. A later run keeps the mark of its cut turn.
+async fn restart_settles_unused(n: u32, word: &str, mid_turn: Option<bool>) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.db");
     let (store, _issuer, running, reserved) = charged_reservation_fixture(&path).await;
-    let key = GenerationId::from(&running);
+    let mut key = GenerationId::from(&running);
+    key.generation = n;
     assert_eq!(reserved.phase, OwnerPhase::Reserved);
     assert!(reserved.slot_held);
     assert_eq!(reserved.turn, None);
     close(store).await;
+    let edit = format!(
+        r#"UPDATE sessions SET data = '{{"interrupted":{{"mid_turn":true}}}}';
+        UPDATE broker_delivery_turn_owners SET generation = {n} WHERE generation = 1;
+        UPDATE broker_delivery_generations SET generation = {n}, data = json_set(data, '$.generation', {n});"#
+    );
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(&edit).unwrap();
 
     let store = open(&path);
     let import = cutover::activate_store(&store).await.unwrap();
@@ -3566,6 +3580,10 @@ async fn restart_settles_an_unused_charged_start_once() {
                 assert_eq!(receipt.record.reason.as_deref(), Some("daemon_restarted"));
                 assert_eq!(receipt.record.updated_at, Timestamp(20));
                 assert_eq!(receipt.record.results.len(), 1);
+                assert_eq!(receipt.record.results[0].reason.as_deref(), Some(word));
+                let mark = "SELECT data ->> '$.interrupted.mid_turn' FROM sessions WHERE id = ?1";
+                let mark = conn.query_row(mark, [key.child.as_bytes()], |row| row.get(0))?;
+                assert_eq!(mid_turn, mark);
                 let reports = unread(conn, key.parent, None, 2)?;
                 assert_eq!(reports.len(), 1);
                 assert_eq!(reports[0].record, receipt.record);
@@ -3625,6 +3643,8 @@ async fn restart_input_committed_ignores_unsent_continuation_mark() {
                         Some(expected),
                         "continued={continued}"
                     );
+                    // The store accepted the input, and no program got it.
+                    assert_eq!(receipt.record.results[0].reason, receipt.record.reason);
                     let reports = unread(conn, key.parent, None, 2)?;
                     assert_eq!(reports.len(), 1);
                     Ok(())
@@ -8667,6 +8687,22 @@ async fn broker_settlement_before_the_first_turn_keeps_the_matching_outcome() {
     close(store).await;
 }
 
+#[test]
+fn only_a_delegate_without_a_session_is_reported_as_not_started() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (parent, started) = (SessionId::new(), SessionId::new());
+    let conn = fixture(&path, crate::migrate::STEPS.len(), &[parent, started]);
+    for (child, reported) in [(started, false), (SessionId::new(), true)] {
+        let mut ended = record(parent, child, 1, DelegationStatus::Stopped);
+        ended.reason = Some("daemon_restarted".into());
+        legacy(&conn, &ended);
+        super::legacy::report_not_started(&conn, child).unwrap();
+        let report = generation(&conn, GenerationId::from(&ended)).unwrap();
+        assert_eq!(report.is_some_and(|row| row.report), reported);
+    }
+}
+
 #[tokio::test]
 async fn acceptance_projects_only_its_exact_generation() {
     let directory = tempfile::tempdir().unwrap();
@@ -8866,10 +8902,6 @@ async fn guarded_active_writes_refuse_a_missing_child_with_retained_rows() {
             operation: Uuid::now_v7(),
             generation: running,
         },
-        Write::Accept {
-            operation: acceptance_operation,
-            acceptance: acceptance(reported),
-        },
         repair_proof(import, &older),
         Write::RepairLegacy {
             import,
@@ -8878,6 +8910,11 @@ async fn guarded_active_writes_refuse_a_missing_child_with_retained_rows() {
     ] {
         assert_missing_child(&store, command).await;
     }
+    let accept = Write::Accept {
+        operation: acceptance_operation,
+        acceptance: acceptance(reported),
+    };
+    refused_write(&store, accept).await;
     store
         .read_blocking(|conn| {
             assert!(proof(conn, GenerationId::from(&older))?.is_none());

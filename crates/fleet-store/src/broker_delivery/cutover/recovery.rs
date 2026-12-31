@@ -800,6 +800,11 @@ async fn interrupt(
                 if let Some(result) = record.results.last_mut() {
                     (result.status, result.reason) = (record.status, record.reason.clone());
                 }
+            } else if record.generation == 1
+                && let Some(result) = record.results.last_mut()
+            {
+                // Its first slot is unused, so no input was accepted.
+                result.reason = Some("daemon_restarted_not_started".into());
             }
             return retry(
                 store,
