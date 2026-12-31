@@ -477,6 +477,7 @@ pub(super) struct RespondCmd {
     /// The person answered: only their plan feedback is their words.
     pub(super) by_person: bool,
     pub(super) origin: OpenOrigin,
+    pub(super) guard: Option<crate::reach::SendGuard>,
     /// The attempt the answer recorded for the next open to implement
     /// (`PlanImplement::attempt`), if it recorded one.
     pub(super) reply: Reply<Option<u64>>,
@@ -2912,7 +2913,7 @@ impl Actor {
             }
             Command::Respond(c) => {
                 self.answer_by_person = c.by_person;
-                let result = self.respond(c.request, c.decision, c.origin).await;
+                let result = self.respond(c.request, c.decision, c.origin, c.guard).await;
                 self.answer_by_person = true;
                 let _ = c.reply.send(result);
             }
@@ -6947,6 +6948,7 @@ impl Actor {
         request: RequestId,
         decision: Decision,
         origin: OpenOrigin,
+        guard: Option<crate::reach::SendGuard>,
     ) -> Result<Option<u64>, CallError> {
         let Some(pending) = self.approvals.iter().find(|p| p.id == request) else {
             return Err(ServiceError::not_found(format!("approval request {request}")).into());
@@ -6955,6 +6957,11 @@ impl Actor {
             return Err(ServiceError::conflict("approval response is already in flight").into());
         }
         let decision = pending.vet(decision)?;
+        // The offered effect counts, not the claimed one. A no without text and a
+        // cancel only take away, so they need no comparison.
+        let plain_no = plan::read(&decision) == PlanAnswer::KeepPlanning { feedback: None };
+        let guard = guard.filter(|_| !plain_no && decision != Decision::Cancelled);
+        self.env.check_reopen_guard(guard.as_ref()).await?;
         if pending.plan {
             return self.answer_plan(request, decision, origin).await;
         }

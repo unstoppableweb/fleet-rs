@@ -494,7 +494,7 @@ fn refusal(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -931,7 +931,7 @@ mod tests {
             .expect("wait reopened process");
     }
 
-    fn child_process() -> (tokio::process::Child, ProcessIdentity) {
+    pub(crate) fn child_process() -> (tokio::process::Child, ProcessIdentity) {
         let child = Command::new("sleep")
             .arg("30")
             .kill_on_drop(true)

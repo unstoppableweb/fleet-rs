@@ -1878,7 +1878,7 @@ impl SessionManager {
         decision: Decision,
     ) -> ServiceResult<()> {
         self.env
-            .respond(id, request, decision, (true, OpenOrigin::Internal))
+            .respond(id, request, decision, (true, OpenOrigin::Internal, None))
             .await
     }
 
@@ -1897,7 +1897,7 @@ impl SessionManager {
             OpenOrigin::Agent
         };
         self.env
-            .respond(id, request, decision, (by_person, origin))
+            .respond(id, request, decision, (by_person, origin, None))
             .await
     }
 
@@ -1906,14 +1906,14 @@ impl SessionManager {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        caller: &Caller,
+        (caller, guard): (&Caller, Option<crate::reach::SendGuard>),
     ) -> ServiceResult<()> {
         self.env
             .respond(
                 id,
                 request,
                 decision,
-                (caller.is_person(), caller.open_origin()),
+                (caller.is_person(), caller.open_origin(), guard),
             )
             .await
     }

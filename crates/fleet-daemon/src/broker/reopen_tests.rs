@@ -19733,6 +19733,78 @@ async fn settings_change(case: &str, kind: &str, parked: bool, falls: bool) {
     rig.kernel.shutdown().await;
 }
 
+/// The answer of an agent to an approval is compared with its current limit when the session takes
+/// it. A refused answer leaves the approval to the person. A plain no and a cancel always count.
+#[tokio::test]
+async fn an_approval_answer_is_compared_with_the_current_limit_of_its_caller() {
+    for answer in ["allow", "deny", "cancel", "text", "plan"] {
+        for limit in ["stays", "falls", "ends", "person"] {
+            Box::pin(mail_step(answer, approval_answer(answer, limit))).await;
+        }
+    }
+}
+
+/// `plan`: a yes to the plan of a parked session. `text`: a no with text.
+async fn approval_answer(answer: &str, limit: &str) {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+    use PermissionMode::{Ask, FullAccess as Full, Plan};
+    use fleet_core::event::Decision::Cancelled;
+    let (rig, caller) = delegate_open_fixture(Some(Full)).await;
+    let root = |agent, mode| rig.root_with_mode(HarnessKind::Fake, agent, Some(mode));
+    let mode = if answer == "plan" { Plan } else { Ask };
+    let id = root("fake:tools=1,approval=1,plan=1", mode).await;
+    // In `ask`, the turn waits for its tool before it comes to the plan.
+    rig.send(id, "!plan \"A list.\"").await;
+    let sessions = &rig.kernel.sessions;
+    let open = || async { sessions.detail(id).await.unwrap().pending_approvals };
+    let asked = wait_for("approval", || async { open().await.pop() }).await;
+    if mode == Plan {
+        rig.wait_state(id, &SessionState::Idle).await;
+        sessions.park(id).await.unwrap();
+    }
+    let (mut program, process) = crate::reach::tests::child_process();
+    let credentials = &rig.kernel.deps.credentials;
+    let _bound = credentials.register_process(process, caller, Full);
+    let mut ctx = RequestCtx::internal();
+    if limit != "person" {
+        ctx.caller = Caller::Session(SessionCaller {
+            evidence: Evidence::Tree,
+            session: Some(caller),
+            harness: Some(process),
+        });
+    }
+    // The claimed effect is always a no. Only the effect of the offered option counts.
+    let option = &asked.options[usize::from(!matches!(answer, "allow" | "plan"))].id;
+    let decision = json!({"decision": if answer == "cancel" { "cancelled" } else { "selected" },
+        "option": option, "effect": "deny_once", "message": (answer == "text").then_some("No.")});
+    let params = json!({"session": id, "request": asked.id, "decision": decision});
+    let body = serde_json::from_value(json!({"method": "respond_approval", "params": params}));
+    let (ready, resume) = sessions.respond_gate().arm(id);
+    let mut request = Box::pin(rig.kernel.handle(&ctx, body.unwrap()));
+    tokio::select! {
+        ended = &mut request => panic!("{answer}, {limit}: ended too early: {ended:?}"),
+        reached = ready => reached.unwrap(),
+    }
+    // While this is held, no comparison comes to an end.
+    let _moving = (limit == "person").then(|| credentials.cold_lowering().unwrap());
+    match limit {
+        "falls" => credentials.lower_floor(process, Ask),
+        "ends" => program.kill().await.unwrap(),
+        _ => {}
+    }
+    resume.send(()).unwrap();
+    let code = request.await.err().map(|error| error.code);
+    let refused = matches!(answer, "allow" | "text" | "plan") && matches!(limit, "falls" | "ends");
+    let expected = refused.then_some(fleet_protocol::ErrorCode::Unauthorized);
+    assert_eq!(code, expected, "{answer}, {limit}");
+    // A refused answer: the person still sees the approval and can answer it. Else it is answered.
+    let listed = open().await.iter().any(|other| other.id == asked.id);
+    assert!(listed || !refused, "{answer}, {limit}: it is gone");
+    let by_person = sessions.respond(id, asked.id, Cancelled).await;
+    assert_eq!(by_person.is_ok(), refused, "{answer}, {limit}");
+    rig.kernel.shutdown().await;
+}
+
 async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {
     let rig = Rig::with(Limits {
         max_live_sessions: 2,

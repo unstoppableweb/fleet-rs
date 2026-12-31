@@ -1995,13 +1995,14 @@ impl Env {
     }
 
     /// `by_person`: the person answered (only their plan feedback is their
-    /// words in fleet's send record).
+    /// words in fleet's send record). The guard of an agent is asked where the
+    /// session takes the answer.
     pub(super) async fn respond(
         self: &Arc<Self>,
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        answer: (bool, OpenOrigin),
+        answer: (bool, OpenOrigin, Option<SendGuard>),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
         let kept = row.pending_plan.filter(|p| p.request == request);
@@ -2064,7 +2065,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        (by_person, origin): (bool, OpenOrigin),
+        (by_person, origin, guard): (bool, OpenOrigin, Option<SendGuard>),
     ) -> ServiceResult<()> {
         let recorded = self
             .live_command(id, "respond to an approval", None, |reply| {
@@ -2073,6 +2074,7 @@ impl Env {
                     decision,
                     by_person,
                     origin,
+                    guard,
                     reply,
                 }))
             })
@@ -2269,7 +2271,7 @@ impl Env {
         request: RequestId,
         decision: Decision,
         saw_record: bool,
-        (by_person, origin): (bool, OpenOrigin),
+        (by_person, origin, guard): (bool, OpenOrigin, Option<SendGuard>),
     ) -> ServiceResult<()> {
         let decision = vet_plan_answer(decision)?;
         match plan::read(&decision) {
@@ -2288,7 +2290,7 @@ impl Env {
                 .await?;
                 // A pooled agent restarts once more, in the mode it
                 // implements in (see `respond_live`).
-                self.respond_live(id, request, decision, (by_person, origin))
+                self.respond_live(id, request, decision, (by_person, origin, guard))
                     .await
             }
             // Feedback is the person's message: sent like any (it resumes the

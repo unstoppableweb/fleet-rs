@@ -2806,8 +2806,18 @@ impl Kernel {
             } => {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_approval(&auth, session).await?;
+                // Asked again where the session takes the answer.
+                let (reach, caller) = (Arc::clone(&self.reach), ctx.caller.clone());
+                let guard: SendGuard = Arc::new(move || {
+                    let (reach, caller) = (Arc::clone(&reach), caller.clone());
+                    Box::pin(async move {
+                        let auth = reach.authority(&caller).await;
+                        reach.check_approval(&auth, session).await
+                    })
+                });
+                let guard = matches!(ctx.caller, Caller::Session(_)).then_some(guard);
                 self.sessions
-                    .respond_from(session, request, decision, &ctx.caller)
+                    .respond_from(session, request, decision, (&ctx.caller, guard))
                     .await
                     .map(|()| S::Ok)
             }
