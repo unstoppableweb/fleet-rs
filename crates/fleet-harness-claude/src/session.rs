@@ -248,6 +248,16 @@ impl HarnessSession for ClaudeSession {
         self.link.shared.native.lock().clone()
     }
 
+    fn resolved_model(&self, model: Option<&str>) -> Option<CompactString> {
+        let name = model.unwrap_or("default");
+        // `[1m]` picks a context size; usage reports leave it out.
+        let base = name.trim_end_matches("[1m]");
+        let models = self.link.shared.resolved.lock();
+        let full = models.get(name).or_else(|| models.get(base));
+        let full = full.map_or(base, String::as_str);
+        Some(full.trim_end_matches("[1m]").into())
+    }
+
     fn history_turn_closed(&self, turn: TurnId) -> bool {
         *self.link.shared.history_closed_turn.lock() == Some(turn)
     }

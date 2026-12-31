@@ -123,6 +123,12 @@ pub(super) enum Stale {
 /// Compares a recorded attachment with the checkout's own `.git` entry
 /// (blocking; no git process). `None` = still valid.
 fn stale((checkout, attachment): (PathBuf, Attachment)) -> Option<Stale> {
+    #[cfg(windows)]
+    match crate::projects::canonicalize_local_sync(&checkout, true) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Stale::Gone),
+        _ => return Some(Stale::Moved),
+    }
     match attach::resolve_link(&checkout) {
         CheckoutLink::Missing => Some(Stale::Gone),
         CheckoutLink::GitDir(dir)
@@ -327,6 +333,11 @@ impl Inner {
         let Some(vetter) = vetters.get(&project) else {
             return (id, Err(Unresolved::Gone));
         };
+        #[cfg(windows)]
+        if !matches!(crate::projects::canonicalize_path(path).await, Ok(c) if c == path) {
+            let e = Unresolved::Refused(Refusal::NotCanonical(path.to_owned()));
+            return (id, Err(e));
+        }
         let probe = match attach::probe(&self.deps.git, path, Priority::Background).await {
             Ok(probe) => probe,
             Err(e) => return (id, Err(Unresolved::Probe(e))),
@@ -346,7 +357,7 @@ impl Inner {
         probe: &Probe,
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
-        let canonical = tokio::fs::canonicalize(path).await.ok();
+        let canonical = crate::projects::canonicalize_path(path).await.ok();
         if canonical.as_deref() != Some(path) {
             return Err(Refusal::NotCanonical(path.to_owned()));
         }
@@ -789,6 +800,10 @@ fn fingerprint_moved((admin, checkout, adopted): (PathBuf, PathBuf, Fingerprint)
     reason = "`check_each` hands each item to the blocking pool by value"
 )]
 fn checkout_gone(path: PathBuf) -> bool {
+    #[cfg(windows)]
+    if crate::projects::canonicalize_local_sync(&path, true).is_err() {
+        return true;
+    }
     matches!(
         attach::resolve_link(&path),
         CheckoutLink::Missing | CheckoutLink::Broken
@@ -958,5 +973,62 @@ mod tests {
         std::fs::remove_file(checkout.join(".git")).unwrap();
         std::fs::create_dir_all(checkout.join(".git")).unwrap();
         assert_eq!(stale((checkout, record("feat"))), Some(Stale::Moved));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_vet_refuses_unc_junction_and_keeps_local_target() {
+        let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
+        let (tp, mk_l) = (tmp.path(), fleet_core::win_fs::create_ntfs_junction);
+        let (dir, uj, lj) = (tp.join("r"), tp.join("u"), tp.join("l"));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        mk_l(&lj, &dir).unwrap();
+        let rj = crate::win_fs::tests::create_raw_ntfs_junction;
+        rj(&uj, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
+        let canon = crate::projects::canonicalize_path(&lj).await.unwrap();
+        let paths = crate::config::Paths::new(tp.join("f"));
+        let (cfg, drv) = (crate::DaemonConfig::default(), crate::DriverRegistry::new());
+        let kn = crate::test_support::open(paths, cfg, drv, sup)
+            .await
+            .unwrap();
+        let js = serde_json::json!({"id":ProjectId::new(),"slug":"d","name":"d","source":{"kind":"local","path":&canon},"mirror_path":&canon,"default_branch":"main","created_at":0,"state":{"state":"ready"}});
+        let (project, git) = (serde_json::from_value(js).unwrap(), canon.join(".git"));
+        let vet = Vetter {
+            project,
+            local_common: None,
+            fleet_dirs: vec![],
+        };
+        let pr = Probe {
+            toplevel: canon.clone(),
+            git_dir: git.clone(),
+            common_dir: git.clone(),
+        };
+        let old = Attachment {
+            common: git,
+            admin: ".".into(),
+        };
+        let bad = kn.worktrees.inner.vet(&vet, &uj, &pr, Some(&old)).await;
+        let ok = kn.worktrees.inner.vet(&vet, &canon, &pr, Some(&old)).await;
+        assert!(matches!(bad, Err(Refusal::NotCanonical(_))) && ok.is_ok());
+        let (pid, wid) = (vet.project.id, WorktreeId::new());
+        let wj = serde_json::json!({"id":wid,"project_id":pid,"slug":"u","branch":"b","base_ref":"main","path":&uj,"state":{"state":"ready"},"created_at":0,"origin":"attached"});
+        let wt = serde_json::from_value(wj).unwrap();
+        kn.worktrees.inner.state.write().insert(wt, None);
+        let vs = HashMap::from([(pid, Arc::new(vet))]);
+        let (_, rr) = kn.worktrees.inner.resolve_row(&vs, wid, &uj).await;
+        let refused = matches!(rr, Err(Unresolved::Refused(Refusal::NotCanonical(_))));
+        let el = fleet_core::win_fs::ensure_local_drive_letter;
+        let nm = |d: &u8| el(*d).is_err_and(|e| e.to_string() == "drive not mounted");
+        let drv = (b'M'..=b'Z').rev().find(nm).unwrap();
+        let md = PathBuf::from(format!(r"{}:\missing-wt", char::from(drv)));
+        let (vj, vt) = (tp.join("v"), crate::win_fs::tests::vol_guid_target(&dir));
+        rj(&vj, &vt, &vt).unwrap();
+        assert!(refused && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
+        assert!(stale((lj.clone(), old.clone())).is_none() && !checkout_gone(lj));
+        assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && checkout_gone(vj));
+        assert_eq!(stale((tp.join("gone"), old.clone())), Some(Stale::Gone));
+        assert_eq!(stale((md.clone(), old)), Some(Stale::Gone));
+        assert!(checkout_gone(uj) && checkout_gone(md));
+        kn.shutdown().await;
     }
 }

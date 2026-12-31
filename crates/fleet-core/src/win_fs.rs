@@ -232,6 +232,8 @@ pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
     let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
     if is_local_drive_type(kind) {
         Ok(())
+    } else if kind == 1 {
+        Err(err_k(ErrorKind::PermissionDenied, "drive not mounted"))
     } else {
         Err(err_k(ErrorKind::PermissionDenied, "non-local drive"))
     }

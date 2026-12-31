@@ -63,7 +63,7 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
     if dir != expected && tokio::fs::canonicalize(expected).await.ok()? != dir {
         return None;
     }
-    let raw = tokio::fs::read_to_string(dir.join("gitdir")).await.ok()?;
+    let raw = String::from_utf8(attach::read_git_file(dir.join("gitdir")).await.ok()?).ok()?;
     let back = dir.join(raw.trim_end_matches(['\r', '\n']));
     if back.file_name()? != ".git" {
         return None;
