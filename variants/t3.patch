@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 457e79ffc..628bddc5a 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1718,7 +1718,6 @@ impl Inner {
+         // store then proves that the delegate did not get its task, and the parent hears it.
+         if shutting_down
+             && intent.take_if(|i| i.reason == "launch_failed").is_some()
+-            && ev.owned.is_none()
+         {
+             return;
+         }
