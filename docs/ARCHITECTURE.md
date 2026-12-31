@@ -10886,7 +10886,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   in line for it when its close begins is taken. Until its end the named session can still
   refuse, so a message that comes after that stays in line. A delegate
   whose close runs ends its run with its session, not with the last of its own
-  delegates. When the named session does
+  delegates. This is also so when the store still writes the wait of its last turn: after
+  that write the broker first looks if the session has ended (`State::ends`).
+  When the named session does
   not close for another reason, the sessions below it are stopped all the same. From
   then on it is only their parent: its own start and what waits for it go on. When Fleet
   cannot compare it any more, the stop ends there and says so. When a
