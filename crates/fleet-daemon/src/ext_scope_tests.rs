@@ -2858,7 +2858,7 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
 
     let rig = approved().await;
     let mut calls = Calls::new();
-    // `advance` moves only the Tokio clock, so the last start needs a later limit.
+    // Advancing Tokio time moves the test clock ahead of the worker's clock.
     crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
     calls.count(&rig, "1").await;
     let (last, watcher) = calls.watch_idle_store().await;
@@ -2906,6 +2906,9 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
     assert_eq!(cause, expected);
     assert_eq!(attempt.failure.get().is_some(), failure_first);
     assert_eq!(blocked, failure_first);
+    if !failure_first {
+        calls.count(&rig, "1").await;
+    }
     rig.kernel.shutdown().await;
 }
 
