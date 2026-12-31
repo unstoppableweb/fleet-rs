@@ -19779,7 +19779,7 @@ async fn approval_answer(answer: &str, limit: &str) {
         "option": option, "effect": "deny_once", "message": (answer == "text").then_some("No.")});
     let params = json!({"session": id, "request": asked.id, "decision": decision});
     let body = serde_json::from_value(json!({"method": "respond_approval", "params": params}));
-    let (ready, resume) = sessions.respond_gate().arm(id);
+    let (ready, resume) = crate::sessions::BEFORE_ANSWER_CHECK.arm(id);
     let mut request = Box::pin(rig.kernel.handle(&ctx, body.unwrap()));
     tokio::select! {
         ended = &mut request => panic!("{answer}, {limit}: ended too early: {ended:?}"),

@@ -6961,6 +6961,8 @@ impl Actor {
         // cancel only take away, so they need no comparison.
         let plain_no = plan::read(&decision) == PlanAnswer::KeepPlanning { feedback: None };
         let guard = guard.filter(|_| !plain_no && decision != Decision::Cancelled);
+        #[cfg(test)]
+        super::BEFORE_ANSWER_CHECK.pause(self.id).await;
         self.env.check_reopen_guard(guard.as_ref()).await?;
         if pending.plan {
             return self.answer_plan(request, decision, origin).await;

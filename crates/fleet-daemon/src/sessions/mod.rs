@@ -178,6 +178,11 @@ pub(crate) static BEFORE_RESEND: std::sync::LazyLock<crate::test_gate::Gate> =
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
+/// In the actor: the answer has left its queue and is not compared yet.
+#[cfg(test)]
+pub(crate) static BEFORE_ANSWER_CHECK: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
 #[cfg(test)]
 pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
