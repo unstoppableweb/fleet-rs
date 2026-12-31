@@ -7308,6 +7308,7 @@ fn consent_json() {
         "fleet plugin skills <plugin>",
         "--enable-extension <extension review>",
         "keep the mode of the stale line instead of declared",
+        "If the review no longer lists what that mode needs, Fleet refuses it. In that case, use declared, which approves everything the review lists, also what the old mode did not allow, or remove the approval. If there is no extension review, remove the approval.",
         "--disable-extension <plugin>",
     ] {
         assert!(text.contains(step), "{text}");
