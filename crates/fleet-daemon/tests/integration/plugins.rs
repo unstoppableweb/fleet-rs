@@ -1718,10 +1718,10 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         copy.id = SessionId::new();
         copy.root = copy.id;
         if index < 2 {
-            switches.push(SelectionScope::Session(copy.id));
             copy.project_id = (index == 0).then_some(project);
         }
         let scope = SelectionScope::Session(copy.id);
+        switches.push(scope);
         store.write(WriteCmd::UpsertSession(copy)).await.unwrap();
         let record = record.clone();
         let write = WriteCmd::PutPluginSelection { scope, record };
@@ -1797,6 +1797,16 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     let last = read(List { after: fresh.next }).await;
     assert_eq!(last.rows[0].session_copies.as_deref(), Some("0 on, 1 off"));
     assert_eq!(last.rows[0].requester.as_deref(), Some("After"));
+    let mut stale = record.clone();
+    stale.selection.extensions[0].stale = true;
+    for scope in &switches[..6] {
+        put(*scope, stale.clone()).await.unwrap();
+    }
+    let page = approvals(kernel, person).await;
+    assert_eq!(page.stale_count, Some(6));
+    let wire = serde_json::to_value(&page).unwrap();
+    assert_eq!(wire["stale_labels"].as_array().unwrap().len(), 5);
+    assert!(page.stale_notice().unwrap().contains("1 more"));
     let mut oversized = record;
     oversized.selection.extensions[0].stamp.origin = Some("x".repeat(65_536).into());
     put(owner, oversized).await.unwrap();

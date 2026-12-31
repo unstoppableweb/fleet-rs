@@ -340,14 +340,25 @@ pub struct ApprovalPage {
     pub session_totals: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_labels: Vec<String>,
 }
 
 impl ApprovalPage {
     pub fn stale_notice(&self) -> Option<String> {
+        use std::fmt::Write;
+
         let count = self.stale_count.filter(|count| *count > 0)?;
-        Some(format!(
-            "Stale extension approvals: {count} ({STALE_APPROVAL_REASON})."
-        ))
+        let mut notice = format!("Stale extension approvals: {count} ({STALE_APPROVAL_REASON}).");
+        for label in &self.stale_labels {
+            notice.push('\n');
+            notice.push_str(label);
+        }
+        let shown = self.stale_labels.len();
+        if shown > 0 && shown < count {
+            let _ = write!(notice, "\n{} more", count - shown);
+        }
+        Some(notice)
     }
 }
 
@@ -958,6 +969,29 @@ pub struct SessionPluginsInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_approval_labels_are_additive() {
+        #[derive(Deserialize)]
+        struct LegacyPage {
+            stale_count: usize,
+        }
+        let mut wire = serde_json::json!({"rows": [], "next": null, "unseen": 0, "stale_count": 6});
+        let old: ApprovalPage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), wire);
+        let count = old.stale_notice().unwrap();
+        assert!(count.starts_with("Stale extension approvals: 6"));
+        assert!(!count.contains("more"));
+        wire["stale_labels"] = serde_json::json!(["notes · project demo", "tasks · project demo"]);
+        let page: ApprovalPage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&page).unwrap(), wire);
+        let bytes = rmp_serde::to_vec_named(&page).unwrap();
+        let legacy: LegacyPage = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(legacy.stale_count, 6);
+        let notice = page.stale_notice().unwrap();
+        assert!(notice.contains("notes · project demo\ntasks · project demo"));
+        assert!(notice.contains("4 more"));
+    }
 
     #[test]
     fn extension_inventory_is_additive() {

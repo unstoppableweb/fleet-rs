@@ -171,9 +171,10 @@ fn visit_approvals(
     conn: &Connection,
     check: impl Fn() -> Result<()>,
     mut visit: impl FnMut(ApprovalRow, Option<ProjectId>) -> Result<()>,
-) -> Result<usize> {
+) -> Result<(usize, Vec<String>)> {
     check()?;
     let mut stale_count = 0;
+    let mut stale_labels = Vec::new();
     let catalog: std::collections::HashMap<_, _> = list(conn)?
         .into_iter()
         .map(|entry| (entry.name.clone(), entry))
@@ -206,11 +207,13 @@ fn visit_approvals(
         for approval in std::mem::take(&mut selection.extensions) {
             if approval.stale {
                 stale_count += 1;
-                continue;
+                if stale_labels.len() == 5 {
+                    continue;
+                }
             }
             let enabled = selection.is_enabled(&approval.id);
             let entry = catalog.get(&approval.id);
-            if entry.is_some_and(|entry| approval.matches(entry)) {
+            if approval.stale || entry.is_some_and(|entry| approval.matches(entry)) {
                 let key = ApprovalKey {
                     scope,
                     id: approval.id.clone(),
@@ -222,8 +225,16 @@ fn visit_approvals(
                         let title = clean_label_with_limit(&row.get::<_, String>(5)?, 512);
                         format!("{label} {title:?} {id}")
                     }
+                    ApprovalScope::Project(id) if approval.stale => format!("{label} {id}"),
                     ApprovalScope::Project(_) => label.into(),
                 };
+                if approval.stale {
+                    let name =
+                        clean_label_with_limit(&approval.id, fleet_core::plugins::MAX_NAME_LEN);
+                    let mode = approval.mode.as_str();
+                    stale_labels.push(format!("{name} ({mode}) · {scope_label}"));
+                    continue;
+                }
                 visit(
                     ApprovalRow {
                         key,
@@ -238,7 +249,7 @@ fn visit_approvals(
             }
         }
     }
-    Ok(stale_count)
+    Ok((stale_count, stale_labels))
 }
 
 fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
@@ -270,7 +281,7 @@ pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<Ve
     let mut counts = Counts::new();
     let mut found = 0;
     let mut bytes = 0;
-    let stale_count = visit_approvals(&snapshot, &check, |mut row, owner| {
+    let (stale_count, labels) = visit_approvals(&snapshot, &check, |mut row, owner| {
         found += 1;
         if found > MAX_ROWS || bytes > MAX_BYTES {
             return Ok(());
@@ -301,6 +312,7 @@ pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<Ve
     drop(snapshot);
     page.session_totals = Some(totals);
     page.stale_count = Some(stale_count);
+    page.stale_labels = labels;
     let mut pages = VecDeque::new();
     let mut encoded = 0;
     let mut save = |page: &ApprovalPage| -> Result<()> {
