@@ -620,7 +620,7 @@ impl Drop for Worker {
 
 impl Worker {
     pub(crate) fn stop_after_refusal(&self) {
-        self.shared.end(End::Stopped);
+        self.shared.end(End::Protocol);
     }
 
     /// Checks for an exit and gives the watchdog until the idle stop deadline.

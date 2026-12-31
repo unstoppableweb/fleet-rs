@@ -1105,10 +1105,12 @@ impl Env {
         // again, on that. Before the guard: that of a follow-up gives a `conflict` for such a row.
         let was_open = session.state.is_live() && session.state != SessionState::Starting;
         if was_open && (plan.scheduled || !matches!(provenance, Provenance::Human)) {
-            return Err(refuse(ServiceError::internal(format!(
+            // Fleet's own text, so also a pending handoff leaves it as it is.
+            return Err(ServiceError::internal(format!(
                 "Fleet could not save how session {id} ended. Not sent. Do not send it again: \
                  only a message that the person writes now opens this session"
-            ))));
+            ))
+            .not_sent());
         }
         // Check before the state-specific reopen path: a refused guarded
         // send must not announce a stopped session as reopened to the hooks.
@@ -1368,8 +1370,14 @@ impl Env {
                 .unwrap_or_else(|| CallError::Reopen.into_service(id)),
         };
         let notice = initial_prompt_failed(&refused, &prompt);
-        if announce && let Err(e) = self.post_notice(id, notice).await {
-            tracing::warn!(session = %id, error = %e, "the refusal of an initial prompt could not be announced");
+        if announce {
+            let env = Arc::clone(self);
+            let tell = tokio::spawn(async move { env.post_notice(id, notice).await });
+            // As in `open_session`: the sender reads the error in time, and the write goes on.
+            let told = tokio::time::timeout(NOTICE_WAIT, tell).await;
+            if !matches!(told, Ok(Ok(Ok(())))) {
+                tracing::warn!(session = %id, ?told, "a lost first prompt is not in the chat yet");
+            }
         }
         opened.first_turn = Err(refused);
         Ok(opened)

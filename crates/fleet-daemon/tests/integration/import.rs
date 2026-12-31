@@ -1464,6 +1464,32 @@ async fn a_managed_clone_is_added_as_a_remote_project_seeded_from_the_clone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_import_stores_no_key_of_the_clones_address() {
+    let env = Env::new().await;
+    let clone = env.home.join(".canopy/repos/beta-service");
+    let import = async |url: &str| {
+        git(&clone, &["remote", "set-url", "origin", url]);
+        let report = env.apply(&["project:beta"], ImportOptions::default()).await;
+        report.results[0].clone()
+    };
+    let refused = import("http://127.0.0.1:1/r.git?made-up-key").await;
+    assert_eq!(refused.outcome, ImportOutcome::Failed, "{refused:?}");
+    let text = refused.message.unwrap();
+    assert!(text.contains("give the plain address"), "{text}");
+    assert!(!text.contains("made-up-key"), "{text}");
+    assert_eq!(env.projects().await.len(), 0);
+
+    // A user part is left out, and the import goes on.
+    let made = import("http://u:made-up-key@127.0.0.1:1/r.git").await;
+    assert_eq!(made.outcome, ImportOutcome::Imported, "{made:?}");
+    let project = &env.projects().await[0];
+    let url = "http://127.0.0.1:1/r.git";
+    assert_eq!(project.source, ProjectSource::Remote { url: url.into() });
+    let origin = ["config", "--get", "remote.origin.url"];
+    assert_eq!(git(&project.mirror_path, &origin), url);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_managed_clone_that_cannot_seed_is_cloned_from_its_remote_and_says_so() {
     let env = Env::new().await;
     let plan = env.scan().await;

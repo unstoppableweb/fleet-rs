@@ -5728,16 +5728,137 @@ async fn a_seeded_synchronous_add_answers_ready_and_still_takes_worktrees() -> T
     Ok(())
 }
 
-// Windows refuses such an address at the add.
-#[cfg(not(windows))]
+/// Each way in refuses it: no row, no event, and no part of it in the text.
 #[tokio::test]
-async fn a_key_in_the_address_is_in_no_name_and_no_refusal() -> TestResult {
+async fn every_way_in_refuses_an_address_with_a_key() -> TestResult {
+    use fleet_core::plugins::PluginSource;
     let env = Env::new().await?;
     let s = env.seeded()?;
+    // The import below repeats the key of this request.
+    let ctx = Env::ctx(Some("again"));
+    let ask = |body| env.kernel.handle(&ctx, body);
+    let projects = &env.kernel.projects;
+    let path = s.seed.clone();
+    let local = ProjectSource::Local { path };
+    let project = projects.add(&ctx, None, local, None).await?;
+    let mut events = env.subscribe()?;
+    for url in [
+        "http://u:made-up-key@127.0.0.1:1/r",
+        "http://ghp_made-up-key@127.0.0.1:1/r",
+        "http://127.0.0.1:1/r?made-up-key",
+        "http://made/up-key@127.0.0.1:1/r",
+        "ghp_made-up-key@h.invalid:o/r",
+    ] {
+        let remote = ProjectSource::Remote { url: url.into() };
+        let plugin = || PluginSource::Git {
+            url: url.into(),
+            rev: None,
+            subdir: None,
+        };
+        let (source, only) = (plugin(), Vec::new());
+        let market = RequestBody::AddMarketplace { source, only };
+        let source = plugin();
+        let preview = RequestBody::PreviewMarketplace { source };
+        let source = plugin();
+        let set = projects.update_with_source(project.id, None, Some(url.into()));
+        let refused = [
+            env.add_seeded(url, &s.seed, false).await.err(),
+            env.add_seeded(url, &s.seed, true).await.err(),
+            projects.add_imported(&ctx, None, remote, None).await.err(),
+            set.await.err(),
+            ask(RequestBody::AddPlugin { source }).await.err(),
+            ask(market).await.err(),
+            ask(preview).await.err(),
+        ];
+        for (door, error) in refused.into_iter().enumerate() {
+            let text = error.ok_or(format!("way {door} took {url}"))?.message;
+            assert!(text.contains("give the plain address"), "{door}: {text}");
+            assert!(!text.contains("up-key"), "{door}: {text}");
+        }
+    }
+    // Without a scheme it reads as a path; that text does not repeat it, too.
+    let path = "made-up-key@h/r".into();
+    let ctx = Env::ctx(None);
+    let bare = projects.add(&ctx, None, ProjectSource::Local { path }, None);
+    let text = bare.await.err().ok_or("took a relative path")?.message;
+    assert!(text.contains("is relative") && !text.contains("made-up-key"));
+    let listed = projects.list(PageRequest::default()).await?;
+    assert_eq!(listed.items, [project]);
+    let any = |e: &EventBody| matches!(e, EventBody::ProjectUpserted(_));
+    let event = expect(&mut events, "no event", any);
+    let event = tokio::time::timeout(Duration::from_millis(100), event).await;
+    assert!(event.is_err());
+    Ok(())
+}
+
+/// A client makes a path of what is typed at `--seed-from`. Windows refuses its `:`.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_typed_seed_is_in_no_log_and_not_in_the_store() -> TestResult {
+    let env = Env::new().await?;
+    let typed = std::path::absolute("https://u:made-up-key@h/r")?;
+    let log = tempfile::NamedTempFile::new()?;
+    tempfile::keep_log_lines();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(log.reopen()?);
+    let capture = tracing::subscriber::set_default(subscriber.finish());
+    let url = "http://127.0.0.1:1/r".into();
+    let (ctx, source) = (Env::ctx(Some("key")), ProjectSource::Remote { url });
+    let projects = &env.kernel.projects;
+    let add = projects.add_with(&ctx, None, source, None, false, Some(typed));
+    let answer = add.await.err().ok_or("nothing listens there")?.message;
+    env.kernel.shutdown().await;
+    drop(capture);
+    let (log, store) = (std::fs::read(log.path())?, std::fs::read(&env.paths.db)?);
+    for seen in [log, store, answer.into_bytes()] {
+        let seen = String::from_utf8_lossy(&seen);
+        assert!(seen.contains("The local clone does not exist"));
+        assert!(!seen.contains("made-up-key"));
+    }
+    Ok(())
+}
+
+// Windows has no such file names.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_local_path_goes_on_with_each_mark_of_a_key() -> TestResult {
+    let env = Env::new().await?;
+    let path = env.source("u:k@h#1?2", 1)?;
+    assert!(env.add_project(&path).await?.is_ready());
+    let url = path.display().to_string();
+    let (ctx, source) = (Env::ctx(None), ProjectSource::Remote { url });
+    env.kernel.projects.add(&ctx, None, source, None).await?;
+    Ok(())
+}
+
+/// A project from before the refusal, with a key in its stored address. Windows never took one.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_project_with_a_key_goes_on_and_shows_no_key() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    let plain = "http://127.0.0.1:1/o/r.git";
     let url = "http://127.0.0.1:1/o/r.git?token=made-up-key";
+    let store = &env.kernel.deps.store;
+    let old = async |url: &str| -> TestResult<Project> {
+        git(&s.seed, &["remote", "set-url", "origin", plain])?;
+        let mut project = env.add_seeded(plain, &s.seed, false).await?;
+        git(&s.seed, &["remote", "set-url", "origin", url])?;
+        project.source = ProjectSource::Remote { url: url.into() };
+        let reason = "old".into();
+        project.state = ProjectState::Failed { reason };
+        let row = fleet_store::WriteCmd::UpsertProject(project.clone());
+        store.write(row).await?;
+        Ok(project)
+    };
+    let project = old(url).await?;
     let mut sub = env.subscribe()?;
-    git(&s.seed, &["remote", "set-url", "origin", url])?;
-    let project = env.add_seeded(url, &s.seed, false).await?;
+    env.kernel.projects.retry(project.id).await?;
+    Env::states_until_ready(&mut sub, project.id).await?;
+    env.kernel.projects.update(project.id, None).await?;
+    let seed = Some(s.seed.clone());
+    env.kernel.projects.update(project.id, seed).await?;
     assert_eq!(project.name, "r");
     assert_eq!(project.slug.as_str(), "r");
     let hidden = "http://127.0.0.1:1/o/r.git?***";
@@ -5745,8 +5866,7 @@ async fn a_key_in_the_address_is_in_no_name_and_no_refusal() -> TestResult {
     let event = expect(&mut sub, "the added project", upserted(project.id)).await?;
     assert!(matches!(&*event, EventBody::ProjectUpserted(p) if p.source == shown));
     let url_2 = "http://127.0.0.1:1/o/r.git?other-key";
-    git(&s.seed, &["remote", "set-url", "origin", url_2])?;
-    env.add_seeded(url_2, &s.seed, false).await?;
+    old(url_2).await?;
     let ctx = Env::ctx(None);
     let ask = |body| env.kernel.handle(&ctx, body);
     let page = PageRequest::default();
@@ -6279,7 +6399,7 @@ async fn set_source_refuses_disguised_local_paths_and_credentials_without_events
     for url in [
         disguised.display().to_string(),
         "https://name:placeholder@host/repo.git".into(),
-        "https://placeholder@host/repo.git".into(),
+        "https://ghp_placeholder@host/repo.git".into(),
         "ssh://git:placeholder@host/repo.git".into(),
         "https::https://name:placeholder@host/repo.git".into(),
         "https::https://host/repo.git?access_token=placeholder".into(),

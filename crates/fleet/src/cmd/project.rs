@@ -381,7 +381,8 @@ fn project_source(arg: &str) -> Result<ProjectSource> {
             url: arg.to_owned(),
         });
     }
-    bail!("`{arg}` is neither an existing path nor a git URL")
+    // The text does not repeat the argument: it can hold a key.
+    bail!("the source is neither an existing path nor a git URL")
 }
 
 #[cfg(test)]
@@ -441,5 +442,7 @@ mod tests {
         assert!(project_source("definitely/not/here").is_err());
         #[cfg(not(windows))]
         assert!(cli_abs("/tmp/a@b:1.".as_ref()).is_ok_and(|p| p.as_os_str() == "/tmp/a@b:1."));
+        let error = project_source("made-up-key@h/r").unwrap_err();
+        assert!(!error.to_string().contains("made-up-key"));
     }
 }

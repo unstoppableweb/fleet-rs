@@ -2250,6 +2250,14 @@ impl Actor {
                 if self.finished {
                     let error =
                         ServiceError::unavailable("the harness exited during open").not_sent();
+                    // The answer goes when this step ends. If the store hangs, the sender reads it
+                    // first. The actor stays until the write ends, so a stop of Fleet waits for it.
+                    let (_written, wait) = oneshot::channel::<()>();
+                    let (ready, answer) = (startup.ready, error.clone());
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+                        let _ = ready.send(Err(FirstTurnFailed::Error(answer)));
+                    });
                     // A create restarted its agent. No later step tells its prompt.
                     if let Some(turn) = startup.first_turn.filter(|turn| turn.announce_failure) {
                         let notice = initial_prompt_failed(&error, &turn.preflight_input);
@@ -2258,7 +2266,6 @@ impl Actor {
                             tracing::warn!(session = %self.id, %error, "a lost first prompt is not in the chat");
                         }
                     }
-                    let _ = startup.ready.send(Err(FirstTurnFailed::Error(error)));
                     return;
                 }
             }

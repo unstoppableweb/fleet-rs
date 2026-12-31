@@ -1084,8 +1084,9 @@ fleet project rm app                              # refused while only Fleet has
   as `local_repo` for scanning/attaching. All owned worktrees immediately use the URL
   for `git push` and `gh`; attached checkouts keep their own git configuration.
   Repeating the URL validates the source before returning. SSH aliases (`host:repo.git`) and `git@host:repo.git`
-  work. Credentials, query parameters and fragments are refused in URLs; use git's
-  credential helper or an SSH agent (SSH usernames are allowed).
+  work. Here, in `project add` and in `plugin add`, Fleet refuses a URL with a password, a
+  token, a query or a fragment; use git's credential helper or an SSH agent (a plain user
+  name is allowed). Write an `@` in the path of a URL as `%40`.
   Remote-helper `transport::address` wrappers are refused; use the direct URL.
   Non-file URLs must name the host immediately after `://` (no extra slashes).
   Related URL-to-URL moves work. Fleet refuses unrelated history by default.
@@ -1408,7 +1409,8 @@ fleet session new --harness claude --worktree app/fix-x \
   `true` survives all handoffs. A harness without native subagents drops `false`.
 - `fleet session new --prompt` ends when the agent accepted or refused the first prompt. If the
   prompt has no known start, the command exits 1. If the reason has one of the two texts below,
-  the session exists: its ID is on stdout and in the reason on stderr (with `--wait` only on stderr).
+  the session exists: its ID is in the reason on stderr. Stdout can have it, too, but not for
+  sure: with `--wait` it has it only with `--json`, and after a fast refusal it can be empty.
   Then never run `session new` a second time.
   - "the initial prompt was not started": use `fleet session send <ses> "<prompt>"`.
   - "Fleet does not know yet if this was sent": look at `fleet session transcript <ses> --all`
@@ -1417,10 +1419,11 @@ fleet session new --harness claude --worktree app/fix-x \
     any work of the agent (an answer, a thought, a tool call or a failed turn; notices and session
     states are no work). If Fleet refuses the park, read why. Wait only while a turn runs or the
     session starts. In each other case do not send it again: tell the person.
-  - If the agent did not open (it is not signed in, for example), the command also exits 1, but the
-    reason names no session. The agent never got the prompt. Look for the session with
-    `fleet session list --state failed`: a notice in its transcript has the whole prompt. An ACP
-    agent can leave no session. Remove the cause, then start a new session.
+  - If the agent did not open (it is not signed in, for example), the command also exits 1. The
+    agent never got the prompt. The reason names the session and the command that shows its chat:
+    a notice there has the whole prompt. If the reason names no session, the notice was not stored
+    in time, or there is no session (an ACP agent can leave none): look with
+    `fleet session list --state failed`. Remove the cause, then start a new session.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list

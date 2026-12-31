@@ -3230,6 +3230,9 @@ async fn a_fifth_session_closes_only_the_least_recently_used_store() {
         Err(WorkerError::Refused(json!({"error":"scope"})))
     );
     assert!(calls.dispatch.0.lock().await.is_none());
+    crate::ext_worker::tests::all_slots_return(&calls.workers).await;
+    first.kernel.queue().backoff.set_remaining(1, 3600);
+    assert_eq!(calls.invoke(&first).await, Err(WorkerError::Busy));
     for rig in [first, second, third, fourth, fifth] {
         rig.kernel.shutdown().await;
     }

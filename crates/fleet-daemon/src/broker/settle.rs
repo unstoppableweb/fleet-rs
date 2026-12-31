@@ -2728,11 +2728,10 @@ impl Inner {
         matches!(verdict, Some(Ok(Ok(true))))
     }
 
+    /// The end of the run that is on its way. While the store writes the wait of a session that has
+    /// ended, the look after that write ends the run.
     fn observe_settlement(st: &mut State, child: SessionId) -> Option<oneshot::Receiver<bool>> {
-        let run = st
-            .runs
-            .get_mut(&child)
-            .filter(|run| run.settlement_pending)?;
+        let run = st.runs.get_mut(&child).filter(|run| run.settling)?;
         let (waiter, completion) = oneshot::channel();
         run.settlement_waiters.push(waiter);
         Some(completion)
