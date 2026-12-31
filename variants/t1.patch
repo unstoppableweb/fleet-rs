@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 2e7aa8095..f3722e2df 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1486,7 +1486,7 @@ impl Broker {
+             .range((from, std::ops::Bound::Unbounded))
+             .filter_map(|child| st.runs.get(child))
+             .map(|r| Delegation {
+-                silent: self.inner.shows_silence(r),
++                silent: r.silent() && !r.settling,
+                 ..r.rec.clone()
+             })
+             .take(limit.saturating_add(1))
