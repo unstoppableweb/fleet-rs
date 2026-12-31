@@ -1,0 +1,25 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 68f7fb15a..83fdfd64d 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -37962,17 +37962,14 @@ async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
+         Box::pin(async {
+             let (mut rig, mut attempts) = retry_rig(2).await;
+             let tab = rig.root().await;
+-            let ask = json!({"prompt": "x", "agent": format!("{LONG},dispatch_gate=1,resume={r}")});
++            let ask = json!({"prompt": "x", "agent": format!("fake:dispatch_gate=1,resume={r}")});
+             let (host, ctx) = (rig.kernel.broker.tool_host(tab), ToolCallCtx::default());
+             tokio::spawn(async move { host.call(ctx, "fleet_delegate", ask).await });
+             let first = retry_dispatch(&mut attempts).await;
+             *rig.probe.dispatch.lock() = None;
+-            let (_, leave) = (rig.kernel.sessions.start_mailbox_gates().0).arm(first.session);
+-            let (ended, _) = rig.inner().gates.ended.arm(first.session);
+-            rig.inner().deps.shutdown.cancel();
+             first.reply.send(Ok(())).unwrap();
+-            ended.await.unwrap();
+-            drop(leave);
++            rig.turn_ended(first.session, first.turn).await;
++            rig.actor_idle(first.session).await;
+             Box::pin(next_daemon(&mut rig, None)).await;
+             rig.wait_state(tab, &SessionState::Idle).await;
+             rig.person_writes(tab, "go on").await;
