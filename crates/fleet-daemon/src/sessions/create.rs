@@ -1741,6 +1741,14 @@ mod tests {
             let verdict = env.standalone_driver(&ctx, &mut req, None).await;
             assert!(verdict.is_ok(), "{kind:?} {agent:?}");
         }
+        // This agent ends before it has a chat, so the words promise none.
+        let mut req = request(HarnessKind::Acp, Some("multi"));
+        req.permission_mode = Some(PermissionMode::Ask);
+        req.initial_prompt = Some(fleet_core::event::TurnInput::text("hello"));
+        let error = Box::pin(kernel.sessions.create(&ctx, req)).await;
+        let error = error.unwrap_err().message;
+        assert_ne!(kernel.deps.supervisor.spawned_total(), 0, "{error}");
+        assert!(!error.contains("fleet session"), "{error}");
         kernel.shutdown().await;
     }
 

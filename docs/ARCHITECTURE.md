@@ -2008,7 +2008,8 @@ daemon restart without a persisted counter or deleted-child records.
     and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
     is stored. If the agent did not open, it waits for that for 5 seconds at most, and the write
-    goes on. A delegate that did not open has only its report. Known limits, with no notice in the
+    goes on. If the notice is stored in that time, the error names the session and the command
+    that shows its chat. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
     of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
