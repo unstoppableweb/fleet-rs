@@ -4262,6 +4262,63 @@ async fn a_stop_while_the_wait_for_a_job_is_written_ends_the_run() {
     Box::pin(a_stop_while_the_wait_is_written(true)).await;
 }
 
+/// A person resumes a stopped delegate while the store still writes the wait of its last turn. The
+/// old run ends, also when a stop ends the resume. The end does not touch the next run.
+#[tokio::test]
+async fn a_resume_while_the_wait_is_written_ends_the_old_run() {
+    for refused in [false, true] {
+        let rig = Rig::with(quiet()).await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        let refuse = "CREATE TRIGGER no_wait BEFORE UPDATE OF phase ON broker_delivery_turn_owners
+             WHEN NEW.phase = 'waiting' BEGIN SELECT RAISE(ABORT, 'full'); END;";
+        db.execute_batch(refuse).unwrap();
+        let (kept, again) = inner.gates.wait_write_failed.arm_any();
+        let args = json!({"agent": "fake:chunks=1", "prompt": "!background shell job"});
+        let out = Box::pin(rig.tool(root, "fleet_delegate", args)).await;
+        let child: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
+        mail_step("the write of the wait", kept).await.unwrap();
+        sessions.stop(child).await.unwrap();
+        drain_broker_events(inner).await;
+
+        // The resume has read the end of the session. It waits, or it goes on to the store.
+        let (opening, open) = inner.gates.reopen_before_begin.arm(child);
+        let ctx = RequestCtx::internal();
+        let mut resume = Box::pin(sessions.resume(&ctx, child, StopScope::Session));
+        let waiters = || inner.state.lock().runs[&child].settlement_waiters.len();
+        let waits = async || (waiters() > 0).then_some(());
+        tokio::select! {
+            _ = &mut resume => panic!("the resume is over"),
+            _ = opening => {}
+            () = wait_for("the resume", waits) => {}
+        }
+        // Without its sender the gate is open.
+        let open = (!refused).then_some(open);
+        if refused {
+            assert!(tokio::join!(sessions.stop(child), &mut resume).1.is_err());
+        }
+        db.execute_batch("DROP TRIGGER no_wait").unwrap();
+        again.send(()).unwrap();
+        let settling = || inner.state.lock().runs.get(&child).map(|run| run.settling);
+        let written = async || (settling() != Some(true)).then_some(());
+        wait_for("the written wait", written).await;
+        assert_eq!(settling(), None, "the old run is open, refused: {refused}");
+        drop(open);
+        if !refused {
+            resume.await.unwrap();
+        }
+        rig.resume(child).await;
+        follow_up(&rig, root, child, "!background shell job").await;
+        owned_wait(&rig, child).await;
+        let next = inner.state.lock().runs[&child].rec.generation;
+        assert_eq!((next, settling()), (2, Some(false)), "the next run");
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn cutover_person_can_supersede_an_uncharged_delegate_timeout() {
     use fleet_core::event::{EventKind, TurnOutcome};
