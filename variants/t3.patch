@@ -1,0 +1,51 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index ac1ff81e4..9b1648fe1 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -37940,13 +37940,45 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
+     tokio::join!(biased; cut, async { drop(go_on.take()) });
+     rig.wait_state(tab, &SessionState::Idle).await;
+     assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
++    let second = crash && opened == Some("fake:resume=0");
++    if second {
++        // SCRATCH, NOT FOR A COMMIT. A second run of the same delegate was cut after the last start,
++        // and both reports are unread. The pass of the next start reads this one.
++        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
++        db.busy_timeout(WAIT).unwrap();
++        let rows = db.execute(
++            "INSERT INTO broker_delivery_generations
++                 (parent_id, child_id, generation, state, data, report)
++             SELECT parent_id, child_id, 2, 'settled', json_set(data, '$.generation', 2,
++                 '$.reason', 'daemon_restarted', '$.results[#-1].generation', 2,
++                 '$.results[#-1].reason', 'daemon_restarted', '$.results[#-1].finished_at',
++                 (data ->> '$.results[#-1].finished_at') + 1), 1
++             FROM broker_delivery_generations WHERE child_id = ?1 AND generation = 1",
++            [child.as_bytes()],
++        );
++        assert_eq!(rows.unwrap(), 1);
++    }
+     Box::pin(next_daemon(&mut rig, Some(&copies[1]))).await;
+     rig.kernel.release_startup_wakes().await;
+     let told = turn_texts(&rig, tab, 1).await.concat();
++    if second {
++        println!("TOLD {told}");
++        let store = &rig.kernel.deps.store;
++        let words = store.read(move |conn| {
++            let sql = "SELECT group_concat(data ->> '$.results[#-1].reason') FROM
++                broker_delivery_generations WHERE child_id = ?1";
++            Ok(conn.query_row(sql, [child.as_bytes()], |row| row.get::<_, String>(0))?)
++        });
++        let words = words.await.unwrap();
++        assert!(words.contains("daemon_restarted_not_started"), "{words}");
++        assert!(words.contains("daemon_restarted_left"), "{words}");
++        assert!(told.contains("its session has ended"), "run 2: {told}");
++    }
+     assert!(!told.contains("the task"), "{told}");
+     for (title, child) in [("one", child), ("two", queued[1])] {
+         let name = format!("delegate {title} ({child}) ");
+-        assert_eq!(told.matches(&name).count(), 1, "{told}");
++        let runs = 1 + usize::from(second && title == "one");
++        assert_eq!(told.matches(&name).count(), runs, "{told}");
+         assert!(told.contains(&format!("{name}did not start:")), "{told}");
+     }
+     Box::pin(next_daemon(&mut rig, None)).await;

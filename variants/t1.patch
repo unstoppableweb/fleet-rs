@@ -1,0 +1,48 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index ac1ff81e4..fa5d1c7ab 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -38020,6 +38020,43 @@ async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
+     }
+ }
+ 
++/// SCRATCH, NOT FOR A COMMIT. The store refuses the pass that says who tells the parent. Fleet starts,
++/// and the report waits as before. The next start makes the pass again, and the tab gets one turn.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn scratch_the_next_start_repairs_a_failed_pass() {
++    let (mut rig, _) = retry_rig(1).await;
++    let tab = rig.root().await;
++    let child = rig.long_delegate(tab).await;
++    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
++    db.busy_timeout(WAIT).unwrap();
++    // The copy of the store takes it along. Only this pass writes the word.
++    db.execute_batch(
++        "CREATE TRIGGER refuse_left BEFORE UPDATE ON broker_delivery_generations
++         WHEN NEW.data LIKE '%daemon_restarted_left%'
++         BEGIN SELECT RAISE(ABORT, 'scratch: the pass fails'); END;",
++    )
++    .unwrap();
++    let (ended, go_on) = rig.inner().gates.turn.arm(child);
++    rig.kernel.sessions.interrupt(child).await.unwrap();
++    ended.await.unwrap();
++    let copy = TempDir::new().unwrap();
++    tokio::join!(biased; Box::pin(next_daemon(&mut rig, Some(&copy))), async { drop(go_on) });
++    rig.wait_state(tab, &SessionState::Idle).await;
++    rig.kernel.release_startup_wakes().await;
++    assert!(only_waits(&rig, tab), "the report waits as before");
++    assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
++    let store = &rig.kernel.deps.store;
++    let started = store.read(|conn| fleet_store::kv::get(conn, "broker.run-started"));
++    let started = started.await.unwrap();
++    println!("START TIME after the failed pass: {started:?}");
++    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
++    db.busy_timeout(WAIT).unwrap();
++    db.execute_batch("DROP TRIGGER refuse_left;").unwrap();
++    drop(db);
++    Box::pin(told_once(rig, tab, child, "was interrupted before")).await;
++    assert!(started.is_none(), "a start time after a failed pass");
++}
++
+ /// Fleet crashes again before `tab` has its turn. Then it gets one turn with one `line` about
+ /// `child`, and the next start adds nothing.
+ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
