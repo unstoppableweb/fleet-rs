@@ -344,7 +344,8 @@ for all its notices. No notice is no proof of a delivery.
 `started_turn` can still fail: Codex can refuse the turn a moment later. Then you get `held_turn_not_sent`.
 The same holds for mail that went in front of another text. When the prompt of an ACP agent fails, you get
 `held_turn_not_sent` only if the agent showed no work. If it failed after output or a question, or
-ended without an answer, it is `delivery_unknown`. If it answers a stop as cancelled, it took the message: no notice.
+ended without an answer, it is `delivery_unknown`. If it answers a stop as cancelled, a direct
+message counts as taken: no notice. A message from the queue then gives `delivery_unknown`.
 If the agent refuses a start with a report of your delegate, the report does not come again. You get one line that
 tells you to look at your delegates. You get no such line while you work as a delegate: then your task
 ends as failed, or as stopped after an interrupt.

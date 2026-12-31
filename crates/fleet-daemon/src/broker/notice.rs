@@ -2574,23 +2574,31 @@ impl TurnClaim for Claim {
         lines.retain(|entry| entry.told.is_some());
         let report = lines.len() < self.entries.len();
         Some(Box::new(move |refused| {
+            // After an end of the session, a new batch would stay for ever.
+            let here = |row: &Session| row.state.is_live() && !lines.is_empty();
+            let Some(row) = inner.sessions.live_row(session).filter(here) else {
+                return report;
+            };
+            // An ACP agent can have read a line without a sign.
+            let unread = refused && row.harness.kind != fleet_core::model::HarnessKind::Acp;
             for line in &mut lines {
                 // One more turn at most: then it waits for a turn that starts for another reason.
-                if std::mem::replace(&mut line.retried, true) || !refused {
+                let lost = line.hold == super::state::Hold::Lost;
+                if std::mem::replace(&mut line.retried, true) || !refused || lost {
                     line.hold = super::state::Hold::ForPerson;
                 }
-                if !refused && let Some((text, _)) = &mut line.told {
+                let told = line.told.as_mut().filter(|_| !unread);
+                if let Some((text, _)) = told.filter(|told| !told.0.starts_with(MAYBE_READ)) {
                     text.insert_str(0, MAYBE_READ);
                 }
             }
-            // After an end of the session, a new batch would stay for ever.
-            if (inner.sessions.live_row(session)).is_some_and(|row| row.state.is_live()) {
-                let now = tokio::time::Instant::now().into_std();
-                let mut st = inner.state.lock();
-                st.notices_of(session, now).restore(lines);
-                inner.interest_changed(&st, session);
-                inner.arm_notice_locked(&mut st, session);
-            }
+            let now = tokio::time::Instant::now().into_std();
+            let mut st = inner.state.lock();
+            st.notices_of(session, now).restore(lines);
+            inner.interest_changed(&st, session);
+            inner.arm_notice_locked(&mut st, session);
+            drop(st);
+            inner.repin(session);
             report
         }))
     }
