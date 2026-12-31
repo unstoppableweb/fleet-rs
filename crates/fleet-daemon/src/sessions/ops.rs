@@ -957,9 +957,10 @@ impl Env {
         (options, plan): (Option<&SendOptions>, TurnPlan),
     ) -> ServiceResult<(TurnId, super::ActorLife)> {
         let origin = request.origin;
-        // The last write of an actor that ended can still wait in the queue.
-        let flushed = self.store().flush().await;
-        flushed.map_err(|error| ServiceError::from(error).not_sent())?;
+        // The last write of an actor that ended can still wait in the queue. A stop ends this wait.
+        let flush = async { self.store().flush().await.map_err(ServiceError::from) };
+        let flushed = self.stoppable_reopen(id, flush).await;
+        flushed.map_err(ServiceError::not_sent)?;
         let session = self
             .store()
             .read(move |conn| fleet_store::sessions::get(conn, id))

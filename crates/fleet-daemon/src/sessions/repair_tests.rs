@@ -907,7 +907,7 @@ async fn ended_admission_keeps_pending_handoff(stop: bool) {
     );
     let (verdict, ()) = timeout(WAIT, async {
         tokio::join!(send, async {
-            while !rig.env().queued_opens.lock().contains_key(&session) {
+            while rig.env().admission.live.demand() == 0 {
                 tokio::task::yield_now().await;
             }
             if stop {
@@ -964,7 +964,7 @@ async fn a_stop_ends_every_reopen_before_it_and_no_later_one() {
     let (first, second, later) = timeout(WAIT, async {
         tokio::join!(send(), reopen(), async {
             came(2).await;
-            while !rig.env().queued_opens.lock().contains_key(&session) {
+            while rig.env().admission.live.demand() == 0 {
                 tokio::task::yield_now().await;
             }
             let observed = &sessions.close_pauses().observed;
@@ -1054,7 +1054,7 @@ async fn a_stop_that_ended_a_reopen_does_not_check_its_caller_again() {
     let admission = Some((&*rig.kernel.reach, &caller));
     let (sent, ()) = timeout(WAIT, async {
         tokio::join!(send, async {
-            while !rig.env().queued_opens.lock().contains_key(&session) {
+            while rig.env().admission.live.demand() == 0 {
                 tokio::task::yield_now().await;
             }
             let refused = sessions.env.stop_with_admission(session, admission).await;
