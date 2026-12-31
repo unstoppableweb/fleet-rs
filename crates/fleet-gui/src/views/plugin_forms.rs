@@ -23,15 +23,15 @@ use gpui::{
 use crate::actions::OVERLAY_CONTEXT;
 use crate::model::{
     Outcome, PluginRequest, Review, SourceForm, SourceKind, effect_label, provides_summary,
-    source_summary, usage_summary,
+    saved_lists, source_summary, usage_summary,
 };
 use crate::picker::pick_folder;
 use crate::state::AppState;
 use crate::theme::{TextStyle as _, Theme};
 use crate::ui::text_input::Cancel;
 use crate::ui::{
-    Button, ButtonSize, ButtonVariant, CheckMark, Choice, Dialog, Field, Icon, IconName, ListRow,
-    Notice, NoticeIntent, TextInput, TextInputEvent, space, trailing,
+    Button, ButtonSize, ButtonVariant, CheckMark, Checkbox, Choice, Dialog, Field, Icon, IconName,
+    ListRow, Notice, NoticeIntent, TextInput, TextInputEvent, space, trailing,
 };
 
 /// Width of the add dialogs.
@@ -678,12 +678,19 @@ impl SourceDialog {
 // -- remove ---------------------------------------------------------------------
 
 /// The confirmation behind a catalog plugin's trash button. It says who uses
-/// the plugin before anything is lost.
+/// the plugin before anything is lost. When the daemon refuses because the
+/// plugin has saved lists, it names their number and asks for a tick.
 pub(super) struct ConfirmRemovePlugin {
     state: Entity<AppState>,
     approval: Option<fleet_core::plugins::ApprovalKey>,
     _watch: Subscription,
     plugin: CompactString,
+    /// The removal this dialog started and still waits for.
+    waiting: Option<u64>,
+    /// The saved lists that stopped the removal.
+    lists: Option<u64>,
+    /// The person ticked that those lists are deleted.
+    delete_lists: bool,
     focus: FocusHandle,
 }
 
@@ -712,11 +719,52 @@ impl ConfirmRemovePlugin {
                 if this.approval.is_some() && this.approval.as_ref() != staged {
                     cx.emit(DismissEvent);
                 }
+                this.settle(cx);
             }),
             state,
             plugin,
+            waiting: None,
+            lists: None,
+            delete_lists: false,
             focus: cx.focus_handle(),
         }
+    }
+
+    fn confirm(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(key) = self.approval.clone() {
+            self.state.update(cx, |s, cx| {
+                s.edit_approval(key, ApprovalAction::Disable, cx);
+            });
+            cx.emit(DismissEvent);
+            return;
+        }
+        let request = PluginRequest::Remove {
+            name: self.plugin.clone(),
+            delete_lists: self.delete_lists,
+        };
+        self.waiting = self.state.update(cx, |s, cx| s.run_plugin(request, cx));
+        cx.notify();
+    }
+
+    /// Takes the answer to the removal. Saved lists are asked about here; the
+    /// page behind shows every other outcome.
+    fn settle(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(id) = self.waiting else { return };
+        self.lists = match self.state.read(cx).manager.outcome_of(id) {
+            None => return,
+            Some(Outcome::Failed(message)) => saved_lists(message, &self.plugin),
+            Some(_) => None,
+        };
+        self.waiting = None;
+        if self.lists.is_none() {
+            cx.emit(DismissEvent);
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            s.manager.dismiss();
+            cx.notify();
+        });
+        cx.notify();
     }
 }
 
@@ -808,10 +856,30 @@ impl Render for ConfirmRemovePlugin {
                     .child("No project default or session has it on."),
             );
         }
-        let state = self.state.clone();
+        // Consent that was sent cannot be taken back, so no tick stays then.
+        if let Some(count) = self.lists.filter(|_| self.waiting.is_none()) {
+            disabled |= !self.delete_lists;
+            let label = format!("Delete all saved lists of this plugin ({count} now)");
+            dialog = dialog.body(
+                Checkbox::new("delete-saved-lists", label, self.delete_lists)
+                    .description(
+                        "Nothing was removed yet. The lists of every session are deleted. \
+                     You cannot undo this.",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.delete_lists = !this.delete_lists;
+                        cx.notify();
+                    })),
+            );
+        }
+        // A removal that runs cannot be cancelled.
+        let mut cancel = "Cancel";
+        if self.waiting.is_some() {
+            (cancel, label) = ("Close", "Removing…");
+        }
         dialog = dialog
             .action(
-                Button::new("cancel-remove-plugin", "Cancel")
+                Button::new("cancel-remove-plugin", cancel)
                     .size(ButtonSize::Compact)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
             )
@@ -820,22 +888,79 @@ impl Render for ConfirmRemovePlugin {
                     .size(ButtonSize::Compact)
                     .variant(ButtonVariant::Destructive)
                     .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let plugin = this.plugin.clone();
-                        state.update(cx, |s, cx| {
-                            if let Some(key) = this.approval.clone() {
-                                s.edit_approval(key, ApprovalAction::Disable, cx);
-                            } else {
-                                s.run_plugin(PluginRequest::Remove { name: plugin }, cx);
-                            }
-                        });
-                        cx.emit(DismissEvent);
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
             );
         div()
             .key_context(OVERLAY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
             .child(dialog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowAppearance};
+
+    use super::*;
+    use crate::model::{ExpandDefaults, PluginDone};
+    use crate::{bridge::Mailbox, theme::ThemeMode};
+
+    /// Saved lists are a person's data: only a tick and a second click send
+    /// the request that deletes them. Cancel sends nothing.
+    #[gpui::test]
+    fn saved_lists_are_deleted_only_after_the_tick(cx: &mut TestAppContext) {
+        const REFUSAL: &str = "Removing notes deletes 3 saved lists. Nothing was removed.";
+        for accept in [false, true] {
+            let state = cx.update(|cx| {
+                cx.set_global(Theme::resolve(ThemeMode::Dark, WindowAppearance::Dark));
+                cx.new(|cx| AppState::new(cx, Mailbox::new(8), ExpandDefaults::default(), true))
+            });
+            state.update(cx, |s, cx| s.request_remove_plugin("notes".into(), cx));
+            let window = cx.add_window(|_, cx| ConfirmRemovePlugin::new(state.clone(), cx));
+            let dialog = window.root(cx).unwrap();
+            let closed: &'static Cell<bool> = Box::leak(Box::default());
+            let seen = |_, _: &DismissEvent, _: &mut gpui::App| closed.set(true);
+            cx.update(|cx| cx.subscribe(&dialog, seen).detach());
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            let click = |cx: &mut VisualTestContext, id: &'static str| {
+                let at = cx.debug_bounds(id).expect(id).center();
+                cx.simulate_click(at, Modifiers::default());
+            };
+            let sent = |cx: &mut VisualTestContext| {
+                let run = state.read_with(cx, |s, _| s.manager.running().cloned())?;
+                let all = format!("{:?}", run.request).contains("delete_lists: true");
+                Some((run.id, all))
+            };
+            let answer = |cx: &mut VisualTestContext, id, result| {
+                state.update(cx, |s, cx| {
+                    assert!(s.manager.finish(id, result));
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+
+            click(&mut cx, "confirm-remove-plugin");
+            let (id, delete_lists) = sent(&mut cx).expect("a removal");
+            assert!(!delete_lists, "nobody confirmed the lists yet");
+            answer(&mut cx, id, Err(REFUSAL.to_owned()));
+            click(&mut cx, "confirm-remove-plugin");
+            assert_eq!(sent(&mut cx), None, "no tick, no request");
+            assert!(!closed.get(), "the dialog asks");
+            click(&mut cx, "delete-saved-lists");
+            if accept {
+                click(&mut cx, "confirm-remove-plugin");
+                let (id, delete_lists) = sent(&mut cx).expect("a second removal");
+                assert!(delete_lists);
+                assert_eq!(cx.debug_bounds("delete-saved-lists"), None, "no live tick");
+                answer(&mut cx, id, Ok(PluginDone::Removed("notes".into())));
+            } else {
+                click(&mut cx, "cancel-remove-plugin");
+                assert_eq!(sent(&mut cx), None, "Cancel keeps everything");
+            }
+            assert!(closed.get(), "the dialog closed");
+        }
     }
 }

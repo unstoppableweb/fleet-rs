@@ -12916,8 +12916,8 @@ message>`; the scratch path and the command line never reach a client.
 
 **Plugin removal.** Without `delete_lists: true`, Fleet refuses removal if
 any saved list exists. The refusal gives the count and the command
-`fleet plugin rm NAME --delete-lists`. Desktop and older clients omit the
-flag. The writer checks again before deletion. Confirmation deletes all lists
+`fleet plugin rm NAME --delete-lists`. Desktop sends the flag after a tick, older clients
+omit it. The writer checks again before deletion. Confirmation deletes all lists
 under the current name, even if the catalog entry is unreadable. It does not
 confirm a count or version. A save or reinstall between refusal and confirmation
 can therefore lose new lists. Adding or updating the same name from the same
