@@ -738,6 +738,12 @@ async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &st
             assert!(sessions.resume(&ctx, row.id, scope).await.is_ok());
         }
     }
+    let rows = sessions.list(SessionFilter::default(), PageRequest::default());
+    let mut rows = rows.await.unwrap().items.into_iter();
+    let lost = rows.find(|row| matches!(row.state, SessionState::Failed { .. }));
+    let full = lost.map(|row| format!("{0}. The agent did not get the prompt. The chat of session {1} has it: `fleet session transcript {1} --all`.", error.trim_end_matches('.'), row.id));
+    assert_eq!(full.is_none(), ["", ROUTE_ERROR].contains(&error), "{case}");
+    let error = full.as_deref().unwrap_or(error);
     rig.kernel.shutdown().await;
     let sent = std::fs::read_to_string(rig.cwd.path().join("order")).unwrap_or_default();
     assert!(!matches!(mode, AfterReply) || rig.log.select_update.is_cancelled());
