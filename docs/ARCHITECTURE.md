@@ -1624,7 +1624,9 @@ daemon restart without a persisted counter or deleted-child records.
     the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
-    target and the reason to the session that made it, and its agent reads the
+    target and the reason to the session that made it (also when the agent refuses the start
+    after its yes: the record then stays `sent`, and each such send has its notice; not for a
+    steer), and its agent reads the
     text too (see "Fleet's own lines")
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it, or after a person

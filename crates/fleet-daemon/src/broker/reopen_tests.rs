@@ -40094,6 +40094,7 @@ async fn exit_in_start<T>(
 
 #[tokio::test]
 async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
+    use fleet_protocol::request::SendOptions;
     let exited = || HarnessEvent::Exited { error: None };
     let unconfirmed = || HarnessEvent::UnconfirmedExit { error: None };
     let (mut rig, mut attempts) = Box::pin(retry_rig(1)).await;
@@ -40119,7 +40120,7 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
         harness: None,
         evidence: crate::ctx::Evidence::Credential,
     });
-    let options = fleet_protocol::request::SendOptions::default();
+    let (options, codes) = (SendOptions::default(), ["scheduled_send_failed"]);
     let due = Timestamp(Timestamp::now().0 + 1_000);
     let (input, scheduled) = (TurnInput::text("scheduled"), &rig.kernel.scheduled);
     let send = scheduled.schedule(&ctx, root, input, options, due, None);
@@ -40168,6 +40169,36 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
     let results = settled_record(&rig, from, child).await.results;
     let ends: Vec<_> = results.iter().map(|r| (r.generation, r.status)).collect();
     assert_eq!(ends[1..], [(2, DelegationStatus::Stopped)]);
+    // Codex refuses a scheduled message after its yes. Its writer hears it, without the text: the
+    // receiver itself (an alarm), which gets one turn for it, or another one that is closed.
+    rig.probe.refused_start.get_or_init(Arc::default);
+    rig.probe.no_fork.store(true, Ordering::Relaxed);
+    rig.set_notice_quiet(0).await;
+    let alarm = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let closed = Box::pin(rig.root()).await;
+    rig.kernel.sessions.park(closed).await.unwrap();
+    for writer in [alarm, closed] {
+        if let crate::ctx::Caller::Session(caller) = &mut ctx.caller {
+            caller.session = Some(writer);
+        }
+        let (text, due) = ("wake up", Timestamp(Timestamp::now().0 + 1_000));
+        let (input, options) = (TurnInput::text(text), SendOptions::default());
+        let send = scheduled.schedule(&ctx, alarm, input, options, due, None);
+        let id = send.await.unwrap().id;
+        let what = format!("Scheduled message {id} to {alarm} was");
+        let attempt = retry_dispatch(&mut attempts).await;
+        Box::pin(refuse_start(&rig, attempt, false, || !scheduled.has_open())).await;
+        let told = async || stored_notices(&rig, writer, &codes).await.pop();
+        let (_, line) = wait_for("the notice of the writer", told).await;
+        assert!(line.starts_with(&what) && !line.contains(text), "{line}");
+        if writer == alarm {
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert_acp_mail(&attempt, &line);
+            attempt.reply.send(Ok(())).unwrap();
+            rig.turn_ended(alarm, attempt.turn).await;
+        }
+        assert!(attempts.try_recv().is_err(), "one turn at most");
+    }
     rig.kernel.shutdown().await;
 }
 
