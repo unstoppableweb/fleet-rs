@@ -65,6 +65,8 @@ pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
 /// Only in the report of a delegate that a restart ended before it got its task.
 pub(super) const DAEMON_RESTARTED_NOT_STARTED: &str = "daemon_restarted_not_started";
+/// Only in the report of a cut delegate that had no turn for recovery to continue.
+pub(super) const DAEMON_RESTARTED_LEFT: &str = "daemon_restarted_left";
 /// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
 pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
 /// Rows read per store query while recovering; recovery pages through all.
@@ -628,6 +630,9 @@ impl Inner {
                 || Outcome::new(DelegationStatus::Stopped, Some("interrupted".into())),
                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
             );
+        } else if ev.source == TurnEndSource::DefinitelyUnsent && self.closing() {
+            // Fleet stops, so the agent did not get this input.
+            outcome = Outcome::new(DelegationStatus::Stopped, Some(DAEMON_RESTARTED.into()));
         }
         if mail && outcome.status == DelegationStatus::Failed {
             let kids = st.kids_of(child);
@@ -3674,7 +3679,9 @@ impl Inner {
                     if super::notice::restarted(&entry)
                         && !super::notice::because(&entry, DAEMON_RESTARTED_NOT_STARTED)
                         && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
-                        && sessions.ended_for_restart(&row)
+                        && (sessions.ended_for_restart(&row)
+                            || row.state == SessionState::Stopped
+                                && super::notice::because(&entry, DAEMON_RESTARTED_LEFT))
                     {
                         ended.insert((entry.child, entry.generation));
                     }

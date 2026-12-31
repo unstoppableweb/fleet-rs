@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use fleet_core::SessionId;
 use fleet_core::model::{DelegationDeliveryOutcome, DelegationDeliveryState};
+use fleet_core::{SessionId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -466,6 +466,26 @@ pub async fn recover_held_followups(store: &Store) -> Result<()> {
     })
     .await
     .map_err(|_| refused("recover held follow-ups: recovery deadline expired"))?
+}
+
+/// Before recovery changes a session, the start writes for each run that the restart cut who tells
+/// its parent. Recovery continues a delegate only for a turn that its row still owes. In each other
+/// case the report itself is news. A report from `since` or before is of an earlier restart.
+pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE broker_delivery_generations INDEXED BY broker_delivery_unread
+         SET data = json_set(data, '$.results[#-1].reason', 'daemon_restarted_left')
+         WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
+           AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
+           AND data ->> '$.results[#-1].finished_at' > ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM sessions AS child
+               WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')
+                   OR (child.data ->> '$.interrupted.mid_turn' = 1
+                       AND child.data ->> '$.interrupted.continued' IS NOT 1)))",
+    )?
+    .execute([since.as_millis()])?;
+    Ok(())
 }
 
 /// Resolves the preceding daemon's submission fences before loading wakes.

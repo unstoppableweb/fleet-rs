@@ -303,13 +303,19 @@ async fn recover(
                 }
             }
         }
+        // All ends are stored, and their copies in the delegations come after this.
+        let left = command(Write::TellLeft(since));
+        let told = write(store, left, OPERATION_BUDGET, "tell who was left").await;
+        if let Err(error) = &told {
+            tracing::error!(%error, "could not mark the reports of delegates that this restart cut and that Fleet does not continue: an idle parent can stay silent until its next turn or the next start");
+        }
         reconcile(store, import, Projection::Settlement, &mut failed).await?;
         reconcile(store, import, Projection::LegacyRepair, &mut failed).await?;
         if let Some(gone) = gone {
             recover_uncharged(store, gone).await?;
         }
-        // Not after a failure: the next start judges the waits that remain by the same limit.
-        if failed.is_empty() {
+        // Not after a failure: the next start judges what remains by the same limit.
+        if failed.is_empty() && told.is_ok() {
             let started = WriteCmd::PutKv {
                 key: RUN_STARTED_KEY.into(),
                 value: serde_json::to_vec(&now)?,

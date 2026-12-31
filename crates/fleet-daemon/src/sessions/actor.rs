@@ -1515,6 +1515,8 @@ pub(super) struct Actor {
     riders: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
+    /// The agent surely never got the last input. It was of a run, so its report tells the parent.
+    unsent: bool,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1839,6 +1841,7 @@ impl Actor {
             writer: None,
             riders: None,
             refused_input: None,
+            unsent: false,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -5107,6 +5110,7 @@ impl Actor {
                 self.prior_last_turn = self.live.row.lock().last_turn.take();
             }
             self.pending_turn = Some((turn, provenance.clone()));
+            self.unsent = false;
             *self.live.replay_turn.lock() = Some(turn);
             self.accepted_start = None;
             #[cfg(feature = "test-support")]
@@ -5592,6 +5596,7 @@ impl Actor {
     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
         let writer_owned = self.owns_committed_turn(turn);
         self.refused_input = Some(error.clone());
+        self.unsent = self.provider_turn.is_none() && self.charged_turn().is_some();
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,
@@ -8178,7 +8183,8 @@ impl Actor {
         let record = Interruption {
             at: Timestamp::now(),
             cause: InterruptionCause::Shutdown,
-            mid_turn: shutdown_mid_turn || self.is_busy(),
+            // An input that the agent never got is no cut turn. A turn that runs now is one.
+            mid_turn: self.turn.is_some() || !self.unsent && (shutdown_mid_turn || self.is_busy()),
             cancelled_approvals: 0,
             // The last-turn fallback covers a continuation that ended in the
             // race with shutdown; a turn the harness started on its own after
