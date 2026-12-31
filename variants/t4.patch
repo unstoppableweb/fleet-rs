@@ -1,0 +1,12 @@
+diff -ruN a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 11:21:36
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 11:21:36
+@@ -6186,7 +6186,7 @@
+                 .await
+         };
+         match read.await {
+-            Ok(Some(row)) if row.item.source.is_some() => {
++            Ok(Some(row)) if row.item.source.is_none() => {
+                 self.emitter
+                     .emit(EventKind::ItemUpserted { item: row.item });
+             }

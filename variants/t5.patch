@@ -1,0 +1,12 @@
+diff -ruN a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 11:21:36
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 11:21:36
+@@ -6206,7 +6206,7 @@
+     /// record is safe (the next harness gets less), a guessed one is not.
+     fn prune_echoes_owed(&mut self) {
+         self.echoes_owed
+-            .retain(|owed| owed.sent.elapsed() < ECHO_PROOF_DEADLINE);
++            .retain(|owed| owed.sent.elapsed() >= ECHO_PROOF_DEADLINE);
+     }
+ 
+     fn own_acp_mail(

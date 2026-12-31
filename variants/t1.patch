@@ -1,0 +1,12 @@
+diff -ruN a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 11:21:36
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-31 11:21:36
+@@ -6107,7 +6107,7 @@
+         };
+         self.prune_echoes_owed();
+         // An empty input gets none: a note that is alone stays in the transcript.
+-        if self.focus_note_on() && !input.content.is_empty() {
++        if self.focus_note_on() {
+             let last = input
+                 .content
+                 .iter_mut()
