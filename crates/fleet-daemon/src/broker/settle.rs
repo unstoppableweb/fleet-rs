@@ -3676,7 +3676,7 @@ impl Inner {
                         && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
                         && sessions.ended_for_restart(&row)
                     {
-                        ended.insert(entry.child);
+                        ended.insert((entry.child, entry.generation));
                     }
                 }
                 Ok((page, ended))
@@ -3703,7 +3703,7 @@ impl Inner {
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
-                if super::notice::restarted(&entry) && ended.contains(&entry.child) {
+                if ended.contains(&(entry.child, entry.generation)) {
                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
                 }
                 // A result of the last day that came too late for a turn before the restart.
