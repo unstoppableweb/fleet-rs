@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 66b1b2a7e..747fddf6b 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1047,7 +1047,7 @@ impl Inner {
+                     // A second steer could end without an echo, too: a repeat waits for a turn.
+                     // So does a delegate without a session, which the store refuses in a steer.
+                     let repeat = |e: &mut NoticeEntry| {
+-                        steer.is_some() && (e.retried || because(e, DAEMON_RESTARTED_NOT_STARTED))
++                        steer.is_some() && e.retried
+                     };
+                     n.restore(entries.extract_if(.., repeat).collect());
+                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
