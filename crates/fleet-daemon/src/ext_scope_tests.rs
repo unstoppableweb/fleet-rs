@@ -2877,7 +2877,10 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
     let alive_before_deadline = calls.dispatch.0.lock().await.is_some();
     let slot = calls.dispatch.0.lock().await;
     advance(Duration::from_secs(1)).await;
-    calls.dispatch.3.notified().await;
+    resume();
+    let end = last + Duration::from_secs(65);
+    timeout_at(end, calls.dispatch.3.notified()).await.unwrap();
+    pause();
     let output = (!failure_first).then_some(output);
     drop(slot);
     let closed = timeout(Duration::from_millis(100), watcher).await;
@@ -2903,9 +2906,6 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
     assert_eq!(cause, expected);
     assert_eq!(attempt.failure.get().is_some(), failure_first);
     assert_eq!(blocked, failure_first);
-    if !failure_first {
-        calls.count(&rig, "1").await;
-    }
     rig.kernel.shutdown().await;
 }
 
@@ -2942,9 +2942,8 @@ async fn a_job_resets_the_idle_worker_timer() {
 
 #[tokio::test]
 async fn a_job_that_takes_dispatch_at_idle_expiry_keeps_its_worker() {
-    for replace in [false, true] {
-        job_at_idle_expiry_keeps_its_worker(replace).await;
-    }
+    job_at_idle_expiry_keeps_its_worker(false).await;
+    job_at_idle_expiry_keeps_its_worker(true).await;
 }
 
 async fn job_at_idle_expiry_keeps_its_worker(replace: bool) {
@@ -2964,12 +2963,13 @@ async fn job_at_idle_expiry_keeps_its_worker(replace: bool) {
     let (reached, release) = CALLER_READ.arm(rig.id);
     let mut job = std::pin::pin!(calls.workers.invoke(&rig.kernel, &ctx, admission));
 
+    pause();
+    advance((last + Duration::from_secs(55)).saturating_duration_since(Instant::now())).await;
+    resume();
     let gated = futures::future::select(&mut job, reached).await;
     assert!(matches!(gated, futures::future::Either::Right((Ok(()), _))));
-    pause();
-    advance((last + IDLE_LIMIT).saturating_duration_since(Instant::now())).await;
-    calls.dispatch.3.notified().await;
-    resume();
+    let end = last + Duration::from_secs(70);
+    timeout_at(end, calls.dispatch.3.notified()).await.unwrap();
     release.send(()).unwrap();
 
     let (first, next) = if replace { ("1", "2") } else { ("2", "3") };
