@@ -4662,25 +4662,36 @@ async fn acp_mail_with_an_error(message: &str, sends: usize) {
     .await;
     rig.turn(peer, "the person asks").await.unwrap();
     assert_eq!(log().matches(message).count(), sends, "{}", log());
+    // The same message to the idle session, after one that works: the sender hears of it, too.
+    for text in ["works", message] {
+        let idle = |row: &Session| row.state == SessionState::Idle;
+        rig.wait(peer, "idle", idle).await;
+        let args = serde_json::json!({"to": peer, "message": format!("direct {text}")});
+        let call = fleet_harness::ToolCallCtx::default();
+        let out = host.call(call, "fleet_send_message", args);
+        assert!(out.await.text.contains("started_turn"));
+    }
     let start = Instant::now();
     let told = loop {
         let mut told = rig.items(sender).await;
         told.retain(|item| {
             matches!(&item.body, ItemBody::Notice(notice) if notice.code == "delivery_unknown"
-            && notice.message.ends_with("Look into its chat before you send it again."))
+            && notice.message.ends_with("Look into its chat before you send it again.")
+            || sends == 2 && notice.code == "held_turn_not_sent")
         });
-        if told.len() + sends >= 2 {
+        let direct = |item: &Item| matches!(&item.body, ItemBody::Notice(notice) if notice.message.contains("(direct "));
+        if told.iter().any(direct) {
             break told.len();
         }
         assert!(start.elapsed() < WAIT, "{message}: no notice");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(told, 2 - sends, "{message}");
+    assert_eq!(told, 3 - sends, "{message}");
     rig.kernel.shutdown().await;
     let log = log();
-    assert_eq!(log.lines().count(), 3, "{log}");
+    assert_eq!(log.lines().count(), 5, "{log}");
     // A refused message keeps its place: before the text of the person.
-    let last = log.lines().last().unwrap();
+    let last = log.lines().nth(2).unwrap();
     assert!(last.find(message) < last.find("the person asks"), "{last}");
 }
 

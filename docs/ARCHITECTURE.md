@@ -1997,7 +1997,12 @@ daemon restart without a persisted counter or deleted-child records.
     one time, in the same words. A turn that the agent took gives no notice, also when it fails
     later. The text is one for each session, outside the pool of held messages, at
     most as large as one input, until the chat shows it or the turn ends. A run of a
-    delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
+    delegate has its report, and a plan has `plan_not_started`. For an ACP agent the actor keeps
+    only a text of another session: its chat shows each text at once, also when the prompt fails,
+    and its queued mail has a receipt. The store has a report of a delegate as given from the
+    start on, also when the agent refuses the start, early or late. Fleet does not give it again.
+    The chat gets one notice, and the agent one line, which starts one turn at most. For an ACP
+    agent only a refusal counts here: without one, there is no proof of a loss.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice, and a panic of the actor gives none for its start.

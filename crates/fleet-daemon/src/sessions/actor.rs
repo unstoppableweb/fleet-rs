@@ -1507,6 +1507,8 @@ pub(super) struct Actor {
     held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     open_steers: Vec<held_input::OpenSteer>,
     accepted_start: Option<(TurnId, bool)>,
+    /// The last start, when Fleet put a report in it: the store has that report as given.
+    report_start: Option<TurnId>,
     /// Set together with `accepted_start`: tells who has mail in front of that start.
     riders: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
     /// Why the agent never got the saved input of the present start.
@@ -1833,6 +1835,7 @@ impl Actor {
             held_text: std::collections::HashMap::new(),
             open_steers: Vec::new(),
             accepted_start: None,
+            report_start: None,
             riders: None,
             refused_input: None,
             prior_last_turn: None,
@@ -4180,8 +4183,11 @@ impl Actor {
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
         let waits = additions.send.is_some();
-        // The others read the end of their turn. A held one is kept already.
-        let kept = waits || additions.mail.is_some();
+        let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
+        // The others read the end of their turn. A held one is kept already. ACP mail has a receipt.
+        let kept = waits || (additions.mail.is_some() && !acp);
+        let report = input.meta.origins().contains(&InputOrigin::Report);
+        self.report_start = report.then_some(turn);
         if kept {
             self.keep_start(turn, &provenance, &input);
         }
