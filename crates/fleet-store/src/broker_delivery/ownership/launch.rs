@@ -246,7 +246,8 @@ pub(in crate::broker_delivery) fn cancel_rowless(
     conn: &Connection,
     grant: LaunchGrant,
 ) -> Result<()> {
-    finish_grant(conn, grant, false, "daemon_restarted")
+    finish_grant(conn, grant, false, "daemon_restarted")?;
+    crate::broker_delivery::legacy::report_not_started(conn, grant.child)
 }
 
 pub(in crate::broker_delivery) fn finish_rowless(

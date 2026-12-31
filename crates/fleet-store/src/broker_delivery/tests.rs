@@ -8667,6 +8667,22 @@ async fn broker_settlement_before_the_first_turn_keeps_the_matching_outcome() {
     close(store).await;
 }
 
+#[test]
+fn only_a_delegate_without_a_session_is_reported_as_not_started() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (parent, started) = (SessionId::new(), SessionId::new());
+    let conn = fixture(&path, crate::migrate::STEPS.len(), &[parent, started]);
+    for (child, reported) in [(started, false), (SessionId::new(), true)] {
+        let mut ended = record(parent, child, 1, DelegationStatus::Stopped);
+        ended.reason = Some("daemon_restarted".into());
+        legacy(&conn, &ended);
+        super::legacy::report_not_started(&conn, child).unwrap();
+        let report = generation(&conn, GenerationId::from(&ended)).unwrap();
+        assert_eq!(report.is_some_and(|row| row.report), reported);
+    }
+}
+
 #[tokio::test]
 async fn acceptance_projects_only_its_exact_generation() {
     let directory = tempfile::tempdir().unwrap();
@@ -8866,10 +8882,6 @@ async fn guarded_active_writes_refuse_a_missing_child_with_retained_rows() {
             operation: Uuid::now_v7(),
             generation: running,
         },
-        Write::Accept {
-            operation: acceptance_operation,
-            acceptance: acceptance(reported),
-        },
         repair_proof(import, &older),
         Write::RepairLegacy {
             import,
@@ -8878,6 +8890,11 @@ async fn guarded_active_writes_refuse_a_missing_child_with_retained_rows() {
     ] {
         assert_missing_child(&store, command).await;
     }
+    let accept = Write::Accept {
+        operation: acceptance_operation,
+        acceptance: acceptance(reported),
+    };
+    refused_write(&store, accept).await;
     store
         .read_blocking(|conn| {
             assert!(proof(conn, GenerationId::from(&older))?.is_none());

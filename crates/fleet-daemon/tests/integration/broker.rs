@@ -8034,9 +8034,7 @@ async fn work_left_running_by_a_previous_daemon_is_settled_and_its_notice_is_hel
         .collect();
     let last = user.last().unwrap();
     assert!(
-        last.starts_with(
-            "[delegate update]\nThe daemon restarted; 2 delegates were interrupted before they finished:"
-        ),
+        last.starts_with("[delegate update]\nThe daemon restarted; 2 delegates did not finish:"),
         "{last}"
     );
     assert!(!last.contains("finished: stopped"), "{last}");

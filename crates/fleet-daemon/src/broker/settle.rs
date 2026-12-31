@@ -63,6 +63,8 @@ pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
 pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// In-memory reason for a restart report whose delegate session has ended.
 pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
+/// Only in the report of a delegate that a restart ended before it had a session.
+pub(super) const DAEMON_RESTARTED_NOT_STARTED: &str = "daemon_restarted_not_started";
 /// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
 pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
 /// Rows read per store query while recovering; recovery pages through all.

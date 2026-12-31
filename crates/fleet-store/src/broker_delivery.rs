@@ -1507,7 +1507,7 @@ fn accept(
     {
         return Err(refused("acceptance target is not available"));
     }
-    let writer = guard_children(conn, acceptance.reports.iter().map(|id| id.child))?;
+    let writer = ChildWrite(conn);
     if !echo
         && conn
             .prepare_cached(
@@ -1534,6 +1534,7 @@ fn accept(
         "UPDATE broker_delivery_generations SET accepted_by = ?4
          WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
            AND report = 1 AND accepted_by IS NULL
+           AND (operation IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = ?2))
            AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
                WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3 AND (SELECT phase FROM broker_delivery_steers WHERE operation = fence.operation) <> 'released'
                  AND NOT (?5 AND fence.operation = ?4))",
