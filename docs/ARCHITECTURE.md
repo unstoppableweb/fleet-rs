@@ -755,7 +755,16 @@ daemon restart without a persisted counter or deleted-child records.
     label may be left, and an open turn must have ended. The row is stored as
     `failed` until the harness is open, and a failed start keeps it so:
     `parked` would open it to agents. A Stop keeps `failed` and its reason, also
-    when it confirms an ACP native close. `scope: tree` also reopens the
+    when it confirms an ACP native close. When the store refuses the write of a
+    `stopped`, `failed` or `parked` end, the actor writes the row once more, alone, for at
+    most 5 seconds and before it gives up its slot. When the store refuses both
+    writes, also those of a park, the row still looks open and has no actor: the
+    end was not saved. A message opens such a session only when the person writes
+    it now. Any other, also each scheduled one, gets `internal`, not sent. An
+    answer with a message to its waiting plan opens it, as it opens a stopped
+    session. A session that was still starting is not affected. A message that
+    finds no actor first waits for the writes queued before it. `scope: tree`
+    also reopens the
     stopped descendants, but only as `parked`: starting a process per
     delegate of a large tree at once is what admission exists to prevent, and
     a parked delegate resumes on its first message anyway; those that cannot

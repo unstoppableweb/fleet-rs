@@ -12716,6 +12716,16 @@ impl Actor {
                 self.fail_history_write().await;
             }
             tracing::warn!(session = %self.id, error = %e, "persisting session state failed");
+            // The end once more, alone. The slot is still held, so the row is the same as above.
+            // Also a park: else a healthy session looks like one whose end was not saved.
+            if !new.is_live() {
+                let end = WriteCmd::UpsertSession(snapshot.clone());
+                let write =
+                    tokio::time::timeout(Duration::from_secs(5), self.env.store().write(end));
+                if matches!(write.await, Ok(Ok(_))) {
+                    self.env.bus().publish(EventBody::SessionUpserted(snapshot));
+                }
+            }
             // The harness event is still true when storage is unavailable.
             // Keep it separately from the cloned commit-gated event so a
             // failed write cannot strand turn waiters or invent history.

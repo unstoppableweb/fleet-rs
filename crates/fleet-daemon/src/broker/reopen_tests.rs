@@ -39908,3 +39908,133 @@ async fn cutover_a_parent_goes_on_with_a_failed_delegate_that_a_person_opened() 
     rig.finish(root, child).await;
     rig.kernel.shutdown().await;
 }
+
+/// From now on the store refuses each of these writes.
+fn refuse_writes(rig: &Rig, writes: &str) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let refuse = "BEGIN SELECT RAISE(ABORT, 'synthetic refusal of an end'); END";
+    let trigger = format!("CREATE TRIGGER refuse_end BEFORE {writes} {refuse};");
+    db.execute_batch(&trigger).unwrap();
+    db
+}
+
+/// The store refuses an end together with its history. Fleet writes the row once more, alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_an_end_that_the_store_refused_is_written_again() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (failed, stopped) = (rig.root().await, rig.root().await);
+    let parked = rig.root().await;
+    let end = "instr(NEW.data, CAST('session_state' AS BLOB)) > 0";
+    let db = refuse_writes(&rig, &format!("INSERT ON items WHEN {end}"));
+    let count = "SELECT count(*) FROM items WHERE instr(data, CAST('session_state' AS BLOB)) > 0";
+    let items = || db.query_row(count, [], |row| row.get::<_, i64>(0)).unwrap();
+    let before = items();
+    fail_session(&rig, failed).await;
+    rig.kernel.sessions.stop(stopped).await.unwrap();
+    rig.kernel.sessions.park(parked).await.unwrap();
+    assert_eq!(rig.state(stopped).await, SessionState::Stopped);
+    assert_eq!(rig.state(parked).await, SessionState::Parked);
+    assert_eq!(items(), before, "the store refused the three first writes");
+    rig.kernel.shutdown().await;
+}
+
+/// The store refuses both writes of an end, so the row still looks open. Only the person opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_only_the_person_opens_a_session_whose_end_was_not_saved() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (root, tab) = (rig.root().await, rig.root().await);
+    let child = rig.long_delegate(root).await;
+    rig.finish(root, child).await;
+    rig.wait_state(child, &SessionState::Idle).await;
+    let db = refuse_writes(&rig, "UPDATE ON sessions WHEN NEW.state = 'failed'");
+    for id in [tab, child] {
+        // As in `fail_session`: the agent raises its own mode.
+        let raised = HarnessEvent::PermissionMode(PermissionMode::FullAccess);
+        rig.probe.sink(id).send(raised).await.unwrap();
+        wait_for("the actor left", async || {
+            (!rig.inner().sessions.is_live(id)).then_some(())
+        })
+        .await;
+        assert_eq!(rig.state(id).await, SessionState::Idle);
+    }
+    db.execute_batch("DROP TRIGGER refuse_end").unwrap();
+    // The follow-up comes later than the broker's own record of the end.
+    rig.inner().state.lock().ends.remove(&child).unwrap();
+    let before = rig.user_texts(child).await;
+
+    let args = json!({"to": tab, "message": "go on"});
+    let (refused, answer) = call_tool(&rig, root, "fleet_send_message", args).await;
+    assert!(refused, "{answer}");
+    assert_eq!(answer["error"]["retryable"], false, "{answer}");
+    // The person wrote this one earlier.
+    let (sessions, turn) = (&rig.kernel.sessions, TurnId::new());
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text("go on"));
+    let options = fleet_protocol::request::SendOptions::default();
+    let person = fleet_core::event::Provenance::Human;
+    let sent = sessions.send_turn_scheduled(&ctx, tab, input, &options, person, turn, None);
+    let error = Box::pin(sent).await.unwrap_err();
+    let code = fleet_protocol::ErrorCode::Internal;
+    assert_eq!((error.code, error.not_sent), (code, true));
+    let args = json!({"delegate": child, "message": "go on"});
+    rig.tool(root, "fleet_delegate_message", args).await;
+    let reason = wait_for("the follow-up ended", async || {
+        let run = record(&rig, root, child).await;
+        (run.generation == 2 && run.status == DelegationStatus::Failed).then_some(run.reason)
+    });
+    let reason = reason.await.unwrap();
+    assert!(reason.contains("could not save how"), "{reason}");
+    assert_eq!(rig.user_texts(child).await, before);
+
+    rig.person_writes(tab, "hello").await;
+    assert_eq!(rig.user_texts(tab).await, ["hello"]);
+    rig.kernel.shutdown().await;
+}
+
+/// A message that is not the person's comes while a session parks and its row still says idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_a_message_in_the_moment_of_a_park_opens_the_session() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (tab, sessions) = (rig.root().await, &rig.kernel.sessions);
+    let (closing, go) = sessions.close_started_gate().arm(tab);
+    let mut park = Box::pin(sessions.park(tab));
+    tokio::select! {
+        reached = closing => reached.unwrap(),
+        parked = &mut park => panic!("the park missed the gate: {parked:?}"),
+    }
+    assert_eq!(rig.state(tab).await, SessionState::Idle);
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text("go on"));
+    let from = fleet_core::event::Provenance::System;
+    let mut send = Box::pin(sessions.send_turn_as(&ctx, tab, input, from));
+    assert!(futures::poll!(send.as_mut()).is_pending());
+    go.send(()).unwrap();
+    let (parked, sent) = tokio::join!(park, send);
+    parked.unwrap();
+    rig.turn_ended(tab, sent.unwrap()).await;
+    assert_eq!(rig.user_texts(tab).await, ["go on"]);
+    rig.kernel.shutdown().await;
+}
+
+/// An open of a parked session fails, and the store refuses the write back. An agent opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_an_agent_opens_a_session_whose_last_open_failed() {
+    use fleet_core::event::Provenance;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (ctx, sessions) = (RequestCtx::internal(), &rig.kernel.sessions);
+    let (from, to) = (rig.root().await, rig.root().await);
+    sessions.park(to).await.unwrap();
+    let _db = refuse_writes(&rig, "UPDATE ON sessions WHEN NEW.state = 'parked'");
+    *rig.probe.fail_open.lock() = Some(to);
+    for opens in [false, true] {
+        let (text, by) = (TurnInput::text("go on"), Provenance::Agent { from });
+        let go = sessions.send_turn_with_dispatch_fence(&ctx, to, text, by, None, None, true, None);
+        assert_eq!(Box::pin(go).await.is_ok(), opens);
+        assert_eq!(rig.state(to).await != SessionState::Starting, opens);
+    }
+    assert_eq!(texts_of_turns(&rig, to, 1).await, ["go on"]);
+}
