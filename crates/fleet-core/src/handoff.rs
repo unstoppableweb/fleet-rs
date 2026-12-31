@@ -479,9 +479,15 @@ struct MetaFields {
     source: Option<crate::source::SentSource>,
     held_settings: Option<HeldSettings>,
     stored_only: bool,
+    writer: Option<(crate::SessionId, String)>,
 }
 
 impl InputMeta {
+    /// The session that wrote a scheduled message, and the name of that message.
+    pub fn writer(&mut self) -> &mut Option<(crate::SessionId, String)> {
+        &mut self.fields().writer
+    }
+
     #[must_use]
     pub fn held_settings(&self) -> Option<&HeldSettings> {
         self.0.as_deref()?.held_settings.as_ref()

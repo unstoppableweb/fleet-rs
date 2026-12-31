@@ -239,6 +239,16 @@ impl Actor {
         let unknown = accepted.is_some() && verdict == super::StartVerdict::Unknown && !acp;
         let refused = accepted.is_some() && verdict == super::StartVerdict::Refused;
         let refused = refused || self.refused_input.is_some();
+        // After an early refusal the record says `failed`, and the schedule tells the writer. The end
+        // of the turn can come before the yes: then the writer stays for the next look.
+        let late = unknown || refused && accepted.is_some();
+        let writer = self.writer.take_if(|_| late);
+        if let Some(((to, what), hooks)) = writer.zip(self.env.hooks()) {
+            let end = ["may not have arrived", "was refused by the agent"][usize::from(refused)];
+            let next = crate::scheduled::SCHEDULED_NEXT_STEP;
+            let line = format!("{what} {end}. Fleet recorded this send as `sent`. {next}");
+            hooks.leave_line((to, "scheduled_send_failed"), line);
+        }
         if (refused || unknown) && self.unheard.take().is_some_and(|back| back(refused)) {
             if let Some(hooks) = self.env.hooks() {
                 hooks.told(self.id, REPORT_LOST.into(), true);

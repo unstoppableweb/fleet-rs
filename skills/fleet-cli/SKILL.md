@@ -969,6 +969,9 @@ the target and the reason to the session that made it, if known. An agent that w
 The notice has no words of the message, because another session can have changed them: look at `fleet scheduled show <sch>`.
 After a person changed the text, the agent gets no notice of a failure.
 Consecutive recurring failures post one notice.
+The agent of the target can refuse the turn after Fleet recorded the send as `sent` (for a repeating send: in
+`last_occurrence`). That does not change, but the session that made the send gets the same notice, one for each such
+send. A message that is lost while it steers a running turn has no notice.
 Deleting the target ends the series and reports the terminal failure separately.
 A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped

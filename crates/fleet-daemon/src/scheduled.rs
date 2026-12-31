@@ -115,7 +115,7 @@ pub(crate) const NEXT_STEP: [&str; 2] = [
     "You can send it again.",
     "Look into its chat before you send it again.",
 ];
-const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
+pub(crate) const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
 
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
@@ -2466,6 +2466,11 @@ impl ScheduledSendService {
             None
         };
         let person_creator = matches!(send.creator, Some(ScheduledCreator::Person));
+        let mut input = send.input.clone();
+        if let Some(ScheduledCreator::Session { notify, .. }) = &send.creator {
+            let what = format!("Scheduled message {} to {}", send.id, send.session);
+            *input.meta.writer() = notify.map(|writer| (writer, what));
+        }
         self.sessions
             .send_turn_scheduled_guarded(
                 &ctx,
@@ -2473,8 +2478,7 @@ impl ScheduledSendService {
                 // The person's words only when the person is the recorded
                 // creator; an agent's, the system's or an unknown creator's
                 // (a legacy record) are fleet's.
-                send.input
-                    .clone()
+                input
                     .from_origin(if person_creator {
                         fleet_core::handoff::InputOrigin::Person
                     } else {

@@ -1509,6 +1509,8 @@ pub(super) struct Actor {
     accepted_start: Option<(TurnId, bool)>,
     /// For the present start: what the broker has to do if the agent did not take it.
     unheard: Option<Box<dyn FnOnce(bool) -> bool + Send + Sync>>,
+    /// Who wrote the scheduled message in the present start, and the name of that message.
+    writer: Option<(SessionId, String)>,
     /// Set together with `accepted_start`: tells who has mail in front of that start.
     riders: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
     /// Why the agent never got the saved input of the present start.
@@ -1836,6 +1838,7 @@ impl Actor {
             open_steers: Vec::new(),
             accepted_start: None,
             unheard: None,
+            writer: None,
             riders: None,
             refused_input: None,
             prior_last_turn: None,
@@ -4191,7 +4194,7 @@ impl Actor {
     async fn start_turn_as(
         &mut self,
         turn: TurnId,
-        input: TurnInput,
+        mut input: TurnInput,
         provenance: Provenance,
         gates: (Option<Timestamp>, Option<crate::reach::SendGuard>),
         additions: TurnAdditions,
@@ -4202,6 +4205,7 @@ impl Actor {
         // The others read the end of their turn. A held one is kept already. ACP mail has a receipt.
         let kept = waits || (additions.mail.is_some() && !acp);
         self.unheard = None;
+        self.writer = input.meta.writer().take();
         if kept {
             self.keep_start(turn, &provenance, &input);
         }
