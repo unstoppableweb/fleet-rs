@@ -1277,13 +1277,14 @@ mod tests {
         let other = admin_dir(&mirror, "other").join("gitdir");
         std::fs::rename(&other, root.join("blocked"))?;
         assert_eq!(path_for_admin(&mirror, "other").await?, None);
-        let oversized = format!("{}/.git\n{}", checkout.display(), "\n".repeat(4096));
+        let target = root.join("other");
+        let oversized = format!("{}/.git\n{}", target.display(), "\n".repeat(4096));
         std::fs::write(other, oversized)?;
+        assert!(missing().await.is_none());
         assert!(path_for_admin(&mirror, "other").await.is_err());
-        assert!(admin_for_path(&mirror, &root.join("other")).await.is_err());
+        assert!(admin_for_path(&mirror, &target).await.is_err());
         assert!(list_admin_dirs(&mirror).await.is_err());
         assert!(read_admin_dirs(&mirror, true, None).await.is_err());
-        assert!(missing().await.is_none());
         Ok(())
     }
 
