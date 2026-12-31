@@ -26799,7 +26799,9 @@ async fn a_first_message_is_in_the_chat_when_the_agent_does_not_open() {
 
 #[tokio::test]
 async fn a_first_message_is_in_the_chat_when_the_second_open_fails() {
-    Box::pin(lose_a_first_message("a second open")).await;
+    for way in ["a second open", "a time limit"] {
+        Box::pin(lose_a_first_message(way)).await;
+    }
 }
 
 #[tokio::test]
@@ -26832,7 +26834,7 @@ async fn lose_a_first_message(way: &str) {
     });
     let request: CreateSession = serde_json::from_value(request).unwrap();
     let ctx = RequestCtx::internal();
-    let restarts = ["a second open", "an exit"].contains(&way);
+    let restarts = ["a second open", "a time limit", "an exit"].contains(&way);
     if restarts {
         sessions.reopen_first_turn().arm_any();
     }
@@ -26843,12 +26845,15 @@ async fn lose_a_first_message(way: &str) {
             let args = json!({"agent": "fake:chunks=1", "prompt": "hello"});
             let host = rig.kernel.broker.tool_host(root);
             let out = host.call(ToolCallCtx::default(), "fleet_delegate", args);
-            !out.await.is_error
+            let out = out.await;
+            out.is_error.then_some(out.text)
         } else {
-            Box::pin(sessions.create(&ctx, request)).await.is_ok()
+            let made = Box::pin(sessions.create(&ctx, request)).await;
+            made.err().map(|error| error.message)
         }
     });
     let lose = async {
+        let mut held = None;
         mail_step("the start", starting).await.unwrap();
         let filter = SessionFilter {
             states: vec![Starting],
@@ -26860,13 +26865,21 @@ async fn lose_a_first_message(way: &str) {
         if restarts {
             open.send(()).unwrap();
             mail_step("the park", parked).await.unwrap();
-            let fault = if way == "an exit" {
-                &rig.probe.exit_on_open
+            if way == "a time limit" {
+                let (opening, late) = rig.probe.opening.arm(id);
+                reopen.send(()).unwrap();
+                mail_step("the second open", opening).await.unwrap();
+                advance_retry_time(Duration::from_secs(121)).await;
+                held = Some(late);
             } else {
-                &rig.probe.refuse_open_auth
-            };
-            *fault.lock() = Some(id);
-            reopen.send(()).unwrap();
+                let fault = if way == "an exit" {
+                    &rig.probe.exit_on_open
+                } else {
+                    &rig.probe.refuse_open_auth
+                };
+                *fault.lock() = Some(id);
+                reopen.send(()).unwrap();
+            }
         } else if way == "refused" {
             open.send(()).unwrap();
             let attempt = retry_dispatch(&mut attempts).await;
@@ -26876,11 +26889,16 @@ async fn lose_a_first_message(way: &str) {
             *rig.probe.fail_open.lock() = Some(id);
             open.send(()).unwrap();
         }
-        id
+        (id, held)
     };
+    // Longer than the time limit of an open.
     let both = Box::pin(async { tokio::join!(create, lose) });
-    let (created, id) = mail_step("the create", both).await;
-    assert_eq!(created, restarts || way == "refused");
+    let both = tokio::time::timeout(Duration::from_mins(5), both).await;
+    let (error, (id, _held)) = both.unwrap();
+    assert_eq!(error.is_none(), restarts || way == "refused", "{error:?}");
+    let error = error.unwrap_or_default();
+    let named = format!(" session {id} has it: `fleet session transcript {id} --all`.");
+    assert_eq!(error.ends_with(&named), way == "no open", "{error}");
     let told = stored_notices(&rig, id, &["initial_prompt_failed"]).await;
     if way == "a delegate" {
         assert_eq!(told.len(), 0, "its parent has the report: {told:?}");
@@ -26890,6 +26908,7 @@ async fn lose_a_first_message(way: &str) {
         let words = "the initial prompt was not started: ";
         assert!(line.starts_with(words), "{line}");
         assert!(line.ends_with(&shown), "{line}");
+        assert!(!line.contains("fleet session"), "it names itself: {line}");
         let files = line.contains("\n(with 1 file(s); add them again)\n");
         assert_eq!(files, way == "refused", "{line}");
     }
