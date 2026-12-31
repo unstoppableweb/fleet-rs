@@ -2005,8 +2005,8 @@ daemon restart without a persisted counter or deleted-child records.
     the start, the actor gets a way to tell the senders of that mail (`TurnClaim::riders`). It
     uses it one time, with the same verdict: one notice for each message, or at a stop of Fleet
     one notice with a line for each. The mail does not go
-    back into the queue. Its text stays in memory until the turn ends, at most as much as the
-    queue held.
+    back into the queue. Until the turn ends, the actor keeps only the sender and the first words
+    of each such message (at most 80 bytes).
   - *A lost first prompt.* A create can make a chat whose initial prompt starts no turn: the
     agent does not open, it refuses the turn, or its answer is not clear. Then the chat keeps one
     notice, `initial_prompt_failed`, with the whole prompt and the number of its files. It says if

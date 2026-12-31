@@ -43,6 +43,7 @@ use std::time::Duration;
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
 use fleet_core::handoff::{HELD_NOTICE_MARK, InputOrigin, MAIL_MARK};
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
+use fleet_core::session_credential::cut_end;
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
 use fleet_store::broker_delivery::cutover::InputCommit;
@@ -2569,6 +2570,10 @@ impl TurnClaim for Claim {
         let mut mail = self.mail.clone();
         // `release` tells the mail that the last check refused.
         mail.retain(|(_, refused)| !refused.load(Ordering::Relaxed));
+        // A turn can be long: keep only what `tell_senders` shows.
+        for (mail, _) in &mut mail {
+            (mail.text, mail.authority) = (mail.text[..cut_end(&mail.text, 80)].to_owned(), None);
+        }
         Some(Box::new(move |may_have| {
             let all = mail.into_iter().map(|(mail, _)| (mail, may_have));
             inner.tell_senders(to, all.collect(), REFUSED);

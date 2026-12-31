@@ -26432,29 +26432,32 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
     let (sender, other) = (Box::pin(rig.root()).await, Box::pin(rig.root()).await);
     let codes = ["held_turn_not_sent", "delivery_unknown"];
     let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    let tail = "x".repeat(60);
     for case in 0..10 {
         let way = ["mail", "direct", "person", "!fail late", "error"][case / 2];
         // The last one has no verdict: the session ends before the turn shows.
         let (early, unknown) = (case % 2 == 1, case == 9);
         let way = if unknown { "unknown" } else { way };
-        eprintln!("{way}, early {early}");
+        let text = format!("{way} {case}");
+        eprintln!("{text}, early {early}");
         let agent = format!("fake:dispatch_gate=1,local_ack={}", u8::from(unknown));
         let root = Box::pin(rig.root_with(&agent)).await;
         let kernel = Arc::clone(&rig.kernel);
         let sent = if way == "direct" {
             let host = kernel.broker.tool_host(sender);
-            let args = json!({"to": root, "message": way});
+            let args = json!({"to": root, "message": text});
             tokio::spawn(async move {
                 let ctx = ToolCallCtx::default();
                 !host.call(ctx, "fleet_send_message", args).await.is_error
             })
         } else if way == "person" || case > 6 {
             // Also a turn that ran: its riders have no notice.
-            guarded_mail(&rig, root, sender, "rider");
-            guarded_mail(&rig, root, other, "rider");
+            guarded_mail(&rig, root, sender, &format!("rider {case}"));
+            // The ID of a session, as a credential begins, goes over the end of the first words.
+            guarded_mail(&rig, root, other, &format!("rider {case} {tail}{other}"));
             if way == "person" {
                 // The sender may not reach the session any more: the claim tells that itself.
-                guarded_mail(&rig, root, sender, "outside");
+                guarded_mail(&rig, root, sender, &format!("outside {case}"));
                 let mut st = rig.inner().state.lock();
                 let head = &mut st.mail.get_mut(&root).unwrap()[0];
                 head.authority.as_mut().unwrap().floor = PermissionMode::Plan;
@@ -26464,7 +26467,7 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
                 kernel.sessions.send_turn(&ctx, root, input).await.is_ok()
             })
         } else {
-            guarded_mail(&rig, root, sender, way);
+            guarded_mail(&rig, root, sender, &text);
             rig.inner().spawn_mail(root, false);
             tokio::spawn(async { true })
         };
@@ -26495,15 +26498,17 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
             assert_eq!(told[0].1.split_once("\n\n").unwrap().1, "person");
         }
     }
-    let own = "direct direct mail mail outside outside rider rider rider";
-    for (from, lost) in [(sender, own), (other, "rider rider rider")] {
+    let own = "direct 2, direct 3, mail 0, mail 1, outside 4, outside 5, rider 4, rider 5, rider 8";
+    let others = "rider 4 +, rider 5 +, rider 8 +";
+    for (from, lost) in [(sender, [own, "rider 9"]), (other, [others, "rider 9 +"])] {
         let told = Box::pin(all_mail_notices(&rig, from)).await;
-        for (code, want) in codes.into_iter().zip([lost, "rider"]) {
+        for (code, want) in codes.into_iter().zip(lost) {
             let lines = told.iter().filter(|(is, _)| is == code);
             let words = lines.filter_map(|(_, line)| line.split(['(', ')']).nth(1));
             let mut words: Vec<_> = words.collect();
             words.sort_unstable();
-            assert_eq!(words.join(" "), want, "{code}: {told:?}");
+            let words = words.join(", ").replace(&tail, "+");
+            assert_eq!(words, want, "{code}: {told:?}");
         }
     }
     assert!(attempts.try_recv().is_err(), "a message went again");
