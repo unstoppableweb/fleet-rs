@@ -26570,7 +26570,7 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
         }
         assert_eq!(sent.await.unwrap(), !error, "{way}");
         let told = stored_notices(&rig, root, &codes).await;
-        let update = |(_, text): &&(String, String)| text.starts_with("An update of");
+        let update = |(_, text): &&(String, String)| text.starts_with("A report of");
         let updates = told.iter().filter(update).count();
         assert_eq!(updates, usize::from(case > 3 && !ran), "{way}: {told:?}");
         assert_eq!(told.len() - updates, usize::from(!ran && !error), "{way}");
@@ -26597,23 +26597,30 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
 }
 
 /// Codex refuses a turn with a report, and then the turn with the line about that. The store has the
-/// report as given, so it does not come again. The line starts one turn, and then all is quiet.
+/// report as given, so it does not come again. A line of Fleet alone, as at the end of a job, is no
+/// report: its refusal gives no notice and no other line.
 #[tokio::test]
 async fn a_report_in_a_refused_start_gives_one_turn_with_a_line() {
-    for early in [false, true] {
+    for case in ["late", "early", "job"] {
         let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
         rig.probe.refused_start.get_or_init(Arc::default);
         rig.probe.no_fork.store(true, Ordering::Relaxed);
         let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
         let (inner, child) = (rig.inner(), Box::pin(rig.root()).await);
-        Box::pin(commit_test_report(inner, root, child)).await;
-        rig.report(root, child);
-        for round in 1..3 {
+        let mut texts = vec!["", "fleet_delegate_output."];
+        if case == "job" {
+            texts = vec!["the job ended"];
+            inner.tell(root, texts[0].into(), true, true);
+        } else {
+            Box::pin(commit_test_report(inner, root, child)).await;
+            rig.report(root, child);
+        }
+        for text in texts {
             let broker = Arc::clone(inner);
             let sent = tokio::spawn(async move { broker.deliver_now(root).await });
             let mut attempt = retry_dispatch(&mut attempts).await;
-            assert_acp_mail(&attempt, ["", "fleet_delegate_output."][round - 1]);
-            if early {
+            assert_acp_mail(&attempt, text);
+            if case == "early" {
                 attempt.reply.send(Err(HarnessError::Busy)).unwrap();
                 attempt = retry_dispatch(&mut attempts).await;
                 attempt.reply.send(Err(HarnessError::Busy)).unwrap();
@@ -26624,10 +26631,9 @@ async fn a_report_in_a_refused_start_gives_one_turn_with_a_line() {
             rig.actor_idle(root).await;
             drain_broker_events(inner).await;
             let told = stored_notices(&rig, root, &["delivery_unknown"]).await;
-            assert_eq!(told.len(), round, "early {early}: {told:?}");
+            assert_eq!(told.len(), usize::from(case != "job"), "{case}: {told:?}");
         }
-        let rest = mail_step("no third turn", inner.deliver_now(root)).await;
-        assert_eq!(rest, Some(Delivery::Held));
+        assert_eq!(rig.queued(root).len(), 0, "{case}: all is quiet");
         Box::pin(rig.kernel.shutdown()).await;
     }
 }

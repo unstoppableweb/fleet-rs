@@ -2001,8 +2001,11 @@ daemon restart without a persisted counter or deleted-child records.
     only a text of another session: its chat shows each text at once, also when the prompt fails,
     and its queued mail has a receipt. The store has a report of a delegate as given from the
     start on, also when the agent refuses the start, early or late. Fleet does not give it again.
-    The chat gets one notice, and the agent one line, which starts one turn at most. For an ACP
+    The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
+    a delegate gets no line in its run, which ends as failed. For an ACP
     agent only a refusal counts here: without one, there is no proof of a loss.
+    The claim says if a report is in the start (`TurnClaim::has_report`). A line of Fleet alone,
+    such as this one or the end of a job, has no notice when its start is refused.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice, and a panic of the actor gives none for its start.

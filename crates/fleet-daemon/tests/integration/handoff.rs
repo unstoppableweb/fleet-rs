@@ -4677,20 +4677,32 @@ async fn acp_mail_with_an_error(message: &str, sends: usize) {
     }
     let start = Instant::now();
     let told = loop {
-        let mut told = rig.items(sender).await;
-        told.retain(|item| {
-            matches!(&item.body, ItemBody::Notice(notice) if notice.code == "delivery_unknown"
-            && notice.message.ends_with("Look into its chat before you send it again.")
-            || sends == 2 && notice.code == "held_turn_not_sent")
+        let items = rig.items(sender).await.into_iter();
+        let told = items.filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.message.starts_with("Message to ") => {
+                let look = notice
+                    .message
+                    .ends_with("Look into its chat before you send it again.");
+                let words = notice.message.split(['(', ')']).nth(1)?;
+                Some(format!("{}: {words}, look {look}", notice.code))
+            }
+            _ => None,
         });
-        let direct = |item: &Item| matches!(&item.body, ItemBody::Notice(notice) if notice.message.contains("(direct "));
-        if told.iter().any(direct) {
-            break told.len();
+        let told: Vec<_> = told.collect();
+        if told.iter().any(|line| line.contains(": direct ")) {
+            break told;
         }
         assert!(start.elapsed() < WAIT, "{message}: no notice");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(told, 3 - sends, "{message}");
+    // None for the message that works, and none for mail that goes again.
+    let mut want = vec![format!("held_turn_not_sent: direct {message}, look false")];
+    if sends == 1 {
+        want = ["", "direct "]
+            .map(|way| format!("delivery_unknown: {way}{message}, look true"))
+            .to_vec();
+    }
+    assert_eq!(told, want, "{message}");
     rig.kernel.shutdown().await;
     let log = log();
     assert_eq!(log.lines().count(), 5, "{log}");

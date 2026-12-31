@@ -23,7 +23,7 @@ const ONE_ENTRY: u64 = 1 << 32;
 const OPEN_STEERS: usize = 64;
 
 /// For the person and for the agent. It does not say that the agent did not get the report.
-const REPORT_LOST: &str = "An update of Fleet in this turn may not have arrived. Fleet does not give it again. Look at your delegates: fleet_delegates, fleet_delegate_output.";
+const REPORT_LOST: &str = "A report of a delegate in this turn may not have arrived. Fleet does not give it again. Look at your delegates: fleet_delegates, fleet_delegate_output.";
 
 /// What the notice of a lost message says of its text.
 pub(super) enum HeldText {

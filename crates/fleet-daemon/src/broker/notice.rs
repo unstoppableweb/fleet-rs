@@ -2565,6 +2565,10 @@ impl TurnClaim for Claim {
         })
     }
 
+    fn has_report(&self) -> bool {
+        self.entries.iter().any(|entry| entry.told.is_none())
+    }
+
     fn riders(&self) -> Option<Box<dyn FnOnce(bool) + Send + Sync>> {
         let (inner, to) = (Arc::clone(&self.inner), self.session);
         let mut mail = self.mail.clone();
