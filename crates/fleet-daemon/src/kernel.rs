@@ -2815,6 +2815,8 @@ impl Kernel {
                         reach.check_approval(&auth, session).await
                     })
                 });
+                // An open for the answer is compared like an explicit resume.
+                let guard = (guard, (&self.reach, &auth, &ctx.caller));
                 let guard = matches!(ctx.caller, Caller::Session(_)).then_some(guard);
                 self.sessions
                     .respond_from(session, request, decision, (&ctx.caller, guard))

@@ -1911,7 +1911,7 @@ impl SessionManager {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        (caller, guard): (&Caller, Option<crate::reach::SendGuard>),
+        (caller, guard): (&Caller, Option<resume::AnswerGuard<'_>>),
     ) -> ServiceResult<()> {
         self.env
             .respond(

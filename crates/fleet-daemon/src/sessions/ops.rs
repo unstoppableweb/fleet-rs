@@ -2002,7 +2002,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        answer: (bool, OpenOrigin, Option<SendGuard>),
+        answer: (bool, OpenOrigin, Option<super::resume::AnswerGuard<'_>>),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
         let kept = row.pending_plan.filter(|p| p.request == request);
@@ -2027,7 +2027,8 @@ impl Env {
             // implements it once. Keeping planning or dismissing it drops the
             // approval (see `answer_kept_plan`).
             let decision = vet_plan_answer(decision)?;
-            if plan::read(&decision) == PlanAnswer::Implement {
+            // An agent's retry of a claim answers the plan that an open offers again.
+            if plan::read(&decision) == PlanAnswer::Implement && !(claimed && answer.2.is_some()) {
                 self.check_harness_launch(&row.harness, answer.1)?;
                 // A crash left an in-place claim: this answer is the retry on
                 // purpose.
@@ -2038,6 +2039,12 @@ impl Env {
                         .await;
                 }
                 let attempt = kept.and_then(|p| p.implementing).map_or(0, |i| i.attempt);
+                // This answer only opens the session: compared right before the launch.
+                if let Some((_, authority)) = answer.2 {
+                    let wait = Wait::Until(Instant::now() + RESUME_TO_ANSWER);
+                    let open = OpenRequest::new(&wait, &self.deps.shutdown, answer.1);
+                    Box::pin(self.open_parked(id, open, Some(authority))).await?;
+                }
                 return self.open_to_implement(id, request, attempt, answer.1).await;
             }
             return self
@@ -2051,6 +2058,7 @@ impl Env {
                 .answer_kept_plan(id, request, decision, false, answer)
                 .await;
         }
+        let answer = (answer.0, answer.1, answer.2.map(|(guard, _)| guard));
         self.respond_live(id, request, decision, answer).await
     }
 
@@ -2208,6 +2216,7 @@ impl Env {
                             &CancellationToken::new(),
                             origin,
                         ),
+                        None,
                     )
                     .await
                 });
@@ -2271,8 +2280,9 @@ impl Env {
         request: RequestId,
         decision: Decision,
         saw_record: bool,
-        (by_person, origin, guard): (bool, OpenOrigin, Option<SendGuard>),
+        (by_person, origin, guard): (bool, OpenOrigin, Option<super::resume::AnswerGuard<'_>>),
     ) -> ServiceResult<()> {
+        let (guard, authority) = guard.unzip();
         let decision = vet_plan_answer(decision)?;
         match plan::read(&decision) {
             PlanAnswer::Implement => {
@@ -2285,7 +2295,7 @@ impl Env {
                         &CancellationToken::new(),
                         origin,
                     ),
-                    None,
+                    authority,
                 ))
                 .await?;
                 // A pooled agent restarts once more, in the mode it
@@ -2304,6 +2314,7 @@ impl Env {
                 // An approved plan would be implemented by the open this
                 // message makes: drop its record first (under the claim).
                 if saw_record {
+                    self.check_reopen_guard(guard.as_ref()).await?;
                     self.drop_kept_implement(id, request).await?;
                 }
                 // The person's words only when the person sent them.
@@ -2324,6 +2335,7 @@ impl Env {
                     None,
                     TurnPlan {
                         send: Some(super::Waits(None)),
+                        guard,
                         ..TurnPlan::default()
                     },
                 ))

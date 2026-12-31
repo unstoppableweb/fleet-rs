@@ -86,6 +86,10 @@ pub(super) static REOPEN_PREPARED_PAUSE: std::sync::LazyLock<super::env::TestPau
 
 type ResumeAuthority<'a> = (&'a Arc<CallerReach>, &'a CallerAuthority, &'a Caller);
 
+/// The caller of an answer: compared where the session takes the answer, and
+/// where an answer opens the session.
+pub(super) type AnswerGuard<'a> = (SendGuard, ResumeAuthority<'a>);
+
 /// How far reopening one session goes.
 #[derive(Clone, Copy)]
 enum Reach<'a> {
@@ -475,8 +479,10 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         request: OpenRequest<'_>,
+        authority: Option<ResumeAuthority<'_>>,
     ) -> ServiceResult<Session> {
         self.check_open()?;
+        let guard = self.reopen_authority_guard(id, authority);
         let interrupted_at = self
             .get_session(id)
             .await?
@@ -485,7 +491,7 @@ impl Env {
             .map(|record| record.at);
         let usage_mark = self.usage_mark(id);
         let reopened = self
-            .reopen(id, Reach::Open(request), None, true, None)
+            .reopen(id, Reach::Open(request), None, true, guard.as_ref())
             .await?;
         if let Some(at) = interrupted_at {
             if let Err(error) = self.check_recovery_harness(&reopened.session, Some(reopened.live))
