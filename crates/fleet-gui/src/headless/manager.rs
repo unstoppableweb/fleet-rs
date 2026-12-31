@@ -613,8 +613,12 @@ fn approval_shots(
             expect(app.has_overlay(), "Disable must ask before sending")?;
             let counts = app.with_state(|s, _| s.manager.confirmation(&key));
             let busy = app.with_state(|s, _| s.manager.is_busy());
-            let both = counts.is_some_and(|text| text.contains("1 on, 1 off"));
-            expect(!busy && both, "show both counts before confirmation")?;
+            let expected = "project demo · Session approvals: 1 on, 1 off. \
+                            Removal deletes only the pending copies. The other session approvals stay.";
+            expect(
+                !busy && counts.as_deref() == Some(expected),
+                "show the counts and explain which session approvals removal deletes",
+            )?;
             capture(app, "confirm", &page)?;
             let changed = EventBody::CatalogChanged(Catalog::Plugins);
             app.push(&mut vec![Update::Event(changed)]);

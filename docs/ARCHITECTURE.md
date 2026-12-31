@@ -1999,13 +1999,18 @@ daemon restart without a persisted counter or deleted-child records.
     most as large as one input, until the chat shows it or the turn ends. A run of a
     delegate has its report, and a plan has `plan_not_started`. For an ACP agent the actor keeps
     only a text of another session: its chat shows each text at once, also when the prompt fails,
-    and its queued mail has a receipt. The store has a report of a delegate as given from the
+    and its queued mail has a receipt. An answer "cancelled" counts as taken for the direct text,
+    and as unknown for the queued mail. The store has a report of a delegate as given from the
     start on, also when the agent refuses the start, early or late. Fleet does not give it again.
     The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
-    a delegate gets no line in its run, which ends as failed. For an ACP
+    a delegate gets no line in its run, which ends as failed, or as stopped after an interrupt. For an ACP
     agent only a refusal counts here: without one, there is no proof of a loss.
-    The claim says if a report is in the start (`TurnClaim::has_report`). A line of Fleet alone,
-    such as this one or the end of a job, has no notice when its start is refused.
+    A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
+    or in front of another text. After a refusal it starts one turn more, if it may start one.
+    Then it waits for the next turn that takes reports. After an end without a proof it only
+    waits. Its first words then say that the agent may have read it, and for an ACP agent always:
+    an error without output is no proof that it did not read. A line about a lost message only
+    waits. An end of the session drops each line.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice, and a panic of the actor gives none for its start.
@@ -2020,10 +2025,11 @@ daemon restart without a persisted counter or deleted-child records.
     is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
     and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
-    is stored. It waits for that for 5 seconds at most, and the write goes on. In two cases the
+    is stored. It waits for that for 5 seconds at most, and the write goes on. In three cases the
     wait has no limit. After a turn that the agent refused, or did not answer clearly, the actor
-    writes the notice, after its other records. And Fleet can stop at the moment in which the
-    create asks for the restart. If the agent did not open and the notice is stored in that
+    writes the notice, after its other records. Fleet can stop at the moment in which the
+    create asks for the restart. And a create with a request key writes its result to the store
+    before it answers. If the agent did not open and the notice is stored in that
     time, the error names the session and the command that shows its chat. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
@@ -7207,7 +7213,8 @@ or the time limit (`Record::tell`).
   park the idle session first, and a parked tab gets no turn. The line also counts as
   activity, so the last resort for room waits one more second. If the turn does not
   start in this time, the line waits for the next message of the person.
-- *One time.* The line is in memory only. After an unknown result it is not sent again.
+- *One time.* The line is in memory only. After a start that the agent did not take, it comes
+  again (see "A lost start"); it then says if the agent may have read it.
   A stop of the session or a restart of Fleet loses it, and the job record does not show this.
 - *None* when `stop`, the end of the session or a lower mode ended the job, when the exit
   proof is missing or comes late, and when delegation is off. A line that waits when the
@@ -10664,14 +10671,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   After an unknown result Fleet does not send it again, also not
   under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
   of the sender reads the same text (see "Fleet's own lines"). The notice is
-  posted once, without a second try. If its write fails and the sender is a
+  posted once, without a second try, but at a stop a failed one comes again: in a
+  rare case the sender reads the same line two times. If its write fails and the sender is a
   delegate with an open run, only the log has a line. Queued mail is
   in memory only, and no start sends it again. At a normal stop, what still
   waits ends when the chats have closed (`tell_left_mail`), and the claim decides
   as at each other end. A sender gets one notice for each code, with a line for
   each message. These notices and those of the person's queued texts share one
   wait of 1 s. If that is too short, the log counts these notices, and how many
-  of them are not begun. After a crash there is no notice.
+  of them are not begun. A notice that a closing chat refuses while Fleet stops comes back
+  into this list (`Inner::leave_line`), and a post waits while another notice holds the chat.
+  Lost are the lines for a chat that opens or does not close in the limit of the stop, and those
+  that come after the list was read. After a crash there is no notice.
   So `fleet_send_message` looks at the shutdown mark
   (`Kernel::shutdown`) again under the lock of the queue. When it sees the mark,
   it queues nothing, and refuses the message with a retryable error that says
@@ -11502,7 +11513,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn
-      took; the notices stay in the transcript.
+      took; the notices stay in the transcript. A line whose start was refused comes back
+      (see "A lost start").
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked
@@ -12763,6 +12775,7 @@ To limit repeated starts, the daemon keeps the last 64 distinct extension ID
 and approved digest pairs that failed. Count a failed launch, upload or compile
 or an unexpected worker end once, even if the worker was idle. Do not count
 permission refusals, a busy pool, normal stops or daemon shutdown.
+Count a worker end when the daemon stops a worker for refusing to close a store.
 A healthy planned idle stop is a normal stop and never counts as a failure for this delay.
 After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,

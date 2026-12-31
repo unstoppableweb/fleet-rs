@@ -236,9 +236,10 @@ impl Actor {
         let verdict = self.live.handle.start_verdict(turn);
         // ACP proves no start, so there only a refusal counts. `refused_input`: an early refusal.
         let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
-        let unknown = verdict == super::StartVerdict::Unknown && !acp;
-        let lost = accepted.is_some() && (unknown || verdict == super::StartVerdict::Refused);
-        if self.report_start == Some(turn) && (lost || self.refused_input.is_some()) {
+        let unknown = accepted.is_some() && verdict == super::StartVerdict::Unknown && !acp;
+        let refused = accepted.is_some() && verdict == super::StartVerdict::Refused;
+        let refused = refused || self.refused_input.is_some();
+        if (refused || unknown) && self.unheard.take().is_some_and(|back| back(refused)) {
             if let Some(hooks) = self.env.hooks() {
                 hooks.told(self.id, REPORT_LOST.into(), true);
             }
@@ -448,8 +449,7 @@ impl Actor {
                 let told = format!("Message to {}{on} ({words}): {end}", self.id);
                 let notice = super::super::plugins::notice(Severity::Warning, code, told);
                 let env = Arc::clone(&self.env);
-                // At a stop the chat of the sender closes, too, and takes no notice.
-                match env.hooks().filter(|_| env.is_closing()) {
+                match env.hooks() {
                     Some(hooks) => hooks.leave_line((from, code), notice.message),
                     None => _ = tokio::spawn(async move { env.post_notice(from, notice).await }),
                 }

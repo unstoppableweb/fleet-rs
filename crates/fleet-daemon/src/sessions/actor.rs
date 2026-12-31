@@ -1507,8 +1507,8 @@ pub(super) struct Actor {
     held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     open_steers: Vec<held_input::OpenSteer>,
     accepted_start: Option<(TurnId, bool)>,
-    /// The last start with a report of a delegate in it: the store has that report as given.
-    report_start: Option<TurnId>,
+    /// For the present start: what the broker has to do if the agent did not take it.
+    unheard: Option<Box<dyn FnOnce(bool) -> bool + Send + Sync>>,
     /// Set together with `accepted_start`: tells who has mail in front of that start.
     riders: Option<Box<dyn FnOnce(bool) + Send + Sync>>,
     /// Why the agent never got the saved input of the present start.
@@ -1835,7 +1835,7 @@ impl Actor {
             held_text: std::collections::HashMap::new(),
             open_steers: Vec::new(),
             accepted_start: None,
-            report_start: None,
+            unheard: None,
             riders: None,
             refused_input: None,
             prior_last_turn: None,
@@ -4201,6 +4201,7 @@ impl Actor {
         let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
         // The others read the end of their turn. A held one is kept already. ACP mail has a receipt.
         let kept = waits || (additions.mail.is_some() && !acp);
+        self.unheard = None;
         if kept {
             self.keep_start(turn, &provenance, &input);
         }
@@ -4994,7 +4995,7 @@ impl Actor {
                 }
             }
             if let Some(claim) = delivery.take() {
-                self.report_start = claim.has_report().then_some(turn);
+                let unheard = claim.unheard();
                 let accepted = match (&dispatch_fence, owner) {
                     (Some(fence), None) => fence.check(),
                     _ => Ok(()),
@@ -5016,6 +5017,8 @@ impl Actor {
                 match accepted {
                     Ok((pending, committed)) => {
                         legacy_claim = pending;
+                        // Not before: a claim that was not accepted gives all back itself.
+                        self.unheard = unheard;
                         if committed {
                             committed_input = Some(input.clone());
                             reports_committed = true;

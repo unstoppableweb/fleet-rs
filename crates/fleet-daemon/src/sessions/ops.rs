@@ -1451,6 +1451,8 @@ impl Env {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            // Another notice holds the chat: it goes in a moment, also at a stop.
+            let mut soon = false;
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
                     match live
@@ -1467,7 +1469,7 @@ impl Env {
                         }
                     }
                 }
-                Some(Slot::Opening(_)) => {}
+                Some(Slot::Opening(by)) => soon = by.notice,
                 None => {
                     if let Ok(_claim) = self.claim_for(id, true) {
                         let row = self.load(id).await?;
@@ -1494,10 +1496,11 @@ impl Env {
                             .await?;
                         return Ok(());
                     }
+                    continue; // Another one took the chat just now: look who it is.
                 }
             }
             tokio::select! {
-                () = self.deps.shutdown.cancelled() => return Err(ServiceError::unavailable("the notice was cancelled by shutdown")),
+                () = self.deps.shutdown.cancelled(), if !soon => return Err(ServiceError::unavailable("the notice was cancelled by shutdown")),
                 () = &mut changed => {}
             }
         }
