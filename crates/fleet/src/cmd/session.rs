@@ -2441,6 +2441,9 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
             .as_ref()
             .map_or("unknown", render::outcome_word);
         line(&format!("  {} outcome={outcome} {text}", turn.turn))?;
+        for part in turn.usage.iter().flat_map(|usage| &usage.models) {
+            line(&format!("    {}", counters(part)))?;
+        }
     }
     if let Some(next) = &usage.turns.next {
         line(&format!(

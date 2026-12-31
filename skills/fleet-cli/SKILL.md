@@ -799,7 +799,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Stop a running turn | `fleet session interrupt <ses>` |
 | Free its process, keep it | `fleet session park <ses>` (next `send` resumes) |
 | Remove unsent uploads (person only) | `fleet session discard-staged-uploads <session>`. It removes the unsent staged uploads of that one session (`attachments/<session>/staged`). It keeps sent files and the files of other sessions. It refuses while an upload, another discard, or a send (direct or queued) or an explicit steer that names a staged upload is using that session's staged uploads. A send or an explicit steer that attaches only ordinary local files can proceed while a discard runs. On this refusal, it prints `staged uploads are in use` and exits with code 1. It returns an error if the removal fails. It removes all staged uploads of the session: there is no choice per file and no MCP tool. Use it when a full staged folder (32 files) blocks new uploads for up to 24 hours. A full folder does not block text sends or sends of files that are already staged. |
-| End it | `fleet session stop <ses> [--tree]`. It also ends a reopen that waits for the end of the last run or for a live session: the reopen gets `conflict`, and a pending harness switch stays. A message that still waits behind a delegate's run is not sent, and its sender's transcript gets a notice. Unsent uploads stay for a day; `fleet session discard-staged-uploads <session>` removes them at once |
+| End it | `fleet session stop <ses> [--tree]`. It also ends a reopen that waits for the end of the last run or for a live session: the reopen gets `conflict`, and a pending harness switch stays. A message that waits for the writes queued before it gets `conflict`, too, and is not sent. A message that still waits behind a delegate's run is not sent, and its sender's transcript gets a notice. Unsent uploads stay for a day; `fleet session discard-staged-uploads <session>` removes them at once |
 | Bring a stopped one back | `fleet session resume <ses> [--tree]` (nothing sent; reports any model choice still needed); or just `send` to it |
 | Try another direction from here | `fleet session fork <ses>` (new tab beside it, same history and settings) |
 | Free context, same session | `fleet session compact <ses> [--instructions TEXT] [--confirm] [--wait]` |
@@ -2913,5 +2913,7 @@ usage fields cover only the main loop. A cumulative-only resume without a
 baseline keeps its first interval unknown. A fork at an earlier message also
 needs a new baseline. Claude effort describes the selected main loop when its
 model matches the report. This also works for a model that is set by a short
-name such as `opus`, or not set. Mixed models stay unknown. Native counts are
-estimates, not billing statements.
+name such as `opus`, or not set. When a Claude turn used several models,
+`model` stays unknown and `models` lists one report per model (text: one
+indented line each). Otherwise `models` is absent, as in every total.
+Native counts are estimates, not billing statements.

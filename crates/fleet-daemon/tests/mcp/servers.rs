@@ -7,6 +7,7 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -290,9 +291,17 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
     let path = rig.dir.join(FileVault::filename("mcp/demo/header/x-key"));
     let root = rig.home.path();
     let alias = root.join("alias");
+    #[cfg(unix)]
     symlink(&rig.dir, &alias).unwrap();
+    #[cfg(windows)]
+    fleet_core::win_fs::create_ntfs_junction(&alias, &rig.dir).unwrap();
     let link = root.join("entry-link");
-    symlink(&path, &link).unwrap();
+    // Skip file symlink only on Windows ERROR_PRIVILEGE_NOT_HELD (1314).
+    #[cfg(unix)]
+    let r = symlink(&path, &link);
+    #[cfg(windows)]
+    let r = std::os::windows::fs::symlink_file(&path, &link);
+    assert!(r.is_ok() || (cfg!(windows) && r.as_ref().unwrap_err().raw_os_error() == Some(1314)));
     std::fs::create_dir(root.join("other")).unwrap();
     // A hard link outside the vault is the same file: matched by inode.
     let hard = root.join("hard-link");
@@ -317,6 +326,9 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
         .unwrap(),
     );
     for path in paths {
+        if r.is_err() && path.ends_with("entry-link") {
+            continue;
+        }
         let reference = SecretRef(format!("file:{}", path.display()).into());
         let mut cfg = config();
         *cfg.slot_mut(&header()).unwrap() = SecretSlot::Ref(reference.clone());
@@ -342,6 +354,9 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
         assert_eq!(probe.failure, Some(TestFailure::Credentials));
         assert!(probe.status.is_none(), "no request was sent");
         assert!(!format!("{probe:?}").contains("private-value"));
+        if path.ends_with("hard-link") {
+            std::fs::remove_file(&path).unwrap();
+        }
     }
     endpoints.shutdown();
 }

@@ -2574,9 +2574,11 @@ unknown. Conversation reset establishes zero. Unexplained counter regressions
 remain unknown. Process-local result indices reject duplicate delivery. Late results from
 abandoned Claude turns persist the baseline without ending another turn. These
 native estimates exclude helper calls outside the query pipeline. Mixed models
-remain unknown. Effort is the selected main-loop effort when the reported model
+remain unknown; `models` then holds one report per model of the turn, never in
+a total. Effort is the selected main-loop effort when the reported model
 matches the selected model. The `initialize` answer of the running process gives the
-full name of a model that is selected by a short name, or by none. Codex computes per-turn differences from
+full name of a model that is selected by a short name, or by none. When an endpoint
+renames the selected model, the session actor compares the name that Fleet sent. Codex computes per-turn differences from
 native cumulative counters. It suppresses duplicate snapshots, rejects stale
 turn reports while advancing the cumulative baseline, and uses the latest response after a native counter reset or on
 the first report after resume. Its session actor captures resolved model and
@@ -2589,7 +2591,6 @@ Unacknowledged model or effort changes make both attribution fields unknown.
 After an unsuccessful setting request, including a selection during session
 open, attribution stays unknown until the session restarts and obtains
 authoritative settings.
-When an endpoint renames the selected model, the session actor compares the name that Fleet sent.
 It reads prompt-response usage and retains context size from `usage_update`. A context-only update does not imply measured zero tokens.
 ACP output remains the native output count, even when thought usage is absent.
 
@@ -10890,7 +10891,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   stop. A slow store can cause it, too: that run then ends by itself.
   Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
-  "starting". A reopen of a stopped session waits first until the store has the
+  "starting". This holds also for a message that waits for the writes queued before
+  it. A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
@@ -10906,7 +10908,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   in line for it when its close begins is taken. Until its end the named session can still
   refuse, so a message that comes after that stays in line. A delegate
   whose close runs ends its run with its session, not with the last of its own
-  delegates. When the named session does
+  delegates. This is also so when the store still writes the wait of its last turn: after
+  that write the broker first looks if the session has ended (`State::ends`). A resume of
+  the session during that write, refused or not, can remove what this look reads: the run
+  then waits on, as it did before this look.
+  When the named session does
   not close for another reason, the sessions below it are stopped all the same. From
   then on it is only their parent: its own start and what waits for it go on. When Fleet
   cannot compare it any more, the stop ends there and says so. When a
@@ -12652,6 +12658,7 @@ the old ID, wake the queue head. Check again after each wake.
 Keep the selected place locked from the choice through the job. Thus another
 job cannot use a worker between the idle check and replacement.
 After 60 seconds without a job, remove the worker under the same lock.
+At idle expiry, wait up to two seconds for the watchdog if a retry is pending or the last check is at least two seconds old.
 An idle stop skips the one-second drain before it requests a kill.
 A job that takes the lock first can use the worker and reset its idle time.
 The worker permit stays taken until the supervisor confirms exit.
@@ -12741,7 +12748,7 @@ To limit repeated starts, the daemon keeps the last 64 distinct extension ID
 and approved digest pairs that failed. Count a failed launch, upload or compile
 or an unexpected worker end once, even if the worker was idle. Do not count
 permission refusals, a busy pool, normal stops or daemon shutdown.
-A planned idle stop is a normal stop and never counts as a failure for this delay.
+A healthy planned idle stop is a normal stop and never counts as a failure for this delay.
 After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,
 quarantine the pair for 60 seconds. The person sees `Busy, try again.` without

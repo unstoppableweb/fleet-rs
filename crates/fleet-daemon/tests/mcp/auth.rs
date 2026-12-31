@@ -3083,6 +3083,7 @@ async fn shutdown_refresh_queued_sign_out_revokes_rotated_token() {
 #[tokio::test(flavor = "current_thread")]
 async fn large_oauth_token_round_trips_through_private_file_vault_and_refresh() {
     use fleet_daemon::secrets::vault::FileVault;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let provider = ProviderStub::start(3600).await;
     provider.omit_expiry();
@@ -3131,6 +3132,8 @@ async fn large_oauth_token_round_trips_through_private_file_vault_and_refresh() 
             .await
             .is_some()
     );
+    // Unix mode bits (0o600); Windows vault DACLs are verified in unit tests.
+    #[cfg(unix)]
     for entry in std::fs::read_dir(&vault_dir).unwrap() {
         assert_eq!(
             entry.unwrap().metadata().unwrap().permissions().mode() & 0o777,

@@ -41,6 +41,11 @@ static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
 static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+type IdleSample = (bool, oneshot::Sender<()>, mpsc::Receiver<()>);
+static IDLE_SAMPLE: [Mutex<Option<IdleSample>>; 3] = [const { Mutex::new(None) }; 3];
+pub(crate) const LATE_SAMPLE: usize = 0;
+pub(crate) const FAILED_SAMPLE: usize = 1;
+pub(crate) const STALLED_SAMPLE: usize = 2;
 
 pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
     let (release, wait) = oneshot::channel();
@@ -120,6 +125,37 @@ pub(crate) async fn stalled_watchdog(
         shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
     };
     (worker, expire, release)
+}
+
+pub(crate) fn control_idle_sample<const SAMPLE: usize>(workers: &mut ExtWorkers) {
+    workers.sample = |child| {
+        let mut sample = IDLE_SAMPLE[SAMPLE].lock();
+        if let Some((fail, ..)) = sample.as_mut()
+            && std::mem::take(fail)
+        {
+            return Some(Err(io::ErrorKind::Other.into()));
+        }
+        let pause = sample.take();
+        drop(sample);
+        if let Some((_, reached, release)) = pause {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+        child.peak_memory()
+    };
+}
+pub(crate) async fn hold_idle_sample(worker: &Worker, sample: usize) -> mpsc::Sender<()> {
+    let (reached, ready) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    *IDLE_SAMPLE[sample].lock() = Some((sample == FAILED_SAMPLE, reached, wait));
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    if sample != FAILED_SAMPLE {
+        worker.shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
+    }
+    release
 }
 
 pub(crate) fn idle_output(worker: &mut Worker) -> io::PipeWriter {
@@ -554,6 +590,7 @@ fn a_long_gap_is_judged_before_the_new_check_is_stored() {
         ended: None,
         deadline: Some(start + LONG),
         checked: start,
+        memory_retry: false,
         stop: CancellationToken::new(),
     };
     let almost = start + CHECK_LIMIT / 2;
@@ -767,6 +804,7 @@ fn an_end_that_is_due_wins_over_a_ready_reply() {
         ended: None,
         deadline: Some(now + LONG),
         checked: now,
+        memory_retry: false,
         stop: CancellationToken::new(),
     };
     let mut state = good();

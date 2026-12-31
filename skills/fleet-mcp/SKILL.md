@@ -1361,5 +1361,7 @@ usage fields cover only the main loop. A cumulative-only resume without a
 baseline keeps its first interval unknown. A fork at an earlier message also
 needs a new baseline. Claude effort describes the selected main loop when its
 model matches the report. This also works for a model that is set by a short
-name such as `opus`, or not set. Mixed models stay unknown. Native counts are
-estimates, not billing statements.
+name such as `opus`, or not set. When a Claude turn used several models,
+`model` stays unknown and `models` lists one report per model. Otherwise
+`models` is absent, as in every total.
+Native counts are estimates, not billing statements.

@@ -8,7 +8,7 @@ use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
-use fleet_protocol::extension::IDLE_LIMIT;
+use fleet_protocol::extension::{CHECK_LIMIT, IDLE_LIMIT, WATCH_INTERVAL};
 use fleet_protocol::response::ExtensionOutcome;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -710,18 +710,19 @@ impl Dispatch {
         }
     }
 
-    fn watch_end(&self, worker: &Worker, mut last: Instant) {
+    fn watch_end(&self, worker: &Worker, last: Instant) {
         let slot = Arc::downgrade(&self.0);
         let notice = worker.end_notice();
         #[cfg(test)]
         let waiting = Arc::clone(&self.3);
         tokio::spawn(async move {
             tokio::pin!(notice);
+            let mut check_at = last + IDLE_LIMIT;
             let idle = loop {
                 let ended = tokio::select! {
                     biased;
                     () = &mut notice => true,
-                    () = tokio::time::sleep_until(last + IDLE_LIMIT) => false,
+                    () = tokio::time::sleep_until(check_at) => false,
                 };
                 let Some(slot) = slot.upgrade() else { return };
                 let lock = slot.lock();
@@ -742,15 +743,21 @@ impl Dispatch {
                     return;
                 }
                 let Some(running) = slot.as_ref() else { return };
-                last = running.last;
-                if last.elapsed() >= IDLE_LIMIT {
-                    if running.worker.end_cause().is_some()
-                        || running.worker.plan_stop() != End::Stopped
-                    {
-                        Self::remove_ended(&mut slot);
-                        return;
+                check_at = running.last + IDLE_LIMIT;
+                if Instant::now() >= check_at {
+                    if running.worker.end_cause().is_none() {
+                        let deadline = check_at + CHECK_LIMIT;
+                        match running.worker.plan_stop(Instant::now() >= deadline) {
+                            Some(End::Stopped) => break slot.take(),
+                            None => {
+                                check_at = (Instant::now() + WATCH_INTERVAL).min(deadline);
+                                continue;
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    break slot.take();
+                    Self::remove_ended(&mut slot);
+                    return;
                 }
             };
             if let Some(idle) = idle {

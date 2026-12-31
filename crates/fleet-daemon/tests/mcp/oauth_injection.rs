@@ -506,23 +506,13 @@ fn oauth_server(
 
 fn private_header_file(temp: &TempDir) -> PathBuf {
     let path = temp.path().join("extra-header");
-    std::fs::write(&path, "private-extra-header\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    crate::secret::write_private_file(&path, "private-extra-header\n");
     path
 }
 
 fn private_client_secret_file(temp: &TempDir) -> PathBuf {
     let path = temp.path().join("client-secret");
-    std::fs::write(&path, CLIENT_SECRET_MARKER).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    crate::secret::write_private_file(&path, CLIENT_SECRET_MARKER);
     path
 }
 
@@ -806,12 +796,7 @@ async fn oauth_injection_is_bound_to_the_exact_url_and_route_lives_with_admissio
     let stub = OAuthStub::start().await;
     let rig = rig().await;
     let header_file = rig.temp.path().join("extra-header");
-    std::fs::write(&header_file, "private-extra-header\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&header_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    crate::secret::write_private_file(&header_file, "private-extra-header\n");
 
     let name = "docs".parse::<McpServerName>().unwrap();
     let entry = rig

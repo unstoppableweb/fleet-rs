@@ -4046,7 +4046,8 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                          "outcome": {"outcome": "completed"}, "usage": null},
                         {"turn": failed, "started_at": Timestamp(3), "ended_at": Timestamp(4),
                          "outcome": failure, "usage": null},
-                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": {"effort": name}},
+                        {"turn": open, "started_at": Timestamp(5), "ended_at": null,
+                         "usage": {"effort": name, "models": [{"model": "model-a"}, {"model": name}]}},
                     ]}
                 }}}),
             ),
@@ -4107,6 +4108,8 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
             );
             assert!(text.contains(&format!("turn {repaired_turn}")), "{text}");
             assert!(text.contains("ordinary forks remain blocked"), "{text}");
+            let models = text.lines().filter(|row| row.starts_with("    input="));
+            assert_eq!(models.count(), 2, "one line for each model: {text}");
             // A line break in a model or an effort makes no row.
             let rows = text.lines().filter(|row| row.starts_with("state"));
             assert_eq!(rows.count(), 1, "{text}");

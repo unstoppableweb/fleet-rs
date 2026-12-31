@@ -4199,6 +4199,69 @@ async fn an_orderly_stop_waits_for_the_end_of_the_run() {
     }
 }
 
+/// The session ends while the store still writes the wait of its last turn. The run ends with the
+/// session, not with its own delegate or the hour of a job.
+async fn a_stop_while_the_wait_is_written(job: bool) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let gates = &rig.inner().gates;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let refuse = "CREATE TRIGGER no_wait BEFORE UPDATE OF phase ON broker_delivery_turn_owners
+         WHEN NEW.phase = 'waiting' AND OLD.phase != 'waiting'
+         BEGIN SELECT RAISE(ABORT, 'full'); END;";
+    let (kept, again) = gates.wait_write_failed.arm_any();
+    let child = if job {
+        db.execute_batch(refuse).unwrap();
+        let args = json!({"agent": "fake:chunks=1", "prompt": "!background shell job"});
+        let out = Box::pin(rig.tool(root, "fleet_delegate", args)).await;
+        out["delegate"].as_str().unwrap().parse().unwrap()
+    } else {
+        let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let _below = rig.long_delegate(child).await;
+        db.execute_batch(refuse).unwrap();
+        let SessionState::Running { turn } = rig.state(child).await else {
+            panic!("the delegate must be running");
+        };
+        rig.end_person_send_turn(child, turn).await;
+        child
+    };
+    mail_step("the write of the wait", kept).await.unwrap();
+    let (ended, go) = gates.ended.arm(child);
+    let args = json!({"delegate": child});
+    let stop = Box::pin(rig.tool(root, "fleet_delegate_stop", args));
+    let write = async {
+        mail_step("the end of the session", ended).await.unwrap();
+        assert!(rig.inner().state.lock().runs[&child].settling);
+        db.execute_batch("DROP TRIGGER no_wait").unwrap();
+        again.send(()).unwrap();
+        go.send(()).unwrap();
+    };
+    tokio::join!(stop, write);
+    // The one below still runs.
+    let left = u32::from(!job);
+    let stats = || rig.kernel.broker.tree_stats(root);
+    let over = async || ((stats().active, stats().running) == (left, left)).then_some(());
+    wait_for("the end of the run", over).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Stopped);
+    assert_eq!(record.reason.as_deref(), Some("stopped_by_parent"));
+    // The parent stopped it, so it gets no report.
+    assert!(record.notified);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_while_the_wait_for_a_delegate_is_written_ends_the_run() {
+    Box::pin(a_stop_while_the_wait_is_written(false)).await;
+}
+
+#[tokio::test]
+async fn a_stop_while_the_wait_for_a_job_is_written_ends_the_run() {
+    Box::pin(a_stop_while_the_wait_is_written(true)).await;
+}
+
 #[tokio::test]
 async fn cutover_person_can_supersede_an_uncharged_delegate_timeout() {
     use fleet_core::event::{EventKind, TurnOutcome};
@@ -40231,4 +40294,46 @@ async fn cutover_an_agent_opens_a_session_whose_last_open_failed() {
         assert_eq!(rig.state(to).await != SessionState::Starting, opens);
     }
     assert_eq!(texts_of_turns(&rig, to, 1).await, ["go on"]);
+}
+
+/// A person writes to a parked session while the store is slow, and then stops it. The Stop wins,
+/// also when the wait for the store ends together with it. The next message opens the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_a_stop_ends_a_message_that_waits_for_earlier_writes() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (tab, sessions) = (rig.root().await, &rig.kernel.sessions);
+    for together in [true, false] {
+        sessions.park(tab).await.unwrap();
+        let opened = sessions.stats().resumes;
+        let db = store_takes_no_write(&rig);
+        let ctx = RequestCtx::internal();
+        let mut send = Box::pin(sessions.send_turn(&ctx, tab, TurnInput::text("go on")));
+        let waits = async || sessions.is_opening(tab).then_some(());
+        tokio::select! {
+            sent = &mut send => panic!("the message did not wait: {sent:?}"),
+            () = wait_for("the message has the session", waits) => {}
+        }
+        let mut stop = Box::pin(sessions.stop(tab));
+        let answer = futures::poll!(&mut stop);
+        assert!(answer.is_pending(), "the Stop did not win: {answer:?}");
+        if together {
+            db.execute_batch("COMMIT").unwrap();
+            rig.inner().deps.store.flush().await.unwrap();
+        }
+        // Shorter than the wait of the store for its lock.
+        let sent = tokio::time::timeout(Duration::from_secs(4), send).await;
+        let error = sent.expect("the message ends at once").unwrap_err();
+        assert!(error.not_sent, "{error:?}");
+        assert!(error.message.contains("is being stopped"), "{error:?}");
+        if !together {
+            db.execute_batch("COMMIT").unwrap();
+        }
+        stop.await.unwrap();
+        assert_eq!(rig.state(tab).await, SessionState::Stopped);
+        assert_eq!(sessions.stats().resumes, opened, "no harness started");
+        rig.person_writes(tab, "later").await;
+    }
+    assert_eq!(rig.user_texts(tab).await, ["later", "later"]);
+    rig.kernel.shutdown().await;
 }
