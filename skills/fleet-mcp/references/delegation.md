@@ -343,9 +343,11 @@ look at your transcript. Not every loss has a notice: a crash of Fleet has none,
 for all its notices. No notice is no proof of a delivery.
 `started_turn` can still fail: Codex can refuse the turn a moment later. Then you get `held_turn_not_sent`.
 The same holds for mail that went in front of another text. When the prompt of an ACP agent fails, you get
-`held_turn_not_sent` only if the agent showed no work. After output, a question or a stop it is `delivery_unknown`.
+`held_turn_not_sent` only if the agent showed no work. If it failed after output or a question, or
+ended without an answer, it is `delivery_unknown`. If it answers a stop as cancelled, it took the message: no notice.
 If the agent refuses a start with a report of your delegate, the report does not come again. You get one line that
-tells you to look at your delegates. You get no such line while you work as a delegate: then your task ends as failed.
+tells you to look at your delegates. You get no such line while you work as a delegate: then your task
+ends as failed, or as stopped after an interrupt.
 A line of Fleet can come again after a start that failed. If it begins with "You may have read this before", do not act on
 it a second time.
 A message that you steered into a running turn (`steered`, or `fleet_session_steer`) has the same two

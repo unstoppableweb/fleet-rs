@@ -4988,7 +4988,7 @@ impl Actor {
                 }
             }
             if let Some(claim) = delivery.take() {
-                self.unheard = claim.unheard();
+                let unheard = claim.unheard();
                 let accepted = match (&dispatch_fence, owner) {
                     (Some(fence), None) => fence.check(),
                     _ => Ok(()),
@@ -5010,6 +5010,8 @@ impl Actor {
                 match accepted {
                     Ok((pending, committed)) => {
                         legacy_claim = pending;
+                        // Not before: a claim that was not accepted gives all back itself.
+                        self.unheard = unheard;
                         if committed {
                             committed_input = Some(input.clone());
                             reports_committed = true;

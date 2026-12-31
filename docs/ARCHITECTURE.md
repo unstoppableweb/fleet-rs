@@ -2002,7 +2002,7 @@ daemon restart without a persisted counter or deleted-child records.
     and its queued mail has a receipt. The store has a report of a delegate as given from the
     start on, also when the agent refuses the start, early or late. Fleet does not give it again.
     The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
-    a delegate gets no line in its run, which ends as failed. For an ACP
+    a delegate gets no line in its run, which ends as failed, or as stopped after an interrupt. For an ACP
     agent only a refusal counts here: without one, there is no proof of a loss.
     A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
     or in front of another text. After a refusal it starts one turn more, if it may start one.
