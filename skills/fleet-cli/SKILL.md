@@ -397,6 +397,8 @@ Read the warning and diagnostics on stderr, one `{code,message}` object per
 line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
 input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
 means the tool may have run. Do not repeat the call.
+If Fleet refuses the call because the chat is marked as having outside input
+(exit `4`), ask the person to start a new chat in the Fleet app.
 If Fleet cannot check or release the answer after the call, it also exits `5`.
 This differs from a busy service before the call, which gives exit `3`.
 A worker failure can delay the next start and give exit `3`.

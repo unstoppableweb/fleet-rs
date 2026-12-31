@@ -811,6 +811,8 @@ impl Conn {
             direct_proof: self.direct_proof,
             local_repair: self.local_repair.clone(),
             create_id: None,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            outside_input_refusal: None,
         }
     }
 

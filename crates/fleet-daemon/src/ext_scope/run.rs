@@ -4,6 +4,7 @@ use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
 use fleet_protocol::response::{ExtensionOutcome as Outcome, ExtensionTool};
 use futures::FutureExt as _;
 
+use super::REFUSED;
 use super::{
     Arc, CallerCheck, Context, ErrorCode, Instant, Kernel, Package, Poll, ReleaseGate, RequestCtx,
     Scope, Target, Value, WorkerError, json,
@@ -60,9 +61,14 @@ impl Kernel {
         let target = self
             .extension_target_at(ctx, request.session, received, tool.is_none())
             .await;
+        let reason = Arc::<std::sync::atomic::AtomicBool>::default();
+        let ctx = &RequestCtx {
+            outside_input_refusal: tool.as_ref().map(|_| Arc::clone(&reason)),
+            ..ctx.clone()
+        };
         let read = match target {
-            Err(outcome) => Err(outcome),
-            Ok(_) if name != "probe" => Err(Outcome::Refused),
+            Err(outcome) => return outcome,
+            Ok(_) if name != "probe" => Err(REFUSED),
             Ok(target) => self
                 .admit_package(ctx, target, &name, tool, &args, Self::pinned)
                 .await
@@ -79,14 +85,14 @@ impl Kernel {
                     (ErrorCode::Unauthorized, _) if ctx.cancel.is_cancelled() => {
                         Outcome::Unavailable
                     }
-                    (ErrorCode::Unauthorized, _) => Outcome::Refused,
+                    (ErrorCode::Unauthorized, _) => REFUSED,
                     (ErrorCode::InvalidRequest, _) => Outcome::InvalidInput,
                     (ErrorCode::ResourceExhausted, Some(UnsentCause::Busy)) => Outcome::SessionBusy,
                     (ErrorCode::ResourceExhausted, _) => Outcome::Busy,
                     _ => Outcome::Unavailable,
                 }),
         };
-        match read {
+        let mut outcome = match read {
             Err(outcome) => outcome,
             Ok(package) if list => Outcome::Extensions {
                 extensions: matches!(package, Package::Tools(..))
@@ -95,7 +101,7 @@ impl Kernel {
                     .collect(),
                 temporary,
             },
-            Ok(Package::Absent) => Outcome::Refused,
+            Ok(Package::Absent) => REFUSED,
             Ok(Package::Tools(tools, _)) => Outcome::Tools {
                 tools: tools
                     .into_iter()
@@ -117,7 +123,15 @@ impl Kernel {
                 },
                 Err(error) => failure(&error),
             },
+        };
+        if let Outcome::Refused { outside_input } = &mut outcome
+            && let Ok(target) = target
+            && reason.load(super::Ordering::Relaxed)
+        {
+            *outside_input = true;
+            audit.target = Some(target);
         }
+        outcome
     }
 }
 
@@ -148,13 +162,13 @@ impl Audit {
         let call = match outcome {
             Outcome::Result { .. } | Outcome::StateTooLarge | Outcome::StateNotSaved => true,
             Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
+            Outcome::Refused { outside_input } if *outside_input => false,
             _ => return Ok(std::future::poll_fn(write).await),
         };
-        let target = self.target.ok_or(if call {
-            Outcome::NotReleased
-        } else {
-            Outcome::Refused
-        })?;
+        let mut target = self
+            .target
+            .ok_or(if call { Outcome::NotReleased } else { REFUSED })?;
+        target.explain = matches!(outcome, Outcome::Refused { .. });
         let empty = ReleaseGate::default();
         let scope = self.scope.as_deref().map_or(&empty, |scope| &scope.release);
         let check = CallerCheck {
@@ -181,6 +195,8 @@ impl Audit {
         .map_err(|error| {
             if call {
                 Outcome::NotReleased
+            } else if target.explain {
+                REFUSED
             } else {
                 failure(&error)
             }
@@ -195,7 +211,9 @@ impl Audit {
             Outcome::Result { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => {
                 "success"
             }
-            Outcome::Refused | Outcome::MissingSession | Outcome::SessionOverride => "refused",
+            Outcome::Refused { .. } | Outcome::MissingSession | Outcome::SessionOverride => {
+                "refused"
+            }
             Outcome::Unknown | Outcome::ReplyBusy => "unknown",
             Outcome::Busy | Outcome::SessionBusy => "busy",
             Outcome::InvalidInput => "invalid",
@@ -232,7 +250,7 @@ pub(super) fn failure(reason: &WorkerError) -> Outcome {
             Some("engine") => Outcome::StartFailed,
             _ => Outcome::Unavailable,
         },
-        WorkerError::Denied { may_have_run } if !may_have_run => Outcome::Refused,
+        WorkerError::Denied { may_have_run } if !may_have_run => REFUSED,
         WorkerError::Ended { may_have_run, .. } if !may_have_run => Outcome::Unavailable,
         _ => Outcome::Unknown,
     }

@@ -265,7 +265,13 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
         Ext::EarlierWorker => (3, "An earlier worker may still be running."),
         Ext::StartFailed => (3, "The extension worker could not start."),
         Ext::ComponentRefused => (3, "The extension worker refused the component."),
-        Ext::Refused => (4, "Extension tool call refused."),
+        Ext::Refused {
+            outside_input: true,
+        } => (
+            4,
+            "Fleet refuses extension calls in chats marked as having outside input. Ask the person to start a new chat in the Fleet app.",
+        ),
+        Ext::Refused { .. } => (4, "Extension tool call refused."),
         Ext::MissingSession => (4, "A person must specify --session."),
         Ext::SessionOverride => (4, "An agent cannot specify --session."),
         Ext::Unknown => (5, "The tool may have run. Do not repeat the call."),
