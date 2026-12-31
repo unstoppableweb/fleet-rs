@@ -2634,6 +2634,14 @@ impl State {
     /// Every message waiting for `to`, oldest first, and whether its agent may
     /// have it: a claimed one can be on its way.
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<(Mail, bool)> {
+        // After the yes of the agent, the actor tells a loss (`held_text`): not this end, too.
+        let sent = Some(MailVerdict::Sent);
+        if let Some(claim) = self.mail_claims.get(&to)
+            && matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome == sent)
+        {
+            let token = claim.token;
+            self.finish_mail(to, token, false);
+        }
         let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);

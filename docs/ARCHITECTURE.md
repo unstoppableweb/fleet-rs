@@ -1989,6 +1989,8 @@ daemon restart without a persisted counter or deleted-child records.
     later. The text is one for each session, outside the pool of held messages, at
     most as large as one input, until the chat shows it or the turn ends. A run of a
     delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
+    From the yes on, only the actor tells the loss of queued mail. An end of the session can
+    come before the worker gives its claim back: it says nothing of that message (`take_mail`).
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
     A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,

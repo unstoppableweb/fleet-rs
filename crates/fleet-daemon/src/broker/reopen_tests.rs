@@ -26415,6 +26415,45 @@ async fn a_start_refused_after_the_yes_is_told_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Codex refuses queued mail after its yes, and the receiver is stopped before the worker gives its
+/// claim back. Only the actor tells that loss. The mail behind it is told by the end of the session.
+#[tokio::test]
+async fn mail_refused_after_the_yes_and_then_stopped_is_told_one_time() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    rig.probe.refused_start.get_or_init(Arc::default);
+    rig.probe.no_fork.store(true, Ordering::Relaxed);
+    let sender = Box::pin(rig.root()).await;
+    for early in [false, true] {
+        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let (exiting, go_on) = rig.inner().gates.mail_exiting.arm(root);
+        guarded_mail(&rig, root, sender, "mail");
+        rig.inner().spawn_mail(root, false);
+        let attempt = retry_dispatch(&mut attempts).await;
+        guarded_mail(&rig, root, sender, "tail");
+        let exiting = std::cell::RefCell::new(exiting);
+        let given = || exiting.borrow_mut().try_recv().is_ok();
+        Box::pin(refuse_start(&rig, attempt, early, given)).await;
+        assert_eq!(
+            mail_queue(&rig, root),
+            ["mail", "tail"],
+            "the claim is open"
+        );
+        Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
+        go_on.send(()).unwrap();
+    }
+    let told = Box::pin(all_mail_notices(&rig, sender)).await;
+    assert_eq!(told.len(), 4, "{told:?}");
+    for line in [
+        "(mail): The next turn did not start.",
+        "(tail): The agent did not get it.",
+    ] {
+        let lines = told.iter().filter(|(_, text)| text.contains(line));
+        assert_eq!(lines.count(), 2, "{line}: {told:?}");
+    }
+    assert!(attempts.try_recv().is_err(), "a message went again");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// The store has a text before the agent. If the agent never gets it, its sender reads that.
 #[tokio::test]
 async fn a_text_that_did_not_go_is_refused_to_its_sender() {
