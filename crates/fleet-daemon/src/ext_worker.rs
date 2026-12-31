@@ -156,6 +156,7 @@ struct State {
     deadline: Option<Instant>,
     /// The last good check of the limits.
     checked: Instant,
+    memory_retry: bool,
     /// The daemon stops, or the start was cancelled.
     stop: CancellationToken,
 }
@@ -295,6 +296,7 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
             Some(Ok(bytes)) if bytes < MAX_PROCESS_MEMORY => {}
             Some(Ok(_)) => break End::MemoryLimit,
             Some(Err(_)) => {
+                shared.state.lock().memory_retry = true;
                 // An ending child can give an error before its exit is confirmed.
                 thread::sleep(WATCH_INTERVAL);
                 if sample(&shared.child).is_some() {
@@ -525,6 +527,7 @@ fn launch(
             ended: None,
             deadline: Some(deadline),
             checked: Instant::now(),
+            memory_retry: false,
             stop: stop.clone(),
         }),
         stop,
@@ -620,14 +623,19 @@ impl Worker {
         self.shared.end(End::Stopped);
     }
 
-    /// Checks for an exit before it records a planned stop.
-    pub(crate) fn plan_stop(&self) -> End {
-        *self.shared.state.lock().ended.get_or_insert_with(|| {
+    /// Checks for an exit. Waits for the watchdog if its check is due.
+    pub(crate) fn plan_stop(&self) -> Option<End> {
+        let mut state = self.shared.state.lock();
+        state.ended = state.ended.or_else(|| {
             if self.shared.child.try_exit_kind().is_some() {
-                return End::WorkerEnded;
+                return Some(End::WorkerEnded);
             }
-            self.silent().err().unwrap_or(End::Stopped)
-        })
+            self.silent().err().or_else(|| {
+                (!state.memory_retry && state.checked.elapsed() < CHECK_LIMIT)
+                    .then_some(End::Stopped)
+            })
+        });
+        state.ended
     }
 
     pub(crate) fn end_cause(&self) -> Option<End> {

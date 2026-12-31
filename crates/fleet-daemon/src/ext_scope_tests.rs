@@ -2849,20 +2849,34 @@ async fn check_stalled_read(replace: bool) {
 
 #[tokio::test]
 async fn an_idle_stop_counts_only_an_earlier_worker_failure() {
-    check_idle_stop(false, End::Stopped).await;
-    check_idle_stop(true, End::WorkerEnded).await;
+    check_idle_stop::<false>(End::Stopped, false).await;
+    check_idle_stop::<false>(End::WorkerEnded, false).await;
 }
 
-async fn check_idle_stop(failure_first: bool, expected: End) {
+#[tokio::test]
+async fn an_idle_stop_counts_a_watchdog_failure() {
+    check_idle_stop::<true>(End::Unsupervised, true).await;
+}
+
+#[tokio::test]
+async fn an_idle_stop_waits_for_a_fresh_watchdog_check() {
+    check_idle_stop::<false>(End::Stopped, true).await;
+}
+
+async fn check_idle_stop<const FAIL_READ: bool>(expected: End, hold_check: bool) {
     use tokio::time::{Duration, advance, pause, resume, timeout};
 
     let rig = approved().await;
+    let failure_first = expected != End::Stopped;
     let mut calls = Calls::new();
+    if hold_check {
+        crate::ext_worker::tests::control_idle_sample::<FAIL_READ>(&mut calls.workers);
+    }
     // Advancing Tokio time moves the test clock ahead of the worker's clock.
     crate::ext_worker::tests::set_start_limit(&mut calls.workers, Duration::from_secs(120));
     calls.count(&rig, "1").await;
     let (last, watcher) = calls.watch_idle_store().await;
-    let (attempt, recorded, released, output) = {
+    let (attempt, recorded, released, output, held) = {
         let mut slot = calls.dispatch.0.lock().await;
         let running = slot.as_mut().unwrap();
         (
@@ -2870,6 +2884,11 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
             crate::ext_worker::tests::recorded_end(&running.worker),
             crate::ext_worker::tests::released(&running.worker),
             crate::ext_worker::tests::idle_output(&mut running.worker),
+            if hold_check {
+                Some(crate::ext_worker::tests::hold_idle_sample(&running.worker, FAIL_READ).await)
+            } else {
+                None
+            },
         )
     };
     pause();
@@ -2880,14 +2899,14 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
     resume();
     let end = last + Duration::from_secs(65);
     timeout_at(end, calls.dispatch.3.notified()).await.unwrap();
-    pause();
-    let output = (!failure_first).then_some(output);
+    let output = (expected != End::WorkerEnded).then_some(output);
     drop(slot);
-    let closed = timeout(Duration::from_millis(100), watcher).await;
+    let waited = !hold_check || (calls.dispatch.0.lock().await.is_some() && recorded().is_none());
+    drop(held);
+    let closed = timeout(Duration::from_secs(5), watcher).await;
     drop(output);
     let planned = recorded();
     let blocked = rig.kernel.queue().backoff.blocked(&attempt);
-    resume();
 
     let leftover = calls.dispatch.0.lock().await.take();
     let removed = leftover.is_none();
@@ -2897,6 +2916,7 @@ async fn check_idle_stop(failure_first: bool, expected: End) {
     let cause = timeout(Duration::from_secs(5), released)
         .await
         .expect("the supervisor did not return the worker permit");
+    assert!(waited, "the idle stop did not wait for the watchdog check");
     assert!(alive_before_deadline, "the worker ended before 60 s");
     closed
         .expect("the idle worker kept its store after 60 s")

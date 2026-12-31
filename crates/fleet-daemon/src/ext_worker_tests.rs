@@ -41,6 +41,8 @@ static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
 static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+type IdleSample = (bool, oneshot::Sender<()>, mpsc::Receiver<()>);
+static IDLE_SAMPLE: [Mutex<Option<IdleSample>>; 2] = [const { Mutex::new(None) }; 2];
 
 pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
     let (release, wait) = oneshot::channel();
@@ -120,6 +122,34 @@ pub(crate) async fn stalled_watchdog(
         shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
     };
     (worker, expire, release)
+}
+
+pub(crate) fn control_idle_sample<const FAIL_READ: bool>(workers: &mut ExtWorkers) {
+    workers.sample = |child| {
+        let mut sample = IDLE_SAMPLE[usize::from(FAIL_READ)].lock();
+        if let Some((fail, ..)) = sample.as_mut()
+            && std::mem::take(fail)
+        {
+            return Some(Err(io::ErrorKind::Other.into()));
+        }
+        let pause = sample.take();
+        drop(sample);
+        if let Some((_, reached, release)) = pause {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+        child.peak_memory()
+    };
+}
+pub(crate) async fn hold_idle_sample(worker: &Worker, fail_read: bool) -> mpsc::Sender<()> {
+    let (reached, ready) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    *IDLE_SAMPLE[usize::from(fail_read)].lock() = Some((fail_read, reached, wait));
+    ready.await.unwrap();
+    if !fail_read {
+        worker.shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
+    }
+    release
 }
 
 pub(crate) fn idle_output(worker: &mut Worker) -> io::PipeWriter {
@@ -554,6 +584,7 @@ fn a_long_gap_is_judged_before_the_new_check_is_stored() {
         ended: None,
         deadline: Some(start + LONG),
         checked: start,
+        memory_retry: false,
         stop: CancellationToken::new(),
     };
     let almost = start + CHECK_LIMIT / 2;
@@ -767,6 +798,7 @@ fn an_end_that_is_due_wins_over_a_ready_reply() {
         ended: None,
         deadline: Some(now + LONG),
         checked: now,
+        memory_retry: false,
         stop: CancellationToken::new(),
     };
     let mut state = good();
