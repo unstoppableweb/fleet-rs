@@ -2007,9 +2007,10 @@ daemon restart without a persisted counter or deleted-child records.
     is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
     and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
-    is stored. It waits for that for 5 seconds at most, and the write goes on. Only after a turn
-    that the agent refused, or did not answer clearly, the wait has no limit: the actor writes that
-    notice, after its other records. If the agent did not open and the notice is stored in that
+    is stored. It waits for that for 5 seconds at most, and the write goes on. In two cases the
+    wait has no limit. After a turn that the agent refused, or did not answer clearly, the actor
+    writes the notice, after its other records. And Fleet can stop at the moment in which the
+    create asks for the restart. If the agent did not open and the notice is stored in that
     time, the error names the session and the command that shows its chat. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session

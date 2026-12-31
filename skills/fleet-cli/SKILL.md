@@ -1408,8 +1408,8 @@ fleet session new --harness claude --worktree app/fix-x \
   `true` survives all handoffs. A harness without native subagents drops `false`.
 - `fleet session new --prompt` ends when the agent accepted or refused the first prompt. If the
   prompt has no known start, the command exits 1. If the reason has one of the two texts below,
-  the session exists: its ID is on stdout and in the reason on stderr. With `--wait`, plain
-  stdout does not have the ID; with `--wait --json` the events on stdout have it.
+  the session exists: its ID is in the reason on stderr. Stdout can have it, too, but not for
+  sure: with `--wait` it has it only with `--json`, and after a fast refusal it can be empty.
   Then never run `session new` a second time.
   - "the initial prompt was not started": use `fleet session send <ses> "<prompt>"`.
   - "Fleet does not know yet if this was sent": look at `fleet session transcript <ses> --all`
