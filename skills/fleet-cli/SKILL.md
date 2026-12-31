@@ -696,7 +696,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
-  Human tables are for humans and change freely.
+  Human tables are for humans and change freely. Text output, also in a pipe or a file, shows `?` for
+  control codes and direction marks, and in one-line places (such as a table cell) also for a tab or a
+  line break; `--json` keeps every character.
 - Most requests to Fleet have a 10-minute limit. Long Git and batch requests have a 3-hour limit.
   These limits do not stop event streams or sign-in waits. A timeout does not cancel the work.
   The result is unknown. Check it before you retry.

@@ -145,23 +145,9 @@ pub(crate) fn pull_request_details(pull_request: Option<&PullRequest>) -> Vec<St
     lines
 }
 
-/// Replaces C0, C1, and DEL controls before GitHub strings reach a terminal.
+/// `text` as one line, with a `?` for each character that a terminal acts on.
 pub(crate) fn terminal_safe(text: &str) -> Cow<'_, str> {
-    if text.chars().any(char::is_control) {
-        Cow::Owned(
-            text.chars()
-                .map(|character| {
-                    if character.is_control() {
-                        '?'
-                    } else {
-                        character
-                    }
-                })
-                .collect(),
-        )
-    } else {
-        Cow::Borrowed(text)
-    }
+    crate::out::safe(text, "")
 }
 
 fn pull_request_state(state: PullRequestState) -> &'static str {

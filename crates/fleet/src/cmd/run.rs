@@ -184,7 +184,7 @@ fn extension_input(
 
 pub(crate) fn extension_note(json: bool, code: u8, message: &str) -> ExitCode {
     if json {
-        out::note(&serde_json::json!({"code":code,"message":message}).to_string());
+        out::json_note(&serde_json::json!({"code":code,"message":message}).to_string());
     } else {
         out::note(message);
     }

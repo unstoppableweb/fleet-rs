@@ -2687,6 +2687,49 @@ fn session_new_wait_streams_the_reply_and_exits_zero() {
     assert_eq!(stdout, "echo: hi\n");
 }
 
+/// No text view prints a control code that an agent wrote, and `--json` keeps each character.
+#[test]
+fn text_views_print_no_control_code_of_an_agent() {
+    let fleet = Fleet::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd = cwd.path().to_str().unwrap();
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", cwd]);
+    let id = session["id"].as_str().unwrap();
+    let words = "a\u{1b}[2J\u{9b}1m\u{7}\u{8}\u{7f}\r\u{202e}b\tc";
+    let prompt = format!("{words}\n!notice warning code {words}");
+    fleet.json(&["session", "rename", id, &format!("{words}\nstate  idle")]);
+    let mut raw = Vec::new();
+    let mut view = |args: &[&str]| {
+        let out = fleet.output(args);
+        assert!(out.status.success(), "{out:?}");
+        let [out, err] = [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap());
+        let bad = |c: char| c.is_control() && !"\n\t".contains(c) || c == '\u{202e}';
+        for (to, text) in [("stdout", &out), ("stderr", &err)] {
+            if text.contains(bad) {
+                raw.push(format!("{} {to}", args[1]));
+            }
+        }
+        out + &err
+    };
+    view(&["session", "send", id, &prompt, "--wait"]);
+    fleet.ok(&["session", "park", id]);
+    view(&["session", "transcript", id]);
+    view(&["session", "list"]);
+    let show = view(&["session", "show", id]);
+    let attach = view(&["session", "attach", id, "--until-settled"]);
+    assert_eq!(raw, Vec::<String>::new(), "views with a raw code");
+    // A line break in a title makes no row at the left edge.
+    let rows = show.lines().filter(|row| row.starts_with("state"));
+    assert_eq!(rows.count(), 1, "{show}");
+    let next = format!("b\tc\n{:11}state  idle", "");
+    assert!(show.contains(&next), "{show}");
+    assert!(attach.contains("b?c?state  idle"), "{attach}");
+    let items = fleet.json(&["session", "transcript", id, "--all"]);
+    let reply = format!("echo: {prompt}");
+    let kept = |item: &Value| item["body"]["content"][0]["text"] == reply.as_str();
+    assert!(items.as_array().unwrap().iter().any(kept), "{items}");
+}
+
 /// A script that reads exit 1 finds the session on stdout, and on stderr what to do with it.
 #[test]
 fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
@@ -3975,6 +4018,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
     let failure = serde_json::json!({
         "outcome": "failed", "message": "synthetic failure", "retryable": false
     });
+    let name = "m\nstate  idle";
     let replies = || {
         [
             (
@@ -3997,12 +4041,12 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     page: PageRequest::default(),
                 },
                 serde_json::json!({"ok": {"type": "session_usage", "data": {
-                    "total": {}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
+                    "total": {"model": name}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
                         {"turn": completed, "started_at": Timestamp(1), "ended_at": Timestamp(2),
                          "outcome": {"outcome": "completed"}, "usage": null},
                         {"turn": failed, "started_at": Timestamp(3), "ended_at": Timestamp(4),
                          "outcome": failure, "usage": null},
-                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": null},
+                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": {"effort": name}},
                     ]}
                 }}}),
             ),
@@ -4063,6 +4107,9 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
             );
             assert!(text.contains(&format!("turn {repaired_turn}")), "{text}");
             assert!(text.contains("ordinary forks remain blocked"), "{text}");
+            // A line break in a model or an effort makes no row.
+            let rows = text.lines().filter(|row| row.starts_with("state"));
+            assert_eq!(rows.count(), 1, "{text}");
             assert!(
                 text.contains(&format!("dispatch unconfirmed: {turn}")),
                 "{text}"
@@ -4132,6 +4179,20 @@ async fn run_model_guard_cli(
     result: Value,
 ) -> Output {
     run_scripted_cli(args, [(expected, result)]).await
+}
+
+/// A JSON error keeps every character, with its control codes escaped.
+#[tokio::test]
+async fn a_json_error_keeps_every_character() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody::ListExtensionApprovals as List};
+    let words = "a\u{1b}\u{9b}\u{7f}\u{202e}b";
+    let error = ProtoError::new(ErrorCode::StateMismatch, words);
+    let replies = [(List { after: None }, serde_json::json!({ "err": error }))];
+    let out = run_scripted_cli(&["--json", "plugin", "approvals"], replies).await;
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(!text.contains(['\u{1b}', '\u{9b}', '\u{7f}']), "{text:?}");
+    let error: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error["message"], words, "{text:?}");
 }
 
 #[cfg(unix)]
