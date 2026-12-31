@@ -67,6 +67,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   nothing: an approved plan that had not started is offered again. A message, a scheduled
   send and an agent's resume do not open it. A person's `--tree` opens the failed session
   that it names, but no failed session below it. A stop keeps it `failed`.
+  If Fleet could not save how a session ended, only a message that the person writes now
+  opens it. Any other, also each scheduled one, gets `internal`. Nothing is sent. Do not
+  send it again: tell the person.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal

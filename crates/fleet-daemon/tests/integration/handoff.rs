@@ -1145,6 +1145,14 @@ async fn acp_new_publication_refusal_releases_the_direct_reservation() {
 
 #[tokio::test]
 async fn acp_live_close_reconciles_failed_actor_publication() {
+    for row in [true, false] {
+        Box::pin(acp_close_that_the_store_refuses(row)).await;
+    }
+}
+
+/// `refuse_row`: the store refuses the row of the end each time. Else it refuses only the history
+/// of the end, so that the second write saves the row.
+async fn acp_close_that_the_store_refuses(refuse_row: bool) {
     use fleet_store::acp_lifecycle as state;
 
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
@@ -1166,8 +1174,15 @@ async fn acp_live_close_reconciles_failed_actor_publication() {
         .key;
     let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
     db.busy_timeout(WAIT).unwrap();
-    db.execute_batch("CREATE TRIGGER reject_fixture_close BEFORE UPDATE ON sessions WHEN NEW.state = 'stopped' BEGIN SELECT RAISE(ABORT, 'synthetic close publication refusal'); END;").unwrap();
+    let write = if refuse_row {
+        "UPDATE ON sessions WHEN NEW.state = 'stopped'"
+    } else {
+        "INSERT ON items WHEN instr(NEW.data, CAST('session_state' AS BLOB)) > 0"
+    };
+    db.execute_batch(&format!("CREATE TRIGGER reject_fixture_close BEFORE {write} BEGIN SELECT RAISE(ABORT, 'synthetic close publication refusal'); END;")).unwrap();
     assert!(rig.kernel.sessions.stop(id).await.is_err());
+    let ended = rig.get(id).await.state == SessionState::Stopped;
+    assert_eq!(ended, !refuse_row);
     let attempt = store
         .read(move |conn| state::operation(conn, &key))
         .await
@@ -9060,31 +9075,52 @@ async fn hold_writer(store: &fleet_store::Store) -> std::sync::mpsc::Sender<()> 
 /// The last write of an ended session can still wait in the queue of the store.
 #[tokio::test]
 async fn a_change_of_a_closed_session_waits_for_the_writes_before_it() {
-    for stop in [false, true] {
+    for case in ["title", "stop", "message"] {
+        let message = case == "message";
         let rig = rig().await;
         let (sessions, store) = (&rig.kernel.sessions, &rig.kernel.deps.store);
         let mut row = rig.create().await;
         sessions.park(row.id).await.unwrap();
         let reason = "boom".into();
         row.state = SessionState::Failed { reason };
+        if message {
+            // The park of a healthy session, when its write comes late.
+            row.state = SessionState::Idle;
+            let idle = fleet_store::WriteCmd::UpsertSession(row.clone());
+            store.write(idle).await.unwrap();
+            row.state = SessionState::Parked;
+        }
         let release = hold_writer(store).await;
-        let failed = fleet_store::WriteCmd::UpsertSession(row.clone());
-        store.write_nowait(failed).await.unwrap();
+        let last = fleet_store::WriteCmd::UpsertSession(row.clone());
+        store.write_nowait(last).await.unwrap();
         let change = async {
-            if stop {
+            if case == "stop" {
                 return sessions.stop(row.id).await;
+            }
+            if message {
+                let (ctx, input) = (RequestCtx::internal(), TurnInput::text("go on"));
+                let from = fleet_core::event::Provenance::System;
+                let sent = sessions.send_turn_as(&ctx, row.id, input, from).await;
+                return sent.map(drop);
             }
             row.title = "new".into();
             let title = Some(row.title.clone());
             sessions.update(row.id, title, None, None).await.map(drop)
         };
-        let (changed, ()) = tokio::join!(Box::pin(change), async {
+        let mut change = Box::pin(change);
+        let waits = async {
             while store.stats().queue_depth < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            release.send(()).unwrap();
-        });
-        changed.unwrap();
+        };
+        tokio::select! {
+            changed = &mut change => panic!("{case} did not wait: {changed:?}"),
+            () = waits => release.send(()).unwrap(),
+        }
+        change.await.unwrap();
+        if message {
+            continue;
+        }
         let now = rig.get(row.id).await;
         assert_eq!((now.state, now.title), (row.state, row.title));
     }
