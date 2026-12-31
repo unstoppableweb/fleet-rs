@@ -1367,8 +1367,14 @@ impl Env {
                 .unwrap_or_else(|| CallError::Reopen.into_service(id)),
         };
         let notice = initial_prompt_failed(&refused, &prompt);
-        if announce && let Err(e) = self.post_notice(id, notice).await {
-            tracing::warn!(session = %id, error = %e, "the refusal of an initial prompt could not be announced");
+        if announce {
+            let env = Arc::clone(self);
+            let tell = tokio::spawn(async move { env.post_notice(id, notice).await });
+            // As in `open_session`: the sender reads the error in time, and the write goes on.
+            let told = tokio::time::timeout(NOTICE_WAIT, tell).await;
+            if !matches!(told, Ok(Ok(Ok(())))) {
+                tracing::warn!(session = %id, ?told, "a lost first prompt is not in the chat yet");
+            }
         }
         opened.first_turn = Err(refused);
         Ok(opened)

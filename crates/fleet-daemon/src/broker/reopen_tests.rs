@@ -26666,11 +26666,20 @@ async fn a_first_message_is_in_the_chat_when_the_agent_refuses_it() {
     Box::pin(lose_a_first_message("refused")).await;
 }
 
+/// The store hangs when Fleet tells the message. The create still answers in time, and the notice
+/// comes one time when the store goes on. If Fleet stops then, the stop waits for the notice.
+#[tokio::test]
+async fn a_lost_first_message_is_told_when_the_store_hangs_or_fleet_stops() {
+    for way in ["a stop, it hangs", "an exit, it hangs", "a Fleet stop"] {
+        Box::pin(lose_a_first_message(way)).await;
+    }
+}
+
 async fn lose_a_first_message(way: &str) {
     use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
 
     eprintln!("way: {way}");
-    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let (mut rig, mut attempts) = Box::pin(retry_rig(1)).await;
     let sessions = &rig.kernel.sessions;
     let root = Box::pin(rig.root()).await;
     let (mut input, shown) = message_of_two_blocks();
@@ -26686,7 +26695,8 @@ async fn lose_a_first_message(way: &str) {
     });
     let request: CreateSession = serde_json::from_value(request).unwrap();
     let ctx = RequestCtx::internal();
-    let restarts = ["a second open", "a time limit", "an exit"].contains(&way);
+    let (hangs, stops) = (way.ends_with("it hangs"), way == "a Fleet stop");
+    let restarts = hangs || stops || ["a second open", "a time limit", "an exit"].contains(&way);
     if restarts {
         sessions.reopen_first_turn().arm_any();
     }
@@ -26705,7 +26715,7 @@ async fn lose_a_first_message(way: &str) {
         }
     });
     let lose = async {
-        let mut held = None;
+        let (mut held, mut store, mut stop) = (None, None, None);
         mail_step("the start", starting).await.unwrap();
         let filter = SessionFilter {
             states: vec![Starting],
@@ -26717,7 +26727,31 @@ async fn lose_a_first_message(way: &str) {
         if restarts {
             open.send(()).unwrap();
             mail_step("the park", parked).await.unwrap();
-            if way == "a time limit" {
+            if hangs || stops {
+                // Up to the last step before the notice: nothing else is left to write.
+                let mut go = reopen;
+                if way == "a stop, it hangs" {
+                    sessions.stop(id).await.unwrap();
+                } else {
+                    *rig.probe.exit_on_open.lock() = Some(id);
+                    let (exit, end) = rig.probe.history_process_exit.arm(id);
+                    std::mem::replace(&mut go, end).send(()).unwrap();
+                    mail_step("the exit", exit).await.unwrap();
+                }
+                if stops {
+                    // The actor stays at its closed mailbox until the create has its answer.
+                    let (_, leave) = sessions.mailbox_closed_gate().arm(id);
+                    let kernel = Arc::clone(&rig.kernel);
+                    stop = Some((tokio::spawn(async move { kernel.shutdown().await }), leave));
+                    let stopping = || rig.kernel.is_shutting_down().then_some(());
+                    wait_for("the stop", async || stopping()).await;
+                } else {
+                    store = Some((store_takes_no_write(&rig), tokio::time::Instant::now()));
+                    // The clock jumps when nothing runs: only a limit ends the wait for the store.
+                    tokio::time::pause();
+                }
+                go.send(()).unwrap();
+            } else if way == "a time limit" {
                 let (opening, late) = rig.probe.opening.arm(id);
                 reopen.send(()).unwrap();
                 mail_step("the second open", opening).await.unwrap();
@@ -26741,12 +26775,25 @@ async fn lose_a_first_message(way: &str) {
             *rig.probe.fail_open.lock() = Some(id);
             open.send(()).unwrap();
         }
-        (id, held)
+        (id, held, store, stop)
     };
     // Longer than the time limit of an open.
     let both = Box::pin(async { tokio::join!(create, lose) });
     let both = tokio::time::timeout(Duration::from_mins(5), both).await;
-    let (error, (id, _held)) = both.unwrap();
+    let (error, (id, _held, store, stop)) = both.expect("the create answers");
+    if let Some((store, start)) = store {
+        tokio::time::resume();
+        assert!(start.elapsed() < Duration::from_secs(9), "{way}: too late");
+        store.execute_batch("COMMIT").unwrap();
+        // The notice has the slot of the chat, or the actor that writes it has it.
+        let over = || !sessions.is_opening(id) && sessions.mail_actor(id).is_none();
+        wait_for("the end of the write", async || over().then_some(())).await;
+    }
+    if let Some((stop, leave)) = stop {
+        leave.send(()).unwrap();
+        stop.await.unwrap();
+        Box::pin(rig.restart()).await;
+    }
     assert_eq!(error.is_none(), restarts || way == "refused", "{error:?}");
     let error = error.unwrap_or_default();
     let named = format!(" session {id} has it: `fleet session transcript {id} --all`.");
