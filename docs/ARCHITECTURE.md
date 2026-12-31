@@ -2000,8 +2000,13 @@ daemon restart without a persisted counter or deleted-child records.
     delegate has its report, and a plan has `plan_not_started`. An ACP agent is not covered.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.
-    A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
-    and it is never shown as a part of that text.
+    A crash of Fleet gives no notice, and a panic of the actor gives none for its start.
+    Mail in front of another text is never shown as a part of that text. When the agent accepts
+    the start, the actor gets a way to tell the senders of that mail (`TurnClaim::riders`). It
+    uses it one time, with the same verdict: one notice for each message, or at a stop of Fleet
+    one notice with a line for each. The mail does not go
+    back into the queue. Until the turn ends, the actor keeps only the sender and the first words
+    of each such message (at most 80 bytes).
   - *A lost first prompt.* A create can make a chat whose initial prompt starts no turn: the
     agent does not open, it exits when the create restarts it, it refuses the turn, or its answer
     is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
@@ -10654,9 +10659,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   it queues nothing, and refuses the message with a retryable error that says
   that nothing was sent. The mark is not set under that lock, so a message can
   pass this look just before the mark. Its sender is told at the stop, as for
-  mail that was queued earlier. A message
-  whose turn is stored before the agent refuses it can also be lost without a
-  notice.
+  mail that was queued earlier. For a message
+  whose turn is stored before the agent refuses it, see "A lost start".
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the

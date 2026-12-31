@@ -159,6 +159,11 @@ pub trait TurnClaim: Send {
         Box::pin(std::future::ready(Ok(false)))
     }
 
+    /// Tells the senders of the mail in this input that it is lost (`true`: it may have arrived).
+    fn riders(&self) -> Option<Box<dyn FnOnce(bool) + Send + Sync>> {
+        None
+    }
+
     /// The turn started: the held input was delivered.
     fn commit(self: Box<Self>);
     /// The turn did not start: hand the held input back.

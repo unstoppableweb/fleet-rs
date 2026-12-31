@@ -220,6 +220,12 @@ impl Actor {
     /// The turn or the session ended: tells the text of the start, unless the harness took it.
     pub(super) async fn settle_start(&mut self, turn: TurnId) {
         let accepted = self.accepted_start.take_if(|(id, _)| *id == turn);
+        if let Some(tell) = self.riders.take_if(|_| accepted.is_some()) {
+            match self.live.handle.start_verdict(turn) {
+                super::StartVerdict::Taken => {}
+                verdict => tell(verdict == super::StartVerdict::Unknown),
+            }
+        }
         if accepted.is_some_and(|(_, held)| held || self.held_text.contains_key(&turn)) {
             Box::pin(self.settle_held_start(turn)).await;
         }
