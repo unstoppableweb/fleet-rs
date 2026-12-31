@@ -40220,3 +40220,45 @@ async fn cutover_an_agent_opens_a_session_whose_last_open_failed() {
     }
     assert_eq!(texts_of_turns(&rig, to, 1).await, ["go on"]);
 }
+
+/// A person writes to a parked session while the store is slow, and then stops it. The Stop wins,
+/// also when the wait for the store ends together with it. The next message opens the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_a_stop_ends_a_message_that_waits_for_earlier_writes() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (tab, sessions) = (rig.root().await, &rig.kernel.sessions);
+    for together in [true, false] {
+        sessions.park(tab).await.unwrap();
+        let opened = sessions.stats().resumes;
+        let db = store_takes_no_write(&rig);
+        let ctx = RequestCtx::internal();
+        let mut send = Box::pin(sessions.send_turn(&ctx, tab, TurnInput::text("go on")));
+        let waits = async || sessions.is_opening(tab).then_some(());
+        tokio::select! {
+            sent = &mut send => panic!("the message did not wait: {sent:?}"),
+            () = wait_for("the message has the session", waits) => {}
+        }
+        let mut stop = Box::pin(sessions.stop(tab));
+        let answer = futures::poll!(&mut stop);
+        assert!(answer.is_pending(), "the Stop did not win: {answer:?}");
+        if together {
+            db.execute_batch("COMMIT").unwrap();
+            rig.inner().deps.store.flush().await.unwrap();
+        }
+        // Shorter than the wait of the store for its lock.
+        let sent = tokio::time::timeout(Duration::from_secs(4), send).await;
+        let error = sent.expect("the message ends at once").unwrap_err();
+        assert!(error.not_sent, "{error:?}");
+        assert!(error.message.contains("is being stopped"), "{error:?}");
+        if !together {
+            db.execute_batch("COMMIT").unwrap();
+        }
+        stop.await.unwrap();
+        assert_eq!(rig.state(tab).await, SessionState::Stopped);
+        assert_eq!(sessions.stats().resumes, opened, "no harness started");
+        rig.person_writes(tab, "later").await;
+    }
+    assert_eq!(rig.user_texts(tab).await, ["later", "later"]);
+    rig.kernel.shutdown().await;
+}

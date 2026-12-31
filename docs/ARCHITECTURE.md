@@ -10881,7 +10881,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   stop. A slow store can cause it, too: that run then ends by itself.
   Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
-  "starting". A reopen of a stopped session waits first until the store has the
+  "starting". This holds also for a message that waits for the writes queued before
+  it. A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
