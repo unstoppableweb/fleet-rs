@@ -14,6 +14,7 @@ use crate::test_tempdir as tempfile;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -129,7 +130,7 @@ impl Rig {
         };
         let mut names: Vec<String> = entries
             .flatten()
-            .filter(|e| e.path().is_file())
+            .filter(|e| e.path().is_file() && e.file_name() != ".staged.lock")
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
@@ -368,7 +369,8 @@ async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
         .collect();
     assert_eq!(attached.len(), 2);
     let (path, image) = &attached[0];
-    assert_eq!(Path::new(path.as_ref()), dir.join("screen-shot-1.png"));
+    let actual = Path::new(path.as_ref()).canonicalize().unwrap();
+    assert_eq!(actual, dir.join("screen-shot-1.png"));
     assert_eq!(
         (
             image.name.as_str(),
@@ -496,6 +498,8 @@ async fn files_that_cannot_be_attached_are_refused_and_nothing_is_left() {
     }
 }
 
+// Tests Unix move-then-verify rollback into .operations; Windows verifies before move.
+#[cfg(unix)]
 #[tokio::test]
 async fn promotion_uses_the_selected_entry() {
     let root = TempDir::new().unwrap();
@@ -812,12 +816,23 @@ async fn direct_send_keeps_its_staged_upload_until_delivery() {
     assert_eq!(std::fs::read(path.as_ref()).unwrap(), [1]);
 }
 
+fn open_session_lock(dir: &Path) -> std::fs::File {
+    #[cfg(unix)]
+    return std::fs::File::open(dir).unwrap();
+    #[cfg(windows)]
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(".staged.lock"))
+        .unwrap()
+}
+
 #[tokio::test]
 async fn stage_and_discard_respect_the_session_lock() {
     let r = rig().await;
     let session = r.create(None).await.id;
     r.stage(session, "note", vec![1]).await.unwrap();
-    let folder = std::fs::File::open(r.dir(session)).unwrap();
+    let folder = open_session_lock(&r.dir(session));
     folder.try_lock().unwrap();
     let stage = r.stage(session, "other", vec![2]).await.unwrap_err();
     folder.unlock().unwrap();
@@ -892,7 +907,9 @@ async fn a_refused_turn_undoes_its_copies_and_keeps_its_uploads() {
 }
 
 fn mark_old(path: &Path) {
-    std::fs::File::open(path)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
         .unwrap()
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();
@@ -907,6 +924,19 @@ async fn staged_file(
     store.stage(id, name.into(), vec![byte]).await.unwrap().path
 }
 
+fn write_private(path: &Path, bytes: &[u8]) {
+    #[cfg(unix)]
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(windows)]
+    std::io::Write::write_all(
+        &mut fleet_core::win_ipc_acl::create_private_file_new(path).unwrap(),
+        bytes,
+    )
+    .unwrap();
+}
+
+// Tests Unix renameat rollback of a replaced claim; Windows verifies before move.
+#[cfg(unix)]
 #[tokio::test]
 async fn cleanup_keeps_the_later_entry() {
     let root = TempDir::new().unwrap();
@@ -941,7 +971,7 @@ async fn cleanup_keeps_other_names() {
         let file = staged_file(&store, id, &label, 1).await;
         // A name from before uploads got a unique part.
         let numbered = file.with_file_name(label.replace("abc", "-2"));
-        std::fs::write(&numbered, [1]).unwrap();
+        write_private(&numbered, &[1]);
         let dir = store.session_dir(id);
         let kept = [file.with_file_name("other name"), dir.join("other name")];
         for path in &kept {
@@ -950,7 +980,7 @@ async fn cleanup_keeps_other_names() {
         // A stored name that cannot be opened as a file.
         std::fs::create_dir(file.with_file_name("blocked")).unwrap();
         let sent = dir.join("note");
-        std::fs::write(&sent, [3]).unwrap();
+        write_private(&sent, &[3]);
         for path in [&file, &numbered, &kept[0]] {
             mark_old(path);
         }
@@ -976,7 +1006,10 @@ async fn cleanup_keeps_the_redirected_session() {
     let staged = outside.path().join("staged");
     std::fs::create_dir(&staged).unwrap();
     std::fs::write(staged.join("note"), [2]).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), &session).unwrap();
+    #[cfg(windows)]
+    fleet_core::win_fs::create_ntfs_junction(&session, outside.path()).unwrap();
     store.sweep_for_test(None, |_| false).await;
     let note = saved.join("staged").join(note.file_name().unwrap());
     assert_eq!(std::fs::read(note).unwrap(), [1]);
@@ -1016,6 +1049,8 @@ async fn cleanup_contract_expiry() {
     assert_eq!(std::fs::read(previous.join(leaf)).unwrap(), [3]);
 }
 
+// Tests Unix directory flock held across removal; Windows .staged.lock contention is tested in unit tests.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_that_goes_takes_no_send() {
     static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -1032,16 +1067,21 @@ async fn a_folder_that_goes_takes_no_send() {
     assert!(!note.exists() && LOCKED.load(Ordering::Relaxed));
 }
 
+// NTFS forbids renaming a directory while a handle to it is open.
+#[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_session_snapshot() {
     check_cleanup_snapshot(false).await;
 }
 
+// NTFS forbids renaming a directory while a handle to it is open.
+#[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_root_snapshot() {
     check_cleanup_snapshot(true).await;
 }
 
+#[cfg(unix)]
 async fn check_cleanup_snapshot(replace_root: bool) {
     let root = TempDir::new().unwrap();
     let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
@@ -1090,7 +1130,7 @@ async fn uploads_expire_without_restart() {
     tokio::time::pause();
     for name in ["first", "second"] {
         let old = rig.stage(id, name, vec![2]).await.unwrap();
-        let folder = std::fs::File::open(rig.dir(id)).unwrap();
+        let folder = open_session_lock(&rig.dir(id));
         mark_old(&old.path);
         tokio::time::advance(Duration::from_secs(3_601)).await;
         let deadline = Instant::now() + WAIT;
@@ -1146,7 +1186,7 @@ async fn stopping_keeps_uploads_for_resume() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = crate::git_cmd()
         .args([
             "-c",
             "user.name=t",
@@ -1154,15 +1194,9 @@ fn git(dir: &Path, args: &[&str]) {
             "user.email=t@t",
             "-c",
             "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .expect("run git");
     assert!(
@@ -1209,7 +1243,15 @@ async fn source_policy_applies_to_stored_files() {
         .join("attachments")
         .join(session.to_string());
     let staged = dir.join("staged");
+    #[cfg(unix)]
     std::fs::create_dir_all(&staged).unwrap();
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(root.join("fleet")).unwrap();
+        let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.join("fleet")));
+        let init = store.stage(session, "init".into(), vec![0]).await.unwrap();
+        std::fs::remove_file(init.path).unwrap();
+    }
     let locations = [
         root.join("external"),
         dir.join("sample"),
@@ -1220,20 +1262,22 @@ async fn source_policy_applies_to_stored_files() {
         .cloned()
         .chain([dir.join("ordinary"), staged.join("ordinary")])
     {
-        std::fs::write(path, b"fixture").unwrap();
+        write_private(&path, b"fixture");
     }
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     assert!(
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "attachments::source_policy_applies_to_stored_files"
-            ])
-            .env(CASE, &root)
-            .env("FLEET_TEST_SOURCE_OWNER", session.to_string())
-            .env("KUBECONFIG", std::env::join_paths(locations).unwrap())
-            .status()
-            .unwrap()
-            .success()
+        cmd.args([
+            "--exact",
+            "attachments::source_policy_applies_to_stored_files"
+        ])
+        .env(CASE, &root)
+        .env("FLEET_TEST_SOURCE_OWNER", session.to_string())
+        .env("KUBECONFIG", std::env::join_paths(locations).unwrap())
+        .status()
+        .unwrap()
+        .success()
     );
 }
 
@@ -1279,6 +1323,8 @@ async fn source_policy_precedes_attachment_details() {
     assert_eq!(rig.stored(session.id), Vec::<String>::new());
 }
 
+// Shares reference_recorder helper from the Unix-only handoff module.
+#[cfg(unix)]
 #[tokio::test]
 async fn source_policy_applies_to_text_locations() {
     let (driver, frames) = super::handoff::reference_recorder(HarnessKind::Claude);
@@ -1437,7 +1483,8 @@ async fn references_are_scoped_to_the_receiving_checkout() {
         req.worktree = Some(entry.worktree.id);
         sessions.push(r.kernel.sessions.create(&ctx, req).await.unwrap());
     }
-    let block = ContentBlock::resource(format!("file://{}/note", sessions[0].cwd.display()));
+    let uri = url::Url::from_file_path(sessions[0].cwd.join("note")).unwrap();
+    let block = ContentBlock::resource(uri.to_string());
     let input = TurnInput::blocks(vec![block.clone()]);
     assert!(
         r.kernel
