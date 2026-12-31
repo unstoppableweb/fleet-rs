@@ -165,7 +165,7 @@ pub(crate) fn revoke_pending(
     Ok(affected)
 }
 
-type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
+type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize, usize)>;
 
 fn visit_approvals(
     conn: &Connection,
@@ -254,9 +254,10 @@ fn visit_approvals(
 
 fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
     if let Some(owner) = owner {
-        let (on, off) = counts.entry((owner, row.key.id.to_string())).or_default();
+        let (on, off, pending) = counts.entry((owner, row.key.id.to_string())).or_default();
         *on += usize::from(row.enabled);
         *off += usize::from(!row.enabled);
+        *pending += usize::from(row.approval.stamp.pending_from.is_some());
     }
 }
 
@@ -326,7 +327,7 @@ pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<Ve
     for (mut row, mut len) in rows.into_values().rev() {
         check()?;
         if let ApprovalScope::Project(project) = row.key.scope {
-            row.session_copies = Some(summary(&counts, project, &row.key.id));
+            row.session_copies = Some(copy_summary(&counts, project, &row.key.id, true));
             len = serde_json::to_vec(&row)?.len();
         }
         let size = len.max(rmp_serde::to_vec_named(&row)?.len()) + 1;
@@ -352,9 +353,17 @@ pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<Ve
 }
 
 pub fn summary(counts: &Counts, project: ProjectId, id: &str) -> String {
+    copy_summary(counts, project, id, false)
+}
+
+fn copy_summary(counts: &Counts, project: ProjectId, id: &str, include_pending: bool) -> String {
     let key = (project, id.to_owned());
-    let (on, off) = counts.get(&key).copied().unwrap_or_default();
-    format!("{on} on, {off} off")
+    let (on, off, pending) = counts.get(&key).copied().unwrap_or_default();
+    if include_pending && pending > 0 {
+        format!("{on} on, {off} off ({pending} pending)")
+    } else {
+        format!("{on} on, {off} off")
+    }
 }
 
 pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {

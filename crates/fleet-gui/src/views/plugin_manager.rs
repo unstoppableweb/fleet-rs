@@ -648,6 +648,11 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
                 })
         };
         let prefix = if stamp.seen { "" } else { "New · " };
+        let approval = if stamp.pending_from.is_some() {
+            "Pending"
+        } else {
+            "Approved"
+        };
         let status = if row.enabled { "on" } else { "off" };
         let copies = row
             .session_copies
@@ -655,7 +660,7 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
             .map(|counts| format!(" · Sessions: {counts}"))
             .unwrap_or_default();
         let mut entry = Entry::new(("approval", index), format!("{prefix}{}", row.key.id))
-            .version(format!("Approved · {status}"))
+            .version(format!("{approval} · {status}"))
             .summary(scope.to_owned())
             .facts(format!("{by}, {time}"));
         if !stamp.seen {
@@ -666,7 +671,11 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         list = list.entry(entry.action(remove.tooltip(Some(tooltip))));
     }
     let warning = "Removing a project approval removes its pending session copies, not other session approvals.";
-    page.push(Notice::new(NoticeIntent::Neutral, warning).into_any_element());
+    page.push(
+        Notice::new(NoticeIntent::Neutral, warning)
+            .body("A pending copy needs no approval from you. It can become ready when its session is idle.")
+            .into_any_element(),
+    );
     let mut links = div().flex().justify_end().gap(px(space::TIGHT));
     let newest = manager.after.as_ref().map(|_| ("Newest", None));
     let older = data.next.clone().map(|key| ("Older", Some(key)));

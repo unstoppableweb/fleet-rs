@@ -129,7 +129,7 @@ does not prove who made it. A project change does not revoke ready session copie
 plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
 One snapshot supplies all pages. `--json` returns an object, not an array.
 Read `rows`, `session_totals` (on, off) and `unseen`. Each project row has
-`session_copies` for that extension. Without `extensions.copies`, the command
+`session_copies` for that extension, with a pending count if any copies are pending. Without `extensions.copies`, the command
 omits these counts and writes a notice to stderr. Without snapshot support,
 the command accepts only a complete first page. Otherwise it shows no rows
 and says that it works after the person restarts Fleet.

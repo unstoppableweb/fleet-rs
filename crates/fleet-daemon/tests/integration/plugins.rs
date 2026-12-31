@@ -1768,6 +1768,7 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     };
     let reply = tokio::time::timeout(WAIT, kernel.handle(person, ordinary)).await;
     reply.unwrap().unwrap();
+    off.selection.extensions[0].stamp.pending_from = Some(project);
     put(switches[0], off).await.unwrap();
     put(switches[1], record.clone()).await.unwrap();
     source.title = "After".into();
@@ -1795,7 +1796,10 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     assert_eq!(replay.code, ErrorCode::Conflict);
     let fresh = approvals(kernel, person).await;
     let last = read(List { after: fresh.next }).await;
-    assert_eq!(last.rows[0].session_copies.as_deref(), Some("0 on, 1 off"));
+    assert_eq!(
+        last.rows[0].session_copies.as_deref(),
+        Some("0 on, 1 off (1 pending)")
+    );
     assert_eq!(last.rows[0].requester.as_deref(), Some("After"));
     let mut stale = record.clone();
     stale.selection.extensions[0].stale = true;

@@ -578,14 +578,36 @@ fn approval_shots(
                 "changed_by":"person","seen":true}
         }))
     };
+    let project = ProjectId::new();
     page.rows = vec![
-        row(ApprovalScope::Project(ProjectId::new()), "cli")?,
+        row(ApprovalScope::Project(project), "cli")?,
         row(ApprovalScope::Session(SessionId::new()), "inheritance")?,
     ];
-    page.rows[0].session_copies = Some("0 on, 1 off".into());
+    page.rows[0].session_copies = Some("0 on, 1 off (1 pending)".into());
     page.session_totals = Some((0, 1));
+    let read = app.with_state(|s, _| s.manager.approval_read);
+    app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+    app.settle();
+    let ready = app.cx.capture_screenshot(app.window.into())?;
+    page.rows[1].approval.stamp.pending_from = Some(project);
+    app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+    app.settle();
+    let pending = app.cx.capture_screenshot(app.window.into())?;
+    expect(
+        ready != pending,
+        "a pending copy must change the approval row",
+    )?;
+    page.rows[1].enabled = true;
+    app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+    app.settle();
+    let pending_on = app.cx.capture_screenshot(app.window.into())?;
+    expect(
+        pending != pending_on,
+        "a pending row must show if the plugin is on",
+    )?;
+    page.rows[1].enabled = false;
     capture(app, "several", &page)?;
-    page.rows[0].session_copies = Some("1 on, 1 off".into());
+    page.rows[0].session_copies = Some("1 on, 1 off (1 pending)".into());
     page.session_totals = Some((1, 1));
     let session = SessionId::new();
     let mut new = row(ApprovalScope::Session(session), "cli")?;
@@ -621,7 +643,7 @@ fn approval_shots(
             expect(app.has_overlay(), "Disable must ask before sending")?;
             let counts = app.with_state(|s, _| s.manager.confirmation(&key));
             let busy = app.with_state(|s, _| s.manager.is_busy());
-            let expected = "project demo · Session approvals: 1 on, 1 off. \
+            let expected = "project demo · Session approvals: 1 on, 1 off (1 pending). \
                             Removal deletes only the pending copies. The other session approvals stay.";
             expect(
                 !busy && counts.as_deref() == Some(expected),
