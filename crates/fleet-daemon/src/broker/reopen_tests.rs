@@ -40322,7 +40322,8 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
     let ends: Vec<_> = results.iter().map(|r| (r.generation, r.status)).collect();
     assert_eq!(ends[1..], [(2, DelegationStatus::Stopped)]);
     // Codex refuses a scheduled message after its yes. Its writer hears it, without the text: the
-    // receiver itself (an alarm), which gets one turn for it, or another one that is closed.
+    // receiver itself (an alarm), which gets one turn for it, or another one that is closed. For that
+    // one the end of the turn comes before Fleet handles the yes.
     rig.probe.refused_start.get_or_init(Arc::default);
     rig.probe.no_fork.store(true, Ordering::Relaxed);
     rig.set_notice_quiet(0).await;
@@ -40348,7 +40349,8 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
         let id = send.await.unwrap().id;
         let what = format!("Scheduled message {id} to {alarm} was");
         let attempt = retry_dispatch(&mut attempts).await;
-        Box::pin(refuse_start(&rig, attempt, false, || !scheduled.has_open())).await;
+        let early = writer == closed;
+        Box::pin(refuse_start(&rig, attempt, early, || !scheduled.has_open())).await;
         let told = async || stored_notices(&rig, writer, &codes).await.pop();
         let (_, line) = wait_for("the notice of the writer", told).await;
         assert!(line.starts_with(&what) && !line.contains(text), "{line}");

@@ -1215,8 +1215,9 @@ next date.
 With `steer`, the send joins the running turn if the harness supports it, or waits
 to start a new turn. Fleet checks `if_state` at delivery.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
-`sent` does not prove that the agent took the text: it can refuse the turn a moment later. The state stays `sent`, but
-you get a `scheduled_send_failed` notice, one for each such send. A lost send with `steer` has no notice.
+`sent` does not prove that the agent took the text: it can refuse the turn a moment later. The recorded `sent`
+does not change (for a repeating send it is in `last_occurrence`), but you get a `scheduled_send_failed` notice, one for
+each such send. A message that is lost while it steers a running turn has no notice.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 Deleting the target ends the series and reports the terminal failure separately.
 When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
