@@ -11391,7 +11391,12 @@ async fn cutover_committed_dispatch_retries_and_ends_on_its_original_turn() {
                     assert!(matches!(record.outcome, Some(TurnOutcome::Completed)));
                 }
                 assert_eq!(accepted_test_report(store, report).await, Some(receipt));
-                assert_eq!(inner.deliver_now(parent).await, None);
+                // The report does not wait again. After a refusal, a line of Fleet does.
+                let lines = usize::from(exhaust && !charged);
+                assert_eq!(rig.queued(parent), vec![parent; lines]);
+                if lines == 0 {
+                    assert_eq!(inner.deliver_now(parent).await, None);
+                }
             }
             rig.kernel.shutdown().await;
         }),

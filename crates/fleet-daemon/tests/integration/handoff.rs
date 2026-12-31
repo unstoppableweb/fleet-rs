@@ -4663,13 +4663,17 @@ async fn acp_mail_with_an_error(message: &str, sends: usize) {
     rig.turn(peer, "the person asks").await.unwrap();
     assert_eq!(log().matches(message).count(), sends, "{}", log());
     // The same message to the idle session, after one that works: the sender hears of it, too.
+    let mut last = None;
     for text in ["works", message] {
-        let idle = |row: &Session| row.state == SessionState::Idle;
-        rig.wait(peer, "idle", idle).await;
+        // A row stays idle until the agent shows the turn: only a new last turn proves an end.
+        let over = |row: &Session| {
+            row.state == SessionState::Idle && row.last_turn.is_some() && row.last_turn != last
+        };
+        last = rig.wait(peer, "the end of the turn", over).await.last_turn;
         let args = serde_json::json!({"to": peer, "message": format!("direct {text}")});
         let call = fleet_harness::ToolCallCtx::default();
-        let out = host.call(call, "fleet_send_message", args);
-        assert!(out.await.text.contains("started_turn"));
+        let out = host.call(call, "fleet_send_message", args).await.text;
+        assert!(out.contains("started_turn"), "{text}: {out}");
     }
     let start = Instant::now();
     let told = loop {
