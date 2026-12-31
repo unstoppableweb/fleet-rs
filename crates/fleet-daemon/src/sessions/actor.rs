@@ -2242,9 +2242,17 @@ impl Actor {
             for event in events {
                 self.on_event(event).await;
                 if self.finished {
-                    let _ = startup.ready.send(Err(FirstTurnFailed::Error(
-                        ServiceError::unavailable("the harness exited during open").not_sent(),
-                    )));
+                    let error =
+                        ServiceError::unavailable("the harness exited during open").not_sent();
+                    // A create restarted its agent. No later step tells its prompt.
+                    if let Some(turn) = startup.first_turn.filter(|turn| turn.announce_failure) {
+                        let notice = initial_prompt_failed(&error, &turn.preflight_input);
+                        let stored = self.emitter.retain_notice(self.env.store(), notice);
+                        if let Err(error) = stored.await {
+                            tracing::warn!(session = %self.id, %error, "a lost first prompt is not in the chat");
+                        }
+                    }
+                    let _ = startup.ready.send(Err(FirstTurnFailed::Error(error)));
                     return;
                 }
             }
