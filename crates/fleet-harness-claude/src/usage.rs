@@ -107,6 +107,7 @@ fn difference(current: &ModelUsage, previous: Option<&ModelUsage>) -> ModelUsage
 
 fn aggregate(models: &Models) -> Option<TokenUsage> {
     let mut total: Option<TokenUsage> = None;
+    let mut parts = Vec::new();
     for (model, u) in models {
         // Cumulative snapshots retain models from earlier turns. Do not let an
         // explicitly unchanged model erase attribution for this interval.
@@ -115,7 +116,8 @@ fn aggregate(models: &Models) -> Option<TokenUsage> {
             u.output_tokens,
             u.cache_read_input_tokens,
             u.cache_creation_input_tokens,
-            u.thinking_tokens,
+            // The output includes the reasoning: without output there is none.
+            u.thinking_tokens.or(u.output_tokens),
         ]
         .iter()
         .all(|n| *n == Some(0))
@@ -134,6 +136,7 @@ fn aggregate(models: &Models) -> Option<TokenUsage> {
             context_window: u.context_window,
             ..TokenUsage::default()
         };
+        parts.push(next.clone());
         if let Some(total) = &mut total {
             let window = (total.context_window == next.context_window)
                 .then_some(total.context_window)
@@ -143,6 +146,9 @@ fn aggregate(models: &Models) -> Option<TokenUsage> {
         } else {
             total = Some(next);
         }
+    }
+    if let Some(total) = total.as_mut().filter(|_| parts.len() > 1) {
+        total.models = parts;
     }
     // An explicit map of zero counters is a measured zero, not missing usage.
     total.or_else(|| {
@@ -202,6 +208,72 @@ mod token_usage_contract {
         assert!(Tracker::new(false, &Value::Null).report(&second).is_none());
         assert!(!saved.to_string().contains("costUSD"));
         assert!(!saved.to_string().contains("provider"));
+    }
+
+    #[test]
+    fn a_turn_with_two_models_reports_each_and_one_model_adds_no_field() {
+        let turn = |models: Value| {
+            let result: ResultMsg =
+                serde_json::from_value(json!({ "modelUsage": models })).unwrap();
+            let usage = Tracker::new(true, &Value::Null).report(&result).unwrap();
+            serde_json::to_value(usage).unwrap()
+        };
+        let main = json!({"inputTokens": 10, "outputTokens": 8, "contextWindow": 1000});
+        let helper = json!({"inputTokens": 5, "outputTokens": 1, "contextWindow": 200});
+        let idle = json!({"inputTokens": 0, "outputTokens": 0, "cacheReadInputTokens": 0,
+            "cacheCreationInputTokens": 0, "thinkingTokens": 0});
+
+        let two = turn(json!({"main": main, "helper": helper, "idle": idle}));
+        assert_eq!(
+            (&two["model"], &two["input_tokens"]),
+            (&Value::Null, &json!(15))
+        );
+        let parts: Vec<_> = two["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    &m["model"],
+                    &m["input_tokens"],
+                    &m["output_tokens"],
+                    &m["context_window"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (&json!("helper"), &json!(5), &json!(1), &json!(200)),
+                (&json!("main"), &json!(10), &json!(8), &json!(1000)),
+            ]
+        );
+        // The store and older rows: the field reads back, and its absence is fine.
+        let read: TokenUsage = serde_json::from_value(two.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), two);
+
+        // A model without calls in this turn does not count.
+        let one = turn(json!({"main": main, "idle": idle}));
+        assert_eq!((&one["model"], one.get("models")), (&json!("main"), None));
+        let read: TokenUsage = serde_json::from_value(one).unwrap();
+        assert_eq!(read.models.len(), 0);
+
+        // The next snapshot repeats the helper, and neither has a count of thinking tokens.
+        let mut tracker = Tracker::new(true, &Value::Null);
+        let mut next = |input: u64| {
+            let main = json!({"inputTokens": input, "outputTokens": 8});
+            let helper = json!({"inputTokens": 5, "outputTokens": 1,
+                "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0});
+            let result = json!({ "modelUsage": {"main": main, "helper": helper} });
+            let result: ResultMsg = serde_json::from_value(result).unwrap();
+            tracker.report(&result).unwrap()
+        };
+        assert_eq!(next(10).models.len(), 2);
+        let second = next(20);
+        assert_eq!(
+            (second.model.as_deref(), second.models.len()),
+            (Some("main"), 0)
+        );
     }
 
     #[test]

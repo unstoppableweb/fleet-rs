@@ -1112,6 +1112,23 @@ pub const HANDOFF_NOTE: &str =
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";
 
 impl ResponseBody {
+    /// Hides the key in each address of a repository. A new answer with a
+    /// source belongs here, with a sample that has the shared project or plugin.
+    pub fn hide_keys(&mut self) {
+        match self {
+            Self::Project(project) => project.source.hide_key(),
+            Self::ProjectAdded(added) => added.project.source.hide_key(),
+            Self::Projects(page) => page.items.iter_mut().for_each(|p| p.source.hide_key()),
+            Self::Plugin(plugin) => plugin.source.hide_key(),
+            Self::Plugins(list) => list.iter_mut().for_each(|p| p.source.hide_key()),
+            Self::PluginUpdated(update) => update.plugin.source.hide_key(),
+            Self::MarketplacePreview(found) => {
+                found.plugins.iter_mut().for_each(|p| p.source.hide_key());
+            }
+            _ => {}
+        }
+    }
+
     /// Leaves only endpoint APIs understood by clients without endpoint API extensions.
     pub fn retain_legacy_endpoint_apis(&mut self) {
         if let Self::Endpoints(endpoints) = self {

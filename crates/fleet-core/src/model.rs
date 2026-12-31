@@ -29,6 +29,15 @@ pub enum ProjectSource {
     },
 }
 
+impl ProjectSource {
+    /// Leaves the address as it may be shown.
+    pub fn hide_key(&mut self) {
+        if let Self::Remote { url } = self {
+            *url = crate::address::shown(url);
+        }
+    }
+}
+
 /// How far along fleet is with a project's bare mirror (ARCHITECTURE section
 /// 6, "Project add").
 ///

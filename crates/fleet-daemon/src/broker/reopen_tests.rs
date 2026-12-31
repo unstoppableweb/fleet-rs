@@ -4199,6 +4199,69 @@ async fn an_orderly_stop_waits_for_the_end_of_the_run() {
     }
 }
 
+/// The session ends while the store still writes the wait of its last turn. The run ends with the
+/// session, not with its own delegate or the hour of a job.
+async fn a_stop_while_the_wait_is_written(job: bool) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let gates = &rig.inner().gates;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let refuse = "CREATE TRIGGER no_wait BEFORE UPDATE OF phase ON broker_delivery_turn_owners
+         WHEN NEW.phase = 'waiting' AND OLD.phase != 'waiting'
+         BEGIN SELECT RAISE(ABORT, 'full'); END;";
+    let (kept, again) = gates.wait_write_failed.arm_any();
+    let child = if job {
+        db.execute_batch(refuse).unwrap();
+        let args = json!({"agent": "fake:chunks=1", "prompt": "!background shell job"});
+        let out = Box::pin(rig.tool(root, "fleet_delegate", args)).await;
+        out["delegate"].as_str().unwrap().parse().unwrap()
+    } else {
+        let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let _below = rig.long_delegate(child).await;
+        db.execute_batch(refuse).unwrap();
+        let SessionState::Running { turn } = rig.state(child).await else {
+            panic!("the delegate must be running");
+        };
+        rig.end_person_send_turn(child, turn).await;
+        child
+    };
+    mail_step("the write of the wait", kept).await.unwrap();
+    let (ended, go) = gates.ended.arm(child);
+    let args = json!({"delegate": child});
+    let stop = Box::pin(rig.tool(root, "fleet_delegate_stop", args));
+    let write = async {
+        mail_step("the end of the session", ended).await.unwrap();
+        assert!(rig.inner().state.lock().runs[&child].settling);
+        db.execute_batch("DROP TRIGGER no_wait").unwrap();
+        again.send(()).unwrap();
+        go.send(()).unwrap();
+    };
+    tokio::join!(stop, write);
+    // The one below still runs.
+    let left = u32::from(!job);
+    let stats = || rig.kernel.broker.tree_stats(root);
+    let over = async || ((stats().active, stats().running) == (left, left)).then_some(());
+    wait_for("the end of the run", over).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Stopped);
+    assert_eq!(record.reason.as_deref(), Some("stopped_by_parent"));
+    // The parent stopped it, so it gets no report.
+    assert!(record.notified);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_while_the_wait_for_a_delegate_is_written_ends_the_run() {
+    Box::pin(a_stop_while_the_wait_is_written(false)).await;
+}
+
+#[tokio::test]
+async fn a_stop_while_the_wait_for_a_job_is_written_ends_the_run() {
+    Box::pin(a_stop_while_the_wait_is_written(true)).await;
+}
+
 #[tokio::test]
 async fn cutover_person_can_supersede_an_uncharged_delegate_timeout() {
     use fleet_core::event::{EventKind, TurnOutcome};
@@ -4937,6 +5000,8 @@ struct ControlledFake {
     probe_env: Mutex<Vec<String>>,
     opening: crate::test_gate::Gate,
     fail_open: Mutex<Option<SessionId>>,
+    /// The agent of this session opens, and its exit is the first thing that Fleet reads.
+    exit_on_open: Mutex<Option<SessionId>>,
     open_floor_change: Mutex<Option<(Arc<crate::credentials::Credentials>, bool)>>,
     refuse_open_launch: Mutex<Option<SessionId>>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
@@ -5121,6 +5186,11 @@ impl HarnessDriver for ControlledFake {
         let fail_peer_steer = (*self.fail_peer_steer.lock() == Some(session))
             .then(|| Arc::clone(&self.fail_peer_steer));
         let handle = self.driver.open(spec, sink).await?;
+        let exits = self.exit_on_open.lock().take_if(|id| *id == session);
+        if exits.is_some() {
+            let exit = HarnessEvent::Exited { error: None };
+            self.sink(session).send(exit).await.unwrap();
+        }
         *self.last_open.lock() = Some(Arc::downgrade(&handle));
         if dispatch.is_some()
             || self.refused_start.get().is_some()
@@ -26648,6 +26718,11 @@ async fn a_first_message_is_in_the_chat_when_the_second_open_fails() {
 }
 
 #[tokio::test]
+async fn a_first_message_is_in_the_chat_when_the_second_agent_exits() {
+    Box::pin(lose_a_first_message("an exit")).await;
+}
+
+#[tokio::test]
 async fn a_first_message_is_in_the_chat_when_the_agent_refuses_it() {
     Box::pin(lose_a_first_message("refused")).await;
 }
@@ -26672,7 +26747,8 @@ async fn lose_a_first_message(way: &str) {
     });
     let request: CreateSession = serde_json::from_value(request).unwrap();
     let ctx = RequestCtx::internal();
-    if way == "a second open" {
+    let restarts = ["a second open", "an exit"].contains(&way);
+    if restarts {
         sessions.reopen_first_turn().arm_any();
     }
     let (starting, open) = sessions.starting_gate().arm_any();
@@ -26696,10 +26772,15 @@ async fn lose_a_first_message(way: &str) {
         let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
         assert_eq!(page.items.len(), 1);
         let id = page.items[0].id;
-        if way == "a second open" {
+        if restarts {
             open.send(()).unwrap();
             mail_step("the park", parked).await.unwrap();
-            *rig.probe.refuse_open_auth.lock() = Some(id);
+            let fault = if way == "an exit" {
+                &rig.probe.exit_on_open
+            } else {
+                &rig.probe.refuse_open_auth
+            };
+            *fault.lock() = Some(id);
             reopen.send(()).unwrap();
         } else if way == "refused" {
             open.send(()).unwrap();
@@ -26714,7 +26795,7 @@ async fn lose_a_first_message(way: &str) {
     };
     let both = Box::pin(async { tokio::join!(create, lose) });
     let (created, id) = mail_step("the create", both).await;
-    assert_eq!(created, ["refused", "a second open"].contains(&way));
+    assert_eq!(created, restarts || way == "refused");
     let told = stored_notices(&rig, id, &["initial_prompt_failed"]).await;
     if way == "a delegate" {
         assert_eq!(told.len(), 0, "its parent has the report: {told:?}");

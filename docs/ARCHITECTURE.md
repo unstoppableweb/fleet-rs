@@ -2003,14 +2003,17 @@ daemon restart without a persisted counter or deleted-child records.
     A crash of Fleet gives no notice. Mail in front of another text is lost with no notice,
     and it is never shown as a part of that text.
   - *A lost first prompt.* A create can make a chat whose initial prompt starts no turn: the
-    agent does not open, it refuses the turn, or its answer is not clear. Then the chat keeps one
-    notice, `initial_prompt_failed`, with the whole prompt and the number of its files. It says if
+    agent does not open, it exits when the create restarts it, it refuses the turn, or its answer
+    is not clear. Then the chat keeps one notice, `initial_prompt_failed`, with the whole prompt
+    and the number of its files. It says if
     the agent can have the prompt. Fleet never sends it again. The create answers after the notice
     is stored. If the agent did not open, it waits for that for 5 seconds at most, and the write
     goes on. A delegate that did not open has only its report. Known limits, with no notice in the
     chat: a crash of Fleet while the agent opens, a forced removal of the worktree at that time,
     and a store that fails after the chat was made. An ACP agent that fails before it has a session
     of its own leaves no chat. In each of these cases but the crash, the sender reads the error.
+    There is also no notice after a panic of the actor, or when Fleet stops while the create
+    restarts the agent and the agent ends at that moment.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,
@@ -2561,8 +2564,11 @@ unknown. Conversation reset establishes zero. Unexplained counter regressions
 remain unknown. Process-local result indices reject duplicate delivery. Late results from
 abandoned Claude turns persist the baseline without ending another turn. These
 native estimates exclude helper calls outside the query pipeline. Mixed models
-remain unknown. Effort is the selected main-loop effort when the reported model
-matches the selected model. Codex computes per-turn differences from
+remain unknown; `models` then holds one report per model of the turn, never in
+a total. Effort is the selected main-loop effort when the reported model
+matches the selected model. The `initialize` answer of the running process gives the
+full name of a model that is selected by a short name, or by none. When an endpoint
+renames the selected model, the session actor compares the name that Fleet sent. Codex computes per-turn differences from
 native cumulative counters. It suppresses duplicate snapshots, rejects stale
 turn reports while advancing the cumulative baseline, and uses the latest response after a native counter reset or on
 the first report after resume. Its session actor captures resolved model and
@@ -5565,6 +5571,12 @@ updates instead:
   Non-file URLs require a host immediately after `://`; extra leading slashes
   are refused so curl cannot interpret a hidden authority differently.
   SSH usernames alone are allowed; authentication uses credential helpers / SSH agents.
+  Every answer and event of the daemon shows an address without its password, query and
+  fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
+  `***` stands for the hidden part. With an `@` only after the host,
+  the scheme alone stays (`https://***`): that text can be a path or a key.
+  The store and the mirror's `remote.origin.url` keep the
+  full address, and all comparisons use that one. An address with `***` is refused as input.
   The seed's URL/known-HEAD shortcut
   is insufficient here: even matching URL text must not bypass history validation.
   Refusal leaves the mirror's config and refs untouched. Local file URLs are vetted
@@ -10891,7 +10903,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   in line for it when its close begins is taken. Until its end the named session can still
   refuse, so a message that comes after that stays in line. A delegate
   whose close runs ends its run with its session, not with the last of its own
-  delegates. When the named session does
+  delegates. This is also so when the store still writes the wait of its last turn: after
+  that write the broker first looks if the session has ended (`State::ends`). A resume of
+  the session during that write, refused or not, can remove what this look reads: the run
+  then waits on, as it did before this look.
+  When the named session does
   not close for another reason, the sessions below it are stopped all the same. From
   then on it is only their parent: its own start and what waits for it go on. When Fleet
   cannot compare it any more, the stop ends there and says so. When a
@@ -12637,6 +12653,7 @@ the old ID, wake the queue head. Check again after each wake.
 Keep the selected place locked from the choice through the job. Thus another
 job cannot use a worker between the idle check and replacement.
 After 60 seconds without a job, remove the worker under the same lock.
+At idle expiry, wait up to two seconds for the watchdog if a retry is pending or the last check is at least two seconds old.
 An idle stop skips the one-second drain before it requests a kill.
 A job that takes the lock first can use the worker and reset its idle time.
 The worker permit stays taken until the supervisor confirms exit.
@@ -12726,7 +12743,7 @@ To limit repeated starts, the daemon keeps the last 64 distinct extension ID
 and approved digest pairs that failed. Count a failed launch, upload or compile
 or an unexpected worker end once, even if the worker was idle. Do not count
 permission refusals, a busy pool, normal stops or daemon shutdown.
-A planned idle stop is a normal stop and never counts as a failure for this delay.
+A healthy planned idle stop is a normal stop and never counts as a failure for this delay.
 After the first failure, block new starts for 1 second.
 After the second, wait 2 seconds. After the third and each later failure,
 quarantine the pair for 60 seconds. The person sees `Busy, try again.` without

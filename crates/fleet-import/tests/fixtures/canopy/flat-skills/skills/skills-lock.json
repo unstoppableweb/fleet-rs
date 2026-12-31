@@ -4,7 +4,7 @@
     "old-skill": {
       "source": "example/old-skills",
       "sourceType": "github",
-      "sourceUrl": "https://example.test/example/old-skills",
+      "sourceUrl": "https://example.test/example/old-skills?made-up-key",
       "skillPath": "old-skill",
       "skillFolderHash": "00",
       "installedAt": "x",

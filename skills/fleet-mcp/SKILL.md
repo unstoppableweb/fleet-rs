@@ -326,6 +326,9 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
+  Answers show `***` in `url` in place of a password, a query, a fragment or an `https://`
+  user name. With an `@` only after the host you see `https://***`. Do not clone from or send
+  back such a `url`: Fleet refuses it as input. If a step needs the full address, ask the person.
   On Linux and macOS, a remote `url` can also be a plain absolute path or
   `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
   local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows
@@ -1356,5 +1359,8 @@ subagents. They exclude helper calls outside that pipeline. Legacy numeric
 usage fields cover only the main loop. A cumulative-only resume without a
 baseline keeps its first interval unknown. A fork at an earlier message also
 needs a new baseline. Claude effort describes the selected main loop when its
-model matches the report. Mixed models stay unknown. Native counts are
-estimates, not billing statements.
+model matches the report. This also works for a model that is set by a short
+name such as `opus`, or not set. When a Claude turn used several models,
+`model` stays unknown and `models` lists one report per model. Otherwise
+`models` is absent, as in every total.
+Native counts are estimates, not billing statements.

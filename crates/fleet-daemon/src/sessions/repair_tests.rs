@@ -1100,6 +1100,13 @@ async fn review4_exit_before_first_turn_is_definitely_refused() {
         .unwrap_err();
     assert_eq!(error.message, "the harness exited during open");
     assert!(error.not_sent, "{error:?}");
+    // It is no first prompt of a create: its sender reads the answer.
+    let page = fleet_protocol::page::PageRequest::first(500);
+    let page = rig.kernel.sessions.transcript(session, page).await.unwrap();
+    let mut items = page.items.iter();
+    assert!(!items.any(|item| {
+        matches!(&item.body, ItemBody::Notice(notice) if notice.code == "initial_prompt_failed")
+    }));
 }
 
 #[tokio::test]

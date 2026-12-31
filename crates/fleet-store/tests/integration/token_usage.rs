@@ -194,6 +194,7 @@ async fn replacement_restart_fork_paging_and_unknown_totals() {
             effort: Some("high".into()),
             context_tokens: Some(22),
             context_window: Some(100),
+            models: vec![TokenUsage::default(); 2],
         })),
     };
     store
@@ -219,6 +220,12 @@ async fn replacement_restart_fork_paging_and_unknown_totals() {
         ),
         (Some(12), None, 1, 1)
     );
+    assert_eq!(total.models.len(), 0, "a total has no list of models");
+    let turns = store
+        .read(move |c| turns::list_usage(c, id, &Page::default()))
+        .await
+        .unwrap();
+    assert_eq!(turns.rows[0].token_usage, row.token_usage);
     let fork = child.id;
     let copy = store
         .prepare_transcript_copy(id, fork, Some(row.turn), None)
