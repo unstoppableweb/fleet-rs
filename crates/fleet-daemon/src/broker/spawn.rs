@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::args::{DelegateArgs, IfBusy, MAX_TITLE_CHARS, parse_id, prompt_text, setting};
+use super::control::CAN_RUN;
 use super::error::ToolError;
 use super::settle::Outcome;
 use super::state::{
@@ -1021,7 +1022,7 @@ impl Inner {
         };
         if let Some(spawning) = late {
             let (reason, silent) = spawning.reason();
-            self.stop_cancelled_spawn(child, reason, silent, spawning.tree)
+            self.stop_cancelled_spawn(child, spawning.parent, reason, silent, spawning.tree)
                 .await;
         }
     }
@@ -1029,8 +1030,9 @@ impl Inner {
     /// Stops the session of a spawn that a stop cancelled while it was being
     /// started, for the reason (and with the scope) the stop recorded.
     async fn stop_cancelled_spawn(
-        &self,
+        self: &Arc<Self>,
         child: SessionId,
+        parent: SessionId,
         reason: CompactString,
         silent: bool,
         tree: bool,
@@ -1043,6 +1045,11 @@ impl Inner {
         };
         if let Err(e) = self.sessions.stop_scoped(child, scope).await {
             tracing::warn!(session = %child, error = %e, "stopping a delegate cancelled while it started failed");
+            let line = format!(
+                "The request to stop delegate {child} did not succeed: {}. {CAN_RUN}",
+                e.message
+            );
+            self.told(parent, line, false);
         }
     }
 
@@ -1334,11 +1341,12 @@ impl Inner {
                 // stop's walk may have missed it, or the parent stopped it
                 // while it started): end it like the others, for the reason
                 // the stop recorded.
-                self.stop_cancelled_spawn(child, reason, silent, tree).await;
+                self.stop_cancelled_spawn(child, parent, reason, silent, tree)
+                    .await;
                 if let Some(reply) = reply {
-                    let _ = reply.send(Err(ToolError::conflict(
-                        "the delegation was cancelled while it started",
-                    )));
+                    let _ = reply.send(Err(ToolError::conflict(format!(
+                        "a stop of delegate {child} was requested while it started. {CAN_RUN}"
+                    ))));
                 }
                 return false;
             }
