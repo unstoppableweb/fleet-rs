@@ -18,7 +18,7 @@ use rusqlite::types::Value;
 
 use crate::error::{Result, StoreError};
 use crate::page::{Cursor, Page, Paged};
-use crate::repo::{blob, query_opt, query_rows};
+use crate::repo::{blob, query_opt};
 use crate::types::ItemRow;
 
 /// The columns every item read selects: the item row, and the send record
@@ -71,6 +71,37 @@ fn record_source(row: &rusqlite::Row<'_>) -> Result<Option<fleet_core::source::S
     }))
 }
 
+/// Most bytes of items in one page, decoded. The other half of the 8 MiB frame
+/// is for what an answer carries beside them (the session, its open questions).
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The rows of one page, and whether more exist: at most `limit`, fewer when
+/// the next one would pass [`MAX_PAGE_BYTES`], but never none while more exist.
+fn page_rows(
+    conn: &Connection,
+    sql: &str,
+    params: Vec<Value>,
+    limit: u32,
+) -> Result<(Vec<ItemRow>, bool)> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut found = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut bytes = 0;
+    let mut rows = Vec::new();
+    while let Some(row) = found.next()? {
+        let data = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        // Not the stored length: that one can be compressed.
+        bytes += crate::codec::decoded_len(data)?;
+        if rows.len() == limit as usize || (!rows.is_empty() && bytes > MAX_PAGE_BYTES) {
+            return Ok((rows, true));
+        }
+        rows.push(decode(row)?);
+    }
+    Ok((rows, false))
+}
+
 fn decode(row: &rusqlite::Row<'_>) -> Result<ItemRow> {
     let seq: i64 = row.get(0)?;
     let data = row
@@ -113,7 +144,7 @@ pub fn get(conn: &Connection, session: SessionId, item: ItemId) -> Result<Option
 /// [`Cursor::from_seq`] from the highest `seq` seen.
 pub fn page(conn: &Connection, session: SessionId, page: &Page) -> Result<Paged<ItemRow>> {
     let after = page.after.as_ref().map_or(Ok(0), Cursor::to_seq)?;
-    let rows = query_rows(
+    let (rows, more) = page_rows(
         conn,
         concat!(
             "SELECT ",
@@ -125,13 +156,11 @@ pub fn page(conn: &Connection, session: SessionId, page: &Page) -> Result<Paged<
             Value::Integer(i64::try_from(after).unwrap_or(i64::MAX)),
             Value::Integer(i64::from(page.clamped_limit()) + 1),
         ],
-        decode,
-    )?;
-    Ok(Paged::from_overfetched(
-        rows,
         page.clamped_limit(),
-        |last| Cursor::from_seq(last.seq),
-    ))
+    )?;
+    let last = rows.last().filter(|_| more);
+    let next = last.map(|last| Cursor::from_seq(last.seq));
+    Ok(Paged { rows, next })
 }
 
 /// Pages backward through a session's transcript, newest to oldest.
@@ -153,7 +182,7 @@ pub fn page_before(
         Some(cursor) => i64::try_from(cursor.to_seq()?).unwrap_or(i64::MAX),
         None => i64::MAX,
     };
-    let mut rows = query_rows(
+    let (mut rows, more) = page_rows(
         conn,
         concat!(
             "SELECT ",
@@ -165,10 +194,8 @@ pub fn page_before(
             Value::Integer(upper),
             Value::Integer(i64::from(limit) + 1),
         ],
-        decode,
+        limit,
     )?;
-    let more = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
     rows.reverse();
     let next = if more {
         rows.first().map(|first| Cursor::from_seq(first.seq))

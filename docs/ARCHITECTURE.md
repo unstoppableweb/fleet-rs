@@ -5422,6 +5422,12 @@ updates instead:
 - **Tail-first paging:** `GetTranscript { session, before, limit }` pages
   backward (newest → oldest) for scroll-up; forward paging remains for
   export. Pages are keyset queries on `(session, seq)` — O(page).
+  A page (also the items of `OpenSession`) ends at `limit` items, or before
+  the item that would take it past 4 MiB of decoded items, so that the answer
+  fits the 8 MiB frame. Thus a page can be shorter than `limit`: only an absent
+  cursor means that no more items exist. A page is never empty while more
+  exist: an item over 4 MiB comes alone. An item that does not fit a frame
+  alone makes its own page fail.
 - **Client model** (Zed's `AcpThread` → `ListState`): clients keep items in
   a vec + `item → index` map; an upsert of a known item is
   `EntryUpdated(index)` (the GUI remeasures that one row), a new item is
@@ -14526,10 +14532,11 @@ than an unknown chat; the page bytes are equal.
 The hosted read follows the daemon's worktree index until the daemon refreshes it.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
-A single raw transcript row over the daemon frame limit can make the page unavailable.
-The page is unavailable if the newest eligible item and the cursor item,
-when present, exceed the 8 MiB daemon frame limit together.
-If the cursor ordinal is absent and earlier rows exceed the frame limit,
+The daemon can return fewer (see "Tail-first paging"). If the cursor item comes
+alone and older rows exist, the host asks once more, without the cursor item.
+A page that starts with a single raw transcript row over the daemon frame limit
+is unavailable.
+If the cursor ordinal is absent and the next earlier row exceeds the frame limit,
 the host may report an unavailable page instead of an empty page.
 The cursor item must exist and is excluded from the result. The reply has
 `messages` in ascending order, `transcriptRevision: 1` and, if more rows
