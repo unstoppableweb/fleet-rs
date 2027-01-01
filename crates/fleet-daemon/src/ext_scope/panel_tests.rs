@@ -1,6 +1,155 @@
 use super::*;
 use ExtensionOutcome::{PanelChanged, Pressed, StateNotSaved, StateTooLarge};
 
+#[test]
+fn panel_tab_accepts_additions_only_on_the_wire() {
+    use fleet_plugins::{FileMap, RelPath, validate_extension};
+    let mut files = FileMap::new();
+    files.insert(
+        RelPath::new("extension.wasm").unwrap(),
+        Bytes::copy_from_slice(&COMPONENT),
+    );
+    let tab = "api='0.1'\ngrants=['ui.session_panel']\n[[tabs]]\nid='main'\ntitle='List'";
+    for extra in ["", "\nfuture=true"] {
+        files.insert(
+            RelPath::new("fleet-extension.toml").unwrap(),
+            format!("{tab}{extra}").into(),
+        );
+        assert_eq!(
+            validate_extension(&files, "checklist").is_ok(),
+            extra.is_empty()
+        );
+    }
+    let panel = json!({"kind":"panel","tab":"main","version":"1","nodes":[],
+        "tabs":[{"id":"main","title":"List","future":true}]});
+    for codec in CODECS {
+        let frame = fleet_protocol::Frame::encode_message(codec, &panel).unwrap();
+        let ExtensionOutcome::Panel { tabs, .. } = frame.decode_message().unwrap() else {
+            panic!()
+        };
+        assert_eq!(tabs[0].title, "List");
+    }
+}
+
+#[test]
+fn panel_worker_failures_are_not_bad_content() {
+    use crate::ext_scope::panel::read_failure;
+    assert_eq!(
+        read_failure(&WorkerError::Start),
+        ExtensionOutcome::StartFailed
+    );
+    for cause in [End::TimeLimit, End::MemoryLimit] {
+        for may_have_run in [false, true] {
+            assert_eq!(
+                read_failure(&WorkerError::Ended {
+                    cause,
+                    may_have_run
+                }),
+                ExtensionOutcome::Unavailable
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn panel_waits_for_selection_before_the_first_byte() {
+    use ExtensionOutcome::{Busy, NotReleased};
+    let rig = &press_rig().await;
+    let ctx = person();
+    let lock = rig.kernel.deps.plugins.selection_lock();
+    let stop = CancellationToken::new();
+    for (press, expire) in [(false, false), (true, false), (false, true), (true, true)] {
+        let action = if press { button(rig).await } else { panel() };
+        let request = RunExtension {
+            session: Some(rig.id),
+            action,
+        };
+        let (answer, audit) = rig
+            .kernel
+            .run_extension(&ctx, request, Some(Instant::now()))
+            .await;
+        assert_eq!(answer == Pressed, press);
+        assert_eq!(matches!(answer, ExtensionOutcome::Panel { .. }), !press);
+        let mut first = true;
+        let mut reply = std::pin::pin!(audit.release(&rig.kernel, &ctx, &answer, &stop, |_| {
+            assert!(lock.try_lock().is_err());
+            if std::mem::take(&mut first) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }));
+        assert!(futures::poll!(&mut reply).is_pending());
+        let guard = lock.try_lock().unwrap();
+        assert!(futures::poll!(&mut reply).is_pending());
+        if expire {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert_eq!(reply.await, Err(if press { NotReleased } else { Busy }));
+            tokio::time::resume();
+        } else {
+            drop(guard);
+            assert_eq!(reply.await, Ok(()));
+        }
+    }
+    assert_eq!(saved(rig).await, Some((2, vec![b'2'])));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_press_waits_for_selection_after_commit() {
+    let rig = &press_rig().await;
+    let ctx = person();
+    let (accepted, commit) = ACCEPTED.arm(rig.id);
+    let mut press = std::pin::pin!(rig.run(&ctx, button(rig).await));
+    tokio::select! { done = &mut press => panic!("{done:?}"), ready = accepted => ready.unwrap() }
+    let (checking, resume) = CALLER_READ.arm(rig.id);
+    commit.send(()).unwrap();
+    tokio::select! { done = &mut press => panic!("{done:?}"), ready = checking => ready.unwrap() }
+    assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+    let guard = rig.kernel.deps.plugins.selection_lock().lock_owned().await;
+    resume.send(()).unwrap();
+    assert!(futures::poll!(&mut press).is_pending());
+    drop(guard);
+    assert_eq!(press.await, Pressed);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn panel_event_identifies_the_project() {
+    let rig = &Fixture::new(HarnessKind::Claude).await;
+    let (project, worktree) = rig.project().await;
+    rig.create(
+        HarnessKind::Claude,
+        PermissionMode::FullAccess,
+        Some(worktree),
+    )
+    .await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    rig.kernel
+        .queue()
+        .workers
+        .set(crate::ext_worker::tests::built())
+        .unwrap();
+    let mut sub = watch_panel(rig);
+    assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
+    loop {
+        let Some(crate::bus::Delivery::Event(event)) = bounded(sub.next()).await else {
+            panic!()
+        };
+        if let fleet_protocol::EventBody::SessionPanelChanged {
+            session,
+            project: actual,
+        } = *event.body
+        {
+            assert_eq!((session, actual), (rig.id, Some(project)));
+            break;
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
 async fn button(rig: &Fixture) -> ExtensionAction {
     let ExtensionOutcome::Panel { tab, version, .. } = rig.run(&person(), panel()).await else {
         panic!("expected a panel");
@@ -310,11 +459,16 @@ async fn ready() -> Lab {
 
 #[tokio::test]
 async fn panel_change_reaches_only_the_direct_app_on_replay_and_live() {
-    use fleet_protocol::{EventBody, SubscriptionFilter};
     let lab = ready().await;
+    check_changes(&lab, std::process::id(), false).await;
+    lab.finish().await;
+}
+
+pub(super) async fn check_changes(lab: &Lab, pid: u32, inherited: bool) {
+    use fleet_protocol::{EventBody, SubscriptionFilter};
     let rig = &lab.rig;
     let bus = rig.kernel.bus();
-    let local = Some(std::process::id());
+    let local = Some(pid);
     let agent = lab.child.id();
     let gui = ClientKind::Gui;
     let flag = &["extensions.panel_changed"][..];
@@ -322,16 +476,18 @@ async fn panel_change_reaches_only_the_direct_app_on_replay_and_live() {
     let mut clients = Vec::new();
     let after = Some(bus.head());
     assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
-    for (kind, pid, proof, remote, features, session) in [
+    let cases = [
         (gui, local, false, false, flag, rig.id),
+        (gui, local, true, false, flag, rig.id),
         (gui, local, false, true, flag, rig.id),
         (gui, agent, true, false, flag, rig.id),
         (gui, agent, false, false, flag, rig.id),
-        (gui, local, true, false, flag, rig.id),
         (ClientKind::Cli, local, false, false, flag, rig.id),
         (gui, local, false, false, &[], rig.id),
         (gui, local, false, false, flag, other),
-    ] {
+    ];
+    let cases = if inherited { &cases[..2] } else { &cases[..] };
+    for &(kind, pid, proof, remote, features, session) in cases {
         let mut wire = lab
             .connect_with(Codec::Json, kind, pid, proof, remote, features)
             .await;
@@ -371,8 +527,11 @@ async fn panel_change_reaches_only_the_direct_app_on_replay_and_live() {
         received.push(seen);
     }
     let session = rig.id;
-    lab.finish().await;
     assert_eq!(received[0], [session, session]);
+    if inherited {
+        assert_eq!(received[1], Vec::<SessionId>::new());
+        return;
+    }
     assert_eq!(received[1..7], vec![Vec::<SessionId>::new(); 6]);
     assert_eq!(received[7], [other]);
 }

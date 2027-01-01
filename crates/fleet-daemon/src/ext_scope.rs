@@ -604,8 +604,10 @@ impl CallerCheck<'_> {
         let Some(binding) = self.target.binding else {
             let flags = self.scope.panel.as_ref().ok_or(denied.clone())?;
             let lock = self.kernel.deps.plugins.selection_lock();
+            let mut acquire = std::pin::pin!(lock.lock());
             return std::future::poll_fn(|cx| {
-                let _guard = lock.try_lock().map_err(|_| WorkerError::Busy)?;
+                let _guard = ready!(acquire.as_mut().poll(cx));
+                acquire.set(lock.lock());
                 if flags.iter().any(|flag| flag.load(Ordering::Acquire))
                     || ctx.cancel.is_cancelled()
                 {
