@@ -872,16 +872,16 @@ impl SessionManager {
 
     #[cfg(all(test, feature = "ext-host"))]
     pub(crate) fn set_test_modes(&self, id: SessionId, modes: (PermissionMode, PermissionMode)) {
-        let live = self.env.index.live(id).unwrap();
-        let mut row = live.row.lock();
-        row.permission_mode = modes.0;
-        row.authorized_mode = Some(modes.1);
+        if let Some(live) = self.env.index.live(id) {
+            let mut row = live.row.lock();
+            row.permission_mode = modes.0;
+            row.authorized_mode = Some(modes.1);
+        }
     }
 
     #[cfg(all(test, feature = "ext-host"))]
-    pub(crate) fn lease_release(&self, id: SessionId) -> tokio_util::sync::CancellationToken {
-        let live = self.env.index.live(id).unwrap();
-        live.plugins.lease.released.clone()
+    pub(crate) fn unpinned(&self, id: SessionId) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.env.index.live(id)?.plugins.lease.released.clone())
     }
 
     #[cfg(test)]

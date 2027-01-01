@@ -1622,7 +1622,7 @@ impl Fixture {
 
     async fn reopen_host(&self) -> Arc<dyn ToolHost> {
         let sessions = &self.kernel.sessions;
-        let release = sessions.lease_release(self.id);
+        let release = sessions.unpinned(self.id).unwrap();
         sessions.park(self.id).await.unwrap();
         // The old lease removes its empty pin directory off-thread.
         tokio::time::timeout(std::time::Duration::from_secs(10), release.cancelled())
@@ -1689,8 +1689,8 @@ async fn unlisted(host: &Arc<dyn ToolHost>) {
 async fn native_restart_clears_pending_in_the_open_panel() {
     use futures::FutureExt;
     let rig = approved().await;
-    let bus = rig.kernel.bus();
-    let mut events = bus.subscribe(Default::default(), None).unwrap();
+    let filter = fleet_protocol::SubscriptionFilter::default();
+    let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
     install_probe(&rig).await;
     let generation = rig.record().await.generation;
     rig.run_turn("apply").await;
