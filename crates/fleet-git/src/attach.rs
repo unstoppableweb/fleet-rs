@@ -446,6 +446,15 @@ pub enum CheckoutLink {
 /// line (`gitdir: <path>`); anything bigger is not one.
 const MAX_GITFILE_BYTES: u64 = 4096;
 
+#[cfg(windows)]
+fn canonicalize_local_git(path: &Path) -> std::io::Result<PathBuf> {
+    use fleet_core::win_fs as w;
+    let mut ok = |d| w::ensure_fixed_local_drive_letter(d).is_ok();
+    let f = w::resolve_local_reparse_handle_with(path, &mut ok)?;
+    w::ensure_handle_on_local_disk(&f)?;
+    w::handle_final_path(&f)
+}
+
 /// Reads the `.git` entry of the checkout at `checkout` without running git:
 /// one `stat`, and for a linked worktree one small file read plus a
 /// canonicalisation. Blocking; call it off the async workers.
@@ -466,6 +475,10 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CheckoutLink::Missing,
         Err(_) => return CheckoutLink::Broken,
     }
+    #[cfg(windows)]
+    let Ok(dot_git) = canonicalize_local_git(&dot_git) else {
+        return CheckoutLink::Broken;
+    };
     // Follows a symlink; a dangling one is an entry that leads nowhere.
     let Ok(meta) = std::fs::metadata(&dot_git) else {
         return CheckoutLink::Broken;
@@ -482,11 +495,16 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
         } else {
             // `worktree.useRelativePaths` writes the path relative to the
             // checkout.
+            #[cfg(windows)]
+            let checkout = crate::strip_verbatim_path(checkout);
             checkout.join(raw)
         }
     } else {
         return CheckoutLink::Broken;
     };
+    #[cfg(windows)]
+    return canonicalize_local_git(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir);
+    #[cfg(not(windows))]
     std::fs::canonicalize(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
 }
 
@@ -1155,6 +1173,27 @@ mod tests {
         )
         .unwrap();
         assert_ne!(resolve_link(&foreign), CheckoutLink::GitDir(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_link_refuses_non_local_git_targets_and_allows_local_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let [admin, ok, junc] = ["m/wt", "ok", "j"].map(|s| root.join(s));
+        for d in [&admin, &ok, &junc] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let abs = format!("gitdir: {}\n", crate::strip_verbatim_path(&admin).display());
+        std::fs::write(ok.join(".git"), abs).unwrap();
+        assert_eq!(resolve_link(&ok), CheckoutLink::GitDir(admin.clone()));
+        std::fs::write(ok.join(".git"), "gitdir: ../m/wt\n").unwrap();
+        assert_eq!(resolve_link(&ok), CheckoutLink::GitDir(admin));
+        std::fs::write(ok.join(".git"), "gitdir: \\\\192.0.2.1\\s\\r\\.git\n").unwrap();
+        assert_eq!(resolve_link(&ok), CheckoutLink::Broken);
+        let (nt, unc) = (r"\??\UNC\192.0.2.1\s\r\.git", r"\\192.0.2.1\s\r\.git");
+        crate::win_test_util::create_raw_ntfs_junction(&junc.join(".git"), nt, unc).unwrap();
+        assert_eq!(resolve_link(&junc), CheckoutLink::Broken);
     }
 
     #[cfg(windows)]

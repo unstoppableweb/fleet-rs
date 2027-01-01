@@ -1700,6 +1700,8 @@ mod tests {
         for (id, want) in [(ok, true), (uw, false), (vw, false), (ev, false)] {
             assert_eq!(kn.worktrees.verify_checkout(id).await.is_some(), want);
         }
+        std::fs::write(dir.join(".git"), "gitdir: \\\\192.0.2.1\\s\\r\\.git\n").unwrap();
+        assert!(kn.worktrees.verify_checkout(ok).await.is_none());
         kn.shutdown().await;
     }
 

@@ -513,13 +513,16 @@ pub(crate) mod win_test_util {
     }
 
     pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
-        std::fs::create_dir(junction)?;
         let print = crate::strip_verbatim_path(&target.canonicalize()?)
             .to_string_lossy()
             .into_owned();
-        let sub = format!(r"\??\{print}");
-        let sw: Vec<u16> = OsStr::new(&sub).encode_wide().collect();
-        let pw: Vec<u16> = OsStr::new(&print).encode_wide().collect();
+        create_raw_ntfs_junction(junction, &format!(r"\??\{print}"), &print)
+    }
+
+    pub(crate) fn create_raw_ntfs_junction(j: &Path, sub: &str, print: &str) -> io::Result<()> {
+        std::fs::create_dir(j)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
         let sb = u16::try_from(sw.len() * 2)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let pb = u16::try_from(pw.len() * 2)
@@ -533,7 +536,7 @@ pub(crate) mod win_test_util {
         for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
             buf.extend_from_slice(&u.to_le_bytes());
         }
-        let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
+        let jw: Vec<u16> = j.as_os_str().encode_wide().chain(Some(0)).collect();
         let len =
             u32::try_from(buf.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mut ret = 0u32;
