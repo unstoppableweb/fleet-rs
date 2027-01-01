@@ -45,9 +45,10 @@
 //! worktree of its project) is *marked*: its status keeps the last known values
 //! with `missing` set, it is announced and snapshotted like any status change,
 //! sessions are refused in it, and nothing is touched on disk (the checkout is
-//! the user's). A successful scan of the right checkout clears the mark, so
-//! restoring the directory and refreshing is enough; detaching is the other way
-//! out.
+//! the user's). A checkout that the system does not let Fleet read is marked
+//! too. A successful scan of the right checkout clears the mark, so restoring
+//! the directory (or the access) and refreshing is enough; a session start that
+//! the mark refuses asks for one such scan itself.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

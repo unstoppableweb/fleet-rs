@@ -250,7 +250,7 @@ pub(crate) struct GitView {
     pub unstaged: u32,
     pub untracked: u32,
     pub conflicted: u32,
-    /// The checkout directory was not found (deleted or moved by the user).
+    /// Fleet can't use the checkout directory (deleted, moved or not readable).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,
     /// A rebase is in progress on this branch (HEAD is detached, so `branch`

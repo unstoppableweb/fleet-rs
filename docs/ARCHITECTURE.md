@@ -6423,9 +6423,12 @@ tracked and used for sessions without moving or copying anything.
   time; boot with 1,000 attached worktrees costs the same order as boot with
   1,000 owned ones (`docs/perf/worktrees.md`).
 - **A checkout that vanished** (the user deleted or moved the directory,
-  while the daemon was down or running) is *marked*, never repaired: its
-  status keeps the last known values with `missing: true`, the GUI/CLI/MCP
-  show it, and the user restores the directory (then refreshes) or detaches.
+  while the daemon was down or running), or that the system does not let
+  Fleet read, is *marked*, never repaired: its status keeps the last known
+  values with `missing: true`, and the GUI/CLI/MCP show it. The user restores
+  the directory or the access, then refreshes or starts a session. A start
+  that the mark refuses asks for one scan, so the next try works; other
+  refusals ask for none, and a scan that fails asks for no other scan.
   Nothing is ever pruned, moved or deleted in the user's repository.
 
 Implementation notes:

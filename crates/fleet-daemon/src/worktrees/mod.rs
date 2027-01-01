@@ -278,7 +278,8 @@ fn check_leaseable(entry: &index::Entry) -> ServiceResult<()> {
     }
     if entry.status.as_ref().is_some_and(|s| s.missing) {
         return Err(ServiceError::conflict(format!(
-            "the checkout of worktree {id} is missing (deleted, moved, or no longer a worktree of its project); restore it and refresh, or detach the worktree"
+            "Fleet can't use the folder of worktree {id}: {}. Check that it is there, that it is still a worktree of its project and that Fleet may open it, then try again.",
+            entry.row.path.display()
         )));
     }
     Ok(())
@@ -912,6 +913,11 @@ impl WorktreeService {
 
     fn lease_locked(&self, st: &mut Index, id: WorktreeId) -> ServiceResult<WorktreeLease> {
         let entry = st.get_mut(id).ok_or_else(|| self.inner.unknown(id))?;
+        // The mark refuses this start. The folder can be back, and nothing else may look again.
+        if !entry.draining && !entry.busy && entry.status.as_ref().is_some_and(|s| s.missing) {
+            let path = entry.row.path.clone();
+            self.inner.scheduler.mark_dirty(id, path, Priority::Visible);
+        }
         check_leaseable(entry)?;
         entry.leases += 1;
         Ok(WorktreeLease {
