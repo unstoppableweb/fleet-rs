@@ -3,6 +3,7 @@
 use crate::test_tempdir as tempfile;
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,7 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Runs a freshly written script once, so its first exec is not inside a timed
 /// call, retrying while another test's fork still holds it open for writing
 /// (Linux ETXTBSY, errno 26). The script answers `__warm_up__` at once.
+#[cfg(unix)]
 fn warm_up(path: &Path) {
     for _ in 0..500 {
         match Command::new(path).arg("__warm_up__").status() {
@@ -45,7 +47,7 @@ fn warm_up(path: &Path) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let output = Command::new("git")
+    let output = crate::git_cmd()
         .args([
             "-c",
             "user.name=test",
@@ -55,15 +57,9 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
-        .args(args)
+        .args(args.iter().map(|a| crate::git_arg(a)))
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -93,7 +89,10 @@ struct Env {
 
 impl Env {
     async fn new(git_bin: Option<PathBuf>) -> TestResult<Self> {
+        #[cfg(unix)]
         let tmp = tempfile::tempdir_in("/tmp")?;
+        #[cfg(windows)]
+        let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let config = DaemonConfig {
             fetch_interval: Duration::from_hours(24),

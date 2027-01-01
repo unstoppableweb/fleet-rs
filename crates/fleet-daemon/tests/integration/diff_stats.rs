@@ -5,7 +5,6 @@ use crate::test_tempdir as tempfile;
 use crate::common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -198,7 +197,7 @@ impl Drop for ReleaseWatchOnDrop {
 }
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let output = Command::new("git")
+    let output = crate::git_cmd()
         .args([
             "-c",
             "user.name=Diff test",
@@ -208,15 +207,9 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
-        .args(args)
+        .args(args.iter().map(|a| crate::git_arg(a)))
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -400,6 +393,7 @@ async fn wait_snapshot(kernel: &Kernel, key: &str) -> TestResult<Vec<u8>> {
     }
 }
 
+#[cfg(unix)]
 fn snapshot_has_fresh_worktree(value: &[u8], worktree: &str) -> bool {
     serde_json::from_slice::<serde_json::Value>(value)
         .ok()
@@ -416,6 +410,7 @@ fn snapshot_has_fresh_worktree(value: &[u8], worktree: &str) -> bool {
 /// A status scan can finish before its admin-dir fingerprint is settled. The
 /// snapshot writer omits that row, so keep requesting scans until boot can
 /// adopt the exact worktree from a complete snapshot.
+#[cfg(unix)]
 async fn wait_snapshot_for_worktree(
     kernel: &Kernel,
     key: &str,
@@ -480,6 +475,7 @@ async fn wait_snapshot_for_worktree(
     }
 }
 
+#[cfg(unix)]
 async fn refresh_snapshot_with_deadline(
     deadline: Instant,
     key: &str,
@@ -930,6 +926,8 @@ async fn tracked_local_base_commit_in_another_checkout_only_rescans_dependents()
     Ok(())
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to inject tracking faults.
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_base_resolution_still_publishes_plain_status_and_later_recovers() -> TestResult {
     let env = Env::new().await?;
@@ -978,6 +976,7 @@ async fn failed_base_resolution_still_publishes_plain_status_and_later_recovers(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn retained_diff_is_replaced_after_resolution(restart_stale: bool) -> TestResult {
     let mut env = Env::new().await?;
     let source = env.source_path("retained-diff");
@@ -1106,11 +1105,15 @@ async fn retained_diff_is_replaced_after_resolution(restart_stale: bool) -> Test
     Ok(())
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to inject tracking faults.
+#[cfg(unix)]
 #[tokio::test]
 async fn resolving_a_base_replaces_a_retained_stale_uncommitted_diff() -> TestResult {
     retained_diff_is_replaced_after_resolution(false).await
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to inject tracking faults.
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_rescans_a_stale_diff_even_with_unchanged_head_base_and_fingerprint() -> TestResult
 {
@@ -1284,12 +1287,7 @@ async fn late_watcher_reloads_tracking_and_diff(attached: bool) -> TestResult {
     let (id, repository) = if attached {
         git(
             &source,
-            &[
-                "remote",
-                "add",
-                "origin",
-                &format!("file://{}", source.display()),
-            ],
+            &["remote", "add", "origin", &crate::file_url(&source)?],
         )?;
         git(&source, &["update-ref", "refs/remotes/origin/main", &base])?;
         let checkout = env.root.join("feature-checkout");
@@ -1494,12 +1492,7 @@ async fn restart_with_changed_refs(attached: bool, move_base: bool) -> TestResul
     let (id, repository) = if attached {
         git(
             &source,
-            &[
-                "remote",
-                "add",
-                "origin",
-                &format!("file://{}", source.display()),
-            ],
+            &["remote", "add", "origin", &crate::file_url(&source)?],
         )?;
         git(&source, &["update-ref", "refs/remotes/origin/main", &a])?;
         git(&source, &["update-ref", "refs/remotes/origin/side", &b])?;
@@ -1755,7 +1748,7 @@ async fn reresolving_an_attachment_to_a_new_repository_discards_diff_caches() ->
         git(&source, &["checkout", "-b", "feature"])?;
         let head = commit_file(&source, "feature.txt", "one\ntwo\n", "feature")?;
         git(&source, &["checkout", "main"])?;
-        let url = format!("file://{}", source.display());
+        let url = crate::file_url(&source)?;
         let project = env
             .kernel
             .projects
@@ -1846,6 +1839,8 @@ async fn reresolving_an_attachment_to_a_new_repository_discards_diff_caches() ->
     Ok(())
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to inject diff faults.
+#[cfg(unix)]
 #[tokio::test]
 async fn diff_failure_still_publishes_fresh_status_and_retries() -> TestResult {
     let env = Env::new().await?;
@@ -2250,14 +2245,18 @@ async fn a_vanished_attached_checkout_drops_its_published_diff() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 struct ReleaseGitOnDrop(PathBuf);
 
+#[cfg(unix)]
 impl Drop for ReleaseGitOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::write(&self.0, "");
     }
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to synchronize for-each-ref calls.
+#[cfg(unix)]
 #[tokio::test]
 async fn boot_resolves_repository_bases_concurrently_with_a_bound_of_four() -> TestResult {
     let mut env = Env::new().await?;
@@ -2434,13 +2433,9 @@ exec {command}
 
 fn install_refs(repository: &Path, refs: &[(String, String)]) -> TestResult {
     use std::io::Write as _;
-    let mut child = Command::new("git")
+    let mut child = crate::git_cmd()
         .args(["update-ref", "--stdin"])
         .current_dir(repository)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2551,6 +2546,8 @@ async fn creating_with_a_ready_repository_base_does_not_walk_refs() -> TestResul
     Ok(())
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to hold merge-base during tracking.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_create_during_tracking_inherits_the_base_published_by_that_pass() -> TestResult {
     let mut env = Env::new().await?;
@@ -2907,6 +2904,8 @@ async fn periodic_base_check_repairs_missed_ref_events() -> TestResult {
     check_missed_base_event(true, false).await
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to inject tracking faults.
+#[cfg(unix)]
 #[tokio::test]
 async fn periodic_base_check_retries_failed_tracking_until_it_succeeds() -> TestResult {
     check_missed_base_event(false, true).await
@@ -2950,6 +2949,9 @@ async fn check_missed_base_event(packed: bool, fail_tracking: bool) -> TestResul
 
     let first_failure = env.root.join("first-tracking-failure");
     let second_failure = env.root.join("second-tracking-failure");
+    #[cfg(not(unix))]
+    let _ = fail_tracking;
+    #[cfg(unix)]
     if fail_tracking {
         let wrapper = std::fs::read_to_string(&env.log.wrapper)?;
         let fault = format!(
