@@ -146,6 +146,74 @@ async fn press_cancellation_and_writer_guard_order_the_save() {
 }
 
 #[tokio::test]
+async fn press_keeps_both_locks_until_the_accepted_save_commits() {
+    let rig = &press_rig().await;
+    let ctx = person();
+    let action = button(rig).await;
+    let (accepted, commit) = ACCEPTED.arm(rig.id);
+    let (withdrawn, _) = WITHDRAWN.arm(rig.id);
+    let mut press = Box::pin(rig.run(&ctx, action));
+    tokio::select! {
+        reached = accepted => reached.unwrap(),
+        _ = &mut press => panic!("press ended before acceptance"),
+    }
+    ctx.cancel.cancel();
+    assert_eq!(press.await, ExtensionOutcome::Unknown);
+    withdrawn.await.unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    assert!(plugins.list_lock.try_lock().is_err());
+    assert!(plugins.selection_lock().try_lock().is_err());
+    let patch = json!({"extensions":[{"op":"disable","id":"checklist"}]});
+    let mut revoke = Box::pin(plugins.change_session_selection(
+        rig.id,
+        crate::plugins::Target::for_kind(HarnessKind::Claude),
+        SelectionChange::Patch(from_value(patch).unwrap()),
+    ));
+    assert!(futures::poll!(&mut revoke).is_pending());
+    fs::write(rig.dir.path().join("checklist/README.md"), "new root").unwrap();
+    let mut update = Box::pin(plugins.update("checklist"));
+    tokio::select! {
+        () = plugins.updating_catalog.notified() => {}
+        _ = &mut update => panic!("catalog changed before commit"),
+    }
+    assert!(futures::poll!(&mut update).is_pending());
+    commit.send(()).unwrap();
+    assert!(revoke.await.unwrap().1);
+    assert!(update.await.unwrap().0.changed);
+    assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn press_refuses_a_session_closed_before_the_writer_check() {
+    let rig = &press_rig().await;
+    let ctx = person();
+    let action = button(rig).await;
+    let (waiting, resume) = BEFORE_WRITE.arm(rig.id);
+    let mut press = Box::pin(rig.run(&ctx, action.clone()));
+    tokio::select! {
+        reached = waiting => reached.unwrap(),
+        _ = &mut press => panic!("press ended before close"),
+    }
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .update(rig.id, None, Some(true), None)
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    let outcome = press.await;
+    assert_eq!(saved(rig).await, None);
+    assert_eq!(outcome, StateNotSaved);
+    sessions
+        .update(rig.id, None, Some(false), None)
+        .await
+        .unwrap();
+    assert_eq!(rig.run(&ctx, action).await, Pressed);
+    assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn press_trap_snapshot_failure_full_disk_and_unknown_handle_keep_the_list() {
     for (key, expected) in [
         (8, StateNotSaved),

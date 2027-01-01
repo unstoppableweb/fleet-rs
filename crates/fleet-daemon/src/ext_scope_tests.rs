@@ -973,6 +973,8 @@ async fn approved() -> Fixture {
 pub(super) const PANEL_ROOT: &str =
     "1377fdf5f60d57d7491fa44b7de48cf9cd2f89366edc1e25528992cb8aff3eff";
 pub(super) static AT_WRITER: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static ACCEPTED: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static WITHDRAWN: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static QUEUED: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static DISK_FULL: LazyLock<crate::test_gate::FailOnce> = LazyLock::new(Default::default);
 

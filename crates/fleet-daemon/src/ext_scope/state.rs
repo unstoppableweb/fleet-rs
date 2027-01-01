@@ -136,14 +136,19 @@ pub(super) async fn edit(
             moved.store(!settled, Ordering::Relaxed);
             settled
         };
-        !retired.is_cancelled()
+        let accepted = !retired.is_cancelled()
             && !cancelled.is_cancelled()
             && !shutdown.is_cancelled()
             && settled
             && Instant::now() < deadline
             && writer
                 .as_ref()
-                .is_none_or(|won| !won.swap(true, Ordering::AcqRel))
+                .is_none_or(|won| !won.swap(true, Ordering::AcqRel));
+        #[cfg(test)]
+        if accepted {
+            futures::executor::block_on(super::tests::ACCEPTED.pause(target.id));
+        }
+        accepted
     });
     #[cfg(test)]
     let write = async {
@@ -160,6 +165,10 @@ pub(super) async fn edit(
             () = deps.shutdown.cancelled() => None,
             () = tokio::time::sleep_until(deadline) => None,
         };
+        #[cfg(test)]
+        if reply.is_none() {
+            super::tests::WITHDRAWN.signal(target.id);
+        }
         match reply {
             Some(result) => result,
             None if decided.swap(true, Ordering::AcqRel) => write.await,
