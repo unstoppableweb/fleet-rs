@@ -148,6 +148,7 @@ struct Admission {
     scope: Arc<Scope>,
     component: Bytes,
     operation: Value,
+    version: Option<String>,
     charge: queue::Charge,
 }
 
@@ -527,6 +528,7 @@ impl Kernel {
                 scope: Arc::clone(scope),
                 component,
                 operation: json!({"op":"call-tool", "name":requested, "arguments_json":arguments}),
+                version: None,
                 charge,
             };
             Some((Package::Call(Box::new(call)), approved))
@@ -974,7 +976,7 @@ impl Dispatch {
             })
         };
         let result = if approval.id == state::CHECKLIST {
-            state::edit(&mut running.worker, &caller, &key, &request).await
+            state::edit(&mut running.worker, &caller, &key, &request, &call).await
         } else {
             self.exchange(running, caller, key, &request).await
         };

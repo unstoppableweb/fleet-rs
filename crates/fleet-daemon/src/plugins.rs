@@ -316,6 +316,8 @@ pub struct PluginService {
     pub(crate) before_clone: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) waiting_for_catalog: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) updating_catalog: tokio::sync::Notify,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
@@ -369,6 +371,8 @@ impl PluginService {
             before_clone: crate::test_gate::Gate::default(),
             #[cfg(test)]
             waiting_for_catalog: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            updating_catalog: tokio::sync::Notify::new(),
             selection_lock: Arc::new(AsyncMutex::new(())),
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
             panel_reads: Mutex::default(),
@@ -660,6 +664,8 @@ impl PluginService {
             )));
         }
         let changed = entry.root != previous.root;
+        #[cfg(test)]
+        self.updating_catalog.notify_one();
         let _lists = self.list_lock.lock().await;
         if !entry.builtin {
             self.ensure_catalog_names_available(std::slice::from_ref(&entry))

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::{Arc, CallerCheck, Instant, Ordering, Value, Worker, WorkerError, json, timeout_at};
 use data_encoding::HEXLOWER;
 use fleet_protocol::extension::{EXCHANGE_LIMIT, MAX_STATE};
@@ -15,6 +17,7 @@ pub(super) async fn edit(
     caller: &CallerCheck<'_>,
     key: &Value,
     request: &Value,
+    call: &super::Admission,
 ) -> Result<Value, WorkerError> {
     let target = caller.target;
     let deps = &caller.kernel.deps;
@@ -31,6 +34,22 @@ pub(super) async fn edit(
     .await
     .map_err(|_| WorkerError::Busy)?
     .map_err(|_| WorkerError::StateUnreadable)?;
+    let mut version = None;
+    if target.binding.is_none() {
+        let revision = match &old {
+            None => "new".to_owned(),
+            Some(row) => {
+                let mark = row.id.ok_or(WorkerError::StateUnreadable)?;
+                format!("{}:{}", HEXLOWER.encode(&mark), row.revision)
+            }
+        };
+        if let Some(seen) = &call.version
+            && seen != &format!("{}:{revision}", call.scope.approval.digest)
+        {
+            return Ok(json!({"changed":true}));
+        }
+        version = Some(revision);
+    }
     let deadline = target.deadline.min(Instant::now() + EXCHANGE_LIMIT);
     let caller = &CallerCheck {
         target: super::Target { deadline, ..target },
@@ -62,15 +81,8 @@ pub(super) async fn edit(
     if Instant::now() >= deadline {
         return Err(WorkerError::StateNotSaved);
     }
-    if target.binding.is_none() {
-        reply["version"] = match old {
-            None => "new".into(),
-            Some(row) => {
-                let mark = row.id.ok_or(WorkerError::StateUnreadable)?;
-                format!("{}:{}", HEXLOWER.encode(&mark), row.revision).into()
-            }
-        };
-        return Ok(reply);
+    if let Some(version) = version {
+        reply["version"] = version.into();
     }
     let Some(data) = data else {
         return Ok(reply);
@@ -89,26 +101,83 @@ pub(super) async fn edit(
     let cancelled = caller.ctx.cancel.clone();
     let shutdown = deps.shutdown.clone();
     let epoch = credentials.authority_generation();
-    caller
-        .check_until(deadline)
-        .await
-        .map_err(|_| WorkerError::StateNotSaved)?;
+    let panel = caller.scope.panel.clone();
+    let _selection = if panel.is_some() {
+        let check = async {
+            let lock = deps.plugins.selection_lock().lock_owned().await;
+            let entry = deps.plugins.get(CHECKLIST).await.ok()?;
+            let record = deps.plugins.session_selection(target.id).await.ok()??;
+            (record.selection.active_extension(&entry) == Some(&call.scope.approval))
+                .then_some(lock)
+        };
+        let lock = timeout_at(deadline, check).await.unwrap_or_default();
+        Some(lock.ok_or(WorkerError::StateNotSaved)?)
+    } else {
+        caller
+            .check_until(deadline)
+            .await
+            .map_err(|_| WorkerError::StateNotSaved)?;
+        None
+    };
     #[cfg(test)]
     super::tests::BEFORE_WRITE.pause(target.id).await;
     let clash = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved = Arc::clone(&clash);
-    deps.store
-        .write_if(command, move || {
-            let _held = &charge;
+    let decided = panel.as_ref().map(|_| Arc::<AtomicBool>::default());
+    let writer = decided.clone();
+    let write = deps.store.write_if(command, move || {
+        let _held = &charge;
+        #[cfg(test)]
+        futures::executor::block_on(super::tests::AT_WRITER.pause(target.id));
+        let settled = if let Some(flags) = &panel {
+            !flags.iter().any(|flag| flag.load(Ordering::Acquire))
+        } else {
             let settled = credentials.authority_settled(epoch);
             moved.store(!settled, Ordering::Relaxed);
-            !retired.is_cancelled()
-                && !cancelled.is_cancelled()
-                && !shutdown.is_cancelled()
-                && settled
-                && Instant::now() < deadline
-        })
-        .await
+            settled
+        };
+        let accepted = !retired.is_cancelled()
+            && !cancelled.is_cancelled()
+            && !shutdown.is_cancelled()
+            && settled
+            && Instant::now() < deadline
+            && writer
+                .as_ref()
+                .is_none_or(|won| !won.swap(true, Ordering::AcqRel));
+        #[cfg(test)]
+        if accepted {
+            futures::executor::block_on(super::tests::ACCEPTED.pause(target.id));
+        }
+        accepted
+    });
+    #[cfg(test)]
+    let write = async {
+        if super::tests::DISK_FULL.take(target.id) {
+            return Err(StoreError::DiskFull(String::new()));
+        }
+        write.await
+    };
+    tokio::pin!(write);
+    let result = if let Some(decided) = decided {
+        let reply = tokio::select! {
+            result = &mut write => Some(result),
+            () = caller.withdrawn() => None,
+            () = deps.shutdown.cancelled() => None,
+            () = tokio::time::sleep_until(deadline) => None,
+        };
+        #[cfg(test)]
+        if reply.is_none() {
+            super::tests::WITHDRAWN.signal(target.id);
+        }
+        match reply {
+            Some(result) => result,
+            None if decided.swap(true, Ordering::AcqRel) => write.await,
+            None => return Err(WorkerError::StateNotSaved),
+        }
+    } else {
+        write.await
+    };
+    result
         .inspect_err(|_| {
             if clash.load(Ordering::Relaxed) {
                 static CLASHES: super::AtomicU64 = super::AtomicU64::new(0);
@@ -146,13 +215,14 @@ async fn exchange(
     }
     let reply = worker.guarded(request, Some(caller)).await?;
     let tool = &reply["output"]["tool"];
-    let data = if caller.target.binding.is_some()
+    let success = caller.target.binding.is_some()
         && tool["Ok"].is_string()
         && tool.as_object().is_some_and(|object| object.len() == 1)
         && reply["output"]
             .as_object()
-            .is_some_and(|object| object.len() == 1)
-    {
+            .is_some_and(|object| object.len() == 1);
+    let event = request["operation"]["op"] == "on-event" && reply["output"] == "event";
+    let data = if success || event {
         Some(worker.snapshot(key, caller).await?)
     } else {
         None

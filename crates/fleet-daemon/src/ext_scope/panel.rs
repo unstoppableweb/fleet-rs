@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use fleet_core::plugins::PanelTab;
+use fleet_protocol::request::ExtensionAction;
 use fleet_protocol::response::{ExtensionOutcome as Outcome, PanelElement, PanelNode};
 
 use super::{
@@ -53,13 +54,23 @@ pub(super) fn validate(tabs: &mut [PanelTab], nodes: &mut [PanelNode]) -> Option
 }
 
 impl Kernel {
-    pub(super) async fn read_panel(
+    pub(super) async fn run_panel(
         self: &Arc<Self>,
         ctx: &RequestCtx,
         target: Target,
-        requested: Option<String>,
+        action: ExtensionAction,
         audit: &mut Audit,
     ) -> Result<Outcome, Outcome> {
+        let (requested, handle, version) = match action {
+            ExtensionAction::Panel { tab, .. } => (tab, None, None),
+            ExtensionAction::Press {
+                tab,
+                handle,
+                version,
+                ..
+            } => (Some(tab), Some(handle), Some(version)),
+            _ => return Err(REFUSED),
+        };
         let id = target.id;
         let plugins = &self.deps.plugins;
         let closed = self.sessions.tab_closed(id);
@@ -108,11 +119,16 @@ impl Kernel {
         });
         audit.target = Some(target);
         audit.scope = Some(scope.clone());
+        let operation = match handle {
+            Some(handle) => json!({"op":"on-event", "tab":tab, "handle":handle}),
+            None => json!({"op":"render", "tab":tab}),
+        };
         let call = Admission {
             target,
             scope,
             component,
-            operation: json!({"op":"render", "tab":tab}),
+            operation,
+            version,
             charge,
         };
         let pool = self
@@ -123,11 +139,20 @@ impl Kernel {
             .invoke(self, ctx, call)
             .await
             .map_err(|error| match error {
+                _ if handle.is_some() => run::failure(&error),
                 WorkerError::Denied { .. } => REFUSED,
                 WorkerError::Busy | WorkerError::ReplyBusy => Outcome::Busy,
                 WorkerError::StateUnreadable => Outcome::StateUnreadable,
                 _ => Outcome::InvalidPanel,
             })?;
+        if handle.is_some() {
+            if reply["changed"] == true {
+                return Ok(Outcome::PanelChanged);
+            }
+            return (reply["output"] == "event")
+                .then_some(Outcome::Pressed)
+                .ok_or(Outcome::StateNotSaved);
+        }
         let mut nodes: Vec<PanelNode> = serde_json::from_value(reply["output"]["panel"].take())
             .map_err(|_| Outcome::InvalidPanel)?;
         validate(&mut tabs, &mut nodes).ok_or(Outcome::InvalidPanel)?;

@@ -2247,6 +2247,17 @@ async fn panel_requires_feature_before_sending() {
             method: "extensions.panel"
         })
     ));
+    let press = serde_json::from_value(serde_json::json!({"method":"run_extension", "params":{
+        "session":SessionId::new(), "action":{"kind":"press", "extension":"checklist",
+        "tab":"main", "handle":7, "version":"new"}
+    }}))
+    .unwrap();
+    assert!(matches!(
+        client.request(press).await,
+        Err(ClientError::Unsupported {
+            method: "extensions.press"
+        })
+    ));
     let call = tokio::spawn(async move { client.ping().await });
     let request = fake.request().await;
     assert_eq!(request.body, RequestBody::Ping);
