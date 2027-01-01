@@ -86,11 +86,16 @@ fn checklist_keeps_the_last_twenty_completions_across_opens() {
     for text in ["bad\nline", "\u{85}", &"é".repeat(251)] {
         assert!(run(add(text)).0["tool"]["Err"].is_string());
     }
-    let first = run(add("first")).1;
-    assert_eq!(run(add("first")).1, first);
+    let hidden = "\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}";
+    assert!(run(add(hidden)).0["tool"]["Err"].is_string());
+    let original = format!("fi{hidden}rst");
+    let first = run(add(&original)).1;
+    let (duplicate, unchanged) = run(add("first"));
+    assert!(duplicate["tool"]["Ok"].is_string());
+    assert_eq!(unchanged, first);
     run(add("second"));
     let panel = run(render()).0["panel"].take();
-    assert_eq!(panel[1]["element"]["Text"], "first");
+    assert_eq!(panel[1]["element"]["Text"], original);
     assert_eq!(panel[2]["parent"], panel[0]["id"]);
     let button = &panel[2]["element"]["Button"];
     assert_eq!(button["label"], "Done");
@@ -99,7 +104,7 @@ fn checklist_keeps_the_last_twenty_completions_across_opens() {
     assert_eq!(run(event(handle)).1, finished);
     let panel = run(render()).0["panel"].take();
     assert_eq!(panel[1]["element"]["Text"], "second");
-    assert_eq!(panel[3]["element"]["Text"], "Done: first");
+    assert_eq!(panel[3]["element"]["Text"], format!("Done: {original}"));
     assert_eq!(panel.as_array().unwrap().len(), 4);
     let mut done = Vec::new();
     for index in 0..20 {
@@ -111,9 +116,11 @@ fn checklist_keeps_the_last_twenty_completions_across_opens() {
             .unwrap();
         run(event(u32::try_from(current).unwrap()));
     }
-    let mut open = vec!["second".to_owned()];
-    for index in 1..100 {
-        let text = format!("{index:03}{}", "\"".repeat(497));
+    let reopened = run(add(&original)).1;
+    assert_eq!(run(event(handle)).1, reopened);
+    let mut open = vec!["second".to_owned(), original];
+    for index in 2..100 {
+        let text = format!("{}{index:03}", "\"".repeat(497));
         assert!(run(add(&text)).0["tool"]["Ok"].is_string());
         open.push(text);
     }

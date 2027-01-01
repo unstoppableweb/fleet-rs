@@ -17,8 +17,13 @@ thread_local! {
     static LIST: RefCell<Checklist> = RefCell::default();
 }
 
+fn visible(text: &str) -> impl Iterator<Item = char> {
+    text.chars()
+        .filter(|&ch| !matches!(ch, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
+}
+
 fn valid(text: &str) -> bool {
-    !text.trim().is_empty() && text.len() <= 500 && !text.chars().any(|ch| {
+    text.len() <= 500 && visible(text).any(|ch| !ch.is_whitespace()) && !text.chars().any(|ch| {
         ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     })
 }
@@ -41,7 +46,11 @@ impl Guest for Checklist {
                 .and_then(Value::as_str)
                 .filter(|text| valid(text))
                 .ok_or("Supply 1 to 500 bytes of plain text without control characters.")?;
-            if list.open.iter().any(|(_, item)| item == text) {
+            if list
+                .open
+                .iter()
+                .any(|(_, item)| visible(item).eq(visible(text)))
+            {
                 return Ok("Already open.".into());
             }
             if list.open.len() == 100 {

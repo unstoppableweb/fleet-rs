@@ -61,7 +61,8 @@ FLEET_HOME="$(mktemp -d /tmp/fl.XXXX)" cargo run -p fleet-gui --features headles
 Root `cargo test` skips `fleet-gui` and `fleet-ext-host`. Linux CI uses
 `--workspace --exclude fleet-gui --exclude fleet-ext-host` for Clippy and tests.
 The separate `fleet-ext-host` job runs for changes to `crates/fleet-ext-host/`
-(including fixtures), `crates/fleet-protocol/`, `crates/fleet-core/`,
+(including fixtures), `examples/extensions/checklist/`,
+`examples/extensions/checklist-src/`, `crates/fleet-protocol/`, `crates/fleet-core/`,
 `crates/fleet-proc/`, the plugin source and manifest, the plugin store,
 the daemon's extension worker, admission and its caller, grant and consent
 dependencies (see `extension-inputs` for the file list),
