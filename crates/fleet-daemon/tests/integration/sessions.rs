@@ -26418,17 +26418,37 @@ async fn an_unproved_message_keeps_its_sender() {
         }
         opens_with_senders(&rig, id, text).await;
         if text == "again" {
-            // An agent cannot name a sender: its notice has none.
-            let last = fleet_core::ItemId::new();
-            let item = serde_json::json!({"id": last, "source": {"via": "gui"}, "body":
-                {"type": "notice", "severity": "warning", "code": "last", "message": ""}});
-            let item = serde_json::from_value(item).unwrap();
-            sink.emit(EventKind::ItemUpserted { item }).await.unwrap();
+            // The harness refuses two starts. Its notice of the first comes after the second start.
+            let mut ended = turn;
+            let mut lost = Vec::new();
+            for kind in [Gui, Cli] {
+                hold_end(&probe, id, ended, TurnOutcome::Completed).await;
+                crate::wait::turn_ended(&rig.kernel, id, ended).await;
+                let mut person = hold_person();
+                person.client.kind = kind;
+                let start = hold_request(id, TurnInput::text("start"));
+                rig.kernel.handle(&person, start).await.unwrap();
+                let echo = probe.start_echo.lock().unwrap().unwrap();
+                let refused = HarnessEvent::InputSettled { echo, item: None };
+                sink.send(refused).await.unwrap();
+                ended = probe.last_start.lock().unwrap().unwrap();
+                hold_start_event(&probe, id, ended).await;
+                lost.push(fleet_core::ItemId::from_uuid(ended.as_uuid()));
+            }
+            // An agent cannot name a sender: its notice with another ID has none.
+            lost.push(fleet_core::ItemId::new());
+            for last in lost {
+                let item = serde_json::json!({"id": last, "source": {"via": "gui"}, "body":
+                    {"type": "notice", "severity": "warning", "code": "last", "message": ""}});
+                let item = serde_json::from_value(item).unwrap();
+                sink.emit(EventKind::ItemUpserted { item }).await.unwrap();
+            }
             wait_for("the notices with their senders", || async {
                 let mut items = rig.items(id).await;
                 items.retain(|item| matches!(item.body, ItemBody::Notice(_)));
                 let senders = items.into_iter().map(|item| item.source);
-                let want = app_and_cli().into_iter().chain([None]);
+                let twice = app_and_cli().into_iter().cycle().take(4);
+                let want = twice.chain([None]);
                 senders.eq(want).then_some(())
             })
             .await;
