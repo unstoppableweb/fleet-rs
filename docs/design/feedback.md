@@ -97,7 +97,8 @@ The row a failed, interrupted or limit-stopped turn leaves in the transcript, an
 an error notice the harness raised, are an `InlineNote` at the place it happened
 (`ItemBody::TurnEnd` / `ItemBody::Notice`, `views/transcript.rs`): `Destructive`
 for a failure or an error ("Turn failed: <the daemon's reason>", with
-"(retryable)" when trying again may help), `Warning` for a limit, `Info` for an
+"(retryable)" when trying again may help), `Warning` for a limit ("Stopped: the
+turn limit is reached", the words of the banner without its advice), `Info` for an
 interruption, the text `mono()` because it is the provider's own message. It is
 a row, because it must stay at its place in the history; the dismissable banner
 above the composer says it for the last turn only, also when the session is

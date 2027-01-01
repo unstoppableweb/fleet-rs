@@ -16,5 +16,6 @@ pub mod sticky;
 pub mod text;
 pub mod turns;
 
+pub(crate) use slot::limit_words;
 pub use slot::{ListOp, Phase, SessionSlot, TranscriptUpdate, UsageDismissal, coalesce};
 pub use turns::{Collapse, Family};

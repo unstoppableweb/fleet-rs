@@ -170,23 +170,26 @@ fn recount_children(children: &mut HashMap<ItemId, u32>, model: &TranscriptModel
     }
 }
 
+/// What stopped a turn at `limit`, and what the person can do now. A limit that the app does not
+/// know keeps its name.
+pub(crate) fn limit_words(limit: &str) -> [String; 2] {
+    let go_on = "Send a message to go on.";
+    let (what, next) = match limit {
+        "max_turns" | "max_turn_requests" => ("turn", go_on),
+        "max_tokens" => ("token", go_on),
+        // Claude counts the budget over all turns until its program starts again.
+        "max_budget_usd" => ("budget", "A new message can stop again at once."),
+        name => (name, go_on),
+    };
+    [format!("Stopped: the {what} limit is reached"), next.into()]
+}
+
 /// The notice of a turn that ended before its work was done; `None` when it was done or somebody
 /// stopped it.
 fn end_notice(outcome: &TurnOutcome) -> Option<Notice> {
     let (severity, message) = match outcome {
         TurnOutcome::Failed { message, .. } => (Severity::Error, message.clone()),
-        TurnOutcome::LimitReached { limit } => {
-            let go_on = "Send a message to go on.";
-            let (what, next) = match limit.as_str() {
-                "max_turns" | "max_turn_requests" => ("turn", go_on),
-                "max_tokens" => ("token", go_on),
-                // Claude counts the budget over all turns until its program starts again.
-                "max_budget_usd" => ("budget", "A new message can stop again at once."),
-                name => (name, go_on),
-            };
-            let text = format!("Stopped: the {what} limit is reached. {next}");
-            (Severity::Warning, text)
-        }
+        TurnOutcome::LimitReached { limit } => (Severity::Warning, limit_words(limit).join(". ")),
         TurnOutcome::Completed | TurnOutcome::Interrupted => return None,
     };
     Some(Notice {
