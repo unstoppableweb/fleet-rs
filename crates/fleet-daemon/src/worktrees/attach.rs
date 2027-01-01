@@ -143,7 +143,7 @@ impl Inner {
             let path = crate::projects::canonicalize_path(&entry.path)
                 .await
                 .unwrap_or_else(|_| entry.path.clone());
-            if inside_any(&path, &home) {
+            if inside_any_async(&path, &home).await {
                 continue;
             }
             let tracked = {
@@ -433,7 +433,7 @@ impl Inner {
         let canonical = tokio::fs::canonicalize(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
-        if inside_any(&canonical, &batch.fleet_dirs) {
+        if inside_any_async(&canonical, &batch.fleet_dirs).await {
             return Err(ServiceError::invalid(format!(
                 "{} is inside fleet's own data directory; only worktrees of your own repository can be attached",
                 canonical.display()
@@ -727,6 +727,19 @@ pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
     #[cfg(not(windows))]
     let within = |p: &Path, d: &Path| p.starts_with(d);
     dirs.iter().any(|d| within(path, d))
+}
+
+#[cfg_attr(not(windows), expect(clippy::unused_async, reason = "win"))]
+async fn inside_any_async(p: &Path, d: &[PathBuf]) -> bool {
+    #[cfg(windows)]
+    {
+        let (p, d) = (p.to_path_buf(), d.to_vec());
+        tokio::task::spawn_blocking(move || inside_any(&p, &d))
+            .await
+            .unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    inside_any(p, d)
 }
 
 #[cfg(all(test, windows))]

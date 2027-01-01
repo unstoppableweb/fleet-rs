@@ -235,19 +235,28 @@ fn read_origin_bytes(cfg: Option<&[u8]>) -> attach::OriginRead {
 #[cfg(windows)]
 async fn probe_windows_start(
     repo: &Path,
+    home: Option<PathBuf>,
     override_drive: Option<fn(u8) -> bool>,
     read_origin: impl FnOnce(&Path, Option<&[u8]>) -> attach::OriginRead + Send + 'static,
 ) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
     let owned = repo.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
-        let (canon, key, cfgs) =
-            crate::projects::resolve_local_checkout_with_config(&owned, override_drive)?;
+        let r = crate::projects::resolve_local_checkout_with_config(&owned, override_drive);
+        let ok = r.is_ok() || matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        let p = r.as_ref().map_or(owned.as_path(), |(c, _, _)| c.as_path());
+        if ok && home.is_some_and(|h| crate::projects::windows_path_within_dir_deny(p, &h)) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let (canon, key, cfgs) = r?;
         let read = read_origin(&canon, cfgs.first().map(Vec::as_slice));
         Ok::<_, std::io::Error>((canon, key, read))
     })
     .await;
     match res {
         Ok(Ok(ok)) => Ok(ok),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Some(
+            "The checkout is inside fleet's own data directory".into(),
+        )),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
         Ok(Err(e)) => Err(Some(
             fleet_import::windows_checkout_refusal(&e).map_or_else(
@@ -262,8 +271,10 @@ async fn probe_windows_start(
 /// Reads a checkout without changing it: its canonical path and `origin`.
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     #[cfg(windows)]
+    let h = Some(deps.paths.home.clone());
+    #[cfg(windows)]
     let (canonical, checkout_key, read) =
-        match probe_windows_start(repo, None, |_, c| read_origin_bytes(c)).await {
+        match probe_windows_start(repo, h, None, |_, c| read_origin_bytes(c)).await {
             Ok((c, k, r)) => (Some(c), Some(k), r),
             Err(unavailable) => {
                 return Probe {
@@ -473,12 +484,14 @@ fn judge_project<'a>(
     intent: &ProjectIntent,
     probe: Option<&Probe>,
 ) -> Judged<'a> {
+    #[cfg(windows)]
+    let probed = probe.is_some();
     let probe = probe.cloned().unwrap_or_default();
     if let Some(reason) = &probe.unavailable {
         return Judged::settled(item, ImportState::Unavailable, reason.clone());
     }
     #[cfg(windows)]
-    let in_home = |r: &Path| crate::projects::windows_path_within_dir_deny(r, &view.home);
+    let in_home = |_: &Path| !probed;
     #[cfg(not(windows))]
     let in_home = |r: &Path| r.starts_with(&view.home);
     if let Some(repo) = probe.canonical.as_ref().or(intent.repo.as_ref())
@@ -1284,7 +1297,7 @@ mod tests {
         ] {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, drive_fn, move |_, _| {
+            let unavailable = probe_windows_start(path, None, drive_fn, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
@@ -1356,7 +1369,7 @@ mod tests {
         for path in [&bad_gitdir, &bad_common, &bad_junc_gitdir, &bad_cfg] {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, None, move |_, _| {
+            let unavailable = probe_windows_start(path, None, None, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
@@ -1405,7 +1418,7 @@ mod tests {
             "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
         )
         .unwrap();
-        let (_, _, read) = probe_windows_start(&ok_wt, None, |_, c| read_origin_bytes(c))
+        let (_, _, read) = probe_windows_start(&ok_wt, None, None, |_, c| read_origin_bytes(c))
             .await
             .unwrap();
         assert_eq!(
@@ -1844,14 +1857,21 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn judge_project_handles_windows_path_forms_and_undecidable() {
+    #[tokio::test]
+    async fn judge_project_handles_windows_path_forms_and_undecidable() {
         use ImportState::{New as N, Unavailable as U};
         let (_t, [h, c, s, sb]) = crate::projects::tests::windows_path_fixture();
         let mut vw = view(&[]);
         vw.home = h.clone();
         let uc = Path::new(r"\\192.0.2.1\share\x");
-        let st = |pt: &Path| {
+        let ms = h.join("m");
+        for (pt, want) in [(&*c, U), (&*s, U), (&*ms, U), (uc, U), (&*sb, N)] {
+            let no = |_: &Path, _: Option<&[u8]>| attach::OriginRead::NoOrigin;
+            let res = probe_windows_start(pt, Some(h.clone()), None, no).await;
+            let pr = Probe {
+                unavailable: res.err().flatten(),
+                ..Probe::default()
+            };
             let it = ProjectIntent {
                 name: "x".into(),
                 repo: Some(pt.to_path_buf()),
@@ -1859,8 +1879,8 @@ mod tests {
                 remote_hint: None,
                 worktrees: Vec::new(),
             };
-            judge_project(&vw, &mcp_item("project:x", "x"), &it, None).state
-        };
-        assert!(st(&c) == U && st(&s) == U && st(&h.join("m")) == U && st(uc) == U && st(&sb) == N);
+            let got = judge_project(&vw, &mcp_item("project:x", "x"), &it, Some(&pr)).state;
+            assert_eq!(got, want);
+        }
     }
 }
