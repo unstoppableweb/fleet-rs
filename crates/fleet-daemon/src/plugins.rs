@@ -1084,7 +1084,13 @@ impl PluginService {
                             ));
                         }
                         match real_subdir(&clone, rel) {
-                            Ok(root) => root,
+                            Ok(root) => {
+                                #[cfg(windows)]
+                                if !refreshing {
+                                    *sub = slash_path(root.strip_prefix(&clone).unwrap_or(rel));
+                                }
+                                root
+                            }
                             Err(e) => {
                                 discard_dir(clone).await;
                                 return Err(ServiceError::invalid(e));
@@ -2639,8 +2645,10 @@ fn slash_path(path: &Path) -> String {
 
 fn join_subdir(base: Option<&str>, rel: &Path) -> String {
     let rel = slash_path(rel);
+    let base = base.map(|b| slash_path(Path::new(b)));
+    let base = base.as_deref().map(|b| b.trim_end_matches('/'));
     match base {
-        Some(base) if !base.is_empty() => format!("{}/{rel}", base.trim_end_matches('/')),
+        Some(base) if !base.is_empty() => format!("{base}/{rel}"),
         _ => rel,
     }
 }
@@ -2654,7 +2662,7 @@ fn display_dir(clone: Option<&Path>, dir: &Path) -> String {
     };
     match dir.strip_prefix(clone) {
         Ok(rel) if rel.as_os_str().is_empty() => "the repository root".to_owned(),
-        Ok(rel) => format!("`{}`", rel.display()),
+        Ok(rel) => format!("`{}`", slash_path(rel)),
         Err(_) => dir.display().to_string(),
     }
 }
@@ -5234,28 +5242,66 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_marketplace_paths_use_forward_slashes() {
-        let nested = Path::new("plugins").join("nested");
-        let dir = Path::new(r"C:\marketplace");
-        let candidate = dir.join("plugins").join("broken");
-        let skipped = skipped_candidate(dir, &candidate, "invalid".to_owned());
-        let actual = [
-            join_subdir(None, &nested),
-            join_subdir(Some(""), &nested),
-            join_subdir(Some("base/"), &nested),
-            skipped.path,
-        ];
+    #[tokio::test]
+    async fn windows_marketplace_paths_use_forward_slashes() {
+        use crate::test_support::{open, selection_project};
+        use std::fs::{create_dir_all as md, write as wr};
+        let (tmp, sup) = (tempfile::tempdir().unwrap(), fleet_proc::Supervisor::new());
+        let (repo, plug) = (tmp.path().join("r"), tmp.path().join("r/plugins/p"));
+        let bad = repo.join("plugins/broken");
+        md(&plug).unwrap();
+        md(&bad).unwrap();
+        wr(plug.join("plugin.json"), r#"{"name":"p"}"#).unwrap();
+        wr(plug.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+        wr(plug.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+        wr(bad.join("plugin.json"), "{").unwrap();
+        let drv = crate::DriverRegistry::new();
+        let drv = drv.with(Arc::new(fleet_harness::fake::FakeDriver::default()));
+        let cfg = crate::DaemonConfig::default();
+        let app = open(Paths::new(tmp.path().join("h")), cfg, drv, sup)
+            .await
+            .unwrap();
+        let cmds = "init -qb main|add .|-c user.name=a -c user.email=a@b commit -qm i";
+        for arg in cmds.split('|') {
+            let call = GitCall::new(arg.split(' ')).cwd(&repo);
+            app.deps.git.run(call).await.unwrap();
+        }
+        let (url, pl) = (repo.to_string_lossy().into_owned(), &app.deps.plugins);
+        let src = |sub: Option<&str>| {
+            let (url, rev, subdir) = (url.clone(), None, sub.map(str::to_owned));
+            PluginSource::Git { url, rev, subdir }
+        };
+        let (direct, _) = pl.add(src(Some(r"plugins\p"))).await.unwrap();
+        let proj = selection_project(&app).await.unwrap();
+        let raw = serde_json::json!({"extensions":[{
+            "op":"enable","id":"p","mode":"declared","digest":direct.root,"grants":[]
+        }]});
+        let chg = SelectionChange::Patch(serde_json::from_value(raw).unwrap());
+        let approved = pl.change_project_selection(proj, chg).await.unwrap();
+        let prev = pl.preview_marketplace(src(None)).await.unwrap();
+        let (mp, _) = pl.add_marketplace(src(None), &["p".into()]).await.unwrap();
+        let after = pl.project_selection(proj).await.unwrap();
+        let (want, stale) = (src(Some("plugins/p")), after.selection.extensions[0].stale);
         assert_eq!(
-            actual,
-            [
-                "plugins/nested",
-                "plugins/nested",
-                "base/plugins/nested",
-                "plugins/broken",
-            ]
+            (&direct.source, &mp[0].source, stale),
+            (&want, &want, false)
         );
-        assert!(actual.iter().all(|p| !p.contains('\\')));
-        assert_eq!(skipped.reason, "invalid");
+        assert_eq!(after, approved);
+        let sk = &prev.skipped[0];
+        assert!(sk.path == "plugins/broken" && sk.reason.contains("`plugins/broken`"));
+        assert!(!sk.reason.contains('\\'));
+        app.shutdown().await;
+        let (rel, dir) = (Path::new("plugins").join("nested"), Path::new(r"C:\m"));
+        let (cand, bs) = (dir.join("plugins").join("broken"), Some(r"base\sub\"));
+        let sk = skipped_candidate(dir, &cand, "bad".into());
+        let cases = [
+            (join_subdir(None, &rel), "plugins/nested"),
+            (join_subdir(Some(""), &rel), "plugins/nested"),
+            (join_subdir(Some("base/"), &rel), "base/plugins/nested"),
+            (join_subdir(bs, &rel), "base/sub/plugins/nested"),
+            (sk.path, "plugins/broken"),
+            (display_dir(Some(dir), &cand), "`plugins/broken`"),
+        ];
+        assert!(sk.reason == "bad" && cases.iter().all(|(g, w)| g == w && !g.contains('\\')));
     }
 }
