@@ -129,10 +129,12 @@ checks that implement and keep planning (with the field's text) send the offered
 that Show plan stops the tail-follow at the plan with its row clear of the pinned user
 message, and that the parked session counts as
 needing the person. A turn that did not complete has its own: `--example headless_turn_end` writes
-`turn-end-{failed,long}-{dark,light}.png` and `turn-end-cleared-dark.png` (a session
-opened after its turn failed, with the row where it stopped and the red idle dot; an
-interrupted turn, an error notice and a long reason; the flag cleared by a later
-success), checking the glyph and its words on the way. Background work has its own example: `--example headless_background` writes
+`turn-end-{limit,failed}-{normal,focus}-{dark,light}.png`,
+`turn-end-long-{dark,light}.png` and `turn-end-cleared-dark.png` (a session opened after
+its turn stopped early, with the banner, the row where it stopped and the red idle dot, in
+the normal view and in Focus Mode; an interrupted turn, an error notice and a long reason;
+the flag cleared by a later success), checking the banner, the glyph and its words, and that
+a closed banner stays closed. Background work has its own example: `--example headless_background` writes
 `background-{closed,open}-{dark,light}.png` (an idle session waiting on tasks, the
 drawer closed and open, the sidebar's `Waiting` glyph and the collapsed roll-ups),
 `background-none-dark.png` (no drawer when there is none) and

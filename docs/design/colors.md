@@ -240,7 +240,7 @@ meaning survives an accent change. Never use the accent for a state.
 | Parked              | `Paused`           | `fg_secondary`          |
 | Stopped             | `Cancelled` (stop) | `fg_tertiary`           |
 | Failed              | `Failed` (x)       | `fg_destructive_strong` |
-| Idle, last turn failed | `IdleFailed` (6px dot) | `fg_destructive_strong` |
+| Idle, last turn stopped early | `IdleFailed` (6px dot) | `fg_destructive_strong` |
 
 The sidebar's `Idle Agents` row uses the `Idle` dot, `fg_quaternary`, and swaps
 it for `IdleFailed`, the same still dot in `fg_destructive_strong` (dark

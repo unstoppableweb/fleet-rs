@@ -438,7 +438,7 @@ fn new_thread(app: &mut HeadlessApp, session: fleet_core::SessionId, conn: &Conn
 }
 
 /// Sets the open session's row `focus`, as a daemon event would.
-fn set_focus(app: &mut HeadlessApp, on: bool) {
+pub(crate) fn set_focus(app: &mut HeadlessApp, on: bool) {
     app.with_state(|state, cx| {
         let id = state.session.as_ref().map(SessionSlot::id);
         if let Some(mut row) = id.and_then(|id| state.model.session(id).cloned()) {

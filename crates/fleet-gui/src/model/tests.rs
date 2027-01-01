@@ -1851,7 +1851,7 @@ fn moving_and_removing_sessions_keep_the_busy_counts_right() {
 }
 
 #[test]
-fn an_idle_session_after_a_failed_turn_is_flagged_and_counted_as_failed() {
+fn an_idle_session_after_a_turn_that_stopped_early_is_flagged_and_counted_as_failed() {
     use crate::ui::GlyphState;
     use fleet_core::event::TurnOutcome;
     use fleet_core::model::LastTurn;
@@ -1862,15 +1862,15 @@ fn an_idle_session_after_a_failed_turn_is_flagged_and_counted_as_failed() {
     let plain = super::SessionRow::from(s.clone());
     assert!(!plain.is_failed());
 
-    // Only a failure flags it: an interruption or a limit is not an error,
-    // and a completed turn clears an earlier failure.
-    for quiet in [
-        TurnOutcome::Completed,
-        TurnOutcome::Interrupted,
-        TurnOutcome::LimitReached {
-            limit: "turns".into(),
-        },
-    ] {
+    // A limit flags it like a failure: it is no error, but the work is not
+    // done and the person has to go on. An interruption does not, and a
+    // completed turn clears an earlier flag.
+    let limit = TurnOutcome::LimitReached {
+        limit: "turns".into(),
+    };
+    s.last_turn = last(limit);
+    assert!(super::SessionRow::from(s.clone()).is_idle_after_failure());
+    for quiet in [TurnOutcome::Completed, TurnOutcome::Interrupted] {
         s.last_turn = last(quiet);
         let row = super::SessionRow::from(s.clone());
         assert!(!row.is_failed());
@@ -1891,7 +1891,7 @@ fn an_idle_session_after_a_failed_turn_is_flagged_and_counted_as_failed() {
     );
     assert_eq!(
         Model::default().state_text(&failed),
-        "idle · last turn failed"
+        "idle · last turn stopped early"
     );
     assert_eq!(
         failed.kind(),

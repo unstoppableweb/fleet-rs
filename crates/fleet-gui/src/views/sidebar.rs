@@ -951,7 +951,7 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
             // what. A session that is working keeps its own state, and one
             // with a plan for the person to review keeps `NeedsYou`: the
             // person's attention outranks the wait. (Queued does replace an
-            // idle "last turn failed": the next run is what is under way.)
+            // idle "last turn stopped early": the next run is what is under way.)
             let queued = model.waiting_on(id).filter(|_| {
                 !session.is_busy()
                     && GlyphState::for_session(model, session) != GlyphState::NeedsYou
@@ -1793,15 +1793,15 @@ fn hit_target(id: (&'static str, usize)) -> gpui::Stateful<gpui::Div> {
 
 /// The expand/collapse affordance of a container row: one 16px slot, always
 /// reserved, so titles line up whether or not a row has children.
-/// A session row's state glyph. An idle session whose last turn failed is the
-/// quiet idle dot in the failed ink (`IdleFailed`), named as such for people
-/// who cannot tell the colors apart.
+/// A session row's state glyph. An idle session whose last turn failed or
+/// stopped at a limit is the quiet idle dot in the failed ink (`IdleFailed`),
+/// named as such for people who cannot tell the colors apart.
 fn session_glyph(model: &Model, session: &SessionRow, ix: usize) -> StatusGlyph {
     let state = GlyphState::for_session(model, session);
     let glyph = StatusGlyph::new(state);
     let id = ("session-state", ix);
     if state == GlyphState::IdleFailed {
-        glyph.labelled_as(id, "Idle, last turn failed")
+        glyph.labelled_as(id, "Idle, last turn stopped early")
     } else {
         glyph.labelled(id)
     }

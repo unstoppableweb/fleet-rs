@@ -170,6 +170,37 @@ fn recount_children(children: &mut HashMap<ItemId, u32>, model: &TranscriptModel
     }
 }
 
+/// What stopped a turn at `limit`, and what the person can do now. A limit that the app does not
+/// know keeps its name.
+pub(crate) fn limit_words(limit: &str) -> [String; 2] {
+    let go_on = "Send a message to go on.";
+    let (what, next) = match limit {
+        "max_turns" | "max_turn_requests" => ("turn", go_on),
+        "max_tokens" => ("token", go_on),
+        // Claude counts the budget over more than one turn.
+        "max_budget_usd" => ("budget", "A new message can stop again at once."),
+        name => (name, go_on),
+    };
+    [format!("Stopped: the {what} limit is reached"), next.into()]
+}
+
+/// The notice of a turn that ended before its work was done; `None` when it was done or somebody
+/// stopped it.
+fn end_notice(outcome: &TurnOutcome) -> Option<Notice> {
+    let (severity, message) = match outcome {
+        TurnOutcome::Failed { message, .. } => (Severity::Error, message.clone()),
+        TurnOutcome::LimitReached { limit } => (Severity::Warning, limit_words(limit).join(". ")),
+        TurnOutcome::Completed | TurnOutcome::Interrupted => return None,
+    };
+    Some(Notice {
+        severity,
+        code: "turn_failed".into(),
+        message,
+        limit: None,
+        compaction: None,
+    })
+}
+
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// A usage banner the user dismissed: the tier it was at, and its window's reset
@@ -214,6 +245,9 @@ pub struct SessionSlot {
     /// The usage banners the user dismissed, by window. The app state keeps them
     /// when the slot closes.
     usage_dismissed: HashMap<CompactString, UsageDismissal>,
+    /// The ended turn whose notice the user dismissed. The app state keeps it
+    /// when the slot closes.
+    pub closed_end: Option<fleet_core::TurnId>,
     /// The account plan, for the usage banners.
     plan: Option<Box<AccountPlan>>,
     /// The session's skills and commands for the composer's typeahead, with
@@ -257,6 +291,7 @@ impl SessionSlot {
             notices: VecDeque::new(),
             compactions: VecDeque::new(),
             usage_dismissed: HashMap::new(),
+            closed_end: None,
             plan: None,
             commands: None,
             ops: Vec::new(),
@@ -495,9 +530,15 @@ impl SessionSlot {
     }
 
     /// Removes the notice at `ix`. A dismissed usage banner stays hidden until
-    /// its window reaches a higher tier, or resets.
+    /// its window reaches a higher tier, or resets; the notice of an ended turn
+    /// stays hidden for that turn.
     pub fn dismiss_notice(&mut self, ix: usize) {
-        if let Some(limit) = self.notices.remove(ix).and_then(|n| n.limit) {
+        let gone = self.notices.remove(ix);
+        if gone.as_ref().is_some_and(|n| n.code == "turn_failed") {
+            let row = self.model.as_ref().map(TranscriptModel::session);
+            self.closed_end = row.and_then(|row| Some(row.last_turn.as_ref()?.turn));
+        }
+        if let Some(limit) = gone.and_then(|n| n.limit) {
             let dismissal = UsageDismissal::of(&limit);
             self.usage_dismissed.insert(limit.window, dismissal);
         }
@@ -678,6 +719,15 @@ impl SessionSlot {
         self.loading_older = None;
         self.older_error = None;
         recount_children(&mut self.children, &model);
+        // For a person who was not there when the last turn ended. A failed session has its own
+        // banner with the reason.
+        let row = model.session();
+        if !matches!(row.state, SessionState::Failed { .. })
+            && let Some(last) = &row.last_turn
+            && self.closed_end != Some(last.turn)
+        {
+            self.notices.extend(end_notice(&last.outcome));
+        }
         self.ops.clear();
         self.ops.push(ListOp::Reset(self.turns.open(&model)));
         self.model = Some(model);
@@ -881,14 +931,10 @@ impl SessionSlot {
             EventKind::TurnStarted { .. } => self.notices.retain(|n| n.limit.is_some()),
             EventKind::TurnEnded { outcome, .. } => {
                 self.clear_blocking();
-                if let TurnOutcome::Failed { message, .. } = outcome {
-                    self.notice(Notice {
-                        severity: Severity::Error,
-                        code: "turn_failed".into(),
-                        message: message.clone(),
-                        limit: None,
-                        compaction: None,
-                    });
+                if let Some(notice) = end_notice(outcome) {
+                    // The snapshot can have this end already.
+                    self.notices.retain(|n| n.code != notice.code);
+                    self.notice(notice);
                 }
             }
             EventKind::State { state } => {
@@ -991,6 +1037,7 @@ mod tests {
         ApprovalOption, ApprovalSubject, ContentBlock, DecisionEffect, LimitNotice, Provenance,
         Role,
     };
+    use fleet_core::model::LastTurn;
     use fleet_core::{Timestamp, TurnId};
 
     use super::*;
@@ -1841,6 +1888,66 @@ mod tests {
         let mut slot = SessionSlot::with_model(model);
         slot.take_ops();
         slot
+    }
+
+    /// A view that opens after the last turn ended says how, one time, until the user closes it or
+    /// the next turn starts.
+    #[test]
+    fn a_later_view_says_how_the_last_turn_stopped() {
+        use SessionState::{Failed, Idle, Parked};
+        let turn = TurnId::new();
+        let open = |outcome: &TurnOutcome, state, closed_end| {
+            let mut row = sample::session(SessionId::new());
+            row.state = state;
+            row.last_turn = Some(LastTurn::new(turn, Timestamp(1), outcome));
+            let mut slot = SessionSlot::new(row.id);
+            slot.closed_end = closed_end;
+            let model = TranscriptModel::new(row, Vec::new(), None, 0);
+            slot.apply(TranscriptUpdate::Opened(Box::new(model)));
+            slot
+        };
+        let limit = |name: &str| TurnOutcome::LimitReached { limit: name.into() };
+        for (name, word) in [
+            ("max_turns", "turn"),
+            ("max_turn_requests", "turn"),
+            ("max_tokens", "token"),
+            ("max_budget_usd", "budget"),
+            ("max_naps", "max_naps"),
+        ] {
+            let slot = open(&limit(name), Parked, None);
+            assert_eq!(slot.notices()[0].severity, Severity::Warning);
+            let text = &slot.notices()[0].message;
+            assert!(text.starts_with(&format!("Stopped: the {word} limit is reached. ")));
+            let advice = ["to go on.", "stop again at once."][usize::from(word == "budget")];
+            assert!(text.ends_with(advice), "{text}");
+        }
+        let (message, retryable) = ("boom".to_owned(), true);
+        let failed = TurnOutcome::Failed { message, retryable };
+        for outcome in [failed.clone(), limit("max_turns")] {
+            let mut slot = open(&outcome, Idle, Some(TurnId::new()));
+            assert_eq!(slot.notices().len(), 1);
+            let (usage, again) = (None, open(&outcome, Idle, None));
+            let end = EventKind::TurnEnded {
+                turn,
+                outcome: outcome.clone(),
+                usage,
+            };
+            let mut live = open(&TurnOutcome::Completed, Idle, None);
+            for slot in [&mut slot, &mut live] {
+                apply_one(slot, 1, end.clone());
+                assert_eq!(slot.notices(), again.notices(), "one, also without a load");
+            }
+            slot.dismiss_notice(0);
+            slot = open(&outcome, Idle, slot.closed_end);
+            assert_eq!(slot.notices().len(), 0, "closed");
+            let (turn, provenance) = (TurnId::new(), Provenance::Human);
+            slot = again;
+            apply_one(&mut slot, 1, EventKind::TurnStarted { turn, provenance });
+            assert_eq!(slot.notices().len(), 0, "the next turn");
+        }
+        let (reason, stopped) = ("boom".to_owned(), TurnOutcome::Interrupted);
+        assert_eq!(open(&failed, Failed { reason }, None).notices().len(), 0);
+        assert_eq!(open(&stopped, Idle, None).notices().len(), 0);
     }
 
     /// The session row changes state, as `SessionUpserted` delivers it.
