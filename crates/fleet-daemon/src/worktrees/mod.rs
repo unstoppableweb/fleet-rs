@@ -327,6 +327,18 @@ fn owned_relative(cwd: &Path, root: &Path) -> Option<PathBuf> {
     })
 }
 
+#[cfg_attr(not(windows), allow(clippy::pedantic, reason = "win"))]
+async fn spawn_owned_rel(c: &Path, r: &Path) -> ServiceResult<Option<PathBuf>> {
+    #[cfg(windows)]
+    {
+        let (c, r) = (c.to_path_buf(), r.to_path_buf());
+        let res = tokio::task::spawn_blocking(move || owned_relative(&c, &r)).await;
+        res.map_err(|_| ServiceError::unavailable("failed to inspect worktree directory"))
+    }
+    #[cfg(not(windows))]
+    Ok(c.strip_prefix(r).ok().map(Path::to_path_buf))
+}
+
 impl WorktreeService {
     /// Creates the service.
     #[must_use]
@@ -923,12 +935,9 @@ impl WorktreeService {
 
     /// The owned checkout containing an already canonical cwd, without
     /// leasing it (the same two-component lookup as [`Self::lease_cwd`]).
-    pub(crate) fn checkout_at(&self, cwd: &std::path::Path) -> Option<WorktreeId> {
+    pub(crate) async fn checkout_at(&self, cwd: &std::path::Path) -> Option<WorktreeId> {
         let root = &self.inner.owned_root;
-        #[cfg(windows)]
-        let relative = owned_relative(cwd, root)?;
-        #[cfg(not(windows))]
-        let relative = cwd.strip_prefix(root).ok()?;
+        let relative = spawn_owned_rel(cwd, root).await.ok()??;
         let mut parts = relative.components();
         let (project, slug) = (parts.next()?, parts.next()?);
         self.inner
@@ -1006,7 +1015,7 @@ impl WorktreeService {
     ) -> ServiceResult<Option<WorktreeLease>> {
         let root = &self.inner.owned_root;
         #[cfg(windows)]
-        let Some(relative) = owned_relative(cwd, root) else {
+        let Some(relative) = spawn_owned_rel(cwd, root).await? else {
             return Ok(None);
         };
         #[cfg(not(windows))]
@@ -1021,6 +1030,11 @@ impl WorktreeService {
             .index_complete
             .load(std::sync::atomic::Ordering::Acquire)
         {
+            #[cfg(windows)]
+            return Err(ServiceError::unavailable(
+                "Fleet can't check this folder: its worktree list isn't complete, or the drive does not support Windows file IDs (for example exFAT). Restart Fleet. If that does not help, move the folder to an NTFS drive.",
+            ));
+            #[cfg(not(windows))]
             return Err(ServiceError::unavailable(
                 "Fleet could not load the worktrees at its start. It works after the person restarts Fleet. If not, its log says why",
             ));
@@ -1727,13 +1741,16 @@ mod tests {
         w.inner.index_complete.store(true, Release);
         let sl = crate::projects::tests::windows_slash_path(&cn);
         let (m, u) = (p.worktrees.join("m"), Path::new(r"\\192.0.2.1\share\x"));
-        assert_eq!(w.checkout_at(&sl), Some(id));
-        assert!(w.checkout_at(&sb).is_none() && w.checkout_at(u).is_none());
+        assert_eq!(w.checkout_at(&sl).await, Some(id));
+        assert!(w.checkout_at(&sb).await.is_none() && w.checkout_at(u).await.is_none());
         let jm = |pt| w.job_directory_matches(pt, None);
         assert!(jm(&sb) && !jm(&sl) && !jm(&m) && !jm(u) && w.job_directory_matches(&cn, Some(id)));
         assert_eq!(w.lease_cwd(&sl).await.unwrap().map(|l| l.id()), Some(id));
         w.inner.index_complete.store(false, Release);
-        assert!(w.lease_cwd(u).await.is_err() && w.lease_cwd(&sb).await.unwrap().is_none());
+        let err = w.lease_cwd(u).await.unwrap_err();
+        assert!(err.code == ErrorCode::Unavailable && err.message.contains("Windows file IDs"));
+        assert!(err.message.contains("Restart Fleet") && err.message.contains("NTFS drive"));
+        assert!(w.lease_cwd(&sb).await.unwrap().is_none());
         kn.shutdown().await;
     }
 }

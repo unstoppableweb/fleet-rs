@@ -63,7 +63,7 @@ use fleet_store::WriteCmd;
 use futures::StreamExt as _;
 
 use super::Inner;
-use super::attach::inside_any;
+use super::attach::inside_any_async;
 use super::index::Attachment;
 use super::snapshot::Fingerprint;
 use super::status::{WatchTarget, WatchUrgency};
@@ -374,7 +374,7 @@ impl Inner {
     ) -> Result<Attachment, Refusal> {
         check_canonical(path).await?;
         for inside in [path, probe.common_dir.as_path()] {
-            if inside_any(inside, &vetter.fleet_dirs) {
+            if inside_any_async(inside, &vetter.fleet_dirs).await {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
             }
         }

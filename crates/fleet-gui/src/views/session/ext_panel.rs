@@ -224,13 +224,28 @@ fn tree(nodes: &[PanelNode], mut button: impl FnMut(&str, String, u32) -> Div) -
                     _ => None,
                 });
                 let name = item.map_or_else(|| label.clone(), |item| format!("{label}: {item}"));
-                element.flex_shrink_0().child(button(label, name, *handle))
+                let before = || nodes[..ix].iter().rev();
+                let in_row = before().any(|n| {
+                    node.parent == Some(n.id)
+                        && matches!(n.element, PanelElement::Box(PanelDirection::Row))
+                });
+                // The first button after an item takes the free room, so the
+                // buttons of all rows end at the right edge.
+                let ends_item = before()
+                    .find(|n| n.parent == node.parent)
+                    .is_some_and(|n| !matches!(n.element, PanelElement::Button { .. }));
+                element
+                    .flex_shrink_0()
+                    .when(in_row && ends_item, Div::ml_auto)
+                    .child(button(label, name, *handle))
             }
             // So a list without items has nothing to draw.
             _ if children.is_empty() => continue,
-            PanelElement::Box(PanelDirection::Row) => {
-                element.flex().gap(px(space::INLINE)).children(children)
-            }
+            PanelElement::Box(PanelDirection::Row) => element
+                .flex()
+                .items_center()
+                .gap(px(space::INLINE))
+                .children(children),
             _ => element
                 .flex()
                 .flex_col()
