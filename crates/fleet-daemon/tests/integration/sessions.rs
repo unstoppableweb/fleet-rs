@@ -1513,6 +1513,12 @@ async fn focus_response_with_refused_preceding_item(periodic: bool) {
     let session = rig.create(Some("fake:chunks=1"), None).await;
     let id = session.id;
     let mut sub = rig.subscribe();
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_preceding BEFORE INSERT ON items \
+         WHEN instr(NEW.data, CAST('First item' AS BLOB)) BEGIN SELECT RAISE(FAIL, 'no'); END;",
+    )
+    .unwrap();
     let turn = rig.send(id, "First item\n!wait").await.unwrap();
     let preceding = loop {
         if let EventBody::Session { event, .. } = next_body(&mut sub).await
@@ -1529,8 +1535,6 @@ async fn focus_response_with_refused_preceding_item(periodic: bool) {
             break item.id;
         }
     };
-    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
-    reject_preceding_item(&db, preceding);
     assert!(
         fleet_store::items::get(&db, id, preceding)
             .unwrap()
@@ -1538,7 +1542,8 @@ async fn focus_response_with_refused_preceding_item(periodic: bool) {
     );
     if periodic {
         tokio::time::timeout(WAIT, async {
-            while rig.kernel.deps.store.stats().failed_ops == 0 {
+            // The first refusal is the write at once, the second is the timer.
+            while rig.kernel.deps.store.stats().failed_ops < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -1585,6 +1590,49 @@ fn reject_preceding_item(db: &rusqlite::Connection, preceding: fleet_core::ItemI
          BEGIN SELECT RAISE(FAIL, 'reject preceding item'); END;"
     ))
     .unwrap();
+}
+
+/// A message of the user is stored before the next event of its turn: once, and in its place. The
+/// timer never fires here, so nothing else can bring the text into the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_a_prompt_or_a_steer_keeps_its_text() {
+    const TEXTS: [&str; 2] = ["first\n!wait", "second"];
+    let slow = Limits {
+        item_flush_interval: Duration::from_hours(1),
+        ..limits(8, 4)
+    };
+    let rig = rig(slow, FakeConfig::default()).await;
+    let agent = "fake:chunks=1,steer=1,interval_ms=60000";
+    let id = rig.create(Some(agent), None).await.id;
+    let (sessions, mut sub, mut shown) = (&rig.kernel.sessions, rig.subscribe(), Vec::new());
+    let before = sessions.stats().item_writes;
+    for (n, text) in TEXTS.into_iter().enumerate() {
+        if n == 0 {
+            rig.send(id, text).await.unwrap();
+        } else {
+            sessions.steer(id, TurnInput::text(text)).await.unwrap();
+        }
+        // The next item comes only when the actor is done with the message.
+        let mut next = false;
+        while !next {
+            if let EventBody::Session { event, .. } = next_body(&mut sub).await
+                && let EventKind::ItemUpserted { item } = event.kind
+            {
+                next = shown.len() > n;
+                shown.extend((text_of(&item) == text).then_some((item.id, item.order)));
+            }
+        }
+        let crash = fork_crash_image(&rig);
+        let restarted = open_kernel(crash.path(), limits(4, 4), fake(FakeConfig::default())).await;
+        let page = restarted.sessions.transcript(id, PageRequest::first(50));
+        let mut stored = page.await.unwrap().items;
+        stored.retain(|item| TEXTS.contains(&text_of(item).as_str()));
+        let stored: Vec<_> = stored.iter().map(|item| (item.id, item.order)).collect();
+        assert_eq!(stored, shown, "{text:?}");
+    }
+    sessions.open_snapshot(id, 50, false).await.unwrap();
+    // The prompt, the wait, the steer and the reply.
+    assert_eq!(sessions.stats().item_writes - before, 4);
 }
 
 /// The fake harness with in-band tools while `tools` is set.

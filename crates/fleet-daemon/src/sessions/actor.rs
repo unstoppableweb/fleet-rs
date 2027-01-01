@@ -35,8 +35,8 @@
 //! `ItemUpserted` events are published to the bus immediately, but the store
 //! write is held back in a [`PendingItems`] buffer (latest version per item
 //! wins) and flushed on a timer (`Limits::item_flush_interval`, 250 ms by
-//! default), when a tool call reaches a final status, when the buffer reaches
-//! its count or byte bound (see `pending`), and — always before the durable write that announces it — at
+//! default), when a message of the user comes, when a tool call reaches a
+//! final status, when the buffer reaches its count or byte bound (see `pending`), and — always before the durable write that announces it — at
 //! turn end, on exit and on every durable transition. A [`Command::Flush`]
 //! (used by `open_session`) writes everything pending and waits for the
 //! commit, so a reader that asks is never behind the event stream. Every
@@ -12921,13 +12921,14 @@ impl Actor {
         let Some(mut item) = self.offload_large_output(item).await else {
             return;
         };
-        if matches!(
+        let from_user = matches!(
             &item.body,
             ItemBody::Message {
                 role: Role::User,
                 ..
             }
-        ) {
+        );
+        if from_user {
             self.message_in_chat(&item);
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
@@ -12998,7 +12999,8 @@ impl Actor {
             call.status = status;
         }
         self.emitter.emit(EventKind::ItemUpserted { item });
-        if terminal || self.flush_interval.is_zero() || self.pending.is_full() {
+        // A crash must not take the words of the user out of the chat: no wait for the timer.
+        if from_user || terminal || self.flush_interval.is_zero() || self.pending.is_full() {
             Box::pin(self.flush_items()).await;
         }
     }

@@ -5335,7 +5335,12 @@ updates instead:
   and one flush interval after it, as each deferral looks again after the
   configured interval) while its queue is nearly full;
   tool-call completion, turn end, close and every durable state change flush
-  and wait. Measured at 5,000 sessions streaming 10 events/s
+  and wait. A message of the user (a prompt or a steer) does not wait for the
+  timer either: the actor writes it as soon as the adapter reports it, and waits
+  for the commit. A crash in the moment before that report can keep the text out
+  of the chat, and Fleet does not say so: an accepted prompt is then only in
+  `broker_delivery_inputs`, and the text of a steer is not stored.
+  Measured at 5,000 sessions streaming 10 events/s
   (`docs/perf/scale.md`): event p99 17-403 ms (two runs) → 2.6-3.2 ms (emit-time
   stamp; the scheduled-stamp re-run in the same document: 2.6-3.0 ms in two of
   three runs, one tail of 24.9 ms on the loaded machine).
