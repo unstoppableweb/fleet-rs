@@ -1618,9 +1618,14 @@ impl Inner {
             }
         }
         let mut st = self.state.lock();
+        // Without any input in the store, the launch task ends the run, with its error. A reopen
+        // waits for that.
+        let note = st.intents.get(&ev.session).map(|note| &*note.reason);
+        let launch = ev.unused.is_some() && note == Some("launch_failed");
         let scope = if delivery {
             EndScope::Delivery(st.runs.get_mut(&ev.session).map(|run| {
                 run.notify_wake_undo();
+                run.settling |= launch;
                 // The cut turn came after the answer that is owed a look.
                 run.owed = None;
                 let stamp = Uuid::now_v7();
