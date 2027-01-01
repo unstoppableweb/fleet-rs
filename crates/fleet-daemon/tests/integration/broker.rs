@@ -5928,13 +5928,23 @@ async fn the_queue_is_first_in_first_out() {
     let root = rig.root(FAST).await;
     let lines: Vec<String> = (0..10)
         .map(|i| {
-            directive(
-                "fleet_delegate",
-                &json!({"prompt": format!("job {i}"), "agent": "fake:chunks=2,interval_ms=5"}),
-            )
+            // The first one runs until all others are in the queue.
+            let job = format!("job {i}");
+            let prompt = if i == 0 { held_prompt(&job) } else { job };
+            let args = json!({"prompt": prompt, "agent": "fake:chunks=2,interval_ms=5"});
+            directive("fleet_delegate", &args)
         })
         .collect();
     rig.send(root.id, &lines.join("\n")).await;
+    let calls = rig.wait_tool_calls(root.id, 10).await;
+    let positions: Vec<Option<u64>> = calls
+        .iter()
+        .map(|c| c.2["queue_position"].as_u64())
+        .collect();
+    assert_eq!(positions[0], None);
+    assert_eq!(positions[1], Some(1));
+    assert_eq!(positions[9], Some(9));
+    rig.release_turn(id_of(&calls[0].2, "delegate")).await;
     wait_for("ten delegates done", || async {
         let ds = rig.delegations(root.id).await;
         (ds.len() == 10 && ds.iter().all(|d| d.status == DelegationStatus::Completed)).then_some(())
@@ -5957,15 +5967,6 @@ async fn the_queue_is_first_in_first_out() {
         })
         .collect();
     assert_eq!(started, accepted);
-    // Each ran alone.
-    let calls = rig.wait_tool_calls(root.id, 10).await;
-    let positions: Vec<Option<u64>> = calls
-        .iter()
-        .map(|c| c.2["queue_position"].as_u64())
-        .collect();
-    assert_eq!(positions[0], None);
-    assert_eq!(positions[1], Some(1));
-    assert_eq!(positions[9], Some(9));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
