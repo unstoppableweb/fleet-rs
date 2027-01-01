@@ -189,6 +189,47 @@ pub enum ExtensionOutcome {
     NotReleased,
 }
 
+impl ExtensionOutcome {
+    pub const USAGE: &str = "Supply a tool and a JSON object or -.";
+
+    pub fn error_note(&self) -> Option<(u8, &'static str)> {
+        Some(match self {
+            Self::Result { .. } | Self::Extensions { .. } | Self::Tools { .. } => return None,
+            Self::StateUnreadable => (3, "Fleet cannot read the saved list. The tool did not run."),
+            Self::StateNotSaved => (1, "Fleet did not save the change. Try again."),
+            Self::StateTooLarge => (
+                1,
+                "The list exceeds 1 MiB or a part exceeds 128 KiB. Fleet kept the previous list. Shorten the edit and try again.",
+            ),
+            Self::InvalidInput => (2, Self::USAGE),
+            Self::Unavailable => (3, "Extension unavailable. The tool did not run."),
+            Self::Busy => (3, "Busy, try again."),
+            Self::SessionBusy => (3, "Busy, try again. This session has two waiting calls."),
+            Self::EarlierWorker => (3, "An earlier worker may still be running."),
+            Self::StartFailed => (3, "The extension worker could not start."),
+            Self::ComponentRefused => (3, "The extension worker refused the component."),
+            Self::Refused {
+                outside_input: true,
+            } => (
+                4,
+                "Fleet refuses extension calls in chats marked as having outside input. Ask the person to start a new chat in the Fleet app.",
+            ),
+            Self::Refused { .. } => (4, "Extension tool call refused."),
+            Self::MissingSession => (4, "A person must specify --session."),
+            Self::SessionOverride => (4, "An agent cannot specify --session."),
+            Self::Unknown => (5, "The tool may have run. Do not repeat the call."),
+            Self::NotReleased => (
+                5,
+                "The call may have run. The answer was not released. Do not repeat the call.",
+            ),
+            Self::ReplyBusy => (
+                5,
+                "The call may have run. The answer could not be checked. Do not repeat the call.",
+            ),
+        })
+    }
+}
+
 impl std::fmt::Debug for ExtensionOutcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("ExtensionOutcome(<redacted>)")

@@ -4120,7 +4120,9 @@ async fn a_start_ends_the_run_of_a_delegate_whose_process_no_list_names() {
         if ended {
             assert_eq!(run.state, GenerationState::Settled);
             assert_eq!(run.record.reason.as_deref(), Some("daemon_restarted"));
-            assert_eq!(run.record.results[1].reason, run.record.reason);
+            // Its agent showed no turn, so recovery does not continue it.
+            let word = run.record.results[1].reason.as_deref();
+            assert_eq!(word, Some("daemon_restarted_left"));
             let told = run.report || run.accepted_by.is_some();
             assert!(told, "the parent hears of it");
         } else {
@@ -5048,6 +5050,7 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    claude_tools: Mutex<Vec<fleet_harness::ToolDef>>,
     no_fork: std::sync::atomic::AtomicBool,
     refused_start: std::sync::OnceLock<Arc<Mutex<Option<TurnId>>>>,
     no_native: Mutex<bool>,
@@ -5564,9 +5567,73 @@ impl HarnessDriver for ControlledKind {
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         if self.1 == HarnessKind::Claude {
             spec.on_process.as_ref().unwrap()(std::process::id());
+            if let Some(tools) = &spec.tools {
+                *self.0.claude_tools.lock() = tools.host.tools();
+            }
         }
         self.0.open(spec, sink).await
     }
+}
+
+#[tokio::test]
+async fn native_without_extensions_keeps_the_catalog_and_first_turn_bytes() {
+    let rig = Rig::new().await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let id = rig
+        .root_with_mode(
+            HarnessKind::Claude,
+            "fake:chunks=1,dispatch_gate=1",
+            Some(PermissionMode::FullAccess),
+        )
+        .await;
+    assert_eq!(
+        serde_json::to_vec(&*rig.probe.claude_tools.lock()).unwrap(),
+        serde_json::to_vec(super::catalog::defs()).unwrap()
+    );
+    let text = "Inspect the worktree.\nKeep this text unchanged.";
+    let receive = async {
+        let attempt = attempts.recv().await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&attempt.input).unwrap(),
+            serde_json::to_vec(&TurnInput::text(text)).unwrap()
+        );
+        attempt.reply.send(Ok(())).unwrap();
+    };
+    tokio::join!(rig.send(id, text), receive);
+    #[cfg(not(feature = "ext-host"))]
+    {
+        use crate::plugins::SelectionChange;
+        use fleet_core::plugins::PluginSource;
+        rig.wait_state(id, &SessionState::Idle).await;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
+        let (entry, _) = rig
+            .kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path { path, root: None })
+            .await
+            .unwrap();
+        let patch = json!({"enable":["probe"],"extensions":[{
+            "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
+        }]});
+        let sessions = &rig.kernel.sessions;
+        sessions
+            .change_plugins(
+                id,
+                SelectionChange::Patch(serde_json::from_value(patch).unwrap()),
+            )
+            .await
+            .unwrap();
+        sessions.park(id).await.unwrap();
+        rig.probe.claude_tools.lock().clear();
+        sessions
+            .resume(&RequestCtx::internal(), id, StopScope::Session)
+            .await
+            .unwrap();
+        assert_eq!(*rig.probe.claude_tools.lock(), super::catalog::defs());
+    }
+    rig.kernel.shutdown().await;
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -27869,7 +27936,8 @@ async fn restart_during_delegate_retry_wait_reports_failure_to_parent() {
     rig.kernel.worktrees.wait_ready().await.unwrap();
     rig.resume(parent).await;
     rig.person_writes(parent, "what happened?").await;
-    assert_retry_report(&rig, parent, child, DelegationStatus::Failed, "failed").await;
+    let failed = "failed (daemon_restarted);";
+    assert_retry_report(&rig, parent, child, DelegationStatus::Failed, failed).await;
     assert!(rig.inner().deliver_now(parent).await.is_none());
     rig.kernel.shutdown().await;
 }
@@ -37937,9 +38005,23 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
     tokio::join!(biased; cut, async { drop(go_on.take()) });
     rig.wait_state(tab, &SessionState::Idle).await;
     assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
+    // A later run of the first one, with its own title, was cut after this start (its end is far in
+    // the future). Both reports are unread, and each keeps its own word and its own text.
+    let run = "INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state,
+        data, report) SELECT parent_id, child_id, 2, state, json_set(replace(data, '_not_started',
+        ''), '$.description', 'again', '$.generation', 2, '$.results[0].generation', 2,
+        '$.results[0].finished_at', 1 << 43), 1 FROM broker_delivery_generations WHERE child_id=?1";
+    let open = |rig: &Rig| rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    assert_eq!(open(&rig).execute(run, [child.as_bytes()]).unwrap(), 1);
     Box::pin(next_daemon(&mut rig, Some(&copies[1]))).await;
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await.concat();
+    let words = "SELECT replace(group_concat(data ->> '$.results[0].reason'), 'daemon_restarted_',
+        '') FROM broker_delivery_generations WHERE child_id = ?1";
+    let words = open(&rig).query_row(words, [child.as_bytes()], |row| row.get::<_, String>(0));
+    assert_eq!(words.unwrap(), "not_started,left");
+    let again = format!("delegate again ({child}) was interrupted before");
+    assert_eq!(told.matches(&again).count(), 1, "{told}");
     assert!(!told.contains("the task"), "{told}");
     for (title, child) in [("one", child), ("two", queued[1])] {
         let name = format!("delegate {title} ({child}) ");
@@ -37982,6 +38064,140 @@ async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
             rig.kernel.shutdown().await;
         })
         .await;
+    }
+}
+
+/// Fleet crashes when a delegate has a run, but no turn that recovery can continue: its input is
+/// saved and not sent, its slot has no input yet, or its turn is over and the end is not stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
+    for case in ["first task", "follow-up", "turn over"] {
+        let (mut rig, _) = retry_rig(1).await;
+        let tab = rig.root().await;
+        let first = rig.long_delegate(tab).await;
+        let mut child = first;
+        if case == "first task" {
+            let ask = json!({"prompt": "x", "agent": LONG});
+            let out = rig.tool(tab, "fleet_delegate", ask).await;
+            child = out["delegate"].as_str().unwrap().parse().unwrap();
+        }
+        let (reached, go_on) = match case {
+            "first task" => rig.kernel.sessions.dispatch_pause().arm(child),
+            "follow-up" => rig.kernel.sessions.before_owned_input_commit().arm(child),
+            _ => rig.inner().gates.turn.arm(child),
+        };
+        rig.kernel.sessions.interrupt(first).await.unwrap();
+        if case == "follow-up" {
+            settled_record(&rig, tab, first).await;
+            follow_up(&rig, tab, first, "go on").await;
+        }
+        reached.await.unwrap();
+        let copy = TempDir::new().unwrap();
+        // The first poll makes the cut, and only then the old Fleet goes on.
+        tokio::join!(biased; Box::pin(next_daemon(&mut rig, Some(&copy))), async { drop(go_on) });
+        Box::pin(told_once(rig, tab, child, "was interrupted before")).await;
+    }
+}
+
+/// Fleet crashes again before `tab` has its turn. Then it gets one turn with one `line` about
+/// `child`, and the next start adds nothing.
+async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
+    rig.wait_state(tab, &SessionState::Idle).await;
+    short_notices(&mut rig);
+    let copy = TempDir::new().unwrap();
+    Box::pin(next_daemon(&mut rig, Some(&copy))).await;
+    rig.kernel.release_startup_wakes().await;
+    let told = turn_texts(&rig, tab, 1).await;
+    let line = format!("({child}) {line}");
+    assert_eq!(told[0].matches(&line).count(), 1, "{line}: {told:?}");
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    assert_eq!(turn_texts(&rig, tab, 1).await, told);
+    rig.kernel.shutdown().await;
+}
+
+/// Fleet stops while a task is on its way. The program refuses it, or its answer is lost and the
+/// launch stops the session: recovery sends the delegate nothing. The agent took the task and showed
+/// no turn, a later input can have reached it, or it has a turn of its own: recovery goes on. So it
+/// does with a tab whose report turn was refused, because the report counts as read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
+    for case in "refused lost silent own later text tab".split(' ') {
+        let (mut rig, mut attempts) = retry_rig(2).await;
+        // Without a fork there is no checkpoint, as with Codex.
+        rig.probe.no_fork.store(case != "silent", Ordering::Relaxed);
+        rig.probe.refused_start.get_or_init(Arc::default);
+        let tab = rig.root().await;
+        let ask = json!({"prompt": "x", "agent": format!("{LONG},dispatch_gate=1,local_ack=1")});
+        let (host, ctx) = (rig.kernel.broker.tool_host(tab), ToolCallCtx::default());
+        let (launched, _) = rig.inner().gates.launched.arm(tab);
+        tokio::spawn(async move { host.call(ctx, "fleet_delegate", ask).await });
+        let mut start = retry_dispatch(&mut attempts).await;
+        let child = start.session;
+        if case == "own" {
+            let (turn, provenance) = (TurnId::new(), fleet_core::event::Provenance::System);
+            let own = fleet_core::EventKind::TurnStarted { turn, provenance };
+            let (seen, _) = crate::sessions::BEFORE_FENCE_WRITE.arm(child);
+            rig.probe.sink(child).emit(own).await.unwrap();
+            seen.await.unwrap();
+        }
+        if matches!(case, "later" | "text" | "tab") {
+            start.reply.send(Err(HarnessError::Busy)).unwrap();
+            start = retry_dispatch(&mut attempts).await;
+            start.reply.send(Err(HarnessError::Busy)).unwrap();
+            settled_record(&rig, tab, child).await;
+            if case == "later" {
+                follow_up(&rig, tab, child, "go on").await;
+            } else if case == "text" {
+                story_message(&rig, child, fleet_core::event::Provenance::Human);
+            } else {
+                // The delegate now has a turn of its own, and another tab gets a report.
+                native_start(&rig, child).await;
+                let other = rig.root_with("fake:chunks=1,dispatch_gate=1").await;
+                story_report(&rig, other).await;
+                let inner = Arc::clone(rig.inner());
+                tokio::spawn(async move { inner.deliver_now(other).await });
+            }
+            start = retry_dispatch(&mut attempts).await;
+        }
+        let (answer, end) = match case {
+            "refused" | "own" | "tab" => (Err(HarnessError::Busy), "its session is kept"),
+            "text" => (Err(HarnessError::Timeout("no answer")), ""),
+            "lost" => (Err(HarnessError::Closed), "its session has ended"),
+            _ => (Ok(()), ""),
+        };
+        // The stop looks at all sessions, and only then it closes the tab. It waits for the launch.
+        let (closing, close) = rig.kernel.sessions.close_started_gate().arm(tab);
+        let answered = async {
+            closing.await.unwrap();
+            start.reply.send(answer).unwrap();
+            if case == "tab" {
+                let again = retry_dispatch(&mut attempts).await;
+                again.reply.send(Err(HarnessError::Busy)).unwrap();
+            }
+            launched.await.unwrap();
+            drop(close);
+        };
+        tokio::join!(Box::pin(next_daemon(&mut rig, None)), answered);
+        if !matches!(case, "refused" | "lost") {
+            for _ in 0..=usize::from(case == "tab") {
+                let next = retry_dispatch(&mut attempts).await;
+                let text = dispatch_text(&next);
+                assert!(text.contains(crate::sessions::RESTART_CONTINUATION));
+                next.reply.send(Ok(())).unwrap();
+            }
+            rig.kernel.release_startup_wakes().await;
+            // The tab gets no turn for the cut run. After a refused run it hears of that one.
+            let quiet = only_waits(&rig, tab);
+            assert_eq!(quiet, matches!(case, "silent" | "own"), "{case}");
+            rig.kernel.shutdown().await;
+            continue;
+        }
+        let cut = format!("was interrupted before it finished: the daemon restarted; {end}");
+        tokio::select! {
+            sent = attempts.recv() => panic!("{case}: it got {}", dispatch_text(&sent.unwrap())),
+            () = Box::pin(told_once(rig, tab, child, &cut)) => {}
+        }
     }
 }
 

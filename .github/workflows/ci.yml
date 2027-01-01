@@ -81,6 +81,7 @@ jobs:
             crates/fleet-daemon/src/import/ crates/fleet-daemon/src/mcp_servers.rs \
             crates/fleet-daemon/src/mcp_servers/ crates/fleet-store/src/ops.rs \
             crates/fleet-import/ \
+            crates/fleet-daemon/src/broker/host.rs \
             crates/fleet-daemon/src/broker/mod.rs crates/fleet-daemon/src/broker/settle.rs \
             crates/fleet-daemon/src/broker/reopen_tests.rs crates/fleet-daemon/src/canopy/remote.rs \
             crates/fleet-daemon/src/server.rs crates/fleet-daemon/src/server/peer.rs \
@@ -133,7 +134,8 @@ jobs:
       - run: cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings
       - run: >-
           PATH="$PATH:$RUNNER_TEMP/with-host" cargo test --locked -p fleet-daemon --features ext-host --lib --
-          ext_worker::tests ext_scope::tests plugins::tests::extension::consent_binding
+          ext_worker::tests ext_scope::tests broker::reopen_tests::native_without_extensions
+          plugins::tests::extension::consent_binding
           plugins::tests::extension::session_copies_at_first_readiness
           credentials::tests::run_tool_requires_current_process_liveness
           server::handshake::tests::a_credential_the_tree_disagrees_with_is_unverified

@@ -1021,7 +1021,7 @@ pub(crate) struct PluginToggles {
 }
 
 pub(crate) const EXT_WARNING: &str = "Extension data is temporary. A store can reopen empty.";
-pub(crate) const EXT_USAGE: &str = "Supply a tool and a JSON object or -.";
+pub(crate) const EXT_USAGE: &str = fleet_protocol::response::ExtensionOutcome::USAGE;
 
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {

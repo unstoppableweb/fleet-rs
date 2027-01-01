@@ -1261,7 +1261,7 @@ mod win_reaper {
                     if entry.exact_id != probe.exact_id
                         && entry.lexical_exact.is_some()
                         && entry.matches_lexical(probe)
-                        && is_handle_deleted(&pin.dir).unwrap_or(false)
+                        && is_handle_deleted(&pin.dir).unwrap_or(true)
                     {
                         return Some(val);
                     }
@@ -1606,6 +1606,8 @@ mod win_reaper {
                 len,
             )
         };
+        #[cfg(test)]
+        let ok = if super::tests::FAIL_DEL.take() { 0 } else { ok };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1619,7 +1621,9 @@ mod win_reaper {
         pin: Option<&super::DirectoryPin>,
     ) -> io::Result<()> {
         if is_handle_deleted(root)? {
-            return Err(io::Error::other("trash directory was deleted"));
+            return Err(io::Error::other(
+                "trash directory was deleted. Restart Fleet to use the new trash folder.",
+            ));
         }
         let src_file = std::fs::OpenOptions::new()
             .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
@@ -2470,6 +2474,7 @@ mod tests {
         static WIN_REOPEN_SWAP: std::cell::Cell<Option<(PathBuf, PathBuf, Option<i32>)>> = const { std::cell::Cell::new(None) };
         static WIN_ROOT_SWAP: std::cell::Cell<Option<(std::fs::File, PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
         pub(super) static ZERO_ID_OVERRIDE: std::cell::Cell<Option<(usize, u64, u128)>> = const { std::cell::Cell::new(None) };
+        pub(super) static FAIL_DEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(windows)]
@@ -3405,12 +3410,11 @@ mod tests {
         let src = tmp.path().join("checkout");
         let dst = trash.join("entry");
         build_tree(&src);
-        assert!(bounded(rename_checked(&src, &dst, None)).await.is_err());
-        assert!(
-            bounded(rename_checked(&src, &alias.join("entry"), None))
-                .await
-                .is_err()
-        );
+        let msg = "Restart Fleet to use the new trash folder";
+        for p in [&dst, &alias.join("entry")] {
+            let e = bounded(rename_checked(&src, p, None)).await;
+            assert!(e.unwrap_err().to_string().contains(msg));
+        }
         assert!(src.join("g").is_file() && !dst.exists());
         assert!(Arc::ptr_eq(&r1.inner, &r2.inner) && Arc::ptr_eq(&r1.inner, &r_alias.inner));
         drop((r1, r2, r_alias));
@@ -3421,6 +3425,16 @@ mod tests {
         assert!(bounded(r_fresh.enqueue(dst.clone())).await);
         bounded(r_fresh.wait_idle()).await;
         assert!(!dst.exists());
+        std::fs::rename(&trash, tmp.path().join("moved")).unwrap();
+        std::fs::create_dir(&trash).unwrap();
+        for _ in 0..2 {
+            FAIL_DEL.set(true);
+            assert!(Arc::ptr_eq(
+                &r_fresh.inner,
+                &Reaper::shared(&trash, 2).inner
+            ));
+            assert!(!FAIL_DEL.take());
+        }
     }
 
     #[cfg(windows)]

@@ -3611,16 +3611,16 @@ async fn restart_input_committed_ignores_unsent_continuation_mark() {
             .unwrap();
         close(store).await;
         let db = Connection::open(&path).unwrap();
+        // A stop writes the mark. After a crash only the state shows the turn.
         let data = serde_json::json!({
-            "interrupted": { "mid_turn": true, "continued": continued }
+            "interrupted": { "mid_turn": continued, "continued": continued }
         })
         .to_string();
         db.execute(
-            "UPDATE sessions SET data = ?2 WHERE id = ?1",
+            "UPDATE sessions SET data = ?2, state = 'running' WHERE id = ?1",
             params![key.child.as_bytes(), data],
         )
         .unwrap();
-        drop(db);
 
         let store = open(&path);
         let import = cutover::activate_store(&store).await.unwrap();
@@ -3629,6 +3629,8 @@ async fn restart_input_committed_ignores_unsent_continuation_mark() {
                 .await
                 .unwrap();
             assert_eq!(errors, [], "continued={continued}");
+            // The delegate went on. The next start does not change this old report.
+            db.execute("UPDATE sessions SET state='idle'", []).unwrap();
             store
                 .read_blocking(|conn| {
                     let owner = owner_snapshot(conn, key.child)?.unwrap();

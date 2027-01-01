@@ -11596,9 +11596,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
     (status `stopped` for interrupted turns), `daemon_restarted_again` for a turn
     that was itself a restart continuation, or `daemon_restarted_waiting` for
-    one that waited with no turn of its own; a child that could not
-    start `launch_failed: …`. While Fleet stops, `launch_failed` is no reason for the
-    end of a session: a delegate whose first input was accepted settles
+    one that waited with no turn of its own (the report alone can say
+    `daemon_restarted_not_started` or `daemon_restarted_left`, see below); a child
+    that could not start `launch_failed: …`. While Fleet stops, `launch_failed` is
+    no reason for the end of a session: a delegate whose first input was accepted settles
     `daemon_restarted`, and one without it stays open for the next start (see
     "Before the first task"). The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
@@ -11641,7 +11642,37 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     takes `mid_turn` off the interruption record, so no recovery, also not a manual
     one, continues it without a task. Its session stays as the stop left it. If the
     store accepted the input, the delegate was interrupted, also if its agent never
-    got it. An older start settled such a run without this word.
+    got it. An older start settled such a run without this word. If it is sure that
+    the agent never got the input of a run, a stop does not mark that turn as cut, so
+    recovery does not continue the delegate. The next input takes this away. If Fleet
+    is not sure, or if the agent works in a turn of its own, the stop marks it as
+    before. A turn without a run, such as the report turn of a tab, is always marked:
+    its report counts as read, so only recovery can give that session a turn.
+    *Who tells the parent.* Before recovery changes a session, the start writes for
+    each cut run who tells its parent: the recovery, or the report
+    (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
+    row of the delegate still owes a turn: its state is a running turn, or its
+    `interrupted` record has `mid_turn` and not `continued`. In each other case the
+    result gets the word `daemon_restarted_left`, and the report is news. After a crash
+    this covers an input that was accepted and not sent, a start of which the agent gave
+    no sign, and a turn that was over before its end was stored. After a stop it covers a
+    turn that the agent surely never got, and a delegate whose launch failed and stopped
+    its session: then the text says that the session has ended. After a crash, and after a
+    stop if the session was open, it covers a follow-up with a slot and no input. If a stop
+    comes while such a follow-up opens a parked session, recovery still sends the
+    continuation without the text. If the agent took the input and showed no turn
+    before a stop, Fleet is not sure, so recovery continues the delegate. The
+    pass reads only unread reports from after the last recorded start, so an update
+    wakes no tab for old losses. If the pass fails, Fleet starts and writes one log
+    line; it records no start time, so the next start does the pass again, and until
+    then such a report waits for the next turn of the tab. Known limits: if a person
+    stops the delegate before its tab opens, the tab still gets this turn. If no start
+    time was recorded, because the pass or the end of a run failed, the next start uses
+    the older time: a delegate that went on meanwhile can then give its tab one turn too
+    many, or old advice for its first run. A delegate whose row has an open
+    `usage_limit` record is not continued, and its report still waits for the next turn
+    of the tab. A follow-up that still waited in the queue
+    gives no report (see "Held follow-up at restart").
     Recovery also ends every other open wait, because no run in memory would
     hear the reports it waits for. The waited-for delegates are not stopped, and
     their reports lead the next turn that its parent or a person starts. The
@@ -11649,8 +11680,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
     that was idle at the restart gets one turn for these reports, for a
-    `daemon_restarted_again`, and for a restart report whose delegate session
-    has ended (`Stopped` or `Failed`) and cannot be continued automatically.
+    `daemon_restarted_again`, for a `daemon_restarted_left`, and for a restart
+    report whose delegate session has ended (`Stopped` or `Failed`) and cannot be
+    continued automatically.
     The report of a delegate that recovery should continue waits as
     `Hold::UntilRecovered`. When the hold of the start ends, it is news if Fleet
     gave up on the delegate (`SessionManager::gave_up`): its row has an open
@@ -12616,17 +12648,26 @@ after submission, discovery exits 3. A call exits 5 because the tool may
 have run. Never use error text to decide whether a call ran.
 
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
-service for discovery and tool calls. Only the local socket can use it.
+service for socket discovery and calls from the local socket or Claude's in-band host.
 Direct kernel requests remain closed. The service binds
 one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
 | --- | --- |
 | Local person | Require `Caller::Person`, a direct GUI or CLI client, and the local daemon proof without a session claim. An inherited proof does not qualify here, even on a nested daemon. Require an explicit session. Read its live generation from the daemon. |
-| Agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
-| Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
-| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
+| CLI agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
+| Native agent | Bind the in-band host to the session and credential generation at open. Neither HTTP nor tool arguments supply this identity. |
+| Claude only | Require a live Claude session for all callers. A single process binding does not qualify another harness. |
+| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse remote and unverified callers and internal callers without native proof. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
+
+At open, the full-access Claude host lists `ext_probe__read` from the verified
+manifest only for a known local root. A pending copy gives no right to call.
+Each call checks current rights. Withdrawal blocks calls immediately. Approval
+of the same pinned content with tool access restores a listed tool. A tool
+absent at open stays unknown until reopen.
+For native replies, check release at handoff to the adapter, not at its later
+write. Record the handoff as delivery with caller `native`.
 
 For a tool call refused before invocation, `kind: "refused"` can include
 `outside_input: true`. Only a confirmed mark and a verified caller with a
@@ -12706,7 +12747,8 @@ After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
 
-Start the deadline at socket receipt, before the connection and daemon
+For native calls, start the deadline when the host calls `run_extension`.
+For socket requests, start it at receipt, before the connection and daemon
 request permits. If either permit is unavailable, return `Busy` without
 starting a task. Do not use the generic request timeout. Allow up to 5 seconds for
 discovery or 60 seconds for a call. Use a shorter client limit if present.
