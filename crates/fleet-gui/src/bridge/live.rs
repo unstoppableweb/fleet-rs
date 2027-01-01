@@ -534,8 +534,7 @@ fn dispatch(
             reads.spawn(List::Plugins, mailbox, read);
         }
         Command::LoadSessionPlugins(session) => {
-            let read = work::session_plugins(client, Arc::clone(&mailbox), session);
-            reads.spawn(List::SessionPlugins, mailbox, read.map(|()| None));
+            tokio::spawn(work::session_plugins(client, mailbox, session));
         }
         Command::LoadProjectPlugins(project) => {
             let read = work::project_plugins(client, Arc::clone(&mailbox), project);

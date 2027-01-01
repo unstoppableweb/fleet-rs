@@ -5647,7 +5647,7 @@ impl Actor {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
-                self.announce_plugins(None).await;
+                self.announce_plugins();
                 return Ok(());
             }
             super::plugins::Prepared::Skip {
@@ -5661,7 +5661,7 @@ impl Actor {
                 if mark_applied {
                     let fingerprint = self.live.plugins.fingerprint.lock().clone();
                     super::plugins::mark_applied(&self.live, generation, fingerprint);
-                    self.announce_plugins(None).await;
+                    self.announce_plugins();
                 }
                 return Ok(());
             }
@@ -5733,7 +5733,7 @@ impl Actor {
                 self.emitter.emit(EventKind::Notice {
                     notice: super::plugins::applied_notice(roots),
                 });
-                self.announce_plugins(None).await;
+                self.announce_plugins();
                 Ok(())
             }
             Err(HarnessError::Closed) => Err(CallError::Gone),
@@ -6442,16 +6442,17 @@ impl Actor {
         }
     }
 
-    /// Publishes the committed selection, including changes still pending.
-    async fn announce_plugins(&mut self, settled: Option<fleet_core::plugins::SelectionRecord>) {
-        let info = match settled {
-            Some(record) => self.env.plugins_info_of(&self.live.shown_row(), record),
-            None => match self.env.plugins_info(self.id).await {
-                Ok(info) => info,
-                Err(_) => return,
-            },
-        };
-        self.env.bus().publish(EventBody::SessionPlugins(info));
+    /// Publishes the session's plugin state after the harness caught up.
+    fn announce_plugins(&self) {
+        let session = self.live.row.lock().clone();
+        let env = Arc::clone(&self.env);
+        tokio::spawn(async move {
+            if let Ok(Some(record)) = env.deps.plugins.session_selection(session.id).await {
+                env.bus().publish(EventBody::SessionPlugins(
+                    env.plugins_info_of(&session, record),
+                ));
+            }
+        });
     }
 
     async fn submit_report_steer(&mut self, command: ReportSteerCmd) {
@@ -12576,10 +12577,6 @@ impl Actor {
         // History must follow every earlier item, including pending messages.
         self.flush_items().await;
         let idle = matches!(new, SessionState::Idle);
-        let started = cfg!(feature = "ext-host")
-            && snapshot.harness.kind == HarnessKind::Claude
-            && previous == SessionState::Starting
-            && idle;
         let acp_exit = (!new.is_live())
             .then(|| self.live.handle.take_acp_exit())
             .flatten();
@@ -12714,8 +12711,10 @@ impl Actor {
             write.await
         };
         let acknowledged = result.is_ok();
-        if acknowledged && (started || settled_selection.is_some()) {
-            self.announce_plugins(settled_selection).await;
+        if acknowledged && let Some(record) = settled_selection {
+            self.env.bus().publish(EventBody::SessionPlugins(
+                self.env.plugins_info_of(&snapshot, record),
+            ));
         }
         drop(selection_guard);
         if idle && self.pending_copies {

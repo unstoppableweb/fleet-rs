@@ -12684,6 +12684,8 @@ ready. Other sessions keep the original fingerprint. A change to the listed
 approval requires a restart before the next turn. Background work or a
 delegate pin on the root session defers its restart. A delegate does not
 get this pin for its own children. The running agent keeps the old list.
+After a restart, the panel can show “applies at the next turn” until it
+reads the selection again.
 For native replies, check release at handoff to the adapter, not at its later
 write. Record the handoff as delivery with caller `native`.
 

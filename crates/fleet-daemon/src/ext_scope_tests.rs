@@ -9,7 +9,7 @@ use fleet_harness::{
     fake::FakeDriver,
 };
 use fleet_protocol::request::{ExtensionAction, RunExtension};
-use fleet_protocol::{ClientKind, CreateSession, ErrorCode, SubscriptionFilter as Filter};
+use fleet_protocol::{ClientKind, CreateSession, ErrorCode};
 use fleet_store::{SelectionScope, WriteCmd};
 use serde_json::{from_value, json};
 
@@ -1708,19 +1708,6 @@ async fn native_restart_uses_authorized_not_shown_mode() {
     }
 }
 
-fn pending(mut events: crate::bus::Subscription, saved: &SelectionRecord) -> Vec<bool> {
-    use futures::FutureExt;
-    let mut states = Vec::new();
-    while let Some(Some(crate::bus::Delivery::Event(event))) = events.next().now_or_never() {
-        if let fleet_protocol::event::EventBody::SessionPlugins(info) = event.body.as_ref() {
-            assert_eq!(info.generation, saved.generation);
-            assert_eq!(info.selection, saved.selection);
-            states.push(info.pending);
-        }
-    }
-    states
-}
-
 #[tokio::test]
 async fn native_next_turn_tracks_approval_and_withdrawal() {
     let rig = Fixture::new(HarnessKind::Claude).await;
@@ -1733,7 +1720,6 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     let before = rig.driver.fingerprint.lock().clone();
     let expected = "85abb69327730336a3109ff33362d6245f75dce474cbe284e039a8930d4ef0a5";
     assert_eq!(before.as_deref(), Some(expected));
-    let events = rig.kernel.bus().subscribe(Filter::default(), None);
     let (running, finish) = rig.kernel.sessions.turn_settlement_gate().arm(rig.id);
     let approve = async {
         running.await.unwrap();
@@ -1744,8 +1730,6 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     let (held, ()) = tokio::join!(rig.turn("before approval"), approve);
     assert!(Arc::ptr_eq(&held, &bare));
     let listed = rig.turn("approved").await;
-    let states = pending(events.unwrap(), &rig.record().await);
-    assert_eq!(states, [true, false]);
     assert!(listed.tools().iter().any(|tool| tool.name == NATIVE));
     rig.native_worker();
     assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));
@@ -4582,36 +4566,6 @@ async fn a_switch_alone_starts_nothing() {
     rig.call(&rig.ctx()).await.unwrap();
     rig.kernel.shutdown().await;
     assert!(off);
-}
-
-#[tokio::test]
-async fn native_change_during_create_publishes_the_settled_copy_as_pending() {
-    let kind = HarnessKind::Claude;
-    let rig = Fixture::new(kind).await;
-    let (project, worktree) = rig.project().await;
-    let service = &rig.kernel.deps.plugins;
-    let approve = service.change_project_selection(project, rig.approval(true));
-    approve.await.unwrap();
-    let gate = rig.kernel.sessions.starting_gate();
-    let (starting, resume) = gate.arm(rig.id);
-    let edit = async {
-        starting.await.unwrap();
-        let (ready, publish) = gate.arm(rig.id);
-        resume.send(()).unwrap();
-        ready.await.unwrap();
-        let plugin = fleet_plugins::BUILTIN_PLUGIN_NAME;
-        rig.change(json!({"enable":[plugin]})).await;
-        let events = rig.kernel.bus().subscribe(Filter::default(), None);
-        publish.send(()).unwrap();
-        events.unwrap()
-    };
-    let create = rig.create(kind, PermissionMode::FullAccess, Some(worktree));
-    let ((), events) = tokio::join!(Box::pin(create), Box::pin(edit));
-    let saved = rig.record().await;
-    let stamp = &saved.selection.extensions[0].stamp;
-    assert_eq!(stamp.inherited_from, Some(project));
-    assert_eq!(pending(events, &saved), [true]);
-    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

@@ -61,11 +61,10 @@ pub(super) enum List {
     /// `get_usage_resume`.
     UsageResume,
     Approvals,
-    SessionPlugins,
 }
 
 impl List {
-    const COUNT: usize = 13;
+    const COUNT: usize = 12;
 
     const fn index(self) -> usize {
         match self {
@@ -81,7 +80,6 @@ impl List {
             Self::Scheduled => 9,
             Self::UsageResume => 10,
             Self::Approvals => 11,
-            Self::SessionPlugins => 12,
         }
     }
 

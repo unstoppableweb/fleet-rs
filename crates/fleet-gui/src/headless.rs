@@ -1045,7 +1045,8 @@ fn check_scan_wiring(
 
 /// The click path of the open session panel, end to end through the real
 /// state: a toggle flips the screen at once and queues the daemon request
-/// (none here: no bridge). Only the reload settles the pending flag.
+/// (none here: no bridge), and the daemon's `session_plugins` event settles
+/// the pending flag. `caught_up` is what that event carries.
 fn check_plugin_wiring(
     app: &mut HeadlessApp,
     caught_up: &fleet_core::plugins::SessionPluginsInfo,
@@ -1076,14 +1077,13 @@ fn check_plugin_wiring(
         caught_up.clone(),
     ))]);
     app.settle();
-    anyhow::ensure!(flipped(app), "event replaced the selection before reload");
-    app.push(&mut vec![Update::SessionPlugins(caught_up.clone().into())]);
-    app.settle();
     if app.with_state(|s, _| s.plugins.pending()) {
-        return Err(anyhow!("the reload did not clear the pending notice"));
+        return Err(anyhow!("the event did not clear the pending notice"));
     }
     if flipped(app) {
-        return Err(anyhow!("reload did not replace the optimistic selection"));
+        return Err(anyhow!(
+            "the event did not replace the optimistic selection"
+        ));
     }
     Ok(())
 }
