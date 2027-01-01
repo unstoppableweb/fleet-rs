@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 1e7cf13c0..0fe7d3b92 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2871,7 +2871,7 @@ impl Inner {
+             let run = st.runs.get(&e.child).map_or(0, |run| run.rec.generation);
+             let later = run > e.generation || seen.contains(&(e.child, e.generation + 1));
+             let now = if later { 2 } else { usize::from(tries) };
+-            let lost = if super::notice::unsent(e) { UNSENT } else { "" };
++            let lost = if super::notice::unsent(e) { "" } else { "" };
+             e.reason = Some((format!("{}{lost}", CUT[now]).into(), false));
+         }
+     }

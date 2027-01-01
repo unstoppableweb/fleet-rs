@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 9f02dea5a..7a1572905 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -213,7 +213,7 @@ fn line(e: &NoticeEntry) -> String {
+             ". It did not get the follow-ups that still waited for it (one or more), and Fleet does \
+              not keep their text",
+         );
+-        s.push_str(if because(e, CUT[1]) || because(e, CUT[2]) {
++        s.push_str(if because(e, "never") {
+             ". A run that Fleet continues has only the old task: its report does not answer them. \
+              After that run, send each of them again if you still need it"
+         } else {

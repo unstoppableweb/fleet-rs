@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 8b192c2af..4898a4b6d 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -484,7 +484,11 @@ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+                          AND child.data ->> '$.interrupted.continued' IS NOT 1))), '_left', '')
+              || iif(EXISTS (
+                  SELECT 1 FROM broker_delivery_owner_operations
+-                 WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held'
++                 WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held' AND NOT EXISTS (
++                 SELECT 1 FROM sessions AS child
++                 WHERE child.id = cut.child_id AND (child.state IN ('running', 'awaiting_approval')
++                     OR (child.data ->> '$.interrupted.mid_turn' = 1
++                         AND child.data ->> '$.interrupted.continued' IS NOT 1)))
+              ), '_unsent', ''))
+          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
+            AND data ->> '$.results[#-1].reason' IN
