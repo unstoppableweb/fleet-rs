@@ -729,7 +729,6 @@ pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|d| within(path, d))
 }
 
-#[cfg_attr(not(windows), expect(clippy::unused_async, reason = "win"))]
 pub(super) async fn inside_any_async(p: &Path, d: &[PathBuf]) -> bool {
     #[cfg(windows)]
     {
