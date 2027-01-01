@@ -147,6 +147,9 @@ enum Refusal {
     /// symlink, or a directory renamed in its place).
     #[error("{} is not the canonical path of that checkout", .0.display())]
     NotCanonical(PathBuf),
+    #[cfg(windows)]
+    #[error("{} does not resolve on a local drive", .0.display())]
+    NonLocal(PathBuf),
     /// The checkout, or the repository it names, is inside fleet's own data
     /// directory.
     #[error("{} is inside fleet's own data directory", .0.display())]
@@ -157,6 +160,15 @@ enum Refusal {
     /// Another tracked worktree already holds that git state.
     #[error("worktree {0} already tracks that git state")]
     Taken(WorktreeId),
+}
+
+async fn check_canonical(p: &Path) -> Result<(), Refusal> {
+    match crate::projects::canonicalize_path(p).await {
+        Ok(c) if c == p => Ok(()),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Refusal::NonLocal(p.into())),
+        _ => Err(Refusal::NotCanonical(p.into())),
+    }
 }
 
 /// What the vetting of one project's worktrees needs, looked up once.
@@ -334,8 +346,7 @@ impl Inner {
             return (id, Err(Unresolved::Gone));
         };
         #[cfg(windows)]
-        if !matches!(crate::projects::canonicalize_path(path).await, Ok(c) if c == path) {
-            let e = Unresolved::Refused(Refusal::NotCanonical(path.to_owned()));
+        if let Err(e) = check_canonical(path).await.map_err(Unresolved::Refused) {
             return (id, Err(e));
         }
         let probe = match attach::probe(&self.deps.git, path, Priority::Background).await {
@@ -357,10 +368,7 @@ impl Inner {
         probe: &Probe,
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
-        let canonical = crate::projects::canonicalize_path(path).await.ok();
-        if canonical.as_deref() != Some(path) {
-            return Err(Refusal::NotCanonical(path.to_owned()));
-        }
+        check_canonical(path).await?;
         for inside in [path, probe.common_dir.as_path()] {
             if inside_any(inside, &vetter.fleet_dirs) {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
@@ -1011,22 +1019,30 @@ mod tests {
             admin: ".".into(),
         };
         let bad = kn.worktrees.inner.vet(&vet, &uj, &pr, Some(&old)).await;
+        let loc = kn.worktrees.inner.vet(&vet, &lj, &pr, Some(&old)).await;
         let ok = kn.worktrees.inner.vet(&vet, &canon, &pr, Some(&old)).await;
-        assert!(matches!(bad, Err(Refusal::NotCanonical(_))) && ok.is_ok());
+        assert!(matches!(bad, Err(Refusal::NonLocal(_))) && ok.is_ok());
+        assert!(matches!(loc, Err(Refusal::NotCanonical(_))));
         let (pid, wid) = (vet.project.id, WorktreeId::new());
         let wj = serde_json::json!({"id":wid,"project_id":pid,"slug":"u","branch":"b","base_ref":"main","path":&uj,"state":{"state":"ready"},"created_at":0,"origin":"attached"});
         let wt = serde_json::from_value(wj).unwrap();
         kn.worktrees.inner.state.write().insert(wt, None);
         let vs = HashMap::from([(pid, Arc::new(vet))]);
         let (_, rr) = kn.worktrees.inner.resolve_row(&vs, wid, &uj).await;
-        let refused = matches!(rr, Err(Unresolved::Refused(Refusal::NotCanonical(_))));
+        let (_, lrr) = kn.worktrees.inner.resolve_row(&vs, wid, &lj).await;
+        let refused = matches!(rr, Err(Unresolved::Refused(Refusal::NonLocal(_))));
+        let lref = matches!(lrr, Err(Unresolved::Refused(Refusal::NotCanonical(_))));
         let el = fleet_core::win_fs::ensure_local_drive_letter;
         let nm = |d: &u8| el(*d).is_err_and(|e| e.to_string() == "drive not mounted");
         let drv = (b'M'..=b'Z').rev().find(nm).unwrap();
         let md = PathBuf::from(format!(r"{}:\missing-wt", char::from(drv)));
         let (vj, vt) = (tp.join("v"), crate::win_fs::tests::vol_guid_target(&dir));
         rj(&vj, &vt, &vt).unwrap();
-        assert!(refused && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
+        let vbad = kn.worktrees.inner.vet(&vs[&pid], &vj, &pr, Some(&old));
+        let (_, vrr) = kn.worktrees.inner.resolve_row(&vs, wid, &vj).await;
+        assert!(matches!(vbad.await, Err(Refusal::NonLocal(_))));
+        let vref = matches!(vrr, Err(Unresolved::Refused(Refusal::NonLocal(_))));
+        assert!(refused && lref && vref && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
         assert!(stale((lj.clone(), old.clone())).is_none() && !checkout_gone(lj));
         assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && checkout_gone(vj));
         assert_eq!(stale((tp.join("gone"), old.clone())), Some(Stale::Gone));
