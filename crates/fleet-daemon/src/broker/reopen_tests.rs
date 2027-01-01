@@ -15974,6 +15974,40 @@ async fn cutover_start_failure_before_the_queued_answer_tells_the_parent() {
     .unwrap();
 }
 
+/// The start of a queued delegate fails when its session is open. The parent reads one report with
+/// that failure, also when the broker handles the end of the session before the launch task goes on.
+/// Until then a reopen waits, as for each run that settles.
+#[tokio::test]
+async fn cutover_failed_start_of_a_queued_delegate_is_reported_once() {
+    for end_first in [true, false] {
+        let mut limits = quiet();
+        limits.max_tree_concurrency = 1;
+        let rig = Rig::with(limits).await;
+        enable_cutover(&rig).await;
+        let (root, inner) = (rig.root().await, rig.inner());
+        let holder = rig.long_delegate(root).await;
+        let args = json!({"agent": LONG, "prompt": "never starts"});
+        let out = rig.tool(root, "fleet_delegate", args).await;
+        let child: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
+        crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+        // While the stop has no answer, the launch task waits.
+        let (_closed, answer) = rig.kernel.sessions.mailbox_closed_gate().arm(child);
+        let gates = [&inner.gates.end, &inner.gates.ended];
+        let (read, next) = gates[usize::from(end_first)].arm(child);
+        rig.finish(root, holder).await;
+        mail_step("the broker has the end", read).await.unwrap();
+        let settles = inner.state.lock().runs[&child].settling;
+        assert!(settles, "a reopen does not wait for the launch task");
+        answer.send(()).unwrap();
+        let report = async || (rig.queued(root) == [holder, child]).then_some(());
+        wait_for("one report", report).await;
+        next.send(()).unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Failed, "{end:?}");
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// Harness fails after the child session row exists: one notice at once, agent gets nothing.
 #[tokio::test]
 async fn cutover_open_failure_after_session_row_tells_merged_followup_sender_once() {

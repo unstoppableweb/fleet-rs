@@ -11193,12 +11193,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     turn, or the end of a run. Then a run keeps its slot, or an end that never comes,
     and its chat can refuse messages. So each five minutes Fleet looks at all runs
     (`look_at_runs`). A look reads only the memory, starts nothing and writes nothing.
-    A run is **stuck** if it holds a slot, an end that is written (`settling`) or an end
-    of its session (`pending_end`), or is first in line with a free slot, and nothing
-    works on it (`Inner::stuck`). At the third equal look, 10 to 15 minutes after it got
-    stuck, Fleet asks the store and acts one time. Another state, or an event of its
-    session, starts the count again. The look counts looks and not time, so a sleep of
-    the computer ends nothing.
+    A run is **stuck** if it holds a slot, an end that is written or that the launch task
+    still has to write (`settling`) or an end of its session (`pending_end`), or is first
+    in line with a free slot, and nothing works on it (`Inner::stuck`). At the third equal
+    look, 10 to 15 minutes after it got stuck, Fleet asks the store and acts one time.
+    Another state, or an event of its session, starts the count again. The look counts
+    looks and not time, so a sleep of the computer ends nothing.
 
     The state decides, not the phase, and not the way that led to it. This is work:
 
@@ -11664,7 +11664,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     one that waited with no turn of its own (the report alone can say
     `daemon_restarted_not_started` or `daemon_restarted_left`, and it can add the end
     `_unsent` to each of these words but `_not_started`, see below); a child
-    that could not start `launch_failed: …`. While Fleet stops, `launch_failed` is
+    that could not start `launch_failed: …`. If its session ends because of that failure
+    and the store proves that the delegate never got an input, the launch task ends the run
+    with its error. Until then the run counts as settling (`Inner::left`), and a reopen
+    waits for it. A parent whose call is over then gets one report with that reason. While
+    Fleet stops, `launch_failed` is
     no reason for the end of a session: a delegate whose first input was accepted settles
     `daemon_restarted`, and one without it stays open for the next start (see
     "Before the first task"). The stopper's own parent is not sent a notice,
