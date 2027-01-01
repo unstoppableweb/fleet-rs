@@ -251,7 +251,7 @@ impl Actor {
         }
         if refused || unknown {
             Box::pin(self.tell_unheard(turn, refused)).await;
-        } else if verdict == super::StartVerdict::Taken {
+        } else if accepted.is_some() || verdict == super::StartVerdict::Taken {
             self.unheard = None;
         }
     }

@@ -5382,7 +5382,9 @@ impl Actor {
             }
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown || held_unknown {
-                if !mail_unknown && !held_unknown {
+                // A start for a report gets a stored notice (`tell_unheard`). No mail rides in it.
+                let reports = |s: &SentSource| matches!(s.source, MessageSource::Delegate { .. });
+                if !mail_unknown && !held_unknown && !given.meta.source().is_some_and(reports) {
                     self.emitter.emit(EventKind::Notice {
                         notice: Notice {
                             severity: Severity::Warning,
