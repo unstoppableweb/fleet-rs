@@ -404,6 +404,7 @@ for a follow-up that was dropped.
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
+If a delegate was `starting` and you hear nothing for some minutes, look once with `fleet_delegates`.
 So does the line about a stop that did not succeed (see `fleet_delegate_stop`).
 So does a line about a delegate whose command has very many programs while little
 memory is available. Fleet does not stop that command. This line does not resume a
@@ -429,8 +430,8 @@ do not stop it again, do not wait for it, and look at its files before you start
 With `tree`, `run_open` is only about `delegate`, not about those below it. A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable.
-If the delegate waits for a live session or still starts, the answer comes at once, and its `note` says
-that the stop is requested. Then look in `fleet_delegates` at `status` and `session_state` (if there is
+If a new delegate waits for a live session or its session still starts, the answer comes at once, and its
+`note` says that the stop is requested. Then look in `fleet_delegates` at `status` and `session_state` (if there is
 one) of the delegate, and with `under` at those below it. Until all of them are `stopped`, a program can
 still run: start the next delegate in a new worktree, check the files of the old one, or ask the person.
 The agent that started the delegate can also get one line: "The request to stop delegate <id> did not

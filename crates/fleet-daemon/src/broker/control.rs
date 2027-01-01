@@ -1147,7 +1147,7 @@ impl Inner {
                 "stopped": true,
                 "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
                 "was_queued": waiting,
-                "note": format!("It is still starting, and its stop is requested. {CAN_RUN}"),
+                "note": format!("Its start is not over yet, and its stop is requested. {CAN_RUN}"),
                 "unsent_followups": unsent().await,
             }));
         }
