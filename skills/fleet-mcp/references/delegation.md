@@ -7,9 +7,16 @@ surfaces, including `fleet_sessions` and `fleet_session_usage`.
 Claude shows session tools as `mcp__fleet__fleet_delegate` and so on.
 Use the bare name in the tool call.
 
-With `ext-host`, a full-access Claude session can also list `mcp__fleet__ext_probe__read` at open.
-Call `ext_probe__read` with `{}` to read zero. Fleet checks approval on each call.
-After a mode reduction, new lists omit the probe until a fresh process starts with full access.
+With `ext-host`, a full-access Claude session can also list approved extension tools at open.
+One `declared` approval for the checklist covers its tools and the session panel.
+
+- Call `ext_checklist__add` with `{"text":"Check the build"}` to add an item to the session's saved list.
+- Call `ext_checklist__list` with `{}` to read open items and the last 20 finished items.
+  The person can press Done in the panel. Check the list if an add has no clear result.
+- Call `ext_probe__read` with `{}` to read zero. The probe's data is temporary.
+
+Fleet checks approval on each call.
+After a mode reduction, new lists omit these tools until a fresh process starts with full access.
 After approval, withdrawal or an update, Fleet refreshes the list before the next ordinary turn.
 Background work or active delegates can delay the restart. A visible name does not give access.
 A pending or withdrawn approval does not permit a call. Do not repeat a call that may have run.

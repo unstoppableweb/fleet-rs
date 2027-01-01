@@ -33,6 +33,8 @@ const REFUSED: ExtensionOutcome = ExtensionOutcome::Refused {
 };
 
 const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7cb107e19526";
+const CHECKLIST_ROOT: &str = "39ce584fe740b7e1754fe5a9709cceac4b12866696a9233a9c09c88df432904a";
+const PINS: [(&str, &str); 2] = [("probe", PROBE_ROOT), (state::CHECKLIST, CHECKLIST_ROOT)];
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -439,7 +441,7 @@ impl Kernel {
     }
 
     pub(crate) fn pinned(approval: &ExtensionConsent) -> bool {
-        approval.id == "probe" && approval.digest == PROBE_ROOT
+        PINS.contains(&(approval.id.as_str(), approval.digest.as_str()))
     }
 
     async fn admit_package(

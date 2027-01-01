@@ -55,7 +55,7 @@ impl Kernel {
     ) -> Outcome {
         let list = matches!(request.action, Action::List);
         let (name, tool, args) = match request.action {
-            Action::List => ("probe".into(), None, json!({})),
+            Action::List => (String::new(), None, json!({})),
             Action::Panel { ref extension, .. } | Action::Press { ref extension, .. } => {
                 if !ctx.is_direct_person()
                     || !ctx.direct_proof
@@ -100,16 +100,17 @@ impl Kernel {
             outside_input_refusal: tool.as_ref().map(|_| Arc::clone(&reason)),
             ..ctx.clone()
         };
-        let read = match target {
-            Err(outcome) => return outcome,
-            Ok(_) if name != "probe" => Err(REFUSED),
-            Ok(target) => self
-                .admit_package(ctx, target, &name, tool, &args, Self::pinned)
+        let mut read = async |id: &str, tool| {
+            let target = *target.as_ref().map_err(Clone::clone)?;
+            if !super::PINS.iter().any(|pin| pin.0 == id) {
+                return Err(REFUSED);
+            }
+            self.admit_package(ctx, target, id, tool, &args, Self::pinned)
                 .await
                 .inspect(|package| {
                     audit.target = Some(target);
                     audit.scope = match package {
-                        Package::Absent => None,
+                        Package::Absent => audit.scope.take(),
                         Package::Tools(_, scope) => Some(scope.clone()),
                         Package::Call(call) => Some(call.scope.clone()),
                     };
@@ -124,17 +125,24 @@ impl Kernel {
                     (ErrorCode::ResourceExhausted, Some(UnsentCause::Busy)) => Outcome::SessionBusy,
                     (ErrorCode::ResourceExhausted, _) => Outcome::Busy,
                     _ => Outcome::Unavailable,
-                }),
+                })
         };
-        let mut outcome = match read {
+        if list {
+            let mut extensions = Vec::new();
+            for (id, _) in super::PINS {
+                match read(id, None).await {
+                    Ok(Package::Tools(..)) => extensions.push(id.to_owned()),
+                    Ok(_) => (),
+                    Err(error) => return error,
+                }
+            }
+            return Outcome::Extensions {
+                temporary: extensions != [super::state::CHECKLIST],
+                extensions,
+            };
+        }
+        let mut outcome = match read(&name, tool).await {
             Err(outcome) => outcome,
-            Ok(package) if list => Outcome::Extensions {
-                extensions: matches!(package, Package::Tools(..))
-                    .then_some(name)
-                    .into_iter()
-                    .collect(),
-                temporary,
-            },
             Ok(Package::Absent) => REFUSED,
             Ok(Package::Tools(tools, _)) => Outcome::Tools {
                 tools: tools

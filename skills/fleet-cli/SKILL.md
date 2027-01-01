@@ -377,14 +377,19 @@ The local socket offers `run_extension` with `ext-host` on Linux and macOS.
 Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
-Only the probe is available now. Its data is temporary. A store can reopen empty.
-Claude can also list `mcp__fleet__ext_probe__read` when a full-access session opens.
-After a mode reduction, new lists omit the probe until a fresh process starts with full access.
+The probe can reopen empty. Fleet saves the checklist for each session.
+One `declared` approval for the checklist covers its tools and the session panel.
+Claude can list `mcp__fleet__ext_probe__read`, `mcp__fleet__ext_checklist__add`
+and `mcp__fleet__ext_checklist__list` when a full-access session opens.
+After a mode reduction, new lists omit these tools until a fresh process starts with full access.
 Fleet can continue an interrupted turn before it refreshes the list for the next ordinary turn.
 Background work or active delegates can delay the restart.
 A withdrawal blocks calls immediately, even if the name stays visible.
 
 - `fleet run ext` lists approved extension IDs. An empty list is a success.
+- `fleet run ext checklist add '{"text":"Check the build"}'` adds an open item.
+- `fleet run ext checklist list '{}'` shows open items and the last 20 finished items.
+  The person can press Done in the session panel.
 - `fleet run ext probe` lists tool names, descriptions and input schemas.
 - `fleet run ext probe read '{}'` calls one tool. Supply one JSON object
   of at most 1 MiB. Use `-` for stdin. Escaping can make the request too large.
@@ -396,6 +401,7 @@ A withdrawal blocks calls immediately, even if the name stays visible.
 
 Read results on stdout. With `--json`, the object contains `extensions`,
 `tools`, or `text` and `is_error`. The probe has `temporary: true`.
+An empty list of IDs or a list that includes the probe also has `temporary: true`.
 For a saved list, `temporary: false` means Fleet saves changes before success.
 An unreadable list stops the call (exit `3`). A failed save keeps the previous
 list (exit `1`). The limits are 1 MiB per list and 128 KiB per part.

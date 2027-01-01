@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{Fleet, run_scripted_cli, run_with_contract_daemon, run_with_scripted_daemon};
 
-const WARNING: &str = "Extension data is temporary. A store can reopen empty.";
+const WARNING: &str = "Probe data is temporary. Its store can reopen empty.";
 const INVALID: &str = "Supply a tool and a JSON object or -.";
 const UNAVAILABLE: &str = "Extension unavailable. The tool did not run.";
 const UNKNOWN: &str = "The tool may have run. Do not repeat the call.";
@@ -238,7 +238,7 @@ async fn person_can_call_help_with_escaped_stdin() {
 }
 
 #[tokio::test]
-async fn checklist_notice_says_that_saving_is_not_available() {
+async fn checklist_result_keeps_the_saved_status() {
     let action = json!({"kind":"call","extension":"checklist","tool":"add","arguments":{}});
     let answer = json!({"kind":"result","text":"saved","is_error":false,"temporary":false});
     let output = run_scripted_cli(
@@ -253,7 +253,7 @@ async fn checklist_notice_says_that_saving_is_not_available() {
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stderr).unwrap(),
-        json!({"code":0,"message":"This version of Fleet cannot run the checklist or save a list."})
+        json!({"code":0,"message":WARNING})
     );
 }
 

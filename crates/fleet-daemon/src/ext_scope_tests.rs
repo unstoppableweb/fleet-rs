@@ -2283,10 +2283,17 @@ async fn native_requires_the_pinned_root_even_after_approval() {
 }
 
 async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
-    let path = rig.dir.path().join("probe");
+    install_example(rig, "probe").await
+}
+
+async fn install_example(rig: &Fixture, name: &str) -> PluginEntry {
+    let path = rig.dir.path().join(name);
     let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions").join(name);
     fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+    if name == "checklist" {
+        fs::copy(source.join(".gitattributes"), path.join(".gitattributes")).unwrap();
+    }
     for file in [
         ".claude-plugin/plugin.json",
         "fleet-extension.toml",
@@ -2702,7 +2709,7 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
 }
 
 #[tokio::test]
-async fn admission_refuses_an_approved_package_other_than_the_probe() {
+async fn admission_refuses_an_approved_unpinned_package() {
     let rig = approved().await;
     let target = rig.kernel.extension_target(&rig.ctx(), None).await.unwrap();
     let other = rig
@@ -2710,6 +2717,41 @@ async fn admission_refuses_an_approved_package_other_than_the_probe() {
         .admit_extension(&rig.ctx(), target, "notes", "add", &json!({}))
         .await;
     assert!(refused(other));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn checklist_pin_requires_one_current_approval_for_tools_and_panel() {
+    let rig = approved().await;
+    let entry = install_example(&rig, "checklist").await;
+    rig.change(json!({"enable":["checklist"]})).await;
+    rig.native_worker();
+    let list = || ExtensionAction::Call {
+        extension: "checklist".into(),
+        tool: "list".into(),
+        arguments: Default::default(),
+    };
+    let denied = async || {
+        assert_eq!(rig.run(&rig.ctx(), list()).await, REFUSED);
+        assert_eq!(rig.run(&person(), panel()).await, REFUSED);
+        let host = rig.reopen_host().await;
+        assert!(!host.tools().iter().any(|tool| tool.name.starts_with("ext_checklist__")));
+    };
+    denied().await;
+    rig.enable(&entry).await;
+    assert!(matches!(rig.run(&rig.ctx(), list()).await, ExtensionOutcome::Result { is_error: false, .. }));
+    assert!(matches!(rig.run(&person(), panel()).await, ExtensionOutcome::Panel { .. }));
+    let host = rig.reopen_host().await;
+    for name in ["ext_checklist__add", "ext_checklist__list"] {
+        assert!(host.tools().iter().any(|tool| tool.name == name));
+    }
+    fs::write(rig.dir.path().join("checklist/extra.txt"), "changed").unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.update("checklist").await.unwrap();
+    let changed = plugins.get("checklist").await.unwrap();
+    assert_ne!(entry.root, changed.root);
+    rig.enable(&changed).await;
+    denied().await;
     rig.kernel.shutdown().await;
 }
 

@@ -53,7 +53,7 @@ fn tool_output(result: Result<Value, ToolError>) -> ToolOutput {
 
 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
 mod native {
-    use fleet_core::plugins::ExtensionOperation;
+    use fleet_core::plugins::{ExtensionConsent, ExtensionOperation};
     use fleet_protocol::request::{ExtensionAction, RunExtension};
     use fleet_protocol::response::ExtensionOutcome;
     use sha2::{Digest, Sha256};
@@ -73,14 +73,17 @@ mod native {
     }
 
     impl crate::Deps {
-        pub(crate) fn probe_fingerprint(
-            approval: &fleet_core::plugins::ExtensionConsent,
-        ) -> Option<[u8; 32]> {
+        fn tool_key(approval: &ExtensionConsent) -> Option<[u8; 32]> {
             if !crate::Kernel::pinned(approval) || !approval.allows(ExtensionOperation::Tool) {
                 return None;
             }
             let key = (&approval.digest, &approval.grants, approval.mode.as_str());
             Some(Sha256::digest(serde_json::to_vec(&key).ok()?).into())
+        }
+
+        pub(crate) fn extension_key(approvals: &[ExtensionConsent]) -> Option<[u8; 32]> {
+            let keys: Vec<_> = approvals.iter().filter_map(Self::tool_key).collect();
+            (!keys.is_empty()).then(|| Sha256::digest(keys.as_flattened()).into())
         }
 
         pub(crate) async fn extension_host(
@@ -96,30 +99,18 @@ mod native {
                 .await
                 .ok()??
                 .selection;
-            let approval = selection.consent("probe")?;
-            if !selection.is_enabled("probe") {
-                return None;
+            let mut tools = Vec::new();
+            let mut approved = Vec::new();
+            for approval in &selection.extensions {
+                if selection.is_enabled(&approval.id)
+                    && Self::tool_key(approval).is_some()
+                    && let Some(defs) = self.verified_tools(approval).await
+                {
+                    tools.extend(defs);
+                    approved.push(approval.clone());
+                }
             }
-            let fingerprint = Self::probe_fingerprint(approval)?;
-            let entry = self.plugins.get("probe").await.ok()?;
-            if !approval.matches(&entry) {
-                return None;
-            }
-            let plugin = crate::plugins::plugin_ref(&entry).ok()?;
-            let grants = approval.grants.clone();
-            let store = self.plugins.store().clone();
-            let tools = tokio::task::spawn_blocking(move || {
-                store.extension_tools(&plugin, "probe", &grants)
-            })
-            .await
-            .ok()??
-            .into_iter()
-            .map(|tool| ToolDef {
-                name: format!("ext_probe__{}", tool.name).into(),
-                description: tool.description,
-                input_schema: Value::Object(tool.input_schema),
-            })
-            .collect();
+            let fingerprint = Self::extension_key(&approved)?;
             let host = Arc::new(Host {
                 base: Arc::clone(base),
                 kernel: self.extension_kernel.get()?.clone(),
@@ -128,6 +119,30 @@ mod native {
                 tools,
             });
             Some((host, fingerprint))
+        }
+
+        async fn verified_tools(&self, approval: &ExtensionConsent) -> Option<Vec<ToolDef>> {
+            let extension = approval.id.clone();
+            let entry = self.plugins.get(&extension).await.ok()?;
+            if !approval.matches(&entry) {
+                return None;
+            }
+            let plugin = crate::plugins::plugin_ref(&entry).ok()?;
+            let grants = approval.grants.clone();
+            let store = self.plugins.store().clone();
+            let tools = tokio::task::spawn_blocking(move || {
+                store.extension_tools(&plugin, &extension, &grants)
+            })
+            .await
+            .ok()??
+            .into_iter()
+            .map(|tool| ToolDef {
+                name: format!("ext_{}__{}", approval.id, tool.name).into(),
+                description: tool.description,
+                input_schema: Value::Object(tool.input_schema),
+            })
+            .collect();
+            Some(tools)
         }
     }
 
@@ -143,7 +158,8 @@ mod native {
 
         async fn call(&self, call: ToolCallCtx, name: &str, args: Value) -> ToolOutput {
             let bare = name.strip_prefix("mcp__fleet__").unwrap_or(name);
-            let Some(tool) = bare.strip_prefix("ext_probe__") else {
+            let parts = bare.strip_prefix("ext_").and_then(|id| id.split_once("__"));
+            let Some((extension, tool)) = parts else {
                 return self.base.call(call, name, args).await;
             };
             let Value::Object(arguments) = args else {
@@ -159,7 +175,7 @@ mod native {
             let request = RunExtension {
                 session: None,
                 action: ExtensionAction::Call {
-                    extension: "probe".into(),
+                    extension: extension.into(),
                     tool: tool.into(),
                     arguments,
                 },
