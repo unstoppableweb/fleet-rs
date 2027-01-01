@@ -12704,8 +12704,9 @@ Claude includes the listed approval's digest, grants and mode in the plugin
 fingerprint. A pending project copy has the same fingerprint when it becomes
 ready. Other sessions keep the original fingerprint. A change to the listed
 approval requires a restart before the next ordinary turn. If only the probe
-needs a refresh during restart recovery, Fleet posts a notice and continues
-the interrupted turn with the existing list. Background work or a
+approval changes during restart recovery, Fleet continues the interrupted
+turn with the existing list. Fleet posts a notice only if it detects the
+change during turn preparation. Background work or a
 delegate pin on the root session defers its restart. A delegate does not
 get this pin for its own children. The running agent keeps the old list.
 After a restart, the panel can show “applies at the next turn” until it

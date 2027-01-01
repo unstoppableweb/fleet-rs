@@ -793,10 +793,7 @@ async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
     rig.kernel.shutdown().await;
 }
 
-#[tokio::test]
-async fn an_unrelated_change_keeps_the_store() {
-    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
-    let first = rig.scope().await;
+async fn enable_docs(rig: &Fixture) {
     let servers = &rig.kernel.deps.mcp_servers;
     let config = from_value(json!({
         "name":"docs", "source":{"kind":"user"}, "auth":{"kind":"none"},
@@ -805,6 +802,14 @@ async fn an_unrelated_change_keeps_the_store() {
     .unwrap();
     servers.put(config, None).await.unwrap();
     rig.change(json!({"enable_mcp":["docs"]})).await;
+}
+
+#[tokio::test]
+async fn an_unrelated_change_keeps_the_store() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let first = rig.scope().await;
+    enable_docs(&rig).await;
+    let servers = &rig.kernel.deps.mcp_servers;
     servers.remove("docs".parse().unwrap()).await.unwrap();
     let path = rig.dir.path().join("another");
     fs::create_dir_all(path.join(".claude-plugin")).unwrap();
@@ -1789,19 +1794,29 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     rig.kernel.shutdown().await;
 }
 
+enum ExtraChange {
+    Plugin,
+    ManagedServer,
+}
+
 #[tokio::test]
 async fn native_recovery_defers_only_a_probe_change() {
-    for (early, mixed) in [(true, false), (false, false), (true, true)] {
+    for (early, extra) in [
+        (true, None),
+        (false, None),
+        (true, Some(ExtraChange::Plugin)),
+        (true, Some(ExtraChange::ManagedServer)),
+    ] {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            Box::pin(recover_probe(early, mixed)),
+            Box::pin(recover_probe(early, extra)),
         )
         .await
         .unwrap();
     }
 }
 
-async fn recover_probe(early: bool, mixed: bool) {
+async fn recover_probe(early: bool, extra: Option<ExtraChange>) {
     use fleet_core::event::ItemBody;
     use fleet_core::model::{Interruption, InterruptionCause};
     use fleet_protocol::page::PageRequest;
@@ -1826,6 +1841,7 @@ async fn recover_probe(early: bool, mixed: bool) {
     }));
     store.write(WriteCmd::UpsertSession(row)).await.unwrap();
     let (ready, resume) = sessions.reopen_opened_pause().arm(id);
+    let mixed = extra.is_some();
     let checked = (!early).then(|| sessions.turn_checks_pause().arm(id));
     let change = async {
         ready.await.unwrap();
@@ -1840,8 +1856,10 @@ async fn recover_probe(early: bool, mixed: bool) {
             resume
         };
         rig.remove_probe().await;
-        if mixed {
-            rig.change(json!({"disable":["notes"]})).await;
+        match extra {
+            Some(ExtraChange::Plugin) => rig.change(json!({"disable":["notes"]})).await,
+            Some(ExtraChange::ManagedServer) => enable_docs(&rig).await,
+            None => {}
         }
         resume.send(()).unwrap();
         host
