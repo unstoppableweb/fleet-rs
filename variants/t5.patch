@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/kernel.rs b/crates/fleet-daemon/src/kernel.rs
+index cf3ff50e9..2b09d7750 100644
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -250,6 +250,7 @@ async fn recover_broker_delivery(
+     let import = cutover::activate_store(store).await?;
+     cutover::recover_launch_grants(store).await?;
+     cutover::recover_steers(store).await?;
++    cutover::recover_held_followups(store).await?;
+     let now = Timestamp::now();
+     let failed = if let Some(mut gone) = restart_children_gone {
+         // No list names a process that ended before the last Fleet did.
