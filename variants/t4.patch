@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 9f02dea5a..2e40a73dd 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -117,7 +117,7 @@ pub(super) fn restarted(e: &NoticeEntry) -> bool {
+ }
+ 
+ pub(super) fn because(e: &NoticeEntry, word: &str) -> bool {
+-    matches!(&e.reason, Some((reason, _)) if reason.strip_suffix(UNSENT).unwrap_or(reason) == word)
++    matches!(&e.reason, Some((reason, _)) if reason == word)
+ }
+ 
+ /// Whether the restart lost a follow-up for the delegate.
