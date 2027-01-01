@@ -1722,6 +1722,10 @@ async fn native_restart_uses_authorized_not_shown_mode() {
 
 #[tokio::test]
 async fn native_next_turn_tracks_approval_and_withdrawal() {
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    use futures::FutureExt;
+
     let rig = Fixture::new(HarnessKind::Claude).await;
     rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
         .await;
@@ -1757,8 +1761,31 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));
     rig.remove_probe().await;
     native_refused(&listed).await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
     unlisted(&rig.turn("withdrawn").await).await;
-    assert_eq!(*rig.driver.fingerprint.lock(), before);
+    let mut notices = Vec::new();
+    while let Some(Some(delivery)) = events.next().now_or_never() {
+        if matches!(delivery, crate::bus::Delivery::Lagged) {
+            break;
+        }
+        if let crate::bus::Delivery::Event(entry) = delivery
+            && let EventBody::Session { event, .. } = entry.body.as_ref()
+            && event.session == rig.id
+            && let EventKind::Notice { notice } = &event.kind
+            && notice.code.starts_with("plugin")
+        {
+            notices.push((notice.code.clone(), notice.message.clone()));
+        }
+    }
+    assert_eq!(
+        *rig.driver.fingerprint.lock(),
+        before,
+        "plugin notices: {notices:?}"
+    );
     rig.kernel.shutdown().await;
 }
 
