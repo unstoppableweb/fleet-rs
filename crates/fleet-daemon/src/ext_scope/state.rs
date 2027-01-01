@@ -112,8 +112,10 @@ pub(super) async fn edit(
             let lock = deps.plugins.selection_lock().lock_owned().await;
             let entry = deps.plugins.get(CHECKLIST).await.ok()?;
             let record = deps.plugins.session_selection(target.id).await.ok()??;
-            (record.selection.active_extension(&entry) == Some(&call.scope.approval))
-                .then_some(lock)
+            let current = record.selection.active_extension(&entry)?;
+            let mut approved = call.scope.approval.clone();
+            approved.stamp.seen = current.stamp.seen;
+            (current == &approved).then_some(lock)
         };
         let lock = timeout_at(deadline, check).await.unwrap_or_default();
         Some(lock.ok_or(WorkerError::StateNotSaved)?)

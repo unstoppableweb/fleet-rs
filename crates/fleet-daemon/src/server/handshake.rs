@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use fleet_protocol::handshake::feature::EXTENSION_PANEL_CHANGED;
 use fleet_protocol::{
     Auth, Challenge, ClientMessage, Codec, CodecError, GoodbyeReason, Hello, Manifest, Nonce,
     ProtocolRange, RemoteSecret, ServerCodec, ServerMessage, Welcome, server_token_proof,
@@ -44,6 +45,7 @@ pub(super) struct Accepted {
     pub(super) caller: Caller,
     pub(super) lifecycle_caller: Caller,
     pub(super) direct_proof: bool,
+    pub(super) panel_changes: bool,
     pub(super) tool_credential_generation: Option<u64>,
 }
 
@@ -357,6 +359,19 @@ async fn exchange(
             .features
             .push(fleet_protocol::handshake::feature::EXTENSION_PRESS.into());
     }
+    let direct_proof = direct_proof(person_proof, session_check);
+    let panel_changes = direct_proof
+        && matches!(caller, Caller::Person)
+        && hello.client.kind == fleet_protocol::ClientKind::Gui
+        && hello.understands(EXTENSION_PANEL_CHANGED);
+    if !panel_changes || !manifest.serves_method("run_extension") {
+        manifest
+            .features
+            .retain(|name| name != EXTENSION_PANEL_CHANGED);
+        manifest
+            .events
+            .retain(|name| name != "session_panel_changed");
+    }
     let welcome = ServerMessage::Welcome(Welcome {
         protocol,
         epoch: shared.kernel.bus().epoch(),
@@ -370,7 +385,8 @@ async fn exchange(
         hello,
         protocol,
         codec,
-        direct_proof: direct_proof(person_proof, session_check),
+        direct_proof,
+        panel_changes,
         tool_credential_generation: match session_check {
             Some(ProofCheck::Valid(_, generation)) => Some(generation),
             _ => None,

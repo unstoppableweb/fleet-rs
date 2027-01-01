@@ -342,10 +342,7 @@ async fn serve_inner(
         )
         .is_person();
     let understands = Understands {
-        panel_changes: accepted.direct_proof
-            && matches!(accepted.caller, crate::ctx::Caller::Person)
-            && client.kind == ClientKind::Gui
-            && accepted.hello.understands(feature::EXTENSION_PANEL_CHANGED),
+        panel_changes: accepted.panel_changes,
         shapes: accepted.hello.approval_shapes(),
         queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
         replayed_turn_replies: accepted.hello.understands(feature::REPLAYED_TURN_REPLIES),
