@@ -106,9 +106,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) fn file_url(path: &Path) -> common::TestResult<String> {
-    url::Url::from_file_path(path)
-        .map(String::from)
-        .map_err(|()| path.display().to_string().into())
+    path.to_str()
+        .and_then(fleet_core::file_uri::try_path_to_literal_uri)
+        .ok_or_else(|| path.display().to_string().into())
 }
 
 pub(crate) fn git_arg(arg: &str) -> String {
@@ -166,4 +166,21 @@ pub(crate) async fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+#[test]
+fn test_helpers_handle_spaces_and_unopenable_git_log() -> common::TestResult {
+    let dir = test_tempdir::tempdir()?;
+    let space = dir.path().join("space dir");
+    let got = fleet_core::file_uri::parse_unencoded_local_file_url(&file_url(&space)?);
+    assert_eq!(got.as_deref(), Some(space.as_path()));
+    let gl = common::GitLog::install(dir.path())?;
+    std::fs::remove_file(&gl.log)?;
+    std::fs::create_dir(&gl.log)?;
+    let mut cmd = std::process::Command::new(&gl.wrapper);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let out = cmd.arg("--version").output()?;
+    assert!(!out.status.success() && !out.stderr.is_empty(), "{out:?}");
+    Ok(())
 }

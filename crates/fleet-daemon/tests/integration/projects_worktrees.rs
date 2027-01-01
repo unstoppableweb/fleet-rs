@@ -6426,6 +6426,12 @@ async fn set_source_refuses_disguised_local_paths_and_credentials_without_events
     for url in [
         #[cfg(not(windows))]
         disguised.display().to_string(),
+        #[cfg(windows)]
+        "C:repo@local\\copy.git".into(),
+        #[cfg(windows)]
+        "file:C:/repo.git".into(),
+        #[cfg(windows)]
+        env.paths.home.join("repo@local").display().to_string(),
         "https://name:placeholder@host/repo.git".into(),
         "https://ghp_placeholder@host/repo.git".into(),
         "ssh://git:placeholder@host/repo.git".into(),
