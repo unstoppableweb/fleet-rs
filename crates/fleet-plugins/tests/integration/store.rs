@@ -489,6 +489,8 @@ fn gc_removes_unpinned_old_roots_only() {
 
     // Releasing the pin makes it collectable.
     store.unpin(&kept, "owner").unwrap();
+    assert!(store.base().join("pins").join(kept.id().to_hex()).is_dir());
+    assert_eq!(store.pins(&kept).unwrap(), Vec::<String>::new());
     assert_eq!(store.gc(Duration::ZERO).unwrap().removed, [kept.id()]);
     assert!(store.list().unwrap().is_empty(), "everything collected");
     assert!(
