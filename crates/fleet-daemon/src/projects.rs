@@ -3367,7 +3367,7 @@ fn clone_error(e: &GitError) -> ServiceError {
         }
         GitError::Timeout { .. } => ServiceError::new(ErrorCode::Timeout, e.to_string()),
         GitError::InvalidInput(m) => ServiceError::invalid(m.clone()),
-        other => ServiceError::internal(format!("git: {other}")),
+        other => ServiceError::internal(format!("could not clone the repository: {other}")),
     }
 }
 
