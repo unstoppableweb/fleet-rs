@@ -2972,7 +2972,9 @@ them are additive: no SQL migration, and every new field is absent when unset.
   know decodes as `unknown`. The daemon sets the kind from the verified
   caller, and names the interface from the client kind that the program
   reports in its handshake (its own claim, display only); never from a
-  label or other words of the client.
+  label or other words of the client. The words of an answer that go to the
+  chat (plan feedback, the answer to an async question) get their source in
+  the same way, from the caller that answers.
 - **`label`** is display text that a person-side client gives itself
   (`SendTurn`/`Steer` `source_label`, for example `fleet board`).
   `source::clean_label` folds each whitespace run (line breaks and line or

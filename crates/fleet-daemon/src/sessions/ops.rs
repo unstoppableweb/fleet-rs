@@ -19,8 +19,10 @@ use crate::reach::{CallerAuthority, Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
 use fleet_core::event::{Decision, EventKind, Notice, Provenance, TurnInput};
+use fleet_core::handoff::InputOrigin;
 use fleet_core::model::{HarnessKind, PermissionMode, Session, SessionState};
 use fleet_core::plan::{self, PendingPlan, PlanAnswer};
+use fleet_core::source::SentSource;
 use fleet_core::{RequestId, SessionId, Timestamp, TurnId};
 use fleet_harness::CloseMode;
 use fleet_protocol::StopScope;
@@ -307,6 +309,24 @@ pub(super) fn attempt_pending(attempt: u64, failure: Option<&WaitFailure>) -> Se
 
 /// How long settling a kept plan waits for an open or a close in progress.
 const SETTLE_WAIT: Duration = Duration::from_secs(30);
+
+/// The text of an answer as a message from who gave it: the person's words only when the person
+/// sent them.
+pub(super) fn answer_input(
+    text: String,
+    open: OpenOrigin,
+    source: Option<SentSource>,
+) -> TurnInput {
+    let origin = match open {
+        OpenOrigin::Person | OpenOrigin::Internal => InputOrigin::Person,
+        _ => InputOrigin::Fleet,
+    };
+    let mut input = TurnInput::text(text).from_origin(origin);
+    if let Some(source) = source {
+        input.meta.set_source(source);
+    }
+    input
+}
 
 /// Checks an answer to a proposed plan as the actor does for a live one
 /// (`PendingApproval::vet`): an offered option, with its offered effect;
@@ -1994,15 +2014,18 @@ impl Env {
         }
     }
 
-    /// `by_person`: the person answered (only their plan feedback is their
-    /// words in fleet's send record). The guard of an agent is asked where the
-    /// session takes the answer.
+    /// The source names who answered, for a text that goes to the chat. The
+    /// guard of an agent is asked where the session takes the answer.
     pub(super) async fn respond(
         self: &Arc<Self>,
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        answer: (bool, OpenOrigin, Option<super::resume::AnswerGuard<'_>>),
+        answer: (
+            Option<SentSource>,
+            OpenOrigin,
+            Option<super::resume::AnswerGuard<'_>>,
+        ),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
         let kept = row.pending_plan.filter(|p| p.request == request);
@@ -2066,14 +2089,14 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        (by_person, origin, guard): (bool, OpenOrigin, Option<SendGuard>),
+        (source, origin, guard): (Option<SentSource>, OpenOrigin, Option<SendGuard>),
     ) -> ServiceResult<()> {
         let recorded = self
             .live_command(id, "respond to an approval", None, |reply| {
                 Command::Respond(Box::new(RespondCmd {
                     request,
                     decision,
-                    by_person,
+                    source,
                     origin,
                     guard,
                     reply,
@@ -2273,7 +2296,11 @@ impl Env {
         request: RequestId,
         decision: Decision,
         saw_record: bool,
-        (by_person, origin, guard): (bool, OpenOrigin, Option<super::resume::AnswerGuard<'_>>),
+        (source, origin, guard): (
+            Option<SentSource>,
+            OpenOrigin,
+            Option<super::resume::AnswerGuard<'_>>,
+        ),
     ) -> ServiceResult<()> {
         let (guard, authority) = guard.unzip();
         let decision = vet_plan_answer(decision)?;
@@ -2302,7 +2329,7 @@ impl Env {
                 .await?;
                 // A pooled agent restarts once more, in the mode it
                 // implements in (see `respond_live`).
-                self.respond_live(id, request, decision, (by_person, origin, guard))
+                self.respond_live(id, request, decision, (source, origin, guard))
                     .await
             }
             // Feedback is the person's message: sent like any (it resumes the
@@ -2318,15 +2345,9 @@ impl Env {
                 if saw_record {
                     self.drop_kept_implement(id, request).await?;
                 }
-                // The person's words only when the person sent them.
-                let input_origin = if by_person {
-                    fleet_core::handoff::InputOrigin::Person
-                } else {
-                    fleet_core::handoff::InputOrigin::Fleet
-                };
                 Box::pin(self.send_turn_inner(
                     id,
-                    TurnInput::text(text).from_origin(input_origin),
+                    answer_input(text, origin, source),
                     Provenance::Human,
                     OpenRequest::new(
                         &Wait::Until(Instant::now() + RESUME_TO_ANSWER),

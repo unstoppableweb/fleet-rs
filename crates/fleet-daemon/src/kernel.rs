@@ -2829,7 +2829,7 @@ impl Kernel {
                 let guard = (guard, (&self.reach, &auth, &ctx.caller));
                 let guard = matches!(ctx.caller, Caller::Session(_)).then_some(guard);
                 self.sessions
-                    .respond_from(session, request, decision, (&ctx.caller, guard))
+                    .respond_from(session, request, decision, (ctx, guard))
                     .await
                     .map(|()| S::Ok)
             }
