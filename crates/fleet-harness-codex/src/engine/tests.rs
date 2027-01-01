@@ -24,20 +24,20 @@ pub(crate) struct Replay {
 }
 
 /// A Codex that sends no `clientId`: its first message of the turn is the one that shows since the
-/// start, and the next one is another.
+/// start. The next one is another, and so is a late one of an earlier turn.
 #[test]
 fn an_unnamed_message_is_the_start_that_shows_already() {
     let (mut replay, start) = (Replay::new(true, &[]), ItemId::new());
-    let body = json!({"type": "message", "role": "user", "content": []});
-    let item = serde_json::from_value(json!({"id": start, "body": body}));
+    let (turn, body) = (replay.fleet_turn, json!({"type": "reasoning", "text": ""}));
+    let item = serde_json::from_value(json!({"id": start, "turn": turn, "body": body}));
     replay.shared.lock().start_item = item.unwrap();
-    replay.accept_turn(replay.fleet_turn, "turn");
-    for id in ["first", "second"] {
-        let params = json!({"turnId": "turn", "item": {"type": "userMessage", "id": id}});
-        replay.feed(&json!({"method": "item/completed", "params": params}));
+    replay.accept_turn(turn, "turn");
+    for (of, id) in [(TurnId::new(), "late"), (turn, "first"), (turn, "second")] {
+        let item = serde_json::from_value(json!({"type": "userMessage", "id": id})).unwrap();
+        (replay.engine.norm).item_completed(Some(of), &item, &mut replay.events);
     }
-    let same = [1, 2, 3].map(|n| json!(replay.events[n])["item"]["id"] == json!(start));
-    assert_eq!(same, [true, true, false]);
+    let same = [1, 2, 3, 4].map(|n| json!(replay.events[n])["item"]["id"] == json!(start));
+    assert_eq!(same, [true, false, true, false]);
 }
 
 #[test]

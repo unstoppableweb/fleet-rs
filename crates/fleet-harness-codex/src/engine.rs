@@ -1299,7 +1299,7 @@ impl Engine {
         // Codex can compact for minutes before it sends this message back. It proves nothing:
         // only the one that comes back does (`prove_echo`).
         if let Some(item) = self.shared.lock().start_item.take() {
-            self.norm.start_shown = Some(item.id);
+            self.norm.start_shown = item.turn.zip(Some(item.id));
             out.push(EventKind::ItemUpserted { item });
         }
         self.replay_frames(codex, out);
@@ -1786,6 +1786,7 @@ impl Engine {
             let Some(mut t) = st.turn.take() else { return };
             let requested = interrupted.is_none_or(|(info, ..)| info.end_requested);
             st.interrupt_requested = false;
+            st.start_item = None;
             let steering = std::mem::take(&mut st.pending_steers) != 0;
             st.unresolved_prompt_count = self.ended_prompts.len();
             if let Some(native) = t.codex.take() {

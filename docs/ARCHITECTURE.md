@@ -7548,11 +7548,13 @@ locally ended predecessors. A local transcript end does not resolve identity.
   transcript. Once other evidence makes a start reply redundant, Fleet
   releases the reply waiter and its connection entry.
 - **The prompt in the chat.** The binding of a start shows its message, under
-  the item ID that Codex's own `userMessage` takes later, so the chat has one
-  item and the later text wins. If Codex sends no `clientId`, the first
-  `userMessage` of the turn takes this ID. The early item proves nothing: only
-  the message that comes back with its `clientId` makes the send record. A start
-  that Codex refuses shows no message.
+  the item ID that Codex's own `userMessage` takes later, so the live chat has
+  one item and the later text wins. If Codex sends no `clientId`, the first
+  `userMessage` of the same turn takes this ID. The early item proves nothing:
+  only the message that comes back with its `clientId` makes the send record. A
+  start that Codex refuses shows no message. A repair of a transcript gap can
+  add the message a second time: it compares the IDs that Codex gives its items,
+  and the early item has none.
 - **Bare `turn/started` and local cancel.** A bare start confirms an already
   bound ID. Do not assign an unknown ID to a prompt based on order or on which
   turn is pending. Local cancel ends only the selected Fleet transcript and
