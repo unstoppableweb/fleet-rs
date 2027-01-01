@@ -65,6 +65,8 @@ pub(super) struct PluginState {
     managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) probe_at_open: Option<[u8; 32]>,
     /// Active managed OAuth identities admitted by the harness. No allocation
     /// is kept when the selection has no signed-in OAuth servers.
     pub(super) auth_sign_in_ids: Mutex<Option<Vec<(compact_str::CompactString, McpSignInId)>>>,
@@ -275,6 +277,8 @@ impl PluginState {
             list_epoch: Mutex::new(0),
             managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            probe_at_open: None,
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
             command_selection: None,
@@ -324,6 +328,15 @@ where
     } else {
         Some(load().await)
     }
+}
+
+#[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+pub(super) fn with_probe(plugin: &str, probe: [u8; 32]) -> String {
+    let hash = Sha256::new()
+        .chain_update(b"fleet-probe\0")
+        .chain_update(probe)
+        .chain_update(plugin);
+    HEXLOWER.encode(&hash.finalize())
 }
 
 fn materialized_fingerprint(set: &mut PluginSet) -> Option<String> {
@@ -463,6 +476,8 @@ impl Env {
                 list_epoch: Mutex::new(0),
                 managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
+                #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+                probe_at_open: None,
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
@@ -967,33 +982,25 @@ pub(super) async fn prepare(
     let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     if claude && caps.in_band_tools && live.tool_grant {
-        let listed = current
-            .as_deref()
-            .and_then(|key| key.find('[').map(|at| &key[at..]));
+        let listed = live.plugins.probe_at_open;
         let probe = record
             .selection
             .consent("probe")
             .and_then(crate::Deps::probe_fingerprint);
-        if listed != probe.as_deref() {
+        if listed != probe {
             let (mode, root) = {
                 let row = live.row.lock();
                 (row.permission_mode, row.root)
             };
+            let remote = env.deps.canopy.remote_control();
             if listed.is_some()
                 || (mode == fleet_core::model::PermissionMode::FullAccess
-                    && matches!(
-                        env.deps
-                            .canopy
-                            .remote_control()
-                            .is_external_root(root)
-                            .await,
-                        Ok(false)
-                    ))
+                    && matches!(remote.is_external_root(root).await, Ok(false)))
             {
                 restart = Some("Claude must restart to change extension tools");
             }
         } else if let Some(probe) = probe {
-            set.fingerprint.push_str(&probe);
+            set.fingerprint = with_probe(&set.fingerprint, probe);
         }
     }
     let same = match &current {

@@ -1678,11 +1678,33 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     rig.change(json!({"enable":["probe"]})).await;
     let bare = rig.reopen_host().await;
     let before = rig.driver.fingerprint.lock().clone();
-    enable_probe(&rig, &entry).await;
-    unlisted(&bare).await;
+    assert_eq!(
+        before.as_deref(),
+        Some("85abb69327730336a3109ff33362d6245f75dce474cbe284e039a8930d4ef0a5")
+    );
+    let (running, finish) = rig.kernel.sessions.turn_settlement_gate().arm(rig.id);
+    let approve = async {
+        running.await.unwrap();
+        enable_probe(&rig, &entry).await;
+        unlisted(&bare).await;
+        finish.send(()).unwrap();
+    };
+    let (held, ()) = tokio::join!(rig.turn("before approval"), approve);
+    assert!(Arc::ptr_eq(&held, &bare));
     let listed = rig.turn("approved").await;
     assert!(listed.tools().iter().any(|tool| tool.name == NATIVE));
-    assert_ne!(*rig.driver.fingerprint.lock(), before);
+    rig.native_worker();
+    assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));
+    let declared = rig.driver.fingerprint.lock().clone();
+    assert_ne!(declared, before);
+    rig.change(
+        json!({"extensions":[{"op":"set_mode","id":"probe","mode":"tools_only",
+        "digest":entry.root,"grants":["tools"]}]}),
+    )
+    .await;
+    let listed = rig.turn("tools only").await;
+    assert_ne!(*rig.driver.fingerprint.lock(), declared);
+    assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));
     rig.remove_probe().await;
     native_refused(&listed).await;
     unlisted(&rig.turn("withdrawn").await).await;
@@ -1691,17 +1713,23 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
 }
 
 #[tokio::test]
-async fn native_next_turn_after_update() {
+async fn native_next_turn_after_update_even_if_the_original_files_return() {
     let rig = approved().await;
-    install_probe(&rig).await;
-    let listed = rig.reopen_host().await;
-    assert!(listed.tools().iter().any(|tool| tool.name == NATIVE));
-    fs::write(rig.dir.path().join("probe/extra.txt"), "changed").unwrap();
-    let (_, change) = rig.kernel.deps.plugins.update("probe").await.unwrap();
-    rig.kernel
-        .sessions
-        .plugins_catalog_changed(change.affected_sessions)
-        .await;
+    let listed = rig.native().await;
+    let path = rig.dir.path().join("probe/.claude-plugin/plugin.json");
+    let original = fs::read_to_string(&path).unwrap();
+    for contents in [format!("{original} "), original] {
+        fs::write(&path, contents).unwrap();
+        let (_, change) = rig.kernel.deps.plugins.update("probe").await.unwrap();
+        rig.kernel
+            .sessions
+            .plugins_catalog_changed(change.affected_sessions)
+            .await;
+    }
+    assert_eq!(
+        rig.kernel.deps.plugins.get("probe").await.unwrap().root,
+        PROBE_ROOT
+    );
     native_refused(&listed).await;
     unlisted(&rig.turn("updated").await).await;
     rig.kernel.shutdown().await;
@@ -1711,8 +1739,7 @@ async fn native_next_turn_after_update() {
 async fn native_next_turn_defers_for_background_work_and_delegates() {
     for background in [false, true] {
         let rig = approved().await;
-        install_probe(&rig).await;
-        let host = rig.reopen_host().await;
+        let host = rig.native().await;
         if background {
             rig.turn("!background shell work").await;
         } else {
@@ -1758,17 +1785,17 @@ async fn native_only_the_current_open_can_call() {
 }
 
 #[tokio::test]
-async fn native_plan_checks_authority_and_live_floor_and_shown_mode() {
+async fn native_plan_checks_authority_and_live_process_and_session_modes() {
     lower_mode(PermissionMode::Plan).await;
 }
 
 #[tokio::test]
-async fn native_ask_checks_authority_and_live_floor_and_shown_mode() {
+async fn native_ask_checks_authority_and_live_process_and_session_modes() {
     lower_mode(PermissionMode::Ask).await;
 }
 
 #[tokio::test]
-async fn native_accept_edits_checks_authority_and_live_floor_and_shown_mode() {
+async fn native_accept_edits_checks_authority_and_live_process_and_session_modes() {
     lower_mode(PermissionMode::AcceptEdits).await;
 }
 
@@ -1813,8 +1840,15 @@ async fn lower_mode(mode: PermissionMode) {
 #[tokio::test]
 async fn native_codex_has_only_the_base_tools() {
     let rig = Fixture::approved(HarnessKind::Codex, PermissionMode::FullAccess, true).await;
-    install_probe(&rig).await;
+    assert_eq!(*rig.driver.fingerprint.lock(), None);
+    let entry = install_unapproved_probe(&rig).await;
+    rig.change(json!({"enable":["probe"]})).await;
+    let bare = rig.reopen_host().await;
+    let before = rig.driver.fingerprint.lock().clone().unwrap();
+    enable_probe(&rig, &entry).await;
+    assert!(Arc::ptr_eq(&bare, &rig.turn("approved").await));
     unlisted(&rig.reopen_host().await).await;
+    assert_eq!(rig.driver.fingerprint.lock().as_ref(), Some(&before));
     rig.kernel.shutdown().await;
 }
 
@@ -4549,6 +4583,8 @@ async fn a_pending_copy_is_refused_until_idle() {
     );
     let ((), (denied, host, mut reading)) = tokio::join!(Box::pin(create), Box::pin(check));
     assert!(Arc::ptr_eq(&host, &rig.turn("inherited").await));
+    enable_probe(&rig, &probe).await;
+    assert!(Arc::ptr_eq(&host, &rig.turn("same approval").await));
     assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
     reading.try_recv().unwrap();
     rig.call(&rig.ctx()).await.unwrap();

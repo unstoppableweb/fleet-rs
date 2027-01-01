@@ -689,7 +689,6 @@ async fn open_session_inner(
     notices.extend(plugins.notices);
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
-    let plugin_state = plugins.state;
     // A credential for this open only: revoked with the admission (open
     // failure, park, stop, failure, shutdown), like the tool-route bearer.
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
@@ -715,14 +714,17 @@ async fn open_session_inner(
                 .await
         {
             tools.host = host;
-            plugins.fingerprint.get_or_insert_default().push_str(&probe);
-            plugin_state
-                .fingerprint
-                .lock()
-                .clone_from(&plugins.fingerprint);
+            plugins.state.probe_at_open = Some(probe);
+            let fingerprint = super::plugins::with_probe(
+                plugins.fingerprint.as_deref().unwrap_or_default(),
+                probe,
+            );
+            *plugins.state.fingerprint.lock() = Some(fingerprint.clone());
+            plugins.fingerprint = Some(fingerprint);
         }
         grant
     };
+    let plugin_state = plugins.state;
     // Every harness but Claude may share one process between sessions.
     let process_bindings = ProcessBindings::new(
         Arc::clone(&env.deps.credentials),

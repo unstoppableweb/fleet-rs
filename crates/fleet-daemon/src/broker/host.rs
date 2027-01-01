@@ -56,6 +56,7 @@ mod native {
     use fleet_core::plugins::ExtensionOperation;
     use fleet_protocol::request::{ExtensionAction, RunExtension};
     use fleet_protocol::response::ExtensionOutcome;
+    use sha2::{Digest, Sha256};
     use std::task::Poll;
 
     use super::{
@@ -73,12 +74,12 @@ mod native {
     impl crate::Deps {
         pub(crate) fn probe_fingerprint(
             approval: &fleet_core::plugins::ExtensionConsent,
-        ) -> Option<String> {
+        ) -> Option<[u8; 32]> {
             if !crate::Kernel::pinned(approval) || !approval.allows(ExtensionOperation::Tool) {
                 return None;
             }
             let key = (&approval.digest, &approval.grants, approval.mode.as_str());
-            serde_json::to_string(&key).ok()
+            Some(Sha256::digest(serde_json::to_vec(&key).ok()?).into())
         }
 
         pub(crate) async fn extension_host(
@@ -86,7 +87,7 @@ mod native {
             session: SessionId,
             generation: u64,
             base: &Arc<dyn ToolHost>,
-        ) -> Option<(Arc<dyn ToolHost>, String)> {
+        ) -> Option<(Arc<dyn ToolHost>, [u8; 32])> {
             let selection = self
                 .plugins
                 .session_selection(session)
