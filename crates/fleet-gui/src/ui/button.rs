@@ -105,6 +105,7 @@ pub struct Button {
     size: ButtonSize,
     disabled: bool,
     selected: bool,
+    focus: Option<gpui::FocusHandle>,
     /// A long label takes more lines instead of leaving its row (approval card).
     pub(super) wraps: bool,
     tooltip: Option<SharedString>,
@@ -126,6 +127,7 @@ impl Button {
             size: ButtonSize::Md,
             disabled: false,
             selected: false,
+            focus: None,
             wraps: false,
             tooltip: None,
             aria_label: None,
@@ -148,6 +150,7 @@ impl Button {
             size: ButtonSize::Compact,
             disabled: false,
             selected: false,
+            focus: None,
             wraps: false,
             tooltip: None,
             aria_label: None,
@@ -197,6 +200,13 @@ impl Button {
     #[must_use]
     pub const fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// A stop for the keyboard: enter presses it, once per key press.
+    #[must_use]
+    pub fn track_focus(mut self, focus: gpui::FocusHandle) -> Self {
+        self.focus = Some(focus);
         self
     }
 
@@ -264,6 +274,10 @@ impl RenderOnce for Button {
             .whitespace_nowrap()
             .when_some(self.aria_label, |el, label| {
                 el.role(Role::Button).aria_label(label)
+            })
+            .when_some(self.focus, |el, focus| {
+                el.track_focus(&focus)
+                    .focus(|s| s.border_2().border_color(t.line_focus))
             });
         el = if matches!(self.size, ButtonSize::Compact) {
             el.type_xs()

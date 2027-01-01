@@ -567,6 +567,11 @@ keyboard, `views/session.rs`; `ctrl` in place of `cmd` off macOS):
 | `escape`               | clear the selection                              |
 | printable keys         | move the keyboard to the composer and type there |
 
+On a session page with an [extension panel](chat.md#extension-panel), `ctrl-tab`
+and `ctrl-shift-tab` step between **Chat** and the panel. In the panel, `up` and
+`down` move between its buttons (they wrap) and `enter` presses one, once, when
+the key is released. Other keys act as in the transcript.
+
 Key context `Dropdown` (a focused dropdown, `ui/dropdown.rs`; the composer's
 model and effort chips, the picker's fields): `up` / `down` move the highlight,
 `enter` chooses, `escape` closes the menu and gives the keyboard back to where

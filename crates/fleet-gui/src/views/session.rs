@@ -232,6 +232,9 @@ pub struct SessionView {
     auto_scroll: Option<Task<()>>,
     /// The transcript's keyboard focus (copy, select all, typing goes to the composer).
     transcript_focus: FocusHandle,
+    /// The buttons of the panel in this frame: the keyboard's stop, and its painted top.
+    panel_stops: HashMap<u32, (FocusHandle, Rc<Cell<Pixels>>)>,
+    panel_scroll: gpui::ScrollHandle,
     subs: Vec<Subscription>,
 }
 
@@ -324,6 +327,8 @@ impl SessionView {
             drag: None,
             auto_scroll: None,
             transcript_focus: cx.focus_handle(),
+            panel_stops: HashMap::new(),
+            panel_scroll: gpui::ScrollHandle::new(),
             subs,
         }
     }
@@ -3075,6 +3080,8 @@ impl Render for SessionView {
         }
 
         div()
+            .on_action(cx.listener(Self::step_tab::<crate::actions::NextSettingsSection>))
+            .on_action(cx.listener(Self::step_tab::<crate::actions::PrevSettingsSection>))
             .size_full()
             .flex()
             .flex_col()

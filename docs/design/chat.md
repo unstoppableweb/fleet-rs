@@ -42,6 +42,9 @@ without a panel has no strip.
 - **Done** is a compact `Secondary` button inside the list. Use the handle and
   version of the list the person saw. Disable all panel buttons when offline
   and from the click until the next read answers. Never repeat a press.
+- The panel and the transcript share one keyboard target, so the keyboard stays
+  on the page when one replaces the other. A button that goes away gives it back
+  to the list. A button's accessible name adds the item's text: "Done: <text>".
 - Show the result in a session `Notice` outside the list. Distinguish a changed
   list, a refusal, a failed save and a lost answer. A lost answer can mean the
   change was saved. Read the list again so the person can check it. A refusal

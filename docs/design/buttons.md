@@ -106,8 +106,9 @@ The empty detail pane offers **Add project** and **Import from Canopy…** (both
 
 ## Not built yet
 
-Keyboard focus rings on buttons: `Button` is stateless, so it has no focus
-handle. Keyboard operation goes through actions and key bindings (`NewTab` is
+Keyboard focus rings on most buttons: only a `Button` that gets a handle
+(`track_focus`, the extension panel) takes the keyboard, with a 2px `line_focus`
+border. Keyboard operation goes through actions and key bindings (`NewTab` is
 `cmd-t`). Canopy's focus ring is `line_focus`, 2px, offset 2px; adopt it when
 the first form or dialog needs tabbable controls.
 
