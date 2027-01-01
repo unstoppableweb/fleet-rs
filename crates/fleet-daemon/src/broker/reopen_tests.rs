@@ -38132,21 +38132,23 @@ async fn a_crash_tells_an_idle_tab_once_of_a_follow_up_behind_a_delegate_that_wo
 async fn follow_up_behind(case: &str) {
     let (mut rig, mut attempts) = retry_rig(1).await;
     let tab = rig.root().await;
+    // No start can prove that an agent behind the gate has ended. So the gate is off until both runs
+    // were cut, and then it shows each text that a later Fleet sends.
+    let gate = rig.probe.dispatch.lock().take();
     let agent = format!("{ENDLESS},dispatch_gate=1");
-    let (child, ()) = tokio::join!(rig.delegate(tab, &agent, "work"), async {
-        let first = retry_dispatch(&mut attempts).await;
-        first.reply.send(Ok(())).unwrap();
-    });
+    let child = rig.delegate(tab, &agent, "work").await;
     if case == "behind" {
         follow_up(&rig, tab, child, "never sent").await;
     }
     rig.kernel.deps.store.flush().await.unwrap();
     let copy = TempDir::new().unwrap();
     Box::pin(next_daemon(&mut rig, Some(&copy))).await;
-    let next = retry_dispatch(&mut attempts).await;
-    next.reply.send(Ok(())).unwrap();
-    rig.wait_state(child, &SessionState::Running { turn: next.turn })
-        .await;
+    let texts = texts_with(&rig, child, crate::sessions::RESTART_CONTINUATION).await;
+    assert_eq!(texts.len(), 2, "{case}: {texts:?}");
+    wait_for("the delegate works again", || async {
+        matches!(rig.state(child).await, SessionState::Running { .. }).then_some(())
+    })
+    .await;
     let mut line = format!(
         "was interrupted before it finished: the daemon restarted; \
         a later run of it exists: check it in fleet_delegates before you message it{NOT_GOT}{OLD_TASK}"
@@ -38160,6 +38162,7 @@ async fn follow_up_behind(case: &str) {
         );
     }
     rig.kernel.deps.store.flush().await.unwrap();
+    *rig.probe.dispatch.lock() = gate;
     Box::pin(told_once(rig, tab, child, &line)).await;
     assert!(attempts.try_recv().is_err(), "{case}: sent again");
 }
