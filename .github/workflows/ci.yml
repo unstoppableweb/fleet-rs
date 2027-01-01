@@ -131,13 +131,6 @@ jobs:
           echo "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  $tools/$name.tar.gz" | sha256sum -c -
           tar -xzf "$tools/$name.tar.gz" -C "$tools" "$name/wasm-tools"
           PATH="$tools/$name:$PATH" sh examples/extensions/checklist-src/build.sh
-          echo "::notice::$(sha256sum examples/extensions/checklist/extension.wasm)"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: checklist-linux
-          path: examples/extensions/checklist/extension.wasm
-          retention-days: 1
-      - run: |
           git diff --exit-code -- examples/extensions/checklist/extension.wasm
       - run: cargo fmt -p fleet-ext-host --check
       - run: cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings
