@@ -37819,7 +37819,8 @@ async fn a_restart_report_says_who_continues_a_cut_delegate() {
         "manual",
         "manual, a message",
     ] {
-        Box::pin(who_continues(case)).await;
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(who_continues(case))).await;
     }
 }
 
@@ -37842,6 +37843,8 @@ async fn who_continues(case: &str) {
     for _ in 0..3 {
         cut.push(rig.delegate(tab, STILL, "work").await);
     }
+    // Only the second one has a follow-up.
+    follow_up(&rig, tab, cut[1], "never sent").await;
     if in_turn {
         rig.send(tab, "!wait").await;
         wait_for("the tab waits in its turn", || async {
@@ -37911,7 +37914,11 @@ async fn who_continues(case: &str) {
     let text = texts.last().unwrap();
     let start = "was interrupted before it finished: the daemon restarted;";
     for (index, delegate) in cut.iter().enumerate() {
-        let line = format!("({delegate}) {start} {}\n", advice[index.min(1)]);
+        let (gone, end) = [
+            ("", ""),
+            (NOT_GOT, [OLD_TASK, AGAIN][usize::from(advice[1] == KEPT)]),
+        ][usize::from(index == 1)];
+        let line = format!("({delegate}) {start} {}{gone}{end}\n", advice[index.min(1)]);
         assert_eq!(text.matches(&line).count(), 1, "{case}: {text}");
     }
     assert_eq!(text.matches(start).count(), 3, "{case}: {text}");
@@ -38106,6 +38113,60 @@ const LOST: &str = "was interrupted before it finished: the daemon restarted, ru
     kept: call fleet_delegate_message to continue it, or fleet_delegate_output to see how far it \
     got. It did not get the follow-ups that still waited for it (one or more), and Fleet does not \
     keep their text: send each of them again if you still need it";
+const NOT_GOT: &str = ". It did not get the follow-ups that still waited for it (one or more), and \
+    Fleet does not keep their text";
+const AGAIN: &str = ": send each of them again if you still need it";
+const OLD_TASK: &str = ". A run that Fleet continues has only the old task: its report does not \
+    answer them. After that run, send each of them again if you still need it";
+
+/// Fleet crashes while a follow-up waits behind a delegate that works, and recovery continues the
+/// delegate. `again`: the follow-up waits behind that second run. Then Fleet crashes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_tells_an_idle_tab_once_of_a_follow_up_behind_a_delegate_that_works() {
+    for case in ["behind", "again"] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(follow_up_behind(case))).await;
+    }
+}
+
+async fn follow_up_behind(case: &str) {
+    let (mut rig, mut attempts) = retry_rig(1).await;
+    let tab = rig.root().await;
+    // No start can prove that an agent behind the gate has ended. So the gate is off until both runs
+    // were cut, and then it shows each text that a later Fleet sends.
+    let gate = rig.probe.dispatch.lock().take();
+    let agent = format!("{ENDLESS},dispatch_gate=1");
+    let child = rig.delegate(tab, &agent, "work").await;
+    if case == "behind" {
+        follow_up(&rig, tab, child, "never sent").await;
+    }
+    // The task comes to the store after the state "running". Without it the copy has no first text.
+    texts_with(&rig, child, "work").await;
+    let copy = TempDir::new().unwrap();
+    Box::pin(next_daemon(&mut rig, Some(&copy))).await;
+    let texts = texts_with(&rig, child, crate::sessions::RESTART_CONTINUATION).await;
+    assert_eq!(texts.len(), 2, "{case}: {texts:?}");
+    wait_for("the delegate works again", || async {
+        matches!(rig.state(child).await, SessionState::Running { .. }).then_some(())
+    })
+    .await;
+    let mut line = format!(
+        "was interrupted before it finished: the daemon restarted; \
+        a later run of it exists: check it in fleet_delegates before you message it{NOT_GOT}{OLD_TASK}"
+    );
+    if case == "again" {
+        follow_up(&rig, tab, child, "never sent").await;
+        line = format!(
+            "stopped: the daemon restarted two times while it worked, so Fleet does \
+            not continue it by itself, run 2; its session is kept: call fleet_delegate_message \
+            to continue it, or fleet_delegate_output to see how far it got{NOT_GOT}{AGAIN}"
+        );
+    }
+    rig.kernel.deps.store.flush().await.unwrap();
+    *rig.probe.dispatch.lock() = gate;
+    Box::pin(told_once(rig, tab, child, &line)).await;
+    assert!(attempts.try_recv().is_err(), "{case}: sent again");
+}
 
 /// A follow-up waits in the queue of a full tree when Fleet stops or crashes. The idle tab reads one
 /// time that it did not go, its chat has a notice for each, and nothing sends it. The session of the
@@ -38202,8 +38263,11 @@ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
     Box::pin(next_daemon(&mut rig, Some(&copy))).await;
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await;
-    let lost = told[0].contains("did not get the follow-ups");
-    assert_eq!(lost, line == LOST, "{told:?}");
+    assert_eq!(
+        told[0].matches(NOT_GOT).count(),
+        line.matches(NOT_GOT).count(),
+        "{told:?}"
+    );
     let line = format!("({child}) {line}");
     assert_eq!(told[0].matches(&line).count(), 1, "{line}: {told:?}");
     Box::pin(next_daemon(&mut rig, None)).await;
