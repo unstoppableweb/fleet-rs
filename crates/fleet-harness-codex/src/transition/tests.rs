@@ -101,6 +101,15 @@ fn reasoning_and_stale_listings_are_dropped_everywhere() {
         "response_item",
         msg("developer", "<permissions instructions>"),
     ));
+    let old = json!([{"type": "namespace", "name": "mcp__old", "tools": []}]);
+    for item in [
+        json!({"type": "additional_tools", "role": "developer", "tools": old}),
+        json!({"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {}}),
+        json!({"type": "tool_search_output", "call_id": "s1", "status": "completed",
+            "execution": "client", "tools": old}),
+    ] {
+        lines.push(line("response_item", item));
+    }
     let got = seed(&rollout(&lines));
     let kinds: Vec<_> = got
         .items
@@ -113,7 +122,8 @@ fn reasoning_and_stale_listings_are_dropped_everywhere() {
             "message",
             "function_call",
             "function_call_output",
-            "message"
+            "message",
+            "tool_search_call"
         ]
     );
     assert_eq!(got.dropped_reasoning, 1);
@@ -142,6 +152,7 @@ fn compaction_replaces_everything_before_it() {
     lines.push(line(
         "compacted",
         json!({"replacement_history": [
+            {"type": "additional_tools", "role": "developer", "tools": []},
             msg("user", "summary of the past"),
             {"type": "reasoning", "summary": []},
         ]}),

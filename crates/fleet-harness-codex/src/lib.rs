@@ -55,9 +55,10 @@
 //!   `NativeRef.extra` (`{"plugins": "<fingerprint>"}`) when a thread starts;
 //!   resuming with a different fingerprint starts a new thread with the new
 //!   roots, replays the old conversation into it with `thread/inject_items`
-//!   (read from the old rollout, read-only; the context prefix, reasoning and
-//!   stale skill listings are left out), reports the new thread as the
-//!   session's native ref and leaves the old thread untouched and resumable.
+//!   (read from the old rollout, read-only; the context prefix, reasoning,
+//!   tool lists and stale skill listings are left out), reports the new thread
+//!   as the session's native ref and leaves the old thread untouched and
+//!   resumable.
 //!   Fleet tools are available again on the new thread (it is a start, not a
 //!   resume). `thread/read` only works on loaded threads, hence the rollout is
 //!   located by thread id under `CODEX_HOME`.
