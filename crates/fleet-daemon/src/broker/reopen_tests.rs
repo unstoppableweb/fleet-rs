@@ -38140,7 +38140,8 @@ async fn follow_up_behind(case: &str) {
     if case == "behind" {
         follow_up(&rig, tab, child, "never sent").await;
     }
-    rig.kernel.deps.store.flush().await.unwrap();
+    // The task comes to the store after the state "running". Without it the copy has no first text.
+    texts_with(&rig, child, "work").await;
     let copy = TempDir::new().unwrap();
     Box::pin(next_daemon(&mut rig, Some(&copy))).await;
     let texts = texts_with(&rig, child, crate::sessions::RESTART_CONTINUATION).await;
