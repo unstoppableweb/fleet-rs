@@ -2997,15 +2997,19 @@ them are additive: no SQL migration, and every new field is absent when unset.
   Claude adapter gives the notice of a lost start the ID of its turn, and the
   daemon finds the source under this ID. A notice with another ID gets none.
 - **An answer that goes into a tool call** (a question that stops the turn,
-  Claude's `ExitPlanMode`) is no message. When the harness has taken an answer
-  that the person gave in the app, the actor writes one notice item,
+  Claude's `ExitPlanMode`) is no message. When the harness has accepted the
+  decision that the person gave in the app, the actor writes one notice item,
   `person_answer`, with the source `gui`: the question or the plan on the first
   line, then the answer (`fleet_core::approval::answer_text`). It is written
   from the decision of `ApprovalResolved`, never from the request to answer: a
   refused answer, or one that a stop turned into a cancel, leaves no item. A
   secret answer reads as `[hidden]`. An answer of anybody else, a closed card
-  and a permission leave none. If fleetd stops after the harness took the
-  answer and before the item is stored, the answer is only in the tool call.
+  and a permission leave none. The item is stored at once. It is no proof that
+  the agent got the answer: the Claude adapter emits `ApprovalResolved` before
+  it sends the answer to the process, so an answer shows in the chat that
+  Claude did not get when the process ends at that moment. The opposite is
+  possible too: if fleetd stops after the agent got the answer and before the
+  item is stored, the chat does not show it.
 - **Focus Mode** is `Session.focus` in the session row's JSON, set with
   `update_session { focus }` (`fleet session focus <id> on|off`), which
   takes the same reach rule as `update_session_settings` for every field. An

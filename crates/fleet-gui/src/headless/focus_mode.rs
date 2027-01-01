@@ -145,6 +145,10 @@ fn render_theme(dir: &Path, theme: &str, mode: ThemeMode) -> Result<Vec<PathBuf>
             "Call it cache warm, not prefetch.",
         ),
         (
+            "2 questions",
+            "Which region?  \nWest\n\nWhich tiers?  \nFree, Pro",
+        ),
+        (
             "Implement this plan? Add retries",
             "Keep the old timeout. Retry only on 503.",
         ),
@@ -158,8 +162,12 @@ fn render_theme(dir: &Path, theme: &str, mode: ThemeMode) -> Result<Vec<PathBuf>
     }
     app.open_transcript(rows, None)?;
     let runs = texts(&mut app)?;
-    let want = answers.map(|(asked, said)| [asked, said]).concat();
-    ensure!(runs == want, "{theme}: answers in focus: {runs:?}");
+    // A question, a line break and its answer: a paragraph for each pair, without the two spaces.
+    let want = answers.map(|(asked, said)| format!("{asked}\n\n{}", said.replace("  \n", "\n")));
+    ensure!(
+        runs.join("\n\n") == want.join("\n\n"),
+        "{theme}: answers in focus: {runs:?}"
+    );
     shot(&mut app, "answers-focus")?;
     set_focus(&mut app, false);
     let runs = texts(&mut app)?;

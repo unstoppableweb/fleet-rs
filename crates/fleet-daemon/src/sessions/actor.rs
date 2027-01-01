@@ -10477,6 +10477,8 @@ impl Actor {
                 hosted_message_id: None,
             }))
             .await;
+            // As for a typed message: a crash must not take the words out of the chat.
+            Box::pin(self.flush_items()).await;
         }
         self.sync_pending_plan().await;
     }

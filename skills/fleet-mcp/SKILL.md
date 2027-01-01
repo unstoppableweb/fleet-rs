@@ -749,7 +749,9 @@ after a model capacity refusal. `[daemon].delegate_capacity_retries` defaults to
 Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
 HTTP delegate retries are off by default. See [delegate waits](references/delegation.md). In the transcript, items of `type`
 `turn_end` (`status` is the outcome, `text` the reason) and `notice` (`status` the severity,
-`code`, `text`) mark where a turn stopped and where the harness reported an error.
+`code`, `text`) mark where a turn stopped and where the harness reported an error. A `notice` with
+the `code` `person_answer` is no error: it keeps what the person answered in the app on a question or
+on a plan of Claude (the question first, then the answer; a secret answer reads `[hidden]`).
 For eligible Codex stream disconnects, session output shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
 
 A `wait=true` call never errors on a slow turn: on timeout the turn keeps running and you
