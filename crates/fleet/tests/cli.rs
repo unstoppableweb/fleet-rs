@@ -7308,7 +7308,8 @@ fn consent_json() {
         "fleet plugin skills <plugin>",
         "--enable-extension <extension review>",
         "keep the mode of the stale line instead of declared",
-        "If the review no longer lists what that mode needs, Fleet refuses it. In that case, use declared, which approves everything the review lists, also what the old mode did not allow, or remove the approval. If there is no extension review, remove the approval.",
+        "If Fleet shows two choices, the first keeps only the previous access that is still available. The second allows all current grants.",
+        "If the review is missing or no longer lists what the mode needs, remove the approval.",
         "--disable-extension <plugin>",
     ] {
         assert!(text.contains(step), "{text}");
@@ -7359,22 +7360,21 @@ fn consent_json() {
     ] {
         let read = || fleet.json(&[kind, "plugins", id]);
         let before = read();
-        let refused = fleet.output(&[
-            kind,
-            "plugins",
-            id,
-            "--enable",
-            "notes",
-            "--enable-extension",
-            &wide,
-            "--json",
-        ]);
-        assert_eq!(refused.status.code(), Some(1));
-        assert_eq!(refused.stdout, b"");
-        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
-        assert_eq!(error["code"], "invalid_request");
-        assert_eq!(read(), before);
-        let message = error["message"].as_str().unwrap();
+        let refuse = |review: &str| {
+            let mut args = vec![kind, "plugins", id, "--enable", "notes"];
+            args.extend(["--enable-extension", review, "--json"]);
+            let refused = fleet.output(&args);
+            assert_eq!(refused.status.code(), Some(1));
+            assert_eq!(refused.stdout, b"");
+            let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+            assert_eq!(error["code"], "invalid_request");
+            assert_eq!(read(), before);
+            error["message"].as_str().unwrap().to_owned()
+        };
+        let old = refuse(&format!("notes:{digest}:tools+ui.session_panel:declared"));
+        assert!(old.contains("check the extension digest"), "{old}");
+        assert!(!old.contains("--disable-extension"));
+        let message = refuse(&wide);
         let commands: Vec<_> = message
             .lines()
             .filter(|line| line.starts_with("fleet "))
