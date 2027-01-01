@@ -15,7 +15,7 @@ use crate::bridge::{Command, ConnState};
 #[derive(Debug, Default, PartialEq)]
 pub struct ExtPanel {
     pub(super) pressing: Option<RequestId>,
-    after: Option<RequestId>,
+    pub(crate) after: Option<RequestId>,
     refreshing: bool,
     pub notice: Option<(&'static str, &'static str)>,
     /// The panel stands in the place of the transcript.
@@ -24,12 +24,14 @@ pub struct ExtPanel {
     pub tab: Option<String>,
     /// The last [`ExtensionOutcome::Panel`].
     pub last: Option<ExtensionOutcome>,
+    pub loading_strip: Option<ExtensionOutcome>,
     /// The latest read failed, so `last` may be out of date.
     pub failed: bool,
     /// The approval is gone and no read was sent since, so each answer is old.
     revoked: bool,
     /// Of the newest selection seen. An older one can arrive after it.
     generation: u64,
+    active: bool,
 }
 
 impl ExtPanel {
@@ -43,7 +45,7 @@ impl ExtPanel {
             return false;
         }
         self.pressing = None;
-        self.after = Some(id);
+        self.after = None;
         self.notice = match outcome {
             Outcome::Pressed => None,
             Outcome::PanelChanged => Some(("The list changed.", "This press saved nothing.")),
@@ -73,7 +75,7 @@ impl ExtPanel {
         after: Option<RequestId>,
         outcome: ExtensionOutcome,
     ) -> bool {
-        if self.pressing.is_some() || self.after != after {
+        if self.pressing.is_some() || after.is_none() || self.after != after {
             return false;
         }
         match outcome {
@@ -85,6 +87,7 @@ impl ExtPanel {
                 let changed = self.refreshing || self.failed || self.last != last;
                 self.refreshing = false;
                 self.failed = false;
+                self.loading_strip = None;
                 self.last = last;
                 changed
             }
@@ -92,32 +95,50 @@ impl ExtPanel {
         }
     }
 
+    pub(super) fn gap(&mut self) -> bool {
+        if !self.open {
+            return self.clear();
+        }
+        self.after = None;
+        self.failed = false;
+        if let Some(ExtensionOutcome::Panel { nodes, .. }) = &mut self.last {
+            nodes.clear();
+            self.loading_strip = self.last.take();
+        }
+        true
+    }
+
     /// Shows no panel. Returns whether anything changed.
     fn clear(&mut self) -> bool {
         let old = std::mem::take(self);
         self.generation = old.generation;
+        self.active = old.active;
         self.pressing = old.pressing;
         self.notice = old.notice;
-        self.after = old.after;
         *self != old
     }
 
     /// Takes the session's new selection. Without an active approval the panel
     /// goes at once, with a read that was `due`. Returns whether to read it.
     pub(super) fn select(&mut self, info: &SessionPluginsInfo, due: bool) -> bool {
-        if info.generation < self.generation {
+        let consent = info.selection.consent("checklist");
+        let pending = consent.is_some_and(|approval| approval.stamp.pending_from.is_some());
+        if info.generation < self.generation
+            || (info.generation == self.generation && self.active && pending)
+        {
             return due;
         }
+        self.after = None;
         self.generation = info.generation;
-        let active = info
+        self.active = info
             .selection
             .standing_consent("checklist")
             .is_some_and(|approval| approval.allows(ExtensionOperation::Panel));
-        if !active {
+        if !self.active {
             self.clear();
             self.revoked = true;
         }
-        active
+        self.active
     }
 }
 
@@ -128,6 +149,7 @@ impl AppState {
         };
         if self.panel.busy()
             || !self.panel.open
+            || self.panel.last.is_none()
             || !daemon.panel
             || !press.session.is_some_and(|session| self.is_open(session))
         {
@@ -158,6 +180,7 @@ impl AppState {
         }
         self.panel.revoked = false;
         let (session, tab) = (slot.id(), self.panel.tab.clone());
+        self.panel.after = Some(RequestId::new());
         let after = self.panel.after;
         self.send_command(Command::ReadPanel(session, tab, after), cx);
     }
@@ -207,6 +230,19 @@ mod tests {
     }
 
     impl Page {
+        fn replies(
+            &self,
+            cx: &mut TestAppContext,
+        ) -> impl Fn(SessionId, Option<&str>, Outcome) -> Update + use<> {
+            let after = self.1.read_with(cx, |state, _| state.panel.after);
+            move |session, asked, outcome| Update::Panel {
+                session,
+                tab: asked.map(str::to_owned),
+                after,
+                outcome,
+            }
+        }
+
         fn open(cx: &mut TestAppContext, panel: bool) -> (Self, usize) {
             let (mailbox, defaults) = (Mailbox::new(64), ExpandDefaults::default());
             let state = cx.new(|cx| AppState::new(cx, mailbox.clone(), defaults, true));
@@ -235,22 +271,15 @@ mod tests {
         }
     }
 
-    fn answer(session: SessionId, asked: Option<&str>, outcome: Outcome) -> Update {
-        let tab = asked.map(str::to_owned);
-        Update::Panel {
-            session,
-            tab,
-            after: None,
-            outcome,
-        }
-    }
-
     fn list(version: &str) -> Outcome {
-        let (tabs, nodes) = (Vec::new(), Vec::new());
+        let tabs = vec![fleet_core::plugins::PanelTab {
+            id: "a".into(),
+            title: "List".into(),
+        }];
         Outcome::Panel {
             tabs,
             tab: "a".into(),
-            nodes,
+            nodes: Vec::new(),
             version: version.into(),
         }
     }
@@ -280,6 +309,7 @@ mod tests {
         let (page, _) = Page::open(cx, true);
         page.1
             .update(cx, |state, cx| state.show_panel(Some("a".into()), cx));
+        let answer = page.replies(cx);
         page.reads(cx, [answer(page.2, Some("a"), list("1"))]);
         let refused = || Outcome::Refused {
             outside_input: false,
@@ -297,6 +327,13 @@ mod tests {
                 assert!(state.panel.last == Some(list("1")) && !state.panel.failed);
             });
         }
+        page.1.update(cx, AppState::read_panel);
+        let late = page.replies(cx)(page.2, Some("a"), refused());
+        page.1.update(cx, AppState::read_panel);
+        let answer = page.replies(cx);
+        page.reads(cx, [late, answer(page.2, Some("a"), list("new"))]);
+        let current = Some(list("new"));
+        assert!(page.1.read_with(cx, |app, _| app.panel.last == current));
         page.1.update(cx, AppState::show_chat);
         page.reads(cx, [answer(page.2, Some("a"), refused())]);
         page.1
@@ -327,6 +364,7 @@ mod tests {
     fn pending(cx: &mut TestAppContext) -> (Page, RequestId) {
         let (page, _) = Page::open(cx, true);
         let id = RequestId::new();
+        let answer = page.replies(cx);
         page.reads(cx, [answer(page.2, None, list("open"))]);
         page.1.update(cx, |state, _| {
             state.panel.open = true;
@@ -338,6 +376,7 @@ mod tests {
     #[gpui::test]
     fn panel_press_refused_removes_the_strip_and_blocks_a_late_read(cx: &mut TestAppContext) {
         let (page, id) = pending(cx);
+        let answer = page.replies(cx);
         let refused = Outcome::Refused {
             outside_input: false,
         };
@@ -351,6 +390,7 @@ mod tests {
     #[gpui::test]
     fn panel_press_drops_a_read_from_before_the_save(cx: &mut TestAppContext) {
         let (page, id) = pending(cx);
+        let answer = page.replies(cx);
         let old = || answer(page.2, None, list("old"));
         page.reads(cx, [old(), Update::Pressed(id, Outcome::Pressed), old()]);
         page.1.read_with(cx, |state, _| {
@@ -361,19 +401,15 @@ mod tests {
     #[gpui::test]
     fn panel_press_without_an_answer_reads_once_and_never_repeats(cx: &mut TestAppContext) {
         for version in ["open", "done"] {
-            let (page, id) = pending(cx);
+            let (page, _) = pending(cx);
+            let answer = page.replies(cx);
             assert_eq!(page.reads(cx, [connected(true, 1)]), 1);
             page.1.read_with(cx, |state, _| {
                 assert!(state.panel.busy() && state.panel.notice.is_some());
                 let repeat = |cmd: &Command| matches!(cmd, Command::PressPanel(..));
                 assert!(!state.commands.iter().any(repeat));
             });
-            let update = Update::Panel {
-                session: page.2,
-                tab: None,
-                after: Some(id),
-                outcome: list(version),
-            };
+            let update = page.replies(cx)(page.2, None, list(version));
             assert_eq!(page.reads(cx, [update]), 0);
             page.reads(cx, [answer(page.2, None, list("stale"))]);
             page.1.read_with(cx, |state, _| {
@@ -393,9 +429,13 @@ mod tests {
             })
         };
         page.1.update(cx, |state, cx| state.show_panel(None, cx));
+        let answer = page.replies(cx);
         page.reads(cx, [answer(id, None, list("1"))]);
         assert_eq!(shown(cx), (true, true, false));
-        assert_eq!(page.reads(cx, [selection(id, 2, false)]), 0);
+        page.1.update(cx, AppState::read_panel);
+        let answer = page.replies(cx);
+        let late = || answer(id, None, list("late"));
+        assert_eq!(page.reads(cx, [selection(id, 2, false), late()]), 0);
         assert_eq!(shown(cx), (false, false, false), "the answer came first");
         for late in [list("1"), Outcome::Busy] {
             page.reads(cx, [answer(id, None, late)]);
@@ -406,7 +446,16 @@ mod tests {
             0,
             "an older event"
         );
-        assert_eq!(page.reads(cx, [selection(id, 3, true)]), 1);
+        page.reads(cx, [Update::Model(Box::new(model(&page.3)))]);
+        let busy = page.replies(cx)(id, None, Outcome::Busy);
+        page.reads(cx, [late(), busy]);
+        assert_eq!(shown(cx), (false, false, true));
+        let mut pending = selection(id, 3, true);
+        if let Update::Event(EventBody::SessionPlugins(info)) = &mut pending {
+            info.selection.extensions[0].stamp.pending_from = Some(fleet_core::ProjectId::new());
+        }
+        assert_eq!(page.reads(cx, [selection(id, 3, true), pending]), 1);
+        let answer = page.replies(cx);
         page.reads(cx, [answer(id, None, list("2")), selection(id, 2, false)]);
         assert_eq!(shown(cx), (false, true, false), "approved again");
         let listing = || Update::Model(Box::new(model(&page.3)));
@@ -414,5 +463,44 @@ mod tests {
         assert_eq!(page.reads(cx, [listing(), other]), 1);
         assert_eq!(page.reads(cx, [listing(), selection(id, 2, false)]), 1);
         assert_eq!(page.reads(cx, [listing(), selection(id, 4, false)]), 0);
+        for case in ["full", "replace", "overflow", "switch", "gap"] {
+            page.reads(cx, [selection(id, 5, true)]);
+            let old = page.replies(cx)(id, None, list("old"));
+            page.1.update(cx, |state, cx| {
+                state.panel.last = Some(list("shown"));
+                if case == "switch" {
+                    let other = state.model.sessions().find(|row| row.id != id).unwrap().id;
+                    for session in [other, id] {
+                        state.select_session(session);
+                        assert!(state.sync_session(cx));
+                    }
+                } else {
+                    let mut updates = match case {
+                        "replace" => vec![connected(true, 1)],
+                        "gap" => vec![Update::PanelGap, listing()],
+                        _ => vec![listing()],
+                    };
+                    state.apply_updates(&mut updates, case == "overflow", cx);
+                }
+            });
+            let failed = page.replies(cx)(id, None, Outcome::Unavailable);
+            page.reads(cx, [failed, old]);
+            assert_eq!(shown(cx), (false, case == "full", true), "{case}");
+        }
+        page.1
+            .update(cx, |state, cx| state.show_panel(Some("a".into()), cx));
+        let answer = page.replies(cx);
+        page.reads(cx, [answer(id, Some("a"), list("shown"))]);
+        assert_eq!(page.reads(cx, [Update::PanelGap, listing()]), 1);
+        assert_eq!(shown(cx), (true, false, false));
+        page.1.read_with(cx, |app, _| {
+            assert_eq!(app.panel.loading_strip, Some(list("shown")));
+        });
+        let fresh = page.replies(cx);
+        page.reads(cx, [fresh(id, Some("a"), list("new"))]);
+        page.1.read_with(cx, |state, _| {
+            assert!(state.panel.open && state.panel.tab.as_deref() == Some("a"));
+            assert_eq!(state.panel.last, Some(list("new")));
+        });
     }
 }

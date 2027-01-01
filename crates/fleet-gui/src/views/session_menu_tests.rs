@@ -1107,6 +1107,7 @@ fn panel_page(cx: &mut TestAppContext) -> Gui {
     let mut gui = Gui::boot(cx);
     let session = gui.session;
     let mut daemon = demo_daemon_summary();
+    daemon.connection += 1;
     daemon.panel = true;
     gui.mailbox.push(Update::Conn(ConnState::Connected(daemon)));
     gui.settle(cx);
@@ -1128,7 +1129,7 @@ fn panel_page(cx: &mut TestAppContext) -> Gui {
     gui.mailbox.push(Update::Panel {
         session,
         tab: None,
-        after: None,
+        after: gui.state.read_with(cx, |state, _| state.panel.after),
         outcome,
     });
     gui.focus_composer(cx);
@@ -1168,7 +1169,7 @@ fn panel_press_sends_once_until_the_next_read(cx: &mut TestAppContext) {
     gui.click_control(cx, "panel-button-8");
     gui.state.read_with(cx, |state, _| {
         assert!(matches!(state.commands.as_slice(),
-            [Command::PressPanel(..), Command::ReadPanel(_, _, Some(after))] if *after == id));
+            [Command::PressPanel(..), Command::ReadPanel(_, _, Some(read))] if *read != id));
     });
 }
 

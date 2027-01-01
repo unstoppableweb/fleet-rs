@@ -19,26 +19,20 @@ impl SessionView {
     /// Chat and the tabs of the panel. None for a session without a panel.
     pub(super) fn panel_tabs(&self, cx: &App) -> Option<AnyElement> {
         let panel = &self.state.read(cx).panel;
-        let (tabs, shown) = match &panel.last {
-            Some(ExtensionOutcome::Panel { tabs, tab, .. }) => (
-                tabs.iter()
-                    .map(|tab| (Some(tab.id.clone()), tab.title.clone()))
-                    .collect(),
-                Some(tab),
-            ),
-            // The person may have a list there: say that it cannot be read.
-            _ if panel.failed => (vec![(None, "Checklist".to_owned())], None),
-            _ => return None,
+        let strip = panel.last.as_ref().or(panel.loading_strip.as_ref())?;
+        let ExtensionOutcome::Panel { tabs, tab, .. } = strip else {
+            return None;
         };
-        let selected = panel.open.then(|| panel.tab.as_ref().or(shown));
+        let selected = panel.tab.as_ref().unwrap_or(tab);
         let chat = Tab::new("chat", "Chat")
             .selected(!panel.open)
             .on_click(on_state(&self.state, AppState::show_chat));
-        let tabs = tabs.into_iter().enumerate().map(|(ix, (id, title))| {
-            Tab::new(("panel", ix), title)
-                .selected(selected == Some(id.as_ref()))
+        let tabs = tabs.iter().enumerate().map(|(ix, tab)| {
+            let id = tab.id.clone();
+            Tab::new(("panel", ix), tab.title.clone())
+                .selected(panel.open && selected == &id)
                 .on_click(on_state(&self.state, move |state, cx| {
-                    state.show_panel(id.clone(), cx);
+                    state.show_panel(Some(id.clone()), cx);
                 }))
         });
         Some(TabBar::new().tab(chat).tabs(tabs).into_any_element())
@@ -139,13 +133,7 @@ impl SessionView {
             self.loading_since = None;
         }
         let notice = failed.then(|| {
-            let mut notice =
-                Notice::new(NoticeIntent::Destructive, "Fleet could not read the list.").trailing(
-                    Button::new("retry-panel", "Try again")
-                        .size(ButtonSize::Compact)
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(on_state(&self.state, AppState::read_panel)),
-                );
+            let mut notice = self.panel_error();
             if nodes.is_some() {
                 notice = notice.body("It may be out of date.");
             }
@@ -207,6 +195,15 @@ impl SessionView {
                 .children(notice)
                 .child(div().flex_1().min_h_0().w_full().child(body))
                 .into_any_element(),
+        )
+    }
+
+    pub(super) fn panel_error(&self) -> Notice {
+        Notice::new(NoticeIntent::Destructive, "Fleet could not read the list.").trailing(
+            Button::new("retry-panel", "Try again")
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::Secondary)
+                .on_click(on_state(&self.state, AppState::read_panel)),
         )
     }
 }

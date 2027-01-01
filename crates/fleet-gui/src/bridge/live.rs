@@ -250,6 +250,7 @@ async fn pump(
                     mailbox.push_batch(&mut batch);
                 }
                 if resync_wanted {
+                    mailbox.push(Update::PanelGap);
                     request_relist(sub, &mut resync, &mut relist, defaults);
                 }
             }
@@ -267,7 +268,10 @@ async fn pump(
                         mailbox.push_batch(&mut held);
                     }
                     Finish::Rerun => match sub.client() {
-                        Some(client) => relist.start(client.clone(), defaults),
+                        Some(client) => {
+                            mailbox.push(Update::PanelGap);
+                            relist.start(client.clone(), defaults);
+                        }
                         // Reconnecting: the subscription asks again once back.
                         None => resync.abandon(),
                     },
