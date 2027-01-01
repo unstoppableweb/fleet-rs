@@ -404,6 +404,7 @@ for a follow-up that was dropped.
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
 
 A line about a delegate that did not start comes as a completion notice does.
+So does the line about a stop that did not succeed (see `fleet_delegate_stop`).
 So does a line about a delegate whose command has very many programs while little
 memory is available. Fleet does not stop that command. This line does not resume a
 parked top-level chat. It can resume a parked delegate that has an open run. It never
@@ -427,7 +428,14 @@ The answer normally comes after the end of the run. If it has `run_open`, the se
 do not stop it again, do not wait for it, and look at its files before you start a new delegate.
 With `tree`, `run_open` is only about `delegate`, not about those below it. A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
-stays readable. A stop also ends every reopen that waits for the end of the last run or for
+stays readable.
+If the delegate waits for a live session or still starts, the answer comes at once, and its `note` says
+that the stop is requested. Then look in `fleet_delegates` at `status` and `session_state` (if there is
+one) of the delegate, and with `under` at those below it. Until all of them are `stopped`, a program can
+still run: start the next delegate in a new worktree, check the files of the old one, or ask the person.
+The agent that started the delegate can also get one line: "The request to stop delegate <id> did not
+succeed: <reason>". Do not wait for it: look at the two states.
+A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message to a
 session without an agent that waits for the writes queued before it gets `conflict`, too, and
 is not sent. A message

@@ -64,6 +64,12 @@ Only about `delegate`: its session has ended, but Fleet could not end its run ye
 Do not stop it again or wait for it. Its program can still run: look at its files before you start a new \
 delegate. If it still runs in `fleet_delegates` after 20 minutes, ask the person to `fleet session stop` it.";
 
+/// The end of each text about a stop in a start, so that all of them name the same test: `status` is
+/// about the run, `session_state` about the session. A delegate without a session never got its task.
+pub(super) const CAN_RUN: &str = "\
+Until fleet_delegates shows status and session_state (if any) of each delegate named here and below it (`under`) \
+as stopped, a program can still run: use a new worktree, check the files of the old one, or ask a person.";
+
 /// How a follow-up reached the delegate.
 enum Delivery {
     /// Merged into the task (or follow-up) that is already waiting for a
@@ -1141,6 +1147,7 @@ impl Inner {
                 "stopped": true,
                 "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
                 "was_queued": waiting,
+                "note": format!("It is still starting, and its stop is requested. {CAN_RUN}"),
                 "unsent_followups": unsent().await,
             }));
         }

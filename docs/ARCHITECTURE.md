@@ -10975,7 +10975,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`). The reason of a stop by this tool is noted before the session
+  `stopped_by_parent`). It answers at once, also when the session of the delegate
+  already starts: the start then stops that session itself
+  (`Inner::stop_cancelled_spawn`). The field `note` of the answer says that the stop is
+  requested. An error that this function gets goes to the parent as one line
+  (see "Fleet's own lines"). The note, the line, and the error that a waiting
+  `fleet_delegate` call gets from this stop end with the same words (`CAN_RUN`): until
+  `status` and `session_state` are `stopped` for the delegate and for those below it, a
+  program can still run, and a new worktree is the safe place for the next delegate.
+  The reason of a stop by this tool is noted before the session
   closes (`StopIntent`), and the end of the session takes the note. When the session
   goes on, the note goes with the last call that holds it, also when a caller left
   during the stop: it refuses no message and holds back no end after that.
@@ -11582,6 +11590,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       the end of an agent command"). It stands behind an answer to a call, and it always starts
       a turn, also after a turn that a line started, in plan mode, with an open plan or
       question, and when it comes during a reopen (`Inner::tell`).
+    - The error of a stop that Fleet carries out at the end of a start is such a line for the
+      parent, too, also without a notice. It has the place and the delivery of
+      `delegate_not_started`.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn
