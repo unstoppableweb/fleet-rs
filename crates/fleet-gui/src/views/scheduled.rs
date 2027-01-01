@@ -6,7 +6,8 @@
 //! The page is one measured list (`gpui::list`, so only the visible rows cost
 //! anything) of [`ScheduledModel`](crate::model::ScheduledModel), soonest due
 //! first. A row goes away when its send is sent, fails or is cancelled
-//! (through its event); what the daemon refuses is the page's action error.
+//! (through its event); what the daemon refuses is the page's action error,
+//! or shows in the edit dialog while that is open.
 
 use fleet_client::when;
 use fleet_core::scheduled::{ScheduledBy, ScheduledSend};
@@ -263,7 +264,8 @@ fn session_title(model: &Model, send: &ScheduledSend) -> String {
 // -- the edit dialog ------------------------------------------------------------
 
 /// Moves a scheduled send and replaces its text, against the revision it
-/// opened at.
+/// opened at. It stays open until the daemon has taken the change: a refusal
+/// shows in it, with the fields as typed.
 pub(super) struct ScheduledEditDialog {
     state: Entity<AppState>,
     id: ScheduledSendId,
@@ -274,6 +276,8 @@ pub(super) struct ScheduledEditDialog {
     text: String,
     when: Entity<TextInput>,
     message: Entity<TextInput>,
+    /// Save was pressed and the daemon has not answered.
+    saving: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -311,7 +315,7 @@ impl ScheduledEditDialog {
             input.set_text(&text, cx);
             input
         });
-        let subs = [&when_input, &message]
+        let mut subs: Vec<_> = [&when_input, &message]
             .into_iter()
             .map(|input| {
                 cx.subscribe(input, |this, _, event: &TextInputEvent, cx| match event {
@@ -321,6 +325,9 @@ impl ScheduledEditDialog {
                 })
             })
             .collect();
+        subs.push(cx.observe(&state, |this, _, cx| this.settle(cx)));
+        // Closed in any way: nobody waits for an answer any more.
+        subs.push(cx.on_release(|this, cx| this.state.update(cx, |s, _| s.scheduled_save = None)));
         Self {
             state,
             id,
@@ -329,6 +336,7 @@ impl ScheduledEditDialog {
             text,
             when: when_input,
             message,
+            saving: false,
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -368,13 +376,28 @@ impl ScheduledEditDialog {
     }
 
     fn submit(&mut self, cx: &mut Context<'_, Self>) {
-        let (Ok(due_at), Ok(text)) = (self.due(cx), self.new_text(cx)) else {
+        let (false, Ok(due_at), Ok(text)) = (self.saving, self.due(cx), self.new_text(cx)) else {
             return;
         };
         let (id, revision) = (self.id, self.revision);
         self.state
             .update(cx, |s, cx| s.save_scheduled(id, due_at, text, revision, cx));
-        cx.emit(DismissEvent);
+        self.saving = true;
+        self.settle(cx);
+    }
+
+    /// Closes when the daemon has taken the save (or there was nothing to
+    /// save); a refusal gives the fields back as typed. A field whose lock
+    /// changes draws the window again, and the reason with it.
+    fn settle(&mut self, cx: &mut Context<'_, Self>) {
+        let save = self.state.read(cx).scheduled_save.clone();
+        if self.saving && save.is_none() {
+            cx.emit(DismissEvent);
+        }
+        self.saving &= matches!(save, Some(Ok(_)));
+        for input in [&self.when, &self.message] {
+            input.update(cx, |input, cx| input.set_disabled(self.saving, cx));
+        }
     }
 }
 
@@ -382,7 +405,8 @@ impl Render for ScheduledEditDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let (due, text) = (self.due(cx), self.new_text(cx));
         let error = due.as_ref().err().cloned();
-        let text_error = text.as_ref().err().cloned();
+        let refused = self.state.read(cx).scheduled_save.clone();
+        let text_error = text.clone().err().or(refused.and_then(Result::err));
         let changed = (matches!(due, Ok(Some(_))) || matches!(text, Ok(Some(_))))
             && due.is_ok()
             && text.is_ok();
@@ -413,7 +437,7 @@ impl Render for ScheduledEditDialog {
                 Button::new("scheduled-edit-save", "Save")
                     .variant(ButtonVariant::Primary)
                     .size(ButtonSize::Compact)
-                    .disabled(!changed)
+                    .disabled(!changed || self.saving)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
             );
         div()
@@ -421,5 +445,38 @@ impl Render for ScheduledEditDialog {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
             .child(dialog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+
+    use super::*;
+    use crate::bridge::{Mailbox, Update};
+    use crate::{model::ExpandDefaults, state::DRAIN_INTERVAL};
+
+    #[gpui::test]
+    fn the_edit_dialog_stays_until_the_save_is_taken(cx: &mut gpui::TestAppContext) {
+        let (mailbox, defaults) = (Mailbox::new(8), ExpandDefaults::default());
+        let state = cx.new(|cx| AppState::new(cx, Arc::clone(&mailbox), defaults, true));
+        let id = ScheduledSendId::new();
+        let dialog = cx.new(|cx| ScheduledEditDialog::new(state.clone(), id, cx));
+        let closed = Rc::new(Cell::new(false));
+        let seen = Rc::clone(&closed);
+        cx.update(|cx| cx.subscribe(&dialog, move |_, _: &DismissEvent, _| seen.set(true)))
+            .detach();
+        let typed = dialog.read_with(cx, |d, _| d.message.clone());
+        typed.update(cx, |i, cx| i.set_text("a long new text", cx));
+        for answer in [Err("it was sent".to_owned()), Ok(())] {
+            dialog.update(cx, ScheduledEditDialog::submit);
+            mailbox.push(Update::ScheduledSaved(id, answer.clone()));
+            cx.executor().advance_clock(DRAIN_INTERVAL);
+            cx.run_until_parked();
+            assert_eq!(closed.get(), answer.is_ok(), "{answer:?}");
+            let reason = state.read_with(cx, |s, _| s.scheduled_save.clone());
+            assert_eq!(reason, answer.err().map(Err), "the reason for the dialog");
+            typed.read_with(cx, |i, _| assert_eq!(i.text(), "a long new text"));
+        }
     }
 }

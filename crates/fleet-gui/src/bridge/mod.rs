@@ -307,6 +307,8 @@ pub enum Update {
     /// The open scheduled sends ([`Command::LoadScheduled`]): `Ok(None)` from
     /// a daemon without the `scheduled_sends` feature.
     ScheduledSends(Result<Option<Vec<fleet_core::scheduled::ScheduledSend>>, String>),
+    /// The answer to [`Command::UpdateScheduled`]: taken, or why not.
+    ScheduledSaved(fleet_core::ScheduledSendId, Result<(), String>),
     /// An answer in the "Import from Canopy" flow.
     Import {
         /// The request it answers (see `ImportFlow`): an answer to one the
@@ -971,8 +973,8 @@ pub enum Command {
     /// refusal comes back as [`Update::ActionFailed`].
     CancelScheduled(fleet_core::ScheduledSendId),
     /// Move a pending scheduled send and/or replace its text, if it is still
-    /// at `revision`. The change arrives as its event; a refusal comes back
-    /// as [`Update::ActionFailed`].
+    /// at `revision`. The change arrives as its event; the answer is
+    /// [`Update::ScheduledSaved`].
     UpdateScheduled {
         /// The scheduled send.
         id: fleet_core::ScheduledSendId,
@@ -1508,6 +1510,10 @@ impl Bridge {
                 Command::ListApprovals(read, _) => {
                     self.mailbox.push(Update::Approvals(read, Err(busy.into())));
                 }
+                // The edit dialog waits for this one.
+                Command::UpdateScheduled { id, .. } => self
+                    .mailbox
+                    .push(Update::ScheduledSaved(id, Err(busy.into()))),
                 // The plugin manager's page is waiting for this one: answer it.
                 Command::Plugin { id, .. } => self.mailbox.push(Update::PluginDone {
                     id,

@@ -169,7 +169,10 @@ takes it away.
 | Empty  | `EmptyState` with `Clock`: how messages get scheduled (the CLI, an agent's tool) |
 
 What the daemon refuses (a message that was sent or changed meanwhile) is the
-page's action error.
+page's action error. **Edit** opens a dialog that stays until the daemon has
+taken the change: its fields are dim during the wait, and a refusal shows under
+**Message** with the text as typed. Only a dialog that was closed during the
+wait leaves the refusal to the page.
 
 ## The Settings page
 
