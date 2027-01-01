@@ -694,6 +694,13 @@ async fn open_session_inner(
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
     let credential_generation = credential_guard.generation;
     admitted.attach(credential_guard);
+    let process_bindings = ProcessBindings::new(
+        Arc::clone(&env.deps.credentials),
+        session.id,
+        session.permission_mode,
+        session.harness.kind != HarnessKind::Claude,
+    );
+    admitted.attach(process_bindings.admission_guard());
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     let grant = {
         let mut grant = grant;
@@ -710,7 +717,10 @@ async fn open_session_inner(
             )
             && let Some((host, probe)) = env
                 .deps
-                .extension_host(session.id, credential_generation, &tools.host)
+                .extension_host(session.id, credential_generation, &tools.host, {
+                    let bindings = Arc::clone(&process_bindings);
+                    move || bindings.can_list_probe()
+                })
                 .await
         {
             tools.host = host;
@@ -725,14 +735,6 @@ async fn open_session_inner(
         grant
     };
     let plugin_state = plugins.state;
-    // Every harness but Claude may share one process between sessions.
-    let process_bindings = ProcessBindings::new(
-        Arc::clone(&env.deps.credentials),
-        session.id,
-        session.permission_mode,
-        session.harness.kind != HarnessKind::Claude,
-    );
-    admitted.attach(process_bindings.admission_guard());
     let process_bindings_weak = Arc::downgrade(&process_bindings);
     let fork_attempt = fork_history
         .as_ref()

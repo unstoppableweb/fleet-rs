@@ -48,6 +48,7 @@ pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::defaul
 pub(crate) mod socket;
 
 struct Driver {
+    listed_at_open: Mutex<bool>,
     fingerprint: Mutex<Option<String>>,
     host: Mutex<Option<Arc<dyn fleet_harness::ToolHost>>>,
     http: Mutex<Option<fleet_harness::McpHttpRoute>>,
@@ -76,6 +77,7 @@ impl HarnessDriver for Driver {
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         spec.on_process.as_ref().unwrap()(self.pid.lock().unwrap_or_else(std::process::id));
+        *self.listed_at_open.lock() = spec.tools.as_ref().is_some_and(|tools| listed(&tools.host));
         *self.credential.lock() = spec.credential.clone();
         *self.fingerprint.lock() = spec.plugin_fingerprint.clone();
         *self.host.lock() = spec.tools.as_ref().map(|tools| Arc::clone(&tools.host));
@@ -172,6 +174,7 @@ impl Fixture {
     async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
         let driver = Arc::new(Driver {
+            listed_at_open: Mutex::default(),
             fingerprint: Mutex::default(),
             host: Mutex::default(),
             http: Mutex::default(),
@@ -1595,6 +1598,10 @@ async fn install_probe(rig: &Fixture) {
 
 const NATIVE: &str = "ext_probe__read";
 
+fn listed(host: &Arc<dyn ToolHost>) -> bool {
+    host.tools().iter().any(|tool| tool.name == NATIVE)
+}
+
 impl Fixture {
     async fn turn(&self, text: &str) -> Arc<dyn ToolHost> {
         self.run_turn(text).await;
@@ -1605,6 +1612,11 @@ impl Fixture {
         let sessions = &self.kernel.sessions;
         let input = fleet_core::event::TurnInput::text(text);
         let turn = sessions.send_turn(&person(), self.id, input).await.unwrap();
+        self.wait_turn(turn).await;
+    }
+
+    async fn wait_turn(&self, turn: fleet_core::TurnId) {
+        let sessions = &self.kernel.sessions;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let row = sessions.get(self.id).await.unwrap();
@@ -1751,6 +1763,100 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
 }
 
 #[tokio::test]
+async fn native_recovery_defers_only_a_probe_change() {
+    for (early, mixed) in [(true, false), (false, false), (true, true)] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Box::pin(recover_probe(early, mixed)),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+async fn recover_probe(early: bool, mixed: bool) {
+    use fleet_core::event::ItemBody;
+    use fleet_core::model::{Interruption, InterruptionCause};
+    use fleet_protocol::page::PageRequest;
+    let rig = approved().await;
+    rig.native().await;
+    let sessions = &rig.kernel.sessions;
+    let store = &rig.kernel.deps.store;
+    let id = rig.id;
+    let release = sessions.unpinned(id).unwrap();
+    sessions.park(id).await.unwrap();
+    release.cancelled().await;
+    let mut row = sessions.get(id).await.unwrap();
+    let at = fleet_core::Timestamp::now();
+    row.interrupted = Some(Box::new(Interruption {
+        at,
+        cause: InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    }));
+    store.write(WriteCmd::UpsertSession(row)).await.unwrap();
+    let (ready, resume) = sessions.reopen_opened_pause().arm(id);
+    let checked = (!early).then(|| sessions.turn_checks_pause().arm(id));
+    let change = async {
+        ready.await.unwrap();
+        let host = rig.driver.host.lock().clone().unwrap();
+        assert!(listed(&host));
+        let resume = if let Some((prepared, dispatch)) = checked {
+            rig.withdraw().await;
+            resume.send(()).unwrap();
+            prepared.await.unwrap();
+            dispatch
+        } else {
+            resume
+        };
+        rig.remove_probe().await;
+        if mixed {
+            rig.change(json!({"disable":["notes"]})).await;
+        }
+        resume.send(()).unwrap();
+        host
+    };
+    let ctx = RequestCtx::internal();
+    let recover = sessions.continue_interrupted_guarded(&ctx, id, at, None, None);
+    let (result, host) = tokio::join!(recover, change);
+    if mixed {
+        assert!(
+            result
+                .unwrap_err()
+                .message
+                .contains("closed before continuation")
+        );
+        assert!(sessions.get(id).await.unwrap().interrupted.is_some());
+    } else {
+        rig.wait_turn(result.unwrap()).await;
+        assert!(sessions.get(id).await.unwrap().interrupted.is_none());
+        assert!(Arc::ptr_eq(&host, rig.driver.host.lock().as_ref().unwrap()));
+        native_refused(&host).await;
+        unlisted(&rig.turn("ordinary").await).await;
+        let page = sessions
+            .transcript(id, PageRequest::first(50))
+            .await
+            .unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .any(|item| matches!(&item.body, ItemBody::Notice(notice)
+            if notice.code == "plugins_deferred" && notice.message.contains("next"))),
+            early
+        );
+    }
+    let turns = store
+        .read(move |conn| fleet_store::turns::list(conn, id, &fleet_store::Page::first(3)))
+        .await
+        .unwrap();
+    assert_eq!(turns.rows.len(), if mixed { 0 } else { 2 });
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_next_turn_after_update_even_if_the_original_files_return() {
     let rig = approved().await;
     let listed = rig.native().await;
@@ -1870,8 +1976,48 @@ async fn lower_mode(mode: PermissionMode) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
         assert_eq!(error.message, "extension tool call refused");
     }
+    assert!(!listed(&host));
     native_refused(&host).await;
     unlisted(&rig.reopen_host().await).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_list_tracks_the_process_floor_from_open() {
+    use fleet_core::Change::Keep;
+    let rig = approved().await;
+    let host = rig.native().await;
+    assert!(*rig.driver.listed_at_open.lock());
+    let sessions = &rig.kernel.sessions;
+    let (ready, resume) = sessions.before_settings_edit().arm(rig.id);
+    let before = async {
+        ready.await.unwrap();
+        assert!(listed(&host));
+        assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
+        resume.send(()).unwrap();
+    };
+    tokio::join!(rig.lower(), before);
+    assert!(!listed(&host));
+    native_refused(&host).await;
+    sessions
+        .update_settings(rig.id, Keep, Keep, Some(PermissionMode::FullAccess), None)
+        .await
+        .unwrap();
+    assert!(!listed(&host));
+    native_refused(&host).await;
+    let reused = rig.reopen_host().await;
+    assert!(!*rig.driver.listed_at_open.lock());
+    native_refused(&reused).await;
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    *rig.driver.pid.lock() = Some(child.id());
+    let fresh = rig.reopen_host().await;
+    assert!(*rig.driver.listed_at_open.lock());
+    assert!(listed(&fresh));
+    assert_eq!(native_read(&fresh).await, ToolOutput::ok("0"));
+    child.wait().unwrap();
     rig.kernel.shutdown().await;
 }
 
