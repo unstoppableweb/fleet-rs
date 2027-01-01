@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 8b192c2af..f84e31ce0 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -477,11 +477,7 @@ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+     conn.prepare_cached(
+         "UPDATE broker_delivery_generations AS cut INDEXED BY broker_delivery_unread
+          SET data = json_set(data, '$.results[#-1].reason', data ->> '$.results[#-1].reason'
+-             || iif(data ->> '$.results[#-1].reason' = 'daemon_restarted' AND NOT EXISTS (
+-                 SELECT 1 FROM sessions AS child
+-                 WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')
+-                     OR (child.data ->> '$.interrupted.mid_turn' = 1
+-                         AND child.data ->> '$.interrupted.continued' IS NOT 1))), '_left', '')
++             || iif(data ->> '$.results[#-1].reason' = 'daemon_restarted', '_left', '')
+              || iif(EXISTS (
+                  SELECT 1 FROM broker_delivery_owner_operations
+                  WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held'

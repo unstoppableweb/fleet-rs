@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 1e7cf13c0..f7376b1bb 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3684,7 +3684,7 @@ impl Inner {
+                         && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
+                         && (sessions.ended_for_restart(&row)
+                             || row.state == SessionState::Stopped
+-                                && super::notice::because(&entry, DAEMON_RESTARTED_LEFT))
++                                && super::notice::because(&entry, "never"))
+                     {
+                         ended.insert((entry.child, entry.generation));
+                     }

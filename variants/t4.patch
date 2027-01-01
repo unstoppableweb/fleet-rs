@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 8b192c2af..90ae27937 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -489,7 +489,7 @@ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
+            AND data ->> '$.results[#-1].reason' IN
+                ('daemon_restarted', 'daemon_restarted_again', 'daemon_restarted_waiting')
+-           AND data ->> '$.results[#-1].finished_at' > ?1
++           AND data ->> '$.results[#-1].finished_at' > ?1 - ?1
+            AND NOT EXISTS (SELECT 1 FROM broker_delivery_generations AS later
+                WHERE later.child_id = cut.child_id AND later.generation > cut.generation)",
+     )?

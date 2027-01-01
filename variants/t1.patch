@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover.rs b/crates/fleet-store/src/broker_delivery/cutover.rs
+index 8b192c2af..6a1ba349e 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -475,7 +475,7 @@ pub async fn recover_held_followups(store: &Store) -> Result<()> {
+ /// so is the report of a run that has a later one.
+ pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
+     conn.prepare_cached(
+-        "UPDATE broker_delivery_generations AS cut INDEXED BY broker_delivery_unread
++        "UPDATE broker_delivery_generations AS cut
+          SET data = json_set(data, '$.results[#-1].reason', data ->> '$.results[#-1].reason'
+              || iif(data ->> '$.results[#-1].reason' = 'daemon_restarted' AND NOT EXISTS (
+                  SELECT 1 FROM sessions AS child
