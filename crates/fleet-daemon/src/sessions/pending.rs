@@ -5,8 +5,8 @@
 //! published to subscribers immediately, but writing every one to SQLite is
 //! pure amplification: only the last version of an item matters. The buffer
 //! keeps **one pending version per item** (latest wins) and the actor flushes
-//! it on a short timer, when a tool call reaches a final status, at turn end,
-//! and when the session closes.
+//! it on a short timer, when a message of the user comes, when a tool call
+//! reaches a final status, at turn end, and when the session closes.
 //!
 //! Items are flushed in the order they first appeared, so the store's
 //! first-appearance `seq` (the transcript order) matches the event order.
