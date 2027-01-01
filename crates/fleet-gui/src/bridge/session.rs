@@ -826,7 +826,8 @@ pub(super) async fn cancel_scheduled(
 }
 
 /// Moves a pending scheduled send and/or replaces its text, if it is still
-/// at `revision`; the change arrives as its event.
+/// at `revision`; the change arrives as its event, after or before the answer
+/// to the dialog that waits for it.
 pub(super) async fn update_scheduled(
     client: Client,
     mailbox: Arc<Mailbox>,
@@ -835,15 +836,13 @@ pub(super) async fn update_scheduled(
     text: Option<String>,
     revision: u64,
 ) {
-    if let Err(e) = client
-        .update_scheduled_send(id, due_at, text, Some(revision))
-        .await
-    {
-        let why = explain(&e, &mailbox);
-        mailbox.push(Update::ActionFailed(format!(
-            "Could not change the scheduled message: {why}"
-        )));
-    }
+    let save = client.update_scheduled_send(id, due_at, text, Some(revision));
+    let result = save.await.map(drop).map_err(|e| match e {
+        // The daemon may have stored it before the connection ended.
+        ClientError::Disconnected(_) => "Not confirmed: check the list before saving again".into(),
+        e => explain(&e, &mailbox),
+    });
+    mailbox.push(Update::ScheduledSaved(id, result));
 }
 
 /// Resumes interrupted sessions (`None`: all), continuing mid-turn ones. The

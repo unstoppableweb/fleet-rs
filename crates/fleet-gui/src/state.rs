@@ -696,6 +696,9 @@ pub struct AppState {
     scheduled_page: Option<u64>,
     /// The scheduled sends still to come (the Scheduled page and the chips).
     pub scheduled: crate::model::ScheduledModel,
+    /// The save the open edit dialog waits on, or why it was refused. `None`
+    /// after a save: the daemon has taken it.
+    pub(crate) scheduled_save: Option<Result<fleet_core::ScheduledSendId, String>>,
     /// A "New group" whose editor opens when its group arrives.
     pending_group_editor: Option<groups::PendingEditor>,
     /// The group whose configure popover is open, and the refusal of its
@@ -1014,6 +1017,7 @@ impl AppState {
             interrupted_filter: InterruptedFilter::All,
             scheduled_page: None,
             scheduled: crate::model::ScheduledModel::default(),
+            scheduled_save: None,
             pending_group_editor: None,
             group_editing: None,
             prefs_saving: false,
@@ -1509,6 +1513,15 @@ impl AppState {
                 }
                 Update::ActionFailed(message) => {
                     self.fail_on_page(message);
+                    true
+                }
+                Update::ScheduledSaved(id, result) => {
+                    if self.scheduled_save == Some(Ok(id)) {
+                        self.scheduled_save = result.err().map(Err);
+                    } else if let Err(why) = result {
+                        // The dialog was closed meanwhile.
+                        self.fail_on_page(format!("Could not change the scheduled message: {why}"));
+                    }
                     true
                 }
                 Update::RemovalWarning(message) => {
