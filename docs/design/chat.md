@@ -39,19 +39,22 @@ without a panel has no strip.
 - Empty: an `EmptyState`. Loading without a list: the transcript's loading
   sequence. A failed read: a destructive `Notice` with **Try again** above the
   last list. If the first read fails, show the notice on **Chat**, without a
-  checklist tab. If the connection or events are lost, hide the old list until
-  a new read confirms it. Keep an open panel on its selected tab, with the
-  loading sequence and **Chat** still available.
+  checklist tab. If the connection or events are lost, or the approval may have
+  changed, hide the old list until a new read confirms it. Keep an open panel
+  on its selected tab, with the loading sequence and **Chat** still available.
 - **Done** is a compact `Secondary` button inside the list. Use the handle and
   version of the list the person saw. Disable all panel buttons when offline
   and from the click until the next read answers. Never repeat a press.
 - The panel and the transcript share one keyboard target, so the keyboard stays
   on the page when one replaces the other. A button that goes away gives it back
   to the list. A button's accessible name adds the item's text: "Done: <text>".
-- Show the result in a session `Notice` outside the list. Distinguish a changed
-  list, a refusal, a failed save and a lost answer. A lost answer can mean the
-  change was saved. Read the list again so the person can check it. A refusal
-  removes the strip, but its notice stays on the session page.
+- Show the result in a session `Notice` outside the list, with a dismiss button.
+  It stays with the session of the press: another session never shows it, and it
+  is there when the person comes back or the app reconnects. Distinguish a
+  changed list, a refusal, a failed save and a lost answer. A lost answer can
+  mean the change was saved. Read the list again so the person can check it. A
+  refusal removes the strip and reads once more, because a change of another
+  plugin also refuses a press. Its notice stays on the session page.
 
 ### Scheduled messages
 

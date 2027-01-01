@@ -250,7 +250,6 @@ async fn pump(
                     mailbox.push_batch(&mut batch);
                 }
                 if resync_wanted {
-                    mailbox.push(Update::PanelGap);
                     request_relist(sub, &mut resync, &mut relist, defaults);
                 }
             }
@@ -759,7 +758,10 @@ fn dispatch(
 fn absorb(item: SubscriptionItem, batch: &mut Vec<Update>) -> bool {
     match item {
         SubscriptionItem::Event(envelope) => match envelope.body {
-            EventBody::SnapshotRequired { .. } => true,
+            EventBody::SnapshotRequired { .. } => {
+                batch.push(Update::PanelGap);
+                true
+            }
             body => {
                 batch.push(Update::Event(body));
                 false
@@ -769,6 +771,7 @@ fn absorb(item: SubscriptionItem, batch: &mut Vec<Update>) -> bool {
         SubscriptionItem::Deltas(_) => false,
         SubscriptionItem::SnapshotRequired(reason) => {
             tracing::info!(?reason, "snapshot required; re-listing");
+            batch.push(Update::PanelGap);
             true
         }
     }
@@ -1007,4 +1010,40 @@ async fn list_model(client: &Client, defaults: ExpandDefaults) -> anyhow::Result
         "listed entities"
     );
     Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet_core::SessionId;
+    use fleet_core::plugins::{PluginSelection, SessionPluginsInfo};
+    use fleet_protocol::SnapshotReason;
+
+    use super::*;
+
+    #[test]
+    fn a_lost_or_held_approval_change_hides_the_panel_at_once() {
+        let changed = Update::Event(EventBody::SessionPlugins(SessionPluginsInfo {
+            session: SessionId::new(),
+            project: None,
+            selection: PluginSelection::default(),
+            generation: 1,
+            pending: false,
+            supported: true,
+        }));
+        let (mut resync, mut batch) = (Resync::new(8), Vec::new());
+        let lagged = || SubscriptionItem::SnapshotRequired(SnapshotReason::Lagged);
+        for running in [false, true] {
+            assert!(absorb(lagged(), &mut batch));
+            assert!(!resync.hold(&mut batch));
+            assert!(matches!(batch.as_slice(), [Update::PanelGap]));
+            batch.clear();
+            assert_eq!(resync.request(), !running);
+        }
+        assert!(matches!(resync.finish(), Finish::Rerun));
+        batch.push(changed);
+        assert!(!resync.hold(&mut batch));
+        assert!(matches!(batch.as_slice(), [Update::PanelGap]));
+        assert!(matches!(resync.finish(), Finish::Apply(held)
+            if matches!(held.as_slice(), [Update::Event(EventBody::SessionPlugins(_))])));
+    }
 }

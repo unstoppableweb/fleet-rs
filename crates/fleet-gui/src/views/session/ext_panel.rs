@@ -13,7 +13,6 @@ use super::*;
 use crate::bridge::ConnState;
 use crate::theme::radius;
 use crate::ui::{Tab, TabBar};
-use crate::views::settings::on_state;
 
 impl SessionView {
     /// Chat and the tabs of the panel. None for a session without a panel.
