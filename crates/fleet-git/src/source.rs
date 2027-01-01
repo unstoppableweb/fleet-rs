@@ -1,6 +1,7 @@
 //! In-place mirror source changes, validated without writing the mirror.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::mirror::{clone_mirror, remote_ref};
@@ -124,6 +125,7 @@ pub async fn set_source(
             "validation path must be absolute".into(),
         ));
     }
+    let clone = crate::git_path_arg(&scratch.join("repo.git"))?;
     // Own an exclusive root before attempting any cleanup. Even an early
     // validation failure must never delete a pre-existing directory.
     tokio::fs::create_dir(scratch).await.map_err(|error| {
@@ -133,7 +135,6 @@ pub async fn set_source(
             GitError::io("create source validation directory", error)
         }
     })?;
-    let clone = scratch.join("repo.git");
     let result = change(
         runner,
         guard,
@@ -242,7 +243,7 @@ async fn change(
         delete_refs(guard, mirror, &conflicts).await?;
     }
     let result = async {
-        set_url(guard, mirror, url).await?;
+        set_url(guard, mirror, crate::git_clone_source_arg(url)?).await?;
         // Fetch the snapshot we checked, avoiding a second network fetch whose
         // history could have changed since validation. Explicit destinations
         // keep refs/heads (and thus every checked-out branch) out of reach.
@@ -277,10 +278,11 @@ async fn change(
     Ok(previous)
 }
 
-async fn set_url(guard: &RepoGuard, mirror: &Path, url: &str) -> Result<(), GitError> {
+async fn set_url(guard: &RepoGuard, mirror: &Path, url: impl AsRef<OsStr>) -> Result<(), GitError> {
     guard
         .run(
-            GitCall::new(["remote", "set-url", "origin", url])
+            GitCall::new(["remote", "set-url", "origin"])
+                .arg(url.as_ref())
                 .git_dir(mirror)
                 .priority(Priority::Interactive),
         )
@@ -328,4 +330,39 @@ pub async fn restore_source(
             .await?;
     }
     set_url(guard, mirror, &previous.url).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_set_source_strips_verbatim_paths_and_refuses_unc() -> anyhow::Result<()> {
+        use super::*;
+        let (tmp, can) = (tempfile::tempdir()?, std::fs::canonicalize);
+        let (root, mut cfg) = (tmp.path(), crate::RunnerConfig::default());
+        let (src, dst, mir) = (root.join("a"), root.join("b"), root.join("m.git"));
+        cfg.isolate_config = true;
+        let run = GitRunner::new(cfg);
+        let cmt = "-c user.name=t -c user.email=t@t commit --allow-empty -qm x";
+        let git = |dir: &Path, args: &str| run.run(GitCall::new(args.split(' ')).cwd(dir));
+        git(root, "init -q -b main a").await?;
+        git(&src, cmt).await?;
+        git(root, "clone -q a b").await?;
+        tokio::try_join!(git(&src, cmt), git(&dst, cmt))?;
+        clone_mirror(&run, src.to_str().unwrap(), &mir).await?;
+        let (rv, mv, bv) = (can(root)?, can(&mir)?, can(&dst)?);
+        let (bs, grd) = (bv.to_str().unwrap(), run.lock_repo(&mv).await);
+        assert!(mv.to_str().unwrap().starts_with(r"\\?\") && bs.starts_with(r"\\?\"));
+        set_source(&run, &grd, &mv, "main", bs, &rv.join("v"), false).await?;
+        let qry = |args: &str| grd.run(GitCall::new(args.split(' ')).git_dir(&mv));
+        let url = qry("config --get remote.origin.url").await?;
+        let oid = qry("rev-parse refs/remotes/origin/main").await?;
+        let head = git(&dst, "rev-parse HEAD").await?.stdout_trimmed();
+        assert_eq!(url.stdout_trimmed(), bs.trim_start_matches(r"\\?\"));
+        assert_eq!(oid.stdout_trimmed(), head);
+        let (cnt, unc) = (run.stats().spawned_total, Path::new(r"\\?\UNC\s\sh\v"));
+        let err = set_source(&run, &grd, &mv, "main", bs, unc, false).await;
+        assert!(matches!(err, Err(GitError::InvalidInput(_))) && run.stats().spawned_total == cnt);
+        Ok(())
+    }
 }
