@@ -634,6 +634,20 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_acp_process_gets_the_preset_value_before_an_inherited_one() {
+        let agent = crate::AcpAgentConfig::claude_acp("/usr/bin/printenv", ".".as_ref());
+        let ambient = std::iter::once(("CLAUDE_CODE_DISABLE_FILE_MENTIONS".into(), "0".into()));
+        let vars = InheritedEnv::resolve_from(&EnvInherit::Minimal, &agent.env_inherit, ambient);
+        let spawn = crate::connection::spawn_spec(&agent, &agent.command, &vars, &[]);
+        let mut child = tokio::process::Command::new(&agent.command);
+        spawn.env_policy().apply(&mut child);
+        child.arg("CLAUDE_CODE_DISABLE_FILE_MENTIONS");
+        let output = child.output().await.unwrap();
+        assert_eq!(output.stdout, b"1\n");
+    }
+
     #[test]
     fn minimal_plus_adds_exact_names_and_prefixes_without_widening_the_rest() {
         let policy = EnvInherit::MinimalPlus(vec!["OPENAI_API_KEY".into()]);

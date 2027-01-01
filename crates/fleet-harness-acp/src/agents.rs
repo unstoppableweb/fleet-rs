@@ -624,6 +624,8 @@ impl AcpAgentConfig {
             .version(CLAUDE_ACP_VERSION)
             .args([npm_bin_path(prefix, CLAUDE_ACP_PACKAGE, CLAUDE_ACP_BIN)])
             .inherit_env(CLAUDE_ACP_INHERIT.iter().copied())
+            // The agent gets a named file's path and reads it with its tools (Claude Code 2.1.299+).
+            .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
             .endpoint_mapping(EndpointEnvMapping::Claude)
             .claude_code_plugins(true)
             .permission_modes(vec![
