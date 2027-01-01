@@ -38280,9 +38280,11 @@ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
 /// launch stops the session: recovery sends the delegate nothing. The agent took the task and showed
 /// no turn, a later input can have reached it, or it has a turn of its own: recovery goes on. So it
 /// does with a tab whose report turn was refused, because the report counts as read.
+/// `refused`: between the stop and the refusal the program sends an event, which marks the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
     for case in "refused lost silent own later text tab".split(' ') {
+        eprintln!("case: {case}");
         let (mut rig, mut attempts) = retry_rig(2).await;
         // Without a fork there is no checkpoint, as with Codex.
         rig.probe.no_fork.store(case != "silent", Ordering::Relaxed);
@@ -38299,7 +38301,7 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
             let own = fleet_core::EventKind::TurnStarted { turn, provenance };
             let (seen, _) = crate::sessions::BEFORE_FENCE_WRITE.arm(child);
             rig.probe.sink(child).emit(own).await.unwrap();
-            seen.await.unwrap();
+            mail_step(case, seen).await.unwrap();
         }
         if matches!(case, "later" | "text" | "tab") {
             start.reply.send(Err(HarnessError::Busy)).unwrap();
@@ -38328,8 +38330,16 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
         };
         // The stop looks at all sessions, and only then it closes the tab. It waits for the launch.
         let (closing, close) = rig.kernel.sessions.close_started_gate().arm(tab);
+        let (sessions, sink) = (Arc::clone(&rig.kernel.sessions), rig.probe.sink(child));
         let answered = async {
             closing.await.unwrap();
+            if case == "refused" {
+                // Fleet handles the event first, and only then it reads the refusal.
+                let (seen, _go_on) = sessions.local_end_batch_gate().arm(child);
+                let list = fleet_core::commands::CommandReport::default();
+                assert!(sink.try_send(HarnessEvent::Commands(list)));
+                seen.await.unwrap();
+            }
             start.reply.send(answer).unwrap();
             if case == "tab" {
                 let again = retry_dispatch(&mut attempts).await;
@@ -38338,7 +38348,8 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
             launched.await.unwrap();
             drop(close);
         };
-        tokio::join!(Box::pin(next_daemon(&mut rig, None)), answered);
+        let stop = async { tokio::join!(Box::pin(next_daemon(&mut rig, None)), answered) };
+        mail_step(case, Box::pin(stop)).await;
         if !matches!(case, "refused" | "lost") {
             for _ in 0..=usize::from(case == "tab") {
                 let next = retry_dispatch(&mut attempts).await;

@@ -5597,6 +5597,10 @@ impl Actor {
         let writer_owned = self.owns_committed_turn(turn);
         self.refused_input = Some(error.clone());
         self.unsent = self.provider_turn.is_none() && self.charged_turn().is_some();
+        // A stop lets no later input of a run in, so its early mark is of this one.
+        if let Some(stop) = self.shutdown_interruption.as_deref_mut() {
+            stop.record.mid_turn &= !self.unsent;
+        }
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,
