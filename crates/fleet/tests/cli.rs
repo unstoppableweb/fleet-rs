@@ -7370,7 +7370,7 @@ fn consent_json() {
             "--json",
         ]);
         assert_eq!(refused.status.code(), Some(1));
-        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.stdout, b"");
         let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
         assert_eq!(error["code"], "invalid_request");
         assert_eq!(read(), before);
