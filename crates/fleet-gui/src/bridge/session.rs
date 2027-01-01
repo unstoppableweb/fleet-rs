@@ -938,15 +938,27 @@ pub(super) async fn panel(
     client: Client,
     session: SessionId,
     tab: Option<String>,
+    after: Option<fleet_core::RequestId>,
 ) -> Option<Update> {
-    let body = RequestBody::RunExtension(RunExtension {
+    let body = RunExtension {
         session: Some(session),
         action: ExtensionAction::Panel {
             extension: "checklist".into(),
             tab: tab.clone(),
         },
-    });
+    };
+    let outcome = extension(client, body).await?;
+    Some(Update::Panel {
+        session,
+        tab,
+        after,
+        outcome,
+    })
+}
+
+pub(super) async fn extension(client: Client, call: RunExtension) -> Option<ExtensionOutcome> {
     let client = client.with_timeout(Some(PANEL_TIMEOUT));
+    let body = RequestBody::RunExtension(call);
     let outcome = match client.request(body).await {
         Ok(ResponseBody::ExtensionOutcome(outcome)) => outcome,
         Err(ClientError::Disconnected(_)) => return None,
@@ -956,13 +968,9 @@ pub(super) async fn panel(
                 outside_input: false,
             }
         }
-        _ => ExtensionOutcome::Unavailable,
+        _ => ExtensionOutcome::Unknown,
     };
-    Some(Update::Panel {
-        session,
-        tab,
-        outcome,
-    })
+    Some(outcome)
 }
 
 /// Fetches a project's default plugin selection for the panel.

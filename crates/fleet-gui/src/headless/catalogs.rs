@@ -24,7 +24,7 @@ use crate::state::OverlayRequest;
 use crate::theme::ThemeMode;
 
 /// One step of the check: what was on screen, what the batch asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CatalogStep {
     /// What was on screen.
     pub name: &'static str,

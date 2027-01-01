@@ -328,8 +328,10 @@ pub enum Update {
     Panel {
         session: SessionId,
         tab: Option<String>,
+        after: Option<RequestId>,
         outcome: ExtensionOutcome,
     },
+    Pressed(RequestId, ExtensionOutcome),
     ApprovalEdited(Result<String, String>),
     /// The answer to a catalog operation the plugin manager asked for
     /// ([`Command::Plugin`]): what the daemon did, or its reason for refusing.
@@ -890,7 +892,7 @@ pub enum Action {
 }
 
 /// Requests from the UI to the bridge task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Change the route for the same conversation, between turns.
     UpdateSessionEndpoint {
@@ -1075,10 +1077,8 @@ pub enum Command {
     ListPluginUsage,
     ListApprovals(u64, Option<ApprovalCursor>),
     /// Read the extension panel of a session: `tab`, or its first one.
-    ReadPanel {
-        session: SessionId,
-        tab: Option<String>,
-    },
+    ReadPanel(SessionId, Option<String>, Option<RequestId>),
+    PressPanel(u64, RequestId, Box<fleet_protocol::request::RunExtension>),
     EditApproval(ApprovalKey, ApprovalAction),
     /// List the managed MCP servers (the answer is [`Update::McpServers`]).
     ListMcpServers,
@@ -1525,9 +1525,13 @@ impl Bridge {
                 Command::ListApprovals(read, _) => {
                     self.mailbox.push(Update::Approvals(read, Err(busy.into())));
                 }
-                Command::ReadPanel { session, tab } => self.mailbox.push(Update::Panel {
+                Command::PressPanel(_, id, _) => self
+                    .mailbox
+                    .push(Update::Pressed(id, ExtensionOutcome::Busy)),
+                Command::ReadPanel(session, tab, after) => self.mailbox.push(Update::Panel {
                     session,
                     tab,
+                    after,
                     outcome: ExtensionOutcome::Unavailable,
                 }),
                 // The edit dialog waits for this one.

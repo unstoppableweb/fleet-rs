@@ -1083,6 +1083,64 @@ impl Gui {
     }
 }
 
+#[cfg(all(feature = "headless", debug_assertions))]
+#[gpui::test]
+fn panel_press_sends_once_until_the_next_read(cx: &mut TestAppContext) {
+    use crate::bridge::Command;
+    use fleet_protocol::request::ExtensionAction;
+    use fleet_protocol::response::{ExtensionOutcome as Outcome, PanelElement, PanelNode};
+    let mut gui = Gui::boot(cx);
+    let session = gui.session;
+    let mut daemon = demo_daemon_summary();
+    daemon.panel = true;
+    gui.mailbox.push(Update::Conn(ConnState::Connected(daemon)));
+    gui.settle(cx);
+    gui.state.update(cx, |state, cx| state.show_panel(None, cx));
+    let node = PanelNode {
+        id: 1,
+        parent: None,
+        key: None,
+        element: PanelElement::Button {
+            label: "Done".into(),
+            handle: 8,
+        },
+    };
+    let outcome = Outcome::Panel {
+        tabs: vec![],
+        tab: "a".into(),
+        nodes: vec![node],
+        version: "v1".into(),
+    };
+    gui.mailbox.push(Update::Panel {
+        session,
+        tab: None,
+        after: None,
+        outcome,
+    });
+    gui.settle(cx);
+    gui.state.update(cx, |state, _| state.commands.clear());
+    gui.click_control(cx, "panel-button-8");
+    gui.click_control(cx, "panel-button-8");
+    let id = gui.state.read_with(cx, |state, _| {
+        let [Command::PressPanel(_, id, press)] = state.commands.as_slice() else {
+            panic!("expected one press")
+        };
+        assert_eq!(press.session, Some(session));
+        assert!(
+            matches!(&press.action, ExtensionAction::Press { handle: 8, version, tab, .. }
+            if version == "v1" && tab == "a")
+        );
+        *id
+    });
+    gui.mailbox.push(Update::Pressed(id, Outcome::Pressed));
+    gui.settle(cx);
+    gui.click_control(cx, "panel-button-8");
+    gui.state.read_with(cx, |state, _| {
+        assert!(matches!(state.commands.as_slice(),
+            [Command::PressPanel(..), Command::ReadPanel(_, _, Some(after))] if *after == id));
+    });
+}
+
 #[gpui::test]
 fn session_auth_switch_waits_for_the_daemon_and_keeps_errors_in_its_session(
     cx: &mut TestAppContext,

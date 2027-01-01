@@ -39,7 +39,13 @@ without a panel has no strip.
 - Empty: an `EmptyState`. Loading without a list: the transcript's loading
   sequence. A failed read: a destructive `Notice` with **Try again** above the
   last list.
-- The app does not draw the panel's buttons yet, because nothing answers them.
+- **Done** is a compact `Secondary` button inside the list. Use the handle and
+  version of the list the person saw. Disable all panel buttons when offline
+  and from the click until the next read answers. Never repeat a press.
+- Show the result in a session `Notice` outside the list. Distinguish a changed
+  list, a refusal, a failed save and a lost answer. A lost answer can mean the
+  change was saved. Read the list again so the person can check it. A refusal
+  removes the strip, but its notice stays on the session page.
 
 ### Scheduled messages
 

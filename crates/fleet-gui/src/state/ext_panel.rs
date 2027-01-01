@@ -2,8 +2,9 @@
 //! no truth of its own: each event, new connection or selected tab reads the
 //! panel again, and the daemon decides who gets one.
 
-use fleet_core::SessionId;
 use fleet_core::plugins::{ExtensionOperation, SessionPluginsInfo};
+use fleet_core::{RequestId, SessionId};
+use fleet_protocol::request::RunExtension;
 use fleet_protocol::response::ExtensionOutcome;
 use gpui::Context;
 
@@ -13,6 +14,10 @@ use crate::bridge::{Command, ConnState};
 /// What the session page shows of the panel.
 #[derive(Debug, Default, PartialEq)]
 pub struct ExtPanel {
+    pub(super) pressing: Option<RequestId>,
+    after: Option<RequestId>,
+    refreshing: bool,
+    pub notice: Option<(&'static str, &'static str)>,
     /// The panel stands in the place of the transcript.
     pub open: bool,
     /// The tab that the person selected. `None` asks for the first one.
@@ -28,16 +33,57 @@ pub struct ExtPanel {
 }
 
 impl ExtPanel {
+    pub fn busy(&self) -> bool {
+        self.pressing.is_some() || self.refreshing
+    }
+
+    pub(super) fn pressed(&mut self, id: RequestId, outcome: &ExtensionOutcome) -> bool {
+        use ExtensionOutcome as Outcome;
+        if self.pressing != Some(id) {
+            return false;
+        }
+        self.pressing = None;
+        self.after = Some(id);
+        self.notice = match outcome {
+            Outcome::Pressed => None,
+            Outcome::PanelChanged => Some(("The list changed.", "This press saved nothing.")),
+            Outcome::Refused { .. } => {
+                self.clear();
+                self.revoked = true;
+                Some((
+                    "Fleet did not save your change.",
+                    "This session no longer allows the checklist.",
+                ))
+            }
+            Outcome::Unknown | Outcome::ReplyBusy | Outcome::NotReleased => Some((
+                "It is unclear if Fleet saved your change.",
+                "Check the list before you press again.",
+            )),
+            _ => Some(("Fleet did not save your change.", "Try again.")),
+        };
+        self.refreshing = !self.revoked;
+        self.refreshing
+    }
+
     /// Takes the answer to a read of `tab`. Returns whether anything shown
     /// changed.
-    pub(super) fn apply(&mut self, tab: Option<&String>, outcome: ExtensionOutcome) -> bool {
+    pub(super) fn apply(
+        &mut self,
+        tab: Option<&String>,
+        after: Option<RequestId>,
+        outcome: ExtensionOutcome,
+    ) -> bool {
+        if self.pressing.is_some() || self.after != after {
+            return false;
+        }
         match outcome {
             // The person selected another tab meanwhile.
             _ if self.revoked || tab != self.tab.as_ref() => false,
             ExtensionOutcome::Refused { .. } => self.clear(),
             ExtensionOutcome::Panel { .. } => {
                 let last = Some(outcome);
-                let changed = self.failed || self.last != last;
+                let changed = self.refreshing || self.failed || self.last != last;
+                self.refreshing = false;
                 self.failed = false;
                 self.last = last;
                 changed
@@ -50,6 +96,9 @@ impl ExtPanel {
     fn clear(&mut self) -> bool {
         let old = std::mem::take(self);
         self.generation = old.generation;
+        self.pressing = old.pressing;
+        self.notice = old.notice;
+        self.after = old.after;
         *self != old
     }
 
@@ -73,6 +122,25 @@ impl ExtPanel {
 }
 
 impl AppState {
+    pub fn press_panel(&mut self, press: RunExtension, cx: &mut Context<'_, Self>) {
+        let ConnState::Connected(daemon) = &self.conn else {
+            return;
+        };
+        if self.panel.busy()
+            || !self.panel.open
+            || !daemon.panel
+            || !press.session.is_some_and(|session| self.is_open(session))
+        {
+            return;
+        }
+        let id = RequestId::new();
+        self.panel.pressing = Some(id);
+        self.panel.notice = None;
+        let command = Command::PressPanel(daemon.connection, id, Box::new(press));
+        self.send_command(command, cx);
+        cx.notify();
+    }
+
     pub(super) fn is_open(&self, session: SessionId) -> bool {
         self.session
             .as_ref()
@@ -90,7 +158,8 @@ impl AppState {
         }
         self.panel.revoked = false;
         let (session, tab) = (slot.id(), self.panel.tab.clone());
-        self.send_command(Command::ReadPanel { session, tab }, cx);
+        let after = self.panel.after;
+        self.send_command(Command::ReadPanel(session, tab, after), cx);
     }
 
     /// Shows `tab` of the panel in the place of the transcript.
@@ -160,7 +229,7 @@ mod tests {
             self.0.push_batch(&mut updates.into());
             cx.executor().advance_clock(DRAIN_INTERVAL);
             cx.run_until_parked();
-            let read = |command: &&Command| matches!(command, Command::ReadPanel { .. });
+            let read = |command: &&Command| matches!(command, Command::ReadPanel(..));
             self.1
                 .read_with(cx, |state, _| state.commands.iter().filter(read).count())
         }
@@ -171,6 +240,7 @@ mod tests {
         Update::Panel {
             session,
             tab,
+            after: None,
             outcome,
         }
     }
@@ -252,6 +322,64 @@ mod tests {
             pending: false,
             supported: true,
         }))
+    }
+
+    fn pending(cx: &mut TestAppContext) -> (Page, RequestId) {
+        let (page, _) = Page::open(cx, true);
+        let id = RequestId::new();
+        page.reads(cx, [answer(page.2, None, list("open"))]);
+        page.1.update(cx, |state, _| {
+            state.panel.open = true;
+            state.panel.pressing = Some(id);
+        });
+        (page, id)
+    }
+
+    #[gpui::test]
+    fn panel_press_refused_removes_the_strip_and_blocks_a_late_read(cx: &mut TestAppContext) {
+        let (page, id) = pending(cx);
+        let refused = Outcome::Refused {
+            outside_input: false,
+        };
+        page.reads(cx, [Update::Pressed(id, refused)]);
+        page.reads(cx, [answer(page.2, None, list("late"))]);
+        page.1.read_with(cx, |state, _| {
+            assert!(!state.panel.open && state.panel.last.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn panel_press_drops_a_read_from_before_the_save(cx: &mut TestAppContext) {
+        let (page, id) = pending(cx);
+        let old = || answer(page.2, None, list("old"));
+        page.reads(cx, [old(), Update::Pressed(id, Outcome::Pressed), old()]);
+        page.1.read_with(cx, |state, _| {
+            assert!(state.panel.busy() && state.panel.last == Some(list("open")));
+        });
+    }
+
+    #[gpui::test]
+    fn panel_press_without_an_answer_reads_once_and_never_repeats(cx: &mut TestAppContext) {
+        for version in ["open", "done"] {
+            let (page, id) = pending(cx);
+            assert_eq!(page.reads(cx, [connected(true, 1)]), 1);
+            page.1.read_with(cx, |state, _| {
+                assert!(state.panel.busy() && state.panel.notice.is_some());
+                let repeat = |cmd: &Command| matches!(cmd, Command::PressPanel(..));
+                assert!(!state.commands.iter().any(repeat));
+            });
+            let update = Update::Panel {
+                session: page.2,
+                tab: None,
+                after: Some(id),
+                outcome: list(version),
+            };
+            assert_eq!(page.reads(cx, [update]), 0);
+            page.reads(cx, [answer(page.2, None, list("stale"))]);
+            page.1.read_with(cx, |state, _| {
+                assert!(!state.panel.busy() && state.panel.last == Some(list(version)));
+            });
+        }
     }
 
     #[gpui::test]

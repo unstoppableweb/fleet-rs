@@ -120,6 +120,7 @@ struct Slot {
 /// The reads of one connection. Dropping the [`ReadsOwner`] closes it.
 #[derive(Default)]
 pub(super) struct Reads {
+    panel_turn: tokio::sync::Mutex<()>,
     slots: Mutex<[Slot; List::COUNT]>,
     closed: AtomicBool,
 }
@@ -131,6 +132,31 @@ impl std::fmt::Debug for Reads {
 }
 
 impl Reads {
+    pub(super) fn panel(
+        self: &Arc<Self>,
+        mailbox: Arc<Mailbox>,
+        press: bool,
+        job: impl Future<Output = Option<Update>> + Send + 'static,
+    ) {
+        let reads = Arc::clone(self);
+        let job = async move {
+            let _turn = reads.panel_turn.lock().await;
+            if reads.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            job.await
+        };
+        if press {
+            tokio::spawn(async move {
+                if let Some(answer) = job.await {
+                    mailbox.push(answer);
+                }
+            });
+        } else {
+            self.spawn(List::Panel, mailbox, job);
+        }
+    }
+
     /// Asks for `read` of `list`: it starts now if no read of the list is in
     /// flight (after the list's least gap), else it waits for the one in
     /// flight and replaces whatever was waiting.
@@ -333,6 +359,35 @@ mod tests {
         let after = reads.begin(List::Plugins);
         assert!(reads.deliver(List::Plugins, after, &mailbox, named("after")));
         assert_eq!(taken(&mailbox), ["after"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panel_press_waiting_at_disconnect_never_runs() {
+        let reads = Arc::new(Reads::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let job = read(&calls, Duration::ZERO, "press".into());
+        reads.panel(Mailbox::new(16), true, job);
+        reads.close();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panel_press_and_read_take_turns_in_either_order() {
+        for press_first in [true, false] {
+            let reads = Arc::new(Reads::default());
+            let mailbox = Mailbox::new(16);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let slow = read(&calls, Duration::from_millis(50), "first".into());
+            reads.panel(mailbox.clone(), press_first, slow);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let fast = read(&calls, Duration::ZERO, "second".into());
+            reads.panel(mailbox.clone(), !press_first, fast);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(taken(&mailbox), ["first", "second"]);
+        }
     }
 
     #[tokio::test(start_paused = true)]

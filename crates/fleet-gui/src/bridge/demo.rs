@@ -1308,7 +1308,8 @@ pub(super) async fn run(
                     | Command::DismissInterrupted { .. }
                     | Command::CancelScheduled(_)
                     | Command::UpdateScheduled { .. }
-                    | Command::ReadPanel { .. },
+                    | Command::PressPanel(..)
+                    | Command::ReadPanel(..),
                 ) => {}
                 // The demo daemon schedules nothing.
                 Some(Command::LoadScheduled) => {
