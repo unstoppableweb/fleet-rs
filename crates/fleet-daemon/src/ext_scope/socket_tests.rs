@@ -571,6 +571,7 @@ async fn outside_parent_can_call_but_an_inherited_proof_is_refused() {
     let rig = &lab.rig;
     let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
     rig.enable(&entry).await;
+    panels::check_changes(&lab, parent, true).await;
     for claim in [false, true] {
         let mut wire = lab
             .connect(Codec::Json, ClientKind::Cli, Some(parent), claim, false)

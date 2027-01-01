@@ -126,10 +126,14 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
         return None;
     }
     let parent = back.parent()?;
+    if !tokio::fs::symlink_metadata(parent).await.ok()?.is_dir()
+        || !tokio::fs::symlink_metadata(&row.path).await.ok()?.is_dir()
+    {
+        return None;
+    }
     let same = parent == row.path || tokio::fs::canonicalize(parent).await.ok()? == row.path;
     let same = same
         || (parent.file_name()? == row.path.file_name()?
-            && tokio::fs::symlink_metadata(parent).await.ok()?.is_dir()
             && tokio::fs::canonicalize(parent.parent()?).await.ok()?
                 == tokio::fs::canonicalize(row.path.parent()?).await.ok()?);
     same.then(|| (row.path.clone(), name.into()))
@@ -578,4 +582,50 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     // Last: re-resolve the records whose checkout moved (a `rev-parse` each,
     // bounded and in parallel), vetted like an attach request.
     inner.resolve_moved(checked).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn link_name_requires_real_dirs_and_allows_ancestor_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let p = |s: &str| s.split('/').fold(root.clone(), |acc, c| acc.join(c));
+        let mirror = p("repos/prj.git");
+        for d in "w/m/kept w/o/rel w/o/abs plain".split(' ') {
+            std::fs::create_dir_all(p(d)).unwrap();
+        }
+        let link = |l: &str, t: &str| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(p(t), p(l)).unwrap();
+            #[cfg(windows)]
+            fleet_core::win_fs::create_ntfs_junction(&p(l), &p(t)).unwrap();
+        };
+        link("w/r", "w/m");
+        link("w/r/rel", "w/o/rel");
+        link("w/r/abs", "w/o/abs");
+        let bind = |adm: &str, wt: &str, back: String| {
+            let dir = mirror.join("worktrees").join(adm);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(p(wt).join(".git"), format!("gitdir: {}\n", dir.display())).unwrap();
+            std::fs::write(dir.join("gitdir"), format!("{back}\n")).unwrap();
+        };
+        let g = |s: &str| p(s).join(".git").display().to_string();
+        bind("rel", "w/o/rel", "../../../../w/r/rel/.git".into());
+        bind("abs", "w/o/abs", g("w/r/abs"));
+        bind("kept", "w/m/kept", g("w/m/kept"));
+        bind("plain", "plain", g("plain"));
+        let v = serde_json::json!({"id": WorktreeId::new(), "project_id": ProjectId::new(),
+            "slug": "w", "branch": "b", "base_ref": "main", "path": "",
+            "state": {"state": "ready"}, "created_at": 0, "origin": "owned"});
+        let mut row: Worktree = serde_json::from_value(v).unwrap();
+        for spec in "w/r/rel: w/r/abs: w/r/kept:kept plain:plain".split(' ') {
+            let (rel, name) = spec.split_once(':').unwrap();
+            row.path = p(rel);
+            let want = (!name.is_empty()).then(|| (row.path.clone(), name.into()));
+            assert_eq!(link_name(&mirror, &row).await, want);
+        }
+    }
 }
