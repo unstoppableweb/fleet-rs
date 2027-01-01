@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/cutover.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover.rs
+@@ -478,7 +478,7 @@
+          SET data = json_set(data, '$.results[#-1].reason', iif(EXISTS (
+              SELECT 1 FROM broker_delivery_owner_operations
+              WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held'
+-         ), 'daemon_restarted_left_unsent', 'daemon_restarted_left'))
++         ), 'daemon_restarted_left', 'daemon_restarted_left'))
+          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
+            AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
+            AND data ->> '$.results[#-1].finished_at' > ?1

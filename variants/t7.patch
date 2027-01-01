@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -1601,8 +1601,7 @@
+             (
+                 mode,
+                 ClosePolicy::Shutdown {
+-                    mid_turn: shutdown_pending_turn
+-                        && !(held_followup && first_turn.as_ref().is_err_and(|e| e.not_sent)),
++                    mid_turn: shutdown_pending_turn || held_followup && shutdown_pending_turn,
+                 },
+             )
+         };

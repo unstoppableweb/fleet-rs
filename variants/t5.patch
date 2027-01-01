@@ -1,0 +1,18 @@
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -248,6 +248,7 @@
+     let import = cutover::activate_store(store).await?;
+     cutover::recover_launch_grants(store).await?;
+     cutover::recover_steers(store).await?;
++    cutover::recover_held_followups(store).await?;
+     let now = Timestamp::now();
+     let failed = if let Some(mut gone) = restart_children_gone {
+         // No list names a process that ended before the last Fleet did.
+@@ -257,7 +258,6 @@
+     } else {
+         cutover::recover_generations(store, import, now).await?
+     };
+-    cutover::recover_held_followups(store).await?;
+     for generation in failed {
+         tracing::error!(
+             ?generation,
