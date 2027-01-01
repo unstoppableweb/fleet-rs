@@ -95,6 +95,7 @@ fn run_extension_frames_hide_payloads() {
         json!({"kind":"list"}),
         json!({"kind":"tools","extension":"private-id"}),
         json!({"kind":"panel","extension":"private-id","tab":"private-tab"}),
+        json!({"kind":"press","extension":"private-id","tab":"private-tab","handle":7,"version":"private-version"}),
         json!({"kind":"call","extension":"private-id","tool":"private-name","arguments":{"data":"private-value"}}),
     ] {
         let raw = json!({"type":"request","data":{"id":7,"body":{"method":"run_extension",
@@ -115,6 +116,8 @@ fn run_extension_frames_hide_payloads() {
         json!({"kind":"state_unreadable"}),
         json!({"kind":"state_too_large"}),
         json!({"kind":"state_not_saved"}),
+        json!({"kind":"pressed"}),
+        json!({"kind":"panel_changed"}),
         json!({"kind":"result","text":"private-result","is_error":false,"temporary":false}),
         json!({"kind":"unavailable"}),
         json!({"kind":"busy"}),

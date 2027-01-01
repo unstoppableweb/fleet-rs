@@ -21,6 +21,7 @@ impl Kernel {
         let (phase, fallback) = match request.action {
             Action::List => ("list", Outcome::Unavailable),
             Action::Panel { .. } => ("panel", Outcome::Unavailable),
+            Action::Press { .. } => ("press", Outcome::Unknown),
             Action::Tools { .. } => ("tools", Outcome::Unavailable),
             Action::Call { .. } => ("call", Outcome::Unknown),
         };
@@ -55,7 +56,7 @@ impl Kernel {
         let list = matches!(request.action, Action::List);
         let (name, tool, args) = match request.action {
             Action::List => ("probe".into(), None, json!({})),
-            Action::Panel { extension, tab } => {
+            Action::Panel { ref extension, .. } | Action::Press { ref extension, .. } => {
                 if !ctx.is_direct_person()
                     || !ctx.direct_proof
                     || extension != super::state::CHECKLIST
@@ -66,6 +67,7 @@ impl Kernel {
                     return Outcome::MissingSession;
                 };
                 let ms = ctx.meta.deadline_ms.unwrap_or(5000).min(5000);
+                let press = matches!(request.action, Action::Press { .. });
                 let deadline = received + std::time::Duration::from_millis(ms);
                 let target = Target {
                     id,
@@ -73,13 +75,14 @@ impl Kernel {
                     explain: false,
                     binding: None,
                 };
-                return tokio::select! {
+                let stopped = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => Outcome::Unavailable,
                     () = self.deps.shutdown.cancelled() => Outcome::Unavailable,
                     () = tokio::time::sleep_until(deadline) => Outcome::Busy,
-                    result = self.read_panel(ctx, target, tab, audit) => result.unwrap_or_else(std::convert::identity),
+                    result = self.run_panel(ctx, target, request.action, audit) => return result.unwrap_or_else(std::convert::identity),
                 };
+                return if press { Outcome::Unknown } else { stopped };
             }
             Action::Tools { extension } => (extension, None, json!({})),
             Action::Call {
@@ -191,7 +194,11 @@ impl Audit {
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> Result<T, Outcome> {
         let call = match outcome {
-            Outcome::Result { .. } | Outcome::StateTooLarge | Outcome::StateNotSaved => true,
+            Outcome::Pressed
+            | Outcome::PanelChanged
+            | Outcome::Result { .. }
+            | Outcome::StateTooLarge
+            | Outcome::StateNotSaved => true,
             Outcome::Panel { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
             Outcome::Refused { outside_input } if *outside_input => false,
             _ => return Ok(std::future::poll_fn(write).await),
@@ -236,10 +243,12 @@ impl Audit {
 
     pub(crate) fn delivered(mut self, outcome: &Outcome) {
         self.result = match outcome {
+            Outcome::PanelChanged => "changed",
             Outcome::Result { is_error: true, .. }
             | Outcome::StateTooLarge
             | Outcome::StateNotSaved => "tool_error",
             Outcome::Panel { .. }
+            | Outcome::Pressed
             | Outcome::Result { .. }
             | Outcome::Tools { .. }
             | Outcome::Extensions { .. } => "success",

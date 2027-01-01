@@ -228,6 +228,8 @@ impl Queue {
             () = tokio::time::sleep_until(deadline) => return Err(WorkerError::Busy),
             slot = async {
                 let _head = self.head.lock().await;
+                #[cfg(test)]
+                super::tests::QUEUED.signal(call.target.id);
                 Self::choose(workers, &call.scope.approval.id).await
             } => slot,
         };

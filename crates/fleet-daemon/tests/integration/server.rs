@@ -511,7 +511,12 @@ async fn raw_run_extension_without_a_live_target_cannot_start_a_worker() {
             client.welcome.manifest.has_feature("extensions.panel"),
             enabled
         );
+        assert_eq!(
+            client.welcome.manifest.has_feature("extensions.press"),
+            enabled
+        );
         for action in [
+            json!({"kind":"press","extension":"checklist","tab":"main","handle":7,"version":"new"}),
             json!({"kind":"panel","extension":"checklist"}),
             json!({"kind":"list"}),
             json!({"kind":"tools","extension":"notes"}),

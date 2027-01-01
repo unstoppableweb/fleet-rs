@@ -186,6 +186,8 @@ pub enum ExtensionOutcome {
         version: String,
     },
     InvalidPanel,
+    Pressed,
+    PanelChanged,
     StateUnreadable,
     StateNotSaved,
     StateTooLarge,
@@ -226,10 +228,12 @@ impl ExtensionOutcome {
     pub fn error_note(&self) -> Option<(u8, &'static str)> {
         Some(match self {
             Self::Panel { .. }
+            | Self::Pressed
             | Self::Result { .. }
             | Self::Extensions { .. }
             | Self::Tools { .. } => return None,
             Self::InvalidPanel => (3, "Fleet cannot show this panel."),
+            Self::PanelChanged => (1, "The list changed."),
             Self::StateUnreadable => (3, "Fleet cannot read the saved list. The tool did not run."),
             Self::StateNotSaved => (1, "Fleet did not save the change. Try again."),
             Self::StateTooLarge => (

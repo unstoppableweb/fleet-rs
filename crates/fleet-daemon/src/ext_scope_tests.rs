@@ -971,7 +971,10 @@ async fn approved() -> Fixture {
 }
 
 pub(super) const PANEL_ROOT: &str =
-    "09623e62bab6356ce41c37be1e970bbc4e59f3eb3026d5f59026134d2d137c02";
+    "1377fdf5f60d57d7491fa44b7de48cf9cd2f89366edc1e25528992cb8aff3eff";
+pub(super) static AT_WRITER: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static QUEUED: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static DISK_FULL: LazyLock<crate::test_gate::FailOnce> = LazyLock::new(Default::default);
 
 fn panel() -> ExtensionAction {
     ExtensionAction::Panel {

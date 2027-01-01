@@ -353,6 +353,9 @@ async fn exchange(
         manifest
             .features
             .push(fleet_protocol::handshake::feature::EXTENSION_PANEL.into());
+        manifest
+            .features
+            .push(fleet_protocol::handshake::feature::EXTENSION_PRESS.into());
     }
     let welcome = ServerMessage::Welcome(Welcome {
         protocol,

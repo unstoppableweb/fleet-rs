@@ -1,4 +1,173 @@
 use super::*;
+use ExtensionOutcome::{PanelChanged, Pressed, StateNotSaved, StateTooLarge};
+
+async fn button(rig: &Fixture) -> ExtensionAction {
+    let ExtensionOutcome::Panel { tab, version, .. } = rig.run(&person(), panel()).await else {
+        panic!("expected a panel");
+    };
+    ExtensionAction::Press {
+        extension: "checklist".into(),
+        tab,
+        handle: 7,
+        version,
+    }
+}
+
+async fn saved(rig: &Fixture) -> Option<(i64, Vec<u8>)> {
+    let id = rig.id;
+    rig.kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+        .await
+        .unwrap()
+        .map(|row| (row.revision, row.data))
+}
+
+async fn press_rig() -> Fixture {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let workers = crate::ext_worker::tests::built();
+    rig.kernel.queue().workers.set(workers).unwrap();
+    rig
+}
+
+#[tokio::test]
+async fn press_after_restart_and_lost_reply_changes_one_row() {
+    let mut rig = press_rig().await;
+    assert_eq!(rig.run(&person(), button(&rig).await).await, Pressed);
+    let action = button(&rig).await;
+    rig.kernel.shutdown().await;
+    rig.kernel = test_support::open(
+        Paths::new(rig.dir.path().join("home")),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(rig.driver.clone()),
+        fleet_proc::Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let workers = crate::ext_worker::tests::built();
+    rig.kernel.queue().workers.set(workers).unwrap();
+    let _lost = rig.run(&person(), action.clone()).await;
+    assert_eq!(rig.run(&person(), action).await, PanelChanged);
+    assert_eq!(saved(&rig).await, Some((2, vec![b'2'])));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn press_and_tool_compare_the_version_in_dispatch_order() {
+    for first in ["tool", "press", "two presses"] {
+        let rig = &press_rig().await;
+        let action = button(rig).await;
+        let calls = Calls::with_workers(rig.kernel.extension_workers().await.unwrap().clone());
+        let edit = async |tool: bool| {
+            if !tool {
+                return rig.run(&person(), action.clone()).await;
+            }
+            saved_edit(&calls, rig, json!({})).await.unwrap();
+            Pressed
+        };
+        let (reached, release) = AFTER_REPLY.arm(rig.id);
+        let start = edit(first == "tool");
+        let next = async {
+            bounded(reached).await.unwrap();
+            let (waiting, _) = QUEUED.arm(rig.id);
+            let mut second = Box::pin(edit(first == "press"));
+            tokio::select! {
+                event = waiting => event.unwrap(),
+                _ = &mut second => panic!("second edit passed the first"),
+            }
+            release.send(()).unwrap();
+            second.await
+        };
+        let (one, two) = tokio::join!(start, next);
+        assert_eq!(one, Pressed);
+        if first == "press" {
+            assert_eq!(two, Pressed);
+            assert_eq!(saved(rig).await, Some((2, vec![b'2'])));
+        } else {
+            assert_eq!(two, PanelChanged);
+            assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn press_rechecks_approval_and_selection_before_save_and_reply() {
+    for (gate, revision) in [(&*AFTER_REPLY, 1), (&*FIRST_BYTE, 2)] {
+        let lab = ready().await;
+        let rig = &lab.rig;
+        let mut wire = lab.person(Codec::Json, ClientKind::Gui).await;
+        let session = Some(rig.id);
+        assert_eq!(wire.request(session, button(rig).await).await, Pressed);
+        let request = RunExtension {
+            session,
+            action: button(rig).await,
+        };
+        let outcome = pending(&lab, &mut wire, gate, request, async |rig| {
+            rig.change(json!({"extensions":[{"op":"disable","id":"checklist"}]}))
+                .await;
+        })
+        .await;
+        assert_eq!(outcome, ExtensionOutcome::NotReleased);
+        assert_eq!(
+            saved(rig).await,
+            Some((revision, revision.to_string().into_bytes()))
+        );
+        lab.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn press_cancellation_and_writer_guard_order_the_save() {
+    let lab = ready().await;
+    let rig = &lab.rig;
+    let ctx = person();
+    let action = button(rig).await;
+    let (waiting, resume) = AT_WRITER.arm(rig.id);
+    let mut press = Box::pin(rig.run(&ctx, action.clone()));
+    tokio::select! {
+        reached = waiting => reached.unwrap(),
+        _ = &mut press => panic!("press did not reach the writer"),
+    }
+    ctx.cancel.cancel();
+    assert_eq!(press.await, ExtensionOutcome::Unknown);
+    let deps = &rig.kernel.deps;
+    drop(deps.plugins.list_lock.lock().await);
+    drop(deps.plugins.selection_lock().lock().await);
+    resume.send(()).unwrap();
+    deps.store.flush().await.unwrap();
+    assert_eq!(saved(rig).await, None);
+    assert_eq!(rig.run(&person(), action).await, Pressed);
+    assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn press_trap_snapshot_failure_full_disk_and_unknown_handle_keep_the_list() {
+    for (key, expected) in [
+        (8, StateNotSaved),
+        (9, StateTooLarge),
+        (7, StateNotSaved),
+        (0, Pressed),
+    ] {
+        let lab = ready().await;
+        let rig = &lab.rig;
+        assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
+        let mut action = button(rig).await;
+        if let ExtensionAction::Press { handle, .. } = &mut action {
+            *handle = key;
+        }
+        if key == 7 {
+            DISK_FULL.arm(rig.id);
+        }
+        assert_eq!(rig.run(&person(), action).await, expected, "handle={key}");
+        assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+        lab.finish().await;
+    }
+}
 
 #[tokio::test]
 async fn panel_requires_current_consent_and_a_pinned_root() {
@@ -67,12 +236,17 @@ async fn ready() -> Lab {
 
 #[tokio::test]
 async fn panel_requires_a_direct_local_person() {
+    check_panel_access(false).await;
+    check_panel_access(true).await;
+}
+
+async fn check_panel_access(press: bool) {
     let lab = ready().await;
     let session = Some(lab.rig.id);
     let cli = ClientKind::Cli;
     let codec = Codec::Json;
     let mut person = lab.person(codec, cli).await;
-    let agent = "`run_extension` reads a session panel, so only the person can do it, and this request comes from an agent session. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.";
+    let agent = "`run_extension` uses a session panel, so only the person can do it, and this request comes from an agent session. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.";
     let remote = "Remote Control may not call `run_extension`.";
     let controller = lab.connect(codec, cli, None, false, true).await;
     let local = Some(std::process::id());
@@ -83,13 +257,14 @@ async fn panel_requires_a_direct_local_person() {
         (controller, Some(remote)),
         (claimed, None),
     ] {
-        assert!(matches!(
-            person.request(session, panel()).await,
-            ExtensionOutcome::Panel { .. }
-        ));
+        let action = if press {
+            button(&lab.rig).await
+        } else {
+            panel()
+        };
         let body = RequestBody::RunExtension(RunExtension {
             session,
-            action: panel(),
+            action: action.clone(),
         });
         wire.send(ClientMessage::Request(Request::new(7, body)))
             .await;
@@ -101,41 +276,47 @@ async fn panel_requires_a_direct_local_person() {
         } else {
             assert_eq!(response.unwrap(), ResponseBody::ExtensionOutcome(REFUSED));
         }
+        let reply = person.request(session, action).await;
+        if press {
+            assert_eq!(reply, Pressed);
+        } else {
+            assert!(matches!(reply, ExtensionOutcome::Panel { .. }));
+        }
     }
     lab.finish().await;
 }
 
 #[tokio::test]
 async fn panel_disable_and_close_before_the_first_byte() {
-    let mut replies = Vec::new();
-    for close in [false, true] {
-        let lab = ready().await;
-        let mut wire = lab.person(Codec::MessagePack, ClientKind::Gui).await;
-        let session = Some(lab.rig.id);
-        assert!(matches!(
-            wire.request(session, panel()).await,
-            ExtensionOutcome::Panel { .. }
-        ));
-        let request = RunExtension {
-            session,
-            action: panel(),
-        };
-        let outcome = pending(&lab, &mut wire, &FIRST_BYTE, request, async |rig| {
-            if close {
-                rig.kernel
-                    .sessions
-                    .update(rig.id, None, Some(true), None)
-                    .await
-                    .unwrap();
-            } else {
-                rig.change(json!({"disable":["checklist"]})).await;
-            }
-        })
-        .await;
-        replies.push(outcome);
-        lab.finish().await;
-    }
-    assert_eq!(replies, [REFUSED, REFUSED]);
+    check_first_byte(false).await;
+    check_first_byte(true).await;
+}
+
+async fn check_first_byte(close: bool) {
+    let lab = ready().await;
+    let mut wire = lab.person(Codec::MessagePack, ClientKind::Gui).await;
+    let request = RunExtension {
+        session: Some(lab.rig.id),
+        action: panel(),
+    };
+    assert!(matches!(
+        wire.request(request.session, panel()).await,
+        ExtensionOutcome::Panel { .. }
+    ));
+    let outcome = pending(&lab, &mut wire, &FIRST_BYTE, request, async |rig| {
+        if close {
+            rig.kernel
+                .sessions
+                .update(rig.id, None, Some(true), None)
+                .await
+                .unwrap();
+        } else {
+            rig.change(json!({"disable":["checklist"]})).await;
+        }
+    })
+    .await;
+    assert_eq!(outcome, REFUSED);
+    lab.finish().await;
 }
 
 #[test]

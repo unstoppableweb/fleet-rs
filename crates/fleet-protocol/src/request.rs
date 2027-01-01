@@ -404,6 +404,12 @@ pub enum ExtensionAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
     },
+    Press {
+        extension: String,
+        tab: String,
+        handle: u32,
+        version: String,
+    },
     Tools {
         extension: String,
     },
