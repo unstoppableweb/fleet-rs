@@ -706,15 +706,14 @@ impl SessionView {
     }
 
     fn maybe_load_older(&self, cx: &mut Context<'_, Self>) {
-        let focus = self
-            .state
-            .read(cx)
-            .session
-            .as_ref()
-            .is_some_and(SessionSlot::focus);
+        let state = self.state.read(cx);
+        let slot = state.session.as_ref();
+        // After a failure only the Retry button asks again, or each draw would.
         // Under a panel the list is not laid out, so its top says nothing.
-        let hidden = self.state.read(cx).panel.open;
-        if !focus && !hidden && self.list.logical_scroll_top().item_ix <= NEAR_TOP {
+        if slot.is_some_and(|slot| !slot.focus() && slot.older_error().is_none())
+            && !state.panel.open
+            && self.list.logical_scroll_top().item_ix <= NEAR_TOP
+        {
             self.state.update(cx, AppState::load_older);
         }
     }

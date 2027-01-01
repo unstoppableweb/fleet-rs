@@ -219,8 +219,9 @@ impl Env {
                 // Rows, not pages: a page of large items is short.
                 let mut read = 0;
                 while read < 16 * 500 {
+                    page.limit = 500_u32.min(16 * 500 - read);
                     let paged = fleet_store::items::page(conn, id, &page)?;
-                    read += paged.rows.len();
+                    read += u32::try_from(paged.rows.len()).unwrap_or(page.limit);
                     seen.extend(paged.rows.into_iter().filter_map(|row| row.item.native_id));
                     page.after = paged.next;
                     if page.after.is_none() {

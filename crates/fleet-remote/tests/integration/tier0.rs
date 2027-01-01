@@ -1494,6 +1494,8 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
         .unwrap();
     let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
     for (chat, count) in [(1, 70), (2, 24), (3, 4)] {
+        // The daemon gives each of the large texts a page of its own.
+        daemon.data.lock().unwrap().short_pages = chat == 3;
         let mut args = page_args(chat);
         let mut remaining = count;
         loop {
@@ -1536,6 +1538,7 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
             args["transcriptRevision"] = page["transcriptRevision"].clone();
         }
     }
+    daemon.data.lock().unwrap().short_pages = false;
     let mut args = page_args(1);
     args["before"] = json!(1000);
     let page = ask(&rpc, "ipc.invoke", transcript_request(args))

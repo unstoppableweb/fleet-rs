@@ -2553,7 +2553,7 @@ pub(crate) enum SessionCommand {
         /// Session id.
         session: String,
         /// Every item, paging backward through the whole history (default:
-        /// the newest 100).
+        /// the newest 100, or fewer if they are very large).
         #[arg(long)]
         all: bool,
     },
@@ -2579,7 +2579,7 @@ pub(crate) enum SessionCommand {
     Attach {
         /// Session id.
         session: String,
-        /// Recent items to show first (1-500).
+        /// Recent items to show first (1-500); fewer if they are very large.
         #[arg(long, default_value_t = 50, value_name = "N")]
         tail: u32,
         /// Exit when the session parks, stops, or fails.

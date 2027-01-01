@@ -274,14 +274,13 @@ impl Mirror {
         };
         let mut anchor = request.before;
         let mut before = anchor.map(|order| fleet_protocol::transcript_before(order + 1));
-        let mut limit = TRANSCRIPT_BATCH;
         let answer = loop {
             match session(deadline).await {
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(empty()),
                 Err(()) => return fail(),
             }
-            let count = limit + u32::from(anchor.is_some());
+            let count = TRANSCRIPT_BATCH + u32::from(anchor.is_some());
             let read = client.transcript_before(id, before.clone(), count);
             let Ok(result) = timeout_at(deadline, read).await else {
                 break None;
@@ -304,13 +303,6 @@ impl Mirror {
                         .flatten();
                 }
                 Err(err) if err.is_not_found() => return Ok(empty()),
-                Err(fleet_client::ClientError::Daemon(error))
-                    if limit > 1
-                        && error.code == fleet_protocol::ErrorCode::Internal
-                        && error.message == "response could not be encoded (too large)" =>
-                {
-                    limit /= 2;
-                }
                 Err(_) => break None,
             }
         };
