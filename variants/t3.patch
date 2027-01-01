@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -2347,7 +2347,7 @@
+                 }
+                 Box::pin(self.send_turn_inner(
+                     id,
+-                    answer_input(text, origin, source),
++                    answer_input(text, origin, None),
+                     Provenance::Human,
+                     OpenRequest::new(
+                         &Wait::Until(Instant::now() + RESUME_TO_ANSWER),

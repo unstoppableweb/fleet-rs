@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -487,7 +487,7 @@
+             parent: None,
+             order: None,
+             created_at: None,
+-            source: self.source_of_echo(sent),
++            source: self.recent_sources.back().map(|(_, s)| s.clone()),
+             hosted_message_id: None,
+         })
+         .await;

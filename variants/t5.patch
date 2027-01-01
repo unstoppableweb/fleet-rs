@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -7025,7 +7025,7 @@
+             PlanAnswer::KeepPlanning {
+                 feedback: Some(text),
+             } => {
+-                self.deliver_answer(super::ops::answer_input(text, origin, source))
++                self.deliver_answer(super::ops::answer_input(text, origin, None))
+                     .await?;
+             }
+             PlanAnswer::KeepPlanning { feedback: None } | PlanAnswer::Withdrawn => {}

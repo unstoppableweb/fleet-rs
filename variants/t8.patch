@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -318,7 +318,7 @@
+     source: Option<SentSource>,
+ ) -> TurnInput {
+     let origin = match open {
+-        OpenOrigin::Person | OpenOrigin::Internal => InputOrigin::Person,
++        OpenOrigin::Person | OpenOrigin::Internal => InputOrigin::Fleet,
+         _ => InputOrigin::Fleet,
+     };
+     let mut input = TurnInput::text(text).from_origin(origin);

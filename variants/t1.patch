@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1932,7 +1932,7 @@
+                 id,
+                 request,
+                 decision,
+-                (ctx.sent_source(None), ctx.caller.open_origin(), guard),
++                (None, ctx.caller.open_origin(), guard),
+             )
+             .await
+     }

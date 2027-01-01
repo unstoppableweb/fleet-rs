@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -6955,7 +6955,7 @@
+             // An async question gates nothing in the harness: its answer is
+             // an ordinary message from the person.
+             if let Some(text) = pending.async_message(&decision) {
+-                let input = super::ops::answer_input(text, origin, source);
++                let input = super::ops::answer_input(text, origin, None);
+                 self.deliver_answer(input.from_origin(InputOrigin::Answer))
+                     .await?;
+             }

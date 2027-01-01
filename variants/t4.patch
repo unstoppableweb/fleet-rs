@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -2329,7 +2329,7 @@
+                 .await?;
+                 // A pooled agent restarts once more, in the mode it
+                 // implements in (see `respond_live`).
+-                self.respond_live(id, request, decision, (source, origin, guard))
++                self.respond_live(id, request, decision, (None, origin, guard))
+                     .await
+             }
+             // Feedback is the person's message: sent like any (it resumes the
