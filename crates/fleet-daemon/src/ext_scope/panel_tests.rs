@@ -106,19 +106,36 @@ async fn panel_requires_a_direct_local_person() {
 }
 
 #[tokio::test]
-async fn panel_withdrawn_before_the_first_byte() {
-    let lab = ready().await;
-    let mut wire = lab.person(Codec::MessagePack, ClientKind::Gui).await;
-    let request = RunExtension {
-        session: Some(lab.rig.id),
-        action: panel(),
-    };
-    let outcome = pending(&lab, &mut wire, &FIRST_BYTE, request, async |rig| {
-        rig.change(json!({"disable":["checklist"]})).await;
-    })
-    .await;
-    assert_eq!(outcome, REFUSED);
-    lab.finish().await;
+async fn panel_disable_and_close_before_the_first_byte() {
+    let mut replies = Vec::new();
+    for close in [false, true] {
+        let lab = ready().await;
+        let mut wire = lab.person(Codec::MessagePack, ClientKind::Gui).await;
+        let session = Some(lab.rig.id);
+        assert!(matches!(
+            wire.request(session, panel()).await,
+            ExtensionOutcome::Panel { .. }
+        ));
+        let request = RunExtension {
+            session,
+            action: panel(),
+        };
+        let outcome = pending(&lab, &mut wire, &FIRST_BYTE, request, async |rig| {
+            if close {
+                rig.kernel
+                    .sessions
+                    .update(rig.id, None, Some(true), None)
+                    .await
+                    .unwrap();
+            } else {
+                rig.change(json!({"disable":["checklist"]})).await;
+            }
+        })
+        .await;
+        replies.push(outcome);
+        lab.finish().await;
+    }
+    assert_eq!(replies, [REFUSED, REFUSED]);
 }
 
 #[test]
@@ -161,6 +178,12 @@ fn panel_tree_and_plain_text_limits() {
     assert!(!valid(&mut text[..1]));
     assert!(!valid(&mut [node(0, None, Text("x".repeat(4097)))]));
     let dirty = "<a>\n\t\0\u{85}\u{61c}\u{200e}\u{200f}\u{202e}\u{2066}\u{2069}**";
+    let mut tabs = [fleet_core::plugins::PanelTab {
+        id: "main".into(),
+        title: dirty.into(),
+    }];
+    super::super::super::panel::validate(&mut tabs, &mut []).unwrap();
+    assert_eq!(tabs[0].title, "<a>**");
     let mut nodes = [
         node(0, None, Text(dirty.into())),
         node(

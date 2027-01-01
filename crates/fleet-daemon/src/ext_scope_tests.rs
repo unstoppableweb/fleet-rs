@@ -991,6 +991,11 @@ async fn panel_reads_an_approved_parked_session() {
         .workers
         .set(crate::ext_worker::tests::built())
         .unwrap();
+    let wrong = ExtensionAction::Panel {
+        extension: "probe".into(),
+        tab: None,
+    };
+    assert_eq!(rig.run(&person(), wrong).await, REFUSED);
     let reply = json!(rig.run(&person(), panel()).await);
     assert_eq!(reply["kind"], "panel");
     assert_eq!(reply["tab"], "main");
