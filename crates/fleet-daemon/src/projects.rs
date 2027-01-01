@@ -5169,18 +5169,12 @@ mod tests {
     #[test]
     fn windows_new_and_stored_source_checks() {
         let key = fleet_core::address::HOLDS_KEY;
-        let u40 = "a".repeat(40);
-        let ssh40 = format!("ssh://{u40}@ex.test/o/r.git");
-        let https40 = format!("https://{u40}@ex.test/o/r.git");
+        let ssh40 = format!("ssh://{}@ex.test/o/r.git", "a".repeat(40));
         let rows = [
             (ssh40.as_str(), false, true),
             ("ex.test:r@2", false, true),
             ("https://alice@ex.test/o/r.git", true, true),
-            ("SSH://git@ex.test/o/r.git", true, true),
-            (https40.as_str(), false, false),
-            ("user:pwval@ex.test:o/r.git", false, false),
-            ("ghp_pwval@ex.test:o/r.git", false, false),
-            ("https:/ex.test/r?token=pwval", false, false),
+            ("user:pwval@ex.test:r", false, false),
         ];
         for (url, new_ok, stored_ok) in rows {
             let new_res = validate_source_syntax_for(url, true);

@@ -125,11 +125,13 @@ fn check_no_key_with(url: &str, stored: bool) -> Result<(), &'static str> {
         // `user:key@host/r`, a URL without its scheme. One letter is a drive.
         // `https:/host/r?key` lacks a slash; `host:/r?x` is a path on an SSH host.
         url.split_once(':').is_some_and(|(host, path)| {
+            let web = matches!(host.to_ascii_lowercase().as_str(), "http" | "https");
             let mut parts = path.trim_start_matches('/').split('/');
             let key = parts.next().is_some_and(|f| {
-                f.contains('@') && (!stored || f.contains(':') || parts.next().is_some())
+                f.split_once('@').is_some_and(|(h, _)| {
+                    !stored || web || f.contains(':') || parts.next().is_some() || is_key(h, true)
+                })
             });
-            let web = matches!(host.to_ascii_lowercase().as_str(), "http" | "https");
             (web && path.contains(['?', '#']))
                 || (host.len() > 1 && !host.contains(['@', '/', '\\']) && key)
         })
@@ -209,6 +211,7 @@ mod tests {
         let ssh40 = format!("ssh://{u40}@ex.test/o/r.git");
         let scp40 = format!("{u40}@ex.test:o/r.git");
         let https40 = format!("https://{h40}@ex.test/o/r.git");
+        let user40 = format!("user:{h40}@ex.test");
         let rows = [
             (ssh40.as_str(), false, true),
             (scp40.as_str(), false, true),
@@ -221,6 +224,12 @@ mod tests {
             ("https://user:pwval@ex.test/o/r.git", false, false),
             ("ssh://user:pwval@ex.test/o/r.git", false, false),
             ("user:pwval@ex.test:o/r.git", false, false),
+            ("user:pwval@ex.test/o/r.git", false, false),
+            ("user:pwval@ex.test:r", false, false),
+            ("https:/token@ex.test", false, false),
+            ("HTTP:/token@ex.test", false, false),
+            ("user:ghp_pwval@ex.test", false, false),
+            (user40.as_str(), false, false),
             ("ghp_pwval@ex.test:o/r.git", false, false),
             ("[ghp_pwval@ex.test:22]:o/r", false, false),
             ("https:/ex.test/r?token=pwval", false, false),
