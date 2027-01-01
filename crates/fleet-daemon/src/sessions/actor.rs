@@ -6120,6 +6120,9 @@ impl Actor {
         provenance: &Provenance,
         kind: EchoKind,
     ) {
+        // No mail or report in front, and not the note below.
+        let text = crate::broker::whole_text(input);
+        input.meta.set_quote(&text[..scrub::cut_end(&text, 80)]);
         let Some(record) = sent_record(turn, input, provenance) else {
             return;
         };

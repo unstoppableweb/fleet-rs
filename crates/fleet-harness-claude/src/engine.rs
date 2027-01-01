@@ -29,12 +29,11 @@ use async_trait::async_trait;
 use compact_str::CompactString;
 use fleet_core::background::{self, BackgroundTask};
 use fleet_core::event::{
-    ApprovalOption, ApprovalRequest, ApprovalSubject, ContentBlock, Decision, DecisionEffect,
-    EventKind, Item, ItemBody, Notice, Provenance, Role, Severity, TurnInput, TurnOutcome,
+    ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, EventKind, Item,
+    ItemBody, Notice, Provenance, Role, Severity, TurnInput, TurnOutcome,
 };
 use fleet_core::model::PermissionMode;
 use fleet_core::question::QuestionDelivery;
-use fleet_core::session_credential::cut_end;
 use fleet_core::source::clean_label_with_limit;
 use fleet_core::{ItemId, RequestId, TurnId};
 use fleet_harness::managed_mcp::{
@@ -575,11 +574,11 @@ struct Unproven {
     echo: ItemId,
     /// It went under a uuid of its own; a prompt goes under its echo.
     steer: bool,
-    /// Its sender's first words.
+    /// Its sender's first words, from the daemon.
     words: CompactString,
     /// The notice of its loss. The daemon knows the sender of a start under the ID of its turn.
     lost: ItemId,
-    /// The last `command_lifecycle` state the CLI reported for it.
+    /// The last `command_lifecycle` state the CLI reported for it. `output`: none, but it worked.
     state: String,
 }
 
@@ -1513,6 +1512,15 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
         };
         let class = normalize::classify(&frame);
+        // An older CLI reports no state and lists no input: its output shows that the prompt began,
+        // also while it closes. An error shows nothing, as text or as a result.
+        let ran = matches!(class, Class::Content | Class::Result) && frame.is_error != Some(true);
+        let own = !self.stale && frame.error.is_none() && frame.parent_tool_use_id.is_none();
+        for input in &mut self.unproven {
+            if ran && own && input.state.is_empty() {
+                input.state.push_str("output");
+            }
+        }
         // Of a closing CLI, only what became of a message still counts.
         if self.closing.is_some() && !matches!(class, Class::Result | Class::Lifecycle) {
             return;
@@ -1786,21 +1794,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         if self.unproven.len() == MAX_UNPROVEN {
             self.unproven.remove(0);
         }
-        // Not what fleet put in front, nor the start of a credential at the cut.
-        let mut blocks = input.content.iter().enumerate();
-        let text = blocks.find_map(|(at, block)| match block {
-            ContentBlock::Text { text } => text
-                .get(input.meta.authored_start(at)?..)
-                .filter(|text| !text.trim().is_empty()),
-            _ => None,
-        });
-        let text = text.map(|text| &text[..cut_end(text, text.len().min(80))]);
-        let text = text.filter(|text| !text.is_empty());
+        let words = Some(input.meta.quote()).filter(|words| !words.trim().is_empty());
         self.unproven.push(Unproven {
             steer: uuid != echo.as_uuid().to_string(),
             uuid,
             echo,
-            words: clean_label_with_limit(text.unwrap_or("(no text to show)"), 80),
+            words: clean_label_with_limit(words.unwrap_or("(no text to show)"), 80),
             state: String::new(),
             lost: self
                 .turn_now()
@@ -2826,7 +2825,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
         // A prompt the CLI began has the end of its turn to show for it.
         for input in std::mem::take(&mut self.unproven) {
-            if !input.steer && input.state == "queued" {
+            if !input.steer && matches!(input.state.as_str(), "" | "queued") {
                 let said = "Not known whether the agent took it before it ended:";
                 let said = format!("{said} {}", input.words);
                 self.note_message(input.lost, "delivery_unknown", said)

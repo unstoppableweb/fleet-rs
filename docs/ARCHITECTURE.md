@@ -1978,8 +1978,10 @@ daemon restart without a persisted counter or deleted-child records.
     a turn runs or an input is unproven, and a Stop always does, so no waiting
     message starts a turn after a Stop (a CLI without
     `interrupt_cancel_queued_v1` ignores it). While it closes, the adapter
-    still reads `cancelled` and a `result`'s list; a prompt last reported
-    `queued` gets the notice `delivery_unknown` at the exit. At most 8 wait at once.
+    still reads `cancelled` and a `result`'s list. At the exit, a prompt last reported
+    `queued`, or with no report and then no output and no successful `result`,
+    gets the notice `delivery_unknown`. An error text of the CLI is no output.
+    At most 8 wait at once.
   - *A lost steer.* The session actor keeps each steer of every harness, at most
     64, until the harness proves it (`InputSettled`). A steered report of a delegate
     is not in this list: the broker gives it again. The actor tells a loss one time, in
@@ -2013,9 +2015,10 @@ daemon restart without a persisted counter or deleted-child records.
     and there is no notice. A yes that comes in the same moment as the limit of the call
     (`CALL_TIMEOUT`) can still run the turn beside the notice, and for an ACP agent also if the turn
     is over by then, because nothing proves that it ran. If the session ends as failed, the line can
-    go with it, and then only its chat has the notice. Two losses have no word: the program
-    ends after its yes and before it read the input (Claude and ACP give no proof there), and an ACP
-    agent ends in the turn without a refusal. For an ACP agent only a refusal counts after its yes.
+    go with it, and then only its chat has the notice. Two losses have no word, both of an
+    ACP agent: it ends after its yes and before it read the input, or in the turn without a refusal.
+    For Claude the adapter tells the first one (see "Steering Claude"). For an ACP agent only a
+    refusal counts after its yes.
     A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
     or in front of another text. After a refusal it starts one turn more, if it may start one.
     Then it waits for the next turn that takes reports. After an end without a proof, or a start
@@ -2996,6 +2999,8 @@ them are additive: no SQL migration, and every new field is absent when unset.
   message, so Focus Mode shows it for the person's own messages only. The
   Claude adapter gives the notice of a lost start the ID of its turn, and the
   daemon finds the source under this ID. A notice with another ID gets none.
+  The quote in it comes from the daemon, with the input: the first words of the
+  sender's own text, without mail or a report in front and without a note of Fleet.
 - **An answer that goes into a tool call** (a question that stops the turn,
   Claude's `ExitPlanMode`) is no message. When the harness has taken an answer
   that the person gave in the app, the actor writes one notice item,
