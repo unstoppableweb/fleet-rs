@@ -194,7 +194,7 @@ impl Detail {
             };
             let ended = row.kind().is_ended();
             let word = if row.is_idle_after_failure() {
-                "Idle, last turn failed".to_owned()
+                "Idle, last turn stopped early".to_owned()
             } else {
                 sentence(row.kind().label())
             };

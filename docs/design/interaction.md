@@ -282,7 +282,7 @@ record: its tree is at `max_tree_concurrency`, or the daemon at
   queued) just goes.
 - **With a session** (a parked delegate whose follow-up or notice turn waits
   for a live session): its own row shows the `Queued` glyph and tooltip
-  instead of `Paused` (or an idle "last turn failed": the next run is what is
+  instead of `Paused` (or an idle "last turn stopped early": the next run is what is
   under way); a session that is working keeps its own state, and one with a
   plan for its person to review keeps `NeedsYou`. Its
   place in the lists follows its session state as before (a parked delegate

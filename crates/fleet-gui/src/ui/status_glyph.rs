@@ -45,8 +45,8 @@ pub enum GlyphState {
     /// that runs.
     Waiting,
     /// Fleet addition: the "Idle Agents" row holds a failed session, or a
-    /// session is idle because its last turn failed. The quiet idle dot in the
-    /// failed red, still, so a failure folded out of sight is not lost.
+    /// session is idle because its last turn failed or stopped at a limit. The
+    /// quiet idle dot in the failed red, still, so a failure folded out of sight is not lost.
     IdleFailed,
 }
 

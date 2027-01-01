@@ -232,10 +232,17 @@ Never hidden, even when collapsed:
   written as a `<proposed_plan>` block of a message folds like any message; the
   card then shows the plan itself, as it does for a row that is not loaded.
 
-A failed turn's reason is also a notice banner outside the list while the turn
-is live, and a row inside the section that stays when the session is opened
-later (the banner does not survive reopening). A usage-limit banner is the
-exception to the turn: it survives the next turn's start.
+How a turn stopped early is also a notice banner outside the list: the reason of
+a failure, or the limit that stopped it and what to do ("Stopped: the turn limit
+is reached. Send a message to go on."). A row inside the section says it, too.
+The banner comes from the session's last turn (`Session.last_turn`), so it is
+there again when the session is opened later. It goes when the next turn starts
+or the user closes it; closed, it stays closed for that turn until the app
+restarts. A turn that somebody stopped has none, and a failed session shows only
+its own banner when it opens. A used-up budget says "A new message can stop again
+at once", because Claude counts the budget over all turns until its program
+starts again. A usage-limit banner is the exception to the turn: it survives the
+next turn's start.
 
 Sections that do not collapse:
 

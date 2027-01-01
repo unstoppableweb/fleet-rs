@@ -99,9 +99,10 @@ blue dot means "finished and unseen", which would paint thousands of rows blue.
 `IdleFailed` is not a session state: it is the dot of the sidebar's `Idle
 Agents` row when a failed session is folded into the group (a member or anything
 below one), and the dot of a session that is `Idle` because its last turn failed
-(`Session.last_turn`; an interruption is not a failure, and a session that has
-background work stays `Waiting`). Its words are "Idle · last turn failed"; such a
-session also counts in the group row's failure total. It is the `Idle` dot in the failed ink (`fg_destructive_strong`),
+or stopped at a limit (`Session.last_turn`). A limit is not an error, but the
+work is not done and the person has to go on. An interruption is neither, and a
+session that has background work stays `Waiting`. Its words are "Idle · last turn
+stopped early"; such a session also counts in the group row's failure total. It is the `Idle` dot in the failed ink (`fg_destructive_strong`),
 still, so a failure that grouping took out of the list is not lost. It is always
 `labelled_as` with the count (`Includes N failed`) as its tooltip and accessible
 label, so the colour is never the only cue.

@@ -27,7 +27,7 @@
 //! 1360x860 window yields a 2720x1720 PNG.
 
 mod attachments;
-mod focus_mode;
+pub(crate) mod focus_mode;
 pub(crate) mod handoff;
 mod idle;
 mod interaction;

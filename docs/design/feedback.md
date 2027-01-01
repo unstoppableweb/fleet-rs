@@ -99,9 +99,10 @@ an error notice the harness raised, are an `InlineNote` at the place it happened
 for a failure or an error ("Turn failed: <the daemon's reason>", with
 "(retryable)" when trying again may help), `Warning` for a limit, `Info` for an
 interruption, the text `mono()` because it is the provider's own message. It is
-a row, not a banner, because it must still be there when the session is opened
-later; the dismissable banner above the composer is only the live reminder. A
-session that is idle because its last turn failed also shows the `IdleFailed`
+a row, because it must stay at its place in the history; the dismissable banner
+above the composer says it for the last turn only, also when the session is
+opened later ([chat](chat.md)). A session that is idle because its last turn
+failed or stopped at a limit also shows the `IdleFailed`
 dot on its row and header ([markers](markers.md#statusglyph)).
 
 ## InlineNote

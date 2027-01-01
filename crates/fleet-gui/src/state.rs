@@ -572,6 +572,8 @@ pub struct AppState {
     /// sessions with a dismissal; an entry goes when its window crosses again or
     /// resets while the session is open.
     usage_dismissed: HashMap<SessionId, HashMap<CompactString, UsageDismissal>>,
+    /// The last ended turn whose notice the user dismissed, per session.
+    closed_ends: HashMap<SessionId, fleet_core::TurnId>,
     /// Why the daemon refused Focus Mode, per session: the toggle stays off
     /// and says why, also after the person switches away and back. One entry
     /// per refused session, dropped when its row turns Focus Mode on or the
@@ -954,6 +956,7 @@ impl AppState {
             reveal: false,
             session: None,
             usage_dismissed: HashMap::new(),
+            closed_ends: HashMap::new(),
             focus_refused: HashMap::new(),
             removal_tried: HashSet::new(),
             conn_count: 0,
@@ -1814,6 +1817,8 @@ impl AppState {
             if !windows.is_empty() {
                 self.usage_dismissed.insert(slot.id(), windows);
             }
+            let closed = slot.closed_end.map(|turn| (slot.id(), turn));
+            self.closed_ends.extend(closed);
         }
         self.session = None;
     }
@@ -1872,6 +1877,7 @@ impl AppState {
         self.park_slot();
         self.session = want.map(|id| {
             let mut slot = SessionSlot::new(id);
+            slot.closed_end = self.closed_ends.get(&id).copied();
             if let Some(windows) = self.usage_dismissed.remove(&id) {
                 slot.restore_usage_dismissed(windows);
             }
