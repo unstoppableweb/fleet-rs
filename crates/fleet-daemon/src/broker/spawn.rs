@@ -168,14 +168,17 @@ fn first_line(text: &str, max: usize) -> CompactString {
 }
 
 fn prompt_under_temp(path: &Path, real: &Path) -> bool {
-    let root = std::env::temp_dir();
+    prompt_under_temp_in(path, real, &std::env::temp_dir())
+}
+
+fn prompt_under_temp_in(path: &Path, real: &Path, root: &Path) -> bool {
     let Ok(canonical) = root.canonicalize() else {
         return false;
     };
     #[cfg(windows)]
     let ok = crate::projects::windows_path_within_dir_allow(real, &canonical)
         && (fleet_core::win_fs::path_eq_ci(path, real)
-            || fleet_core::win_fs::strip_prefix_ci(path, &root)
+            || fleet_core::win_fs::strip_prefix_ci(path, root)
                 .is_some_and(|s| fleet_core::win_fs::path_eq_ci(&canonical.join(s), real)));
     #[cfg(not(windows))]
     let ok = real.starts_with(&canonical)
@@ -764,11 +767,8 @@ impl Inner {
             .filter(|w| !w.is_empty())
             .unwrap_or("inherit")
         {
-            "inherit" => parent.worktree_id.map_or_else(
-                || Place::Cwd(parent.cwd.clone(), self.parent_checkout(parent)),
-                Place::Worktree,
-            ),
-            "none" => Place::Cwd(parent.cwd.clone(), self.parent_checkout(parent)),
+            "inherit" if let Some(id) = parent.worktree_id => Place::Worktree(id),
+            "inherit" | "none" => Place::Cwd(parent.cwd.clone(), self.parent_co(parent).await),
             "new" => {
                 if parent.project_id.is_none() {
                     return Err(ToolError::invalid(
@@ -1480,10 +1480,11 @@ impl Inner {
     /// directory, else the owned one at that path now. Never an attached
     /// worktree (a cwd hold only covers checkouts fleet owns), so a parent
     /// in the user's own checkout expects none.
-    fn parent_checkout(&self, parent: &fleet_core::model::Session) -> Option<WorktreeId> {
-        parent
-            .checkout
-            .or_else(|| self.worktrees.checkout_at(&parent.cwd))
+    async fn parent_co(&self, p: &fleet_core::model::Session) -> Option<WorktreeId> {
+        match p.checkout {
+            Some(id) => Some(id),
+            None => self.worktrees.checkout_at(&p.cwd).await,
+        }
     }
 
     async fn launch_child(
@@ -2385,5 +2386,25 @@ mod tests {
         let (coc, cpc, spc) = (ca(&co), ca(&cp), ca(&sp));
         assert!(ic(&sl(&cpc), &cpc, &coc) && !ic(&spc, &spc, &coc));
         assert!(!ic(&co.join("l"), &cpc, &coc) && !ic(u, u, &coc));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prompt_containment_existing_outside_temp_and_strip_prefix_ci() {
+        use crate::projects::tests::windows_slash_path as sl;
+        let ca = |p: &Path| p.canonicalize().unwrap();
+        let ext = ca(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+        let b = tempfile::tempdir().unwrap();
+        let [rt, lt, ot, tp] = ["r", "l", "o.txt", "r/p.txt"].map(|s| b.path().join(s));
+        std::fs::create_dir(&rt).unwrap();
+        std::fs::write(&tp, "p").unwrap();
+        std::fs::write(&ot, "o").unwrap();
+        let rs = fleet_core::win_fs::strip_verbatim(&ca(&rt).to_string_lossy());
+        crate::win_fs::tests::create_raw_ntfs_junction(&lt, &format!(r"\??\{rs}"), &rs).unwrap();
+        let (tr, or, via) = (ca(&tp), ca(&ot), sl(&lt.join("p.txt")));
+        let u = prompt_under_temp_in;
+        assert!(!fleet_core::win_fs::path_eq_ci(&via, &tr) && u(&via, &tr, &lt));
+        assert!(!u(&sl(&lt.join("x")), &tr, &lt) && !u(&or, &or, &rt));
+        assert!(!prompt_under_temp(&ext, &ext) && !prompt_in_checkout(&or, &or, &ca(&rt)));
     }
 }

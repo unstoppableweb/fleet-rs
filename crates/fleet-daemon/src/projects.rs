@@ -5222,11 +5222,20 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_path_within_dir_deny_and_allow_handle_forms_and_undecidable() {
+        use std::io::ErrorKind as K;
         let (_t, [d, c, s, sib]) = windows_path_fixture();
         let (dn, al) = (windows_path_within_dir_deny, windows_path_within_dir_allow);
         let u = Path::new(r"\\192.0.2.1\share\x");
         assert!(dn(&c, &d) && al(&c, &d) && dn(&s, &d) && al(&s, &d));
         assert!(dn(&d.join("m"), &d) && al(&d.join("m"), &d) && !dn(&sib, &d) && !al(&sib, &d));
         assert!(dn(u, &d) && !al(u, &d));
+        let (dr, id) = (Path::new(r"C:\dir"), || (WindowsAuthority::Local, (1, 1)));
+        let (oth, mis) = (Path::new(r"C:\other\sub"), Path::new(r"Z:\unplugged\sub"));
+        let ef = |k: K| move |p: &Path| (p == dr).then(|| Some(id())).ok_or_else(|| k.into());
+        let (f1, f2) = (ef(K::PermissionDenied), ef(K::Unsupported));
+        let nf = |p: &Path| Ok((p == dr).then(id));
+        assert!(!windows_path_within_dir_mode(oth, dr, false, f1));
+        assert!(!windows_path_within_dir_mode(oth, dr, false, f2));
+        assert!(!windows_path_within_dir_mode(mis, dr, false, nf));
     }
 }
