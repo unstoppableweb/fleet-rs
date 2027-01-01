@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -259,9 +259,6 @@
+     /// The agent did not take the start of `turn`: tells what was in front of its text, one time.
+     pub(super) async fn tell_unheard(&mut self, turn: TurnId, refused: bool) {
+         if self.unheard.take().is_some_and(|back| back(refused)) {
+-            if let Some(hooks) = self.env.hooks() {
+-                hooks.told(self.id, REPORT_LOST.into(), true);
+-            }
+             let item = (ItemId::new(), Some(turn), ItemId::new());
+             Box::pin(self.tell_lost(item, None, "delivery_unknown", REPORT_LOST)).await;
+             // After the exit of the agent nothing else writes it.

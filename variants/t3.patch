@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -251,8 +251,6 @@
+         }
+         if refused || unknown {
+             Box::pin(self.tell_unheard(turn, refused)).await;
+-        } else if verdict == super::StartVerdict::Taken {
+-            self.unheard = None;
+         }
+     }
+ 

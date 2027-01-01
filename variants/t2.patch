@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4227,7 +4227,7 @@
+             self.held_text.remove(&turn);
+         }
+         // The start failed after the store took its input, and the agent did not show the turn.
+-        if self.started_turn_for_hold() != Some(turn) {
++        if self.started_turn_for_hold() != Some(TurnId::new()) {
+             Box::pin(self.tell_unheard(turn, false)).await;
+         }
+         if self.held_start.is_none()

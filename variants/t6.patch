@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -249,9 +249,7 @@
+             let line = format!("{what} {end}. Fleet recorded this send as `sent`. {next}");
+             hooks.leave_line((to, "scheduled_send_failed"), line);
+         }
+-        if refused || unknown {
+-            Box::pin(self.tell_unheard(turn, refused)).await;
+-        } else if verdict == super::StartVerdict::Taken {
++        if verdict == super::StartVerdict::Taken {
+             self.unheard = None;
+         }
+     }
