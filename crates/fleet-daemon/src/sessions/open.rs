@@ -1519,6 +1519,7 @@ async fn open_session_inner(
         admitted,
         actor_owner,
         startup: Startup {
+            announce_plugins: announce,
             creation,
             notices,
             first_turn,
@@ -1543,7 +1544,7 @@ async fn open_session_inner(
     let actor_env = Arc::clone(&env);
     let task = tokio::spawn(async move {
         // A selection change that landed while the harness was opening.
-        let sync = actor_env.sync_plugin_generation(live_id, announce);
+        let sync = actor_env.sync_plugin_generation(live_id);
         actor.pending_copies = if is_fork {
             tokio::time::timeout(Duration::from_secs(5), sync)
                 .await

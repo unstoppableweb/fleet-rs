@@ -1686,28 +1686,6 @@ async fn unlisted(host: &Arc<dyn ToolHost>) {
 }
 
 #[tokio::test]
-async fn native_restart_clears_pending_in_the_open_panel() {
-    use futures::FutureExt;
-    let rig = approved().await;
-    let filter = fleet_protocol::SubscriptionFilter::default();
-    let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
-    install_probe(&rig).await;
-    let generation = rig.record().await.generation;
-    rig.run_turn("apply").await;
-    let mut pending = Vec::new();
-    while let Some(Some(crate::bus::Delivery::Event(event))) = events.next().now_or_never() {
-        if let fleet_protocol::event::EventBody::SessionPlugins(info) = event.body.as_ref()
-            && info.session == rig.id
-            && info.generation == generation
-        {
-            pending.push(info.pending);
-        }
-    }
-    assert_eq!(pending, [true, false]);
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
 async fn native_restart_plan_shown_full_authorized() {
     restart_modes(PermissionMode::Plan, PermissionMode::FullAccess).await;
 }
@@ -1738,6 +1716,7 @@ async fn restart_modes(shown: PermissionMode, authorized: PermissionMode) {
 
 #[tokio::test]
 async fn native_next_turn_tracks_approval_and_withdrawal() {
+    use futures::FutureExt;
     let rig = Fixture::new(HarnessKind::Claude).await;
     rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
         .await;
@@ -1750,6 +1729,8 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
         before.as_deref(),
         Some("85abb69327730336a3109ff33362d6245f75dce474cbe284e039a8930d4ef0a5")
     );
+    let filter = fleet_protocol::SubscriptionFilter::default();
+    let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
     let (running, finish) = rig.kernel.sessions.turn_settlement_gate().arm(rig.id);
     let approve = async {
         running.await.unwrap();
@@ -1760,6 +1741,17 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     let (held, ()) = tokio::join!(rig.turn("before approval"), approve);
     assert!(Arc::ptr_eq(&held, &bare));
     let listed = rig.turn("approved").await;
+    let generation = rig.record().await.generation;
+    let mut pending = Vec::new();
+    while let Some(Some(crate::bus::Delivery::Event(event))) = events.next().now_or_never() {
+        if let fleet_protocol::event::EventBody::SessionPlugins(info) = event.body.as_ref()
+            && info.session == rig.id
+            && info.generation == generation
+        {
+            pending.push(info.pending);
+        }
+    }
+    assert_eq!(pending, [true, false]);
     assert!(listed.tools().iter().any(|tool| tool.name == NATIVE));
     rig.native_worker();
     assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));

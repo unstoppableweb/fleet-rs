@@ -744,7 +744,7 @@ impl Env {
 
     /// After a harness is up: a change that landed while it was opening is
     /// not lost (the opener read the selection before the actor existed).
-    pub(super) async fn sync_plugin_generation(&self, id: SessionId, announce: bool) -> bool {
+    pub(super) async fn sync_plugin_generation(&self, id: SessionId) -> bool {
         let Some(live) = self.index.live(id) else {
             return false;
         };
@@ -755,14 +755,8 @@ impl Env {
             live.plugins
                 .desired
                 .fetch_max(record.generation, Ordering::AcqRel);
-            let copies = &record.selection.extensions;
-            let pending = copies.iter().any(|copy| copy.stamp.pending_from.is_some());
-            if announce && !live.plugins.is_pending(record.generation) {
-                let session = live.row.lock().clone();
-                let info = self.plugins_info_of(&session, record);
-                self.bus().publish(EventBody::SessionPlugins(info));
-            }
-            pending
+            let copies = record.selection.extensions;
+            copies.iter().any(|copy| copy.stamp.pending_from.is_some())
         })
     }
 }

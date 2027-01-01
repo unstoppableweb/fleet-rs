@@ -196,6 +196,7 @@ struct Log {
     fake_fails: AtomicBool,
     history_limit: AtomicBool,
     open_error: Mutex<Option<HarnessError>>,
+    exit_on_open: AtomicBool,
     /// The next open reports here and never answers.
     open_hangs: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Each opened harness session's event sink, in open order.
@@ -301,6 +302,10 @@ impl HarnessDriver for Probe {
             return Err(HarnessError::Unavailable("probe refuses to open".into()));
         }
         self.log.open_error.lock().take().map_or(Ok(()), Err)?;
+        if self.log.exit_on_open.swap(false, Ordering::Relaxed) {
+            let exit = fleet_harness::HarnessEvent::Exited { error: None };
+            sink.send(exit).await.unwrap();
+        }
         let hangs = self.log.open_hangs.lock().take();
         if let Some(entered) = hangs {
             entered.send(()).unwrap();
@@ -5447,6 +5452,34 @@ async fn a_single_commit_failure_is_retried() {
     assert!(text(&input.content[0]).contains("User: the first question"));
 }
 
+async fn plugin_session(rig: &Rig, harness: HarnessRef) -> Session {
+    let mut req = create_req(rig.cwd.path());
+    req.harness = harness;
+    req.plugins = Some(vec![fleet_plugins::BUILTIN_PLUGIN_NAME.into()]);
+    let sessions = &rig.kernel.sessions;
+    sessions.create(&RequestCtx::internal(), req).await.unwrap()
+}
+
+fn no_applied(mut events: fleet_daemon::bus::Subscription) {
+    use futures::FutureExt;
+    while let Some(Some(Delivery::Event(event))) = events.next().now_or_never() {
+        assert!(!matches!(event.body.as_ref(), EventBody::SessionPlugins(info) if !info.pending));
+    }
+}
+
+#[tokio::test]
+async fn exit_during_reopen_does_not_announce_applied_plugins() {
+    let rig = rig().await;
+    let id = plugin_session(&rig, CLAUDE).await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let bus = rig.kernel.bus();
+    let events = bus.subscribe(SubscriptionFilter::default(), None).unwrap();
+    rig.log.exit_on_open.store(true, Ordering::Relaxed);
+    let error = rig.turn(id, "go").await.unwrap_err();
+    assert_eq!(error.message, "the harness exited during open");
+    no_applied(events);
+}
+
 /// Rule B: after the commit and its retry both fail, the actor exits with
 /// no Idle or settings write and nothing dispatched; the stored row stays
 /// the old one (parked, applying). A settings edit afterwards finds no
@@ -5454,11 +5487,14 @@ async fn a_single_commit_failure_is_retried() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_failed_commits_stop_the_apply_and_keep_the_old_row() {
     let rig = rig().await;
-    let s = rig.create().await;
+    let s = plugin_session(&rig, FAKE).await;
     rig.turn(s.id, "the first question").await.unwrap();
     rig.queue(s.id, CLAUDE, None, false).await.unwrap();
     rig.kernel.sessions.fail_next_handoff_commits(2);
+    let bus = rig.kernel.bus();
+    let events = bus.subscribe(SubscriptionFilter::default(), None).unwrap();
     let refused = rig.turn(s.id, "go").await.expect_err("not committed");
+    no_applied(events);
     assert!(refused.not_sent, "{refused:?}");
     let row = rig
         .wait(s.id, "the actor exits", |r| r.state == SessionState::Parked)

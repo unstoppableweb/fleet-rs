@@ -913,6 +913,7 @@ pub(super) struct FirstTurn {
 
 /// Hand-off from the opener to the new actor.
 pub(super) struct Startup {
+    pub(super) announce_plugins: bool,
     pub(super) creation: Option<Creation>,
     /// Notices to emit before anything else.
     pub(super) notices: Vec<Notice>,
@@ -2291,7 +2292,11 @@ impl Actor {
                 return;
             }
         }
-        self.transition(SessionState::Idle, None, true).await;
+        let announce = startup.announce_plugins && !self.pending_copies;
+        let idle = self.transition_acknowledged(SessionState::Idle, None, true, None);
+        if Box::pin(idle).await && announce {
+            self.announce_plugins(None).await;
+        }
         if startup.history_checkpoint
             && !self.history_failed
             && let Err(error) = self
@@ -5647,7 +5652,7 @@ impl Actor {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
-                self.announce_plugins();
+                self.announce_plugins(None).await;
                 return Ok(());
             }
             super::plugins::Prepared::Skip {
@@ -5661,7 +5666,7 @@ impl Actor {
                 if mark_applied {
                     let fingerprint = self.live.plugins.fingerprint.lock().clone();
                     super::plugins::mark_applied(&self.live, generation, fingerprint);
-                    self.announce_plugins();
+                    self.announce_plugins(None).await;
                 }
                 return Ok(());
             }
@@ -5733,7 +5738,7 @@ impl Actor {
                 self.emitter.emit(EventKind::Notice {
                     notice: super::plugins::applied_notice(roots),
                 });
-                self.announce_plugins();
+                self.announce_plugins(None).await;
                 Ok(())
             }
             Err(HarnessError::Closed) => Err(CallError::Gone),
@@ -6443,16 +6448,22 @@ impl Actor {
     }
 
     /// Publishes the session's plugin state after the harness caught up.
-    fn announce_plugins(&self) {
-        let session = self.live.row.lock().clone();
-        let env = Arc::clone(&self.env);
-        tokio::spawn(async move {
-            if let Ok(Some(record)) = env.deps.plugins.session_selection(session.id).await {
-                env.bus().publish(EventBody::SessionPlugins(
-                    env.plugins_info_of(&session, record),
-                ));
-            }
-        });
+    async fn announce_plugins(&mut self, settled: Option<fleet_core::plugins::SelectionRecord>) {
+        let record = match settled {
+            Some(record) => record,
+            None => match self.env.deps.plugins.session_selection(self.id).await {
+                Ok(Some(record)) => record,
+                _ => return,
+            },
+        };
+        let plugins = &self.live.plugins;
+        if plugins.desired.load(Ordering::Acquire) == record.generation
+            && !plugins.is_pending(record.generation)
+        {
+            let session = self.live.row.lock().clone();
+            let info = self.env.plugins_info_of(&session, record);
+            self.env.bus().publish(EventBody::SessionPlugins(info));
+        }
     }
 
     async fn submit_report_steer(&mut self, command: ReportSteerCmd) {
@@ -12711,10 +12722,8 @@ impl Actor {
             write.await
         };
         let acknowledged = result.is_ok();
-        if acknowledged && let Some(record) = settled_selection {
-            self.env.bus().publish(EventBody::SessionPlugins(
-                self.env.plugins_info_of(&snapshot, record),
-            ));
+        if acknowledged && settled_selection.is_some() {
+            self.announce_plugins(settled_selection).await;
         }
         drop(selection_guard);
         if idle && self.pending_copies {
