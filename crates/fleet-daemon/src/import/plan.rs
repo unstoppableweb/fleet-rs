@@ -239,6 +239,7 @@ async fn probe_windows_start(
     override_drive: Option<fn(u8) -> bool>,
     read_origin: impl FnOnce(&Path, Option<&[u8]>) -> attach::OriginRead + Send + 'static,
 ) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
+    const IN_HOME: &str = "The checkout is inside fleet's own data directory";
     let owned = repo.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
         let r = crate::projects::resolve_local_checkout_with_config(&owned, override_drive);
@@ -254,9 +255,7 @@ async fn probe_windows_start(
     .await;
     match res {
         Ok(Ok(ok)) => Ok(ok),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Some(
-            "The checkout is inside fleet's own data directory".into(),
-        )),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Some(IN_HOME.into())),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
         Ok(Err(e)) => Err(Some(
             fleet_import::windows_checkout_refusal(&e).map_or_else(
@@ -485,13 +484,11 @@ fn judge_project<'a>(
     probe: Option<&Probe>,
 ) -> Judged<'a> {
     #[cfg(windows)]
-    let probed = probe.is_some();
+    let in_home = |_: &Path| probe.is_none();
     let probe = probe.cloned().unwrap_or_default();
     if let Some(reason) = &probe.unavailable {
         return Judged::settled(item, ImportState::Unavailable, reason.clone());
     }
-    #[cfg(windows)]
-    let in_home = |_: &Path| !probed;
     #[cfg(not(windows))]
     let in_home = |r: &Path| r.starts_with(&view.home);
     if let Some(repo) = probe.canonical.as_ref().or(intent.repo.as_ref())

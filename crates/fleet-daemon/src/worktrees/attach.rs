@@ -730,13 +730,12 @@ pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
 }
 
 #[cfg_attr(not(windows), expect(clippy::unused_async, reason = "win"))]
-async fn inside_any_async(p: &Path, d: &[PathBuf]) -> bool {
+pub(super) async fn inside_any_async(p: &Path, d: &[PathBuf]) -> bool {
     #[cfg(windows)]
     {
         let (p, d) = (p.to_path_buf(), d.to_vec());
-        tokio::task::spawn_blocking(move || inside_any(&p, &d))
-            .await
-            .unwrap_or(true)
+        let t = tokio::task::spawn_blocking(move || inside_any(&p, &d));
+        t.await.unwrap_or(true)
     }
     #[cfg(not(windows))]
     inside_any(p, d)

@@ -327,12 +327,16 @@ fn owned_relative(cwd: &Path, root: &Path) -> Option<PathBuf> {
     })
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(clippy::pedantic, reason = "win"))]
 async fn spawn_owned_rel(c: &Path, r: &Path) -> ServiceResult<Option<PathBuf>> {
-    let (c, r) = (c.to_path_buf(), r.to_path_buf());
-    let t = tokio::task::spawn_blocking(move || owned_relative(&c, &r));
-    t.await
-        .map_err(|_| ServiceError::unavailable("failed to inspect worktree directory"))
+    #[cfg(windows)]
+    {
+        let (c, r) = (c.to_path_buf(), r.to_path_buf());
+        let res = tokio::task::spawn_blocking(move || owned_relative(&c, &r)).await;
+        res.map_err(|_| ServiceError::unavailable("failed to inspect worktree directory"))
+    }
+    #[cfg(not(windows))]
+    Ok(c.strip_prefix(r).ok().map(Path::to_path_buf))
 }
 
 impl WorktreeService {
@@ -931,13 +935,9 @@ impl WorktreeService {
 
     /// The owned checkout containing an already canonical cwd, without
     /// leasing it (the same two-component lookup as [`Self::lease_cwd`]).
-    #[cfg_attr(not(windows), expect(clippy::unused_async, reason = "win"))]
     pub(crate) async fn checkout_at(&self, cwd: &std::path::Path) -> Option<WorktreeId> {
         let root = &self.inner.owned_root;
-        #[cfg(windows)]
         let relative = spawn_owned_rel(cwd, root).await.ok()??;
-        #[cfg(not(windows))]
-        let relative = cwd.strip_prefix(root).ok()?;
         let mut parts = relative.components();
         let (project, slug) = (parts.next()?, parts.next()?);
         self.inner
@@ -1032,7 +1032,7 @@ impl WorktreeService {
         {
             #[cfg(windows)]
             return Err(ServiceError::unavailable(
-                "Fleet can't check this folder yet: its worktree list isn't complete, or the drive does not support Windows file IDs (for example exFAT). Try again in a moment, or move the folder to an NTFS drive.",
+                "Fleet can't check this folder: its worktree list isn't complete, or the drive does not support Windows file IDs (for example exFAT). Restart Fleet. If that does not help, move the folder to an NTFS drive.",
             ));
             #[cfg(not(windows))]
             return Err(ServiceError::unavailable(
@@ -1749,7 +1749,8 @@ mod tests {
         w.inner.index_complete.store(false, Release);
         let err = w.lease_cwd(u).await.unwrap_err();
         assert!(err.code == ErrorCode::Unavailable && err.message.contains("Windows file IDs"));
-        assert!(err.message.contains("NTFS drive") && w.lease_cwd(&sb).await.unwrap().is_none());
+        assert!(err.message.contains("Restart Fleet") && err.message.contains("NTFS drive"));
+        assert!(w.lease_cwd(&sb).await.unwrap().is_none());
         kn.shutdown().await;
     }
 }
