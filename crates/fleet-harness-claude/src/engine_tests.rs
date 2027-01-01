@@ -3883,6 +3883,8 @@ fn count(tags: &[String], start: &str) -> usize {
 
 const OUTPUT: &str = r#"{"type":"assistant","message":{"id":"m","content":[]}}"#;
 
+const BAD_END: &str = r#"{"type":"result","subtype":"success","is_error":true}"#;
+
 /// The stored words on what became of a message.
 fn words(events: &[HarnessEvent]) -> Vec<&str> {
     let kinds = kinds(events).into_iter();
@@ -3999,11 +4001,12 @@ async fn a_close_with_no_waiting_message_says_nothing() {
 /// when its last `result` lists it as taken, else "not known". An old claude
 /// ignores the flag and runs it; fleet shows no such turn. A prompt queued
 /// behind it, or not reported, is not known, too; one that claude began has its
-/// turn's end. An old claude shows only its output and its `result`.
+/// turn's end. An old claude shows only its output and its `result`; an error
+/// does not show it.
 #[tokio::test]
 async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
     let steers = ["taken", "silent", "old", "died"];
-    let prompts = ["queued", "started", RUNNING, OUTPUT, RESULT_OK];
+    let prompts = ["queued", "started", RUNNING, OUTPUT, RESULT_OK, BAD_END];
     for case in steers.into_iter().chain(prompts) {
         let mut r = rig(RigOptions::default());
         let _ = r.start("run the build").await;
@@ -4033,7 +4036,7 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
         }
         let evs = until_exit(&mut r).await;
         let expected: &[&str] = match case {
-            "queued" | RUNNING => &["next prompt"],
+            "queued" | RUNNING | BAD_END => &["next prompt"],
             _ => &[],
         };
         assert_eq!(unknown(&evs), expected, "{case}");
@@ -4042,7 +4045,8 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
         // Nothing else of the closing claude shows.
         let t = tags(&evs);
         assert_eq!(count(&t, "turn_started"), 1, "{case}: {t:?}");
-        assert_eq!(count(&t, "notice:"), 0, "{case}: {t:?}");
+        let failed = usize::from(case == BAD_END);
+        assert_eq!(count(&t, "notice:"), failed, "{case}: {t:?}");
     }
 }
 

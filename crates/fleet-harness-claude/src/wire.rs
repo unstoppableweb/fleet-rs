@@ -67,6 +67,8 @@ pub(crate) struct Frame<'a> {
     /// Top-level `error` of an `assistant` frame (an API failure code).
     #[serde(default, borrow)]
     pub(crate) error: Option<&'a RawValue>,
+    /// `result`: it is an error, also when its subtype is `success`.
+    pub(crate) is_error: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------

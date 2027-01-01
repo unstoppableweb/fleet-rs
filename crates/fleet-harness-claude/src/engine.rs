@@ -1512,17 +1512,18 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
         };
         let class = normalize::classify(&frame);
+        // An older CLI reports no state and lists no input: its output shows that the prompt began,
+        // also while it closes. An error shows nothing, as text or as a result.
+        let ran = matches!(class, Class::Content | Class::Result) && frame.is_error != Some(true);
+        let own = !self.stale && frame.error.is_none() && frame.parent_tool_use_id.is_none();
+        for input in &mut self.unproven {
+            if ran && own && input.state.is_empty() {
+                input.state.push_str("output");
+            }
+        }
         // Of a closing CLI, only what became of a message still counts.
         if self.closing.is_some() && !matches!(class, Class::Result | Class::Lifecycle) {
             return;
-        }
-        // An older CLI reports no state and lists no input: its output shows that the prompt began.
-        // An error can come before the CLI reads the prompt.
-        let ran = class == Class::Content || frame.subtype.as_deref() == Some("success");
-        for input in &mut self.unproven {
-            if ran && !self.stale && frame.parent_tool_use_id.is_none() && input.state.is_empty() {
-                input.state.push_str("output");
-            }
         }
         match class {
             Class::Content => self.on_content(&frame).await,

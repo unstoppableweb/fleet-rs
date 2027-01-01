@@ -1980,7 +1980,8 @@ daemon restart without a persisted counter or deleted-child records.
     `interrupt_cancel_queued_v1` ignores it). While it closes, the adapter
     still reads `cancelled` and a `result`'s list. At the exit, a prompt last reported
     `queued`, or with no report and then no output and no successful `result`,
-    gets the notice `delivery_unknown`. At most 8 wait at once.
+    gets the notice `delivery_unknown`. An error text of the CLI is no output.
+    At most 8 wait at once.
   - *A lost steer.* The session actor keeps each steer of every harness, at most
     64, until the harness proves it (`InputSettled`). A steered report of a delegate
     is not in this list: the broker gives it again. The actor tells a loss one time, in
