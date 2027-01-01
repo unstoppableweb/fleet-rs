@@ -2012,8 +2012,7 @@ daemon restart without a persisted counter or deleted-child records.
     and there is no notice. A yes that comes in the same moment as the limit of the call
     (`CALL_TIMEOUT`) can still run the turn beside the notice, and for an ACP agent also if the turn
     is over by then, because nothing proves that it ran. If the session ends as failed, only its chat
-    has the notice: the line goes with the session. A turn that Fleet starts for a report does not also
-    get the live `delivery_unknown` warning. Two losses have no word: the program
+    has the notice: the line goes with the session. Two losses have no word: the program
     ends after its yes and before it read the input (Claude and ACP give no proof there), and an ACP
     agent ends in the turn without a refusal. For an ACP agent only a refusal counts after its yes.
     A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
