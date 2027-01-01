@@ -976,6 +976,7 @@ mod tests {
             admin: admin.into(),
         };
         assert_eq!(stale((checkout.clone(), record("feat"))), None);
+        assert!(!checkout_gone(checkout.clone()));
         assert_eq!(
             stale((checkout.clone(), record("pruned-and-re-added"))),
             Some(Stale::Moved)
