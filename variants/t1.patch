@@ -1,0 +1,65 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -38372,6 +38372,61 @@
+     }
+ }
+ 
++/// What the refusal leaves of the early mark. Both refusals come before the stop looks at the
++/// sessions, so only the early mark can say "cut". `count`: the agent asked and took its question
++/// back. `own`: the agent works in a turn of its own.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_refusal_takes_back_only_the_cut_turn_of_an_early_mark() {
++    for case in ["count", "own"] {
++        eprintln!("case: {case}");
++        mail_step(case, Box::pin(early_mark(case))).await;
++    }
++}
++
++async fn early_mark(case: &str) {
++    use fleet_core::EventKind;
++
++    let (rig, mut attempts) = retry_rig(2).await;
++    rig.probe.no_fork.store(true, Ordering::Relaxed);
++    rig.probe.refused_start.get_or_init(Arc::default);
++    let tab = rig.root().await;
++    let ask = json!({"prompt": "x", "agent": format!("{LONG},dispatch_gate=1,local_ack=1")});
++    let (host, ctx) = (rig.kernel.broker.tool_host(tab), ToolCallCtx::default());
++    let (launched, _) = rig.inner().gates.launched.arm(tab);
++    tokio::spawn(async move { host.call(ctx, "fleet_delegate", ask).await });
++    let start = retry_dispatch(&mut attempts).await;
++    let child = start.session;
++    rig.inner().deps.shutdown.cancel();
++    let events = if case == "own" {
++        let (turn, provenance) = (TurnId::new(), fleet_core::event::Provenance::System);
++        vec![EventKind::TurnStarted { turn, provenance }]
++    } else {
++        let request = fleet_core::RequestId::new();
++        let asked = json!({"id": request, "turn": start.turn, "options": [],
++            "subject": {"kind": "questions", "delivery": "async", "questions": []}});
++        let asked = serde_json::from_value(asked).unwrap();
++        let decision = fleet_core::event::Decision::Cancelled;
++        vec![
++            EventKind::ApprovalRequested { request: asked },
++            EventKind::ApprovalResolved { request, decision },
++        ]
++    };
++    // Fleet handles the events first, and only then it reads the refusal.
++    let (seen, go_on) = rig.kernel.sessions.local_end_batch_gate().arm(child);
++    for event in events {
++        rig.probe.sink(child).emit(event).await.unwrap();
++    }
++    seen.await.unwrap();
++    start.reply.send(Err(HarnessError::Busy)).unwrap();
++    drop(go_on);
++    launched.await.unwrap();
++    rig.kernel.shutdown().await;
++    let row = rig.kernel.sessions.get(child).await.unwrap();
++    let stop = row.interrupted.unwrap();
++    let want = (case == "own", u32::from(case == "count"));
++    assert_eq!((stop.mid_turn, stop.cancelled_approvals), want, "{case}");
++}
++
+ /// The store refuses a delegate without a session in a steer. The other report of the batch goes
+ /// into the wait, and this one comes with the next turn.
+ #[tokio::test]
