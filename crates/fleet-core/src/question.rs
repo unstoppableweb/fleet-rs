@@ -648,6 +648,11 @@ pub fn render_questions(questions: &[Question]) -> String {
 /// read as [`HIDDEN`] unless `reveal`.
 #[must_use]
 pub fn render_answers(questions: &[Question], answers: &[Answer], reveal: bool) -> String {
+    pairs(questions, answers, reveal, "\n")
+}
+
+/// [`render_answers`] with `nl` as the line break after a question and before a note.
+pub(crate) fn pairs(questions: &[Question], answers: &[Answer], reveal: bool, nl: &str) -> String {
     let mut out = String::new();
     for answer in answers {
         let q = questions.iter().find(|q| q.id == answer.question);
@@ -660,13 +665,13 @@ pub fn render_answers(questions: &[Question], answers: &[Answer], reveal: bool) 
             Reply::Given { .. } if hidden => HIDDEN.to_owned(),
             reply => reply.summary(),
         };
-        let _ = write!(out, "{prompt}\n{reply}");
+        let _ = write!(out, "{prompt}{nl}{reply}");
         if let Reply::Given {
             notes: Some(notes), ..
         } = &answer.reply
             && !hidden
         {
-            let _ = write!(out, "\nNotes: {notes}");
+            let _ = write!(out, "{nl}Notes: {notes}");
         }
     }
     out
@@ -934,6 +939,8 @@ mod tests {
         ];
         let shown = render_answers(&qs, &answers, false);
         assert!(!shown.contains("s3cr3t") && shown.contains(HIDDEN) && shown.contains("Alex"));
+        // The line breaks that an agent reads, to the letter.
+        assert_eq!(shown, "token?\n[hidden]\n\nname?\nAlex");
         assert!(render_answers(&qs, &answers, true).contains("s3cr3t"));
         redact(&qs, &mut answers);
         assert_eq!(answers[0].reply, Reply::text(HIDDEN));

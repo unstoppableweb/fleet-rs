@@ -801,7 +801,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Move, edit or cancel one | `fleet scheduled update <sch> --in 30m --text -`, `fleet scheduled cancel <sch>` |
 | Who is doing what | `fleet session list [--state running] [--worktree W] [--limit N [--cursor C]]` |
 | Sessions interrupted by a shutdown, a crash or a usage limit | `fleet session interrupted [list] [--cause CAUSE]`, then `resume (<ses>... | --all)` or `dismiss (<ses>... | --all)` |
-| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
+| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`; what the person answered in the app on a question or on a plan of Claude is an `info (person_answer)` notice in `transcript` only, with a secret answer as `[hidden]`) |
 | Answer a permission prompt | `fleet session approve <ses> <req>`, `fleet session deny <ses> <req>` |
 | Answer an agent's questions | `fleet session answer <ses> <req> --choice 1=2 --text 2="..."` |
 | Stop a running turn | `fleet session interrupt <ses>` |

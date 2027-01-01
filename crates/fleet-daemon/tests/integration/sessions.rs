@@ -26402,7 +26402,7 @@ async fn the_chat_keeps_the_answer_that_the_person_gave_in_the_app() {
 "bash": {"kind": "tool", "name": "Bash", "tool_kind": "other", "title": "x", "input": {}},
 "options": [{"id": "yes", "label": "Allow", "effect": "allow_once"}, {"id": "no", "label": "Deny", "effect": "deny_once"}],
 "words": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "given", "text": "Mars\n\nor B"}}]},
-"both": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "given", "text": "Mars"}},
+"both": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "given", "text": "Mars", "notes": "red"}},
   {"question": "2", "reply": {"kind": "given", "chosen": ["key-a", "key-b"]}}]},
 "closed": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "unanswered", "reason": "dismissed"}}]},
 "yes": {"decision": "selected", "option": "yes", "effect": "allow_once"}, "no": {"decision": "selected", "option": "no", "effect": "deny_once"},
@@ -26415,7 +26415,7 @@ one cli words words -
 one app words stop -
 one app closed closed -
 key app words words Key?/[hidden]
-two app both both 2 questions/Which?/Mars//Keys?/[hidden]
+two app both both 2 questions/Which?  /Mars  /Notes: red//Keys?  /[hidden]
 plan app yes yes Implement this plan? Retries/Yes, implement this plan
 plan app no no Implement this plan? Retries/No, keep planning
 plan app why why Implement this plan? Retries/Use A
@@ -26423,7 +26423,10 @@ bash app why why -
 plan refused yes yes -";
     let data: serde_json::Value = serde_json::from_str(DATA).unwrap();
     let probe = Arc::new(Probe::default());
-    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    // No timer writes the item in this hour: only the write at the answer brings it to the store.
+    let mut limits = limits(4, 4);
+    limits.item_flush_interval = Duration::from_hours(1);
+    let rig = rig_with(limits, probe_registry(&probe, true)).await;
     let id = rig.create(None, None).await.id;
     let turn = rig.probe_turn(&probe, id).await;
     let open = async |n: usize| {
@@ -26461,12 +26464,20 @@ plan refused yes yes -";
         probe.sink(id).emit(event).await.unwrap();
         open(0).await;
         if case[4] != "-" {
-            kept.push((case[4].replace('/', "\n"), app_and_cli()[0].clone()));
+            let text = format!("info (person_answer): {}", case[4].replace('/', "\n"));
+            kept.push((text, app_and_cli()[0].clone()));
         }
+        // This read does not write what the actor still holds. The one after it does, in order.
+        wait_for("the item in the store", || async {
+            let items = rig.items(id).await.into_iter();
+            let notices = items.filter(|item| matches!(item.body, ItemBody::Notice(_)));
+            (notices.count() >= kept.len()).then_some(())
+        })
+        .await;
         let chat = rig.kernel.sessions.open_snapshot(id, 50, false).await;
         let items = chat.unwrap().items.into_iter();
         let notices = items.filter_map(|item| match item.body {
-            ItemBody::Notice(notice) => Some((notice.message, item.source)),
+            ItemBody::Notice(notice) => Some((notice.describe(), item.source)),
             _ => None,
         });
         assert_eq!(notices.collect::<Vec<_>>(), kept, "{case:?}");

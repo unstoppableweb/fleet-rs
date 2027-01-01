@@ -43,7 +43,8 @@ pub fn answer_text(request: &ApprovalRequest, decision: &Decision) -> Option<Str
         answers
             .iter()
             .find(|a| matches!(a.reply, Reply::Given { .. }))?;
-        let all = question::render_answers(questions, answers, false);
+        // The app draws it as Markdown: two spaces before a line break keep the break.
+        let all = question::pairs(questions, answers, false, "  \n");
         match questions {
             [one] => {
                 let said = all.strip_prefix(one.prompt.trim())?.trim_start();

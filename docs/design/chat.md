@@ -753,8 +753,11 @@ message of its own. The focus view shows the question or the plan in one muted
 line (`CircleHelp`, the "Sent from" line's ink, cut at the width; "2 questions"
 when there are several) and the person's answer in their bubble under it. A plan
 answered without words reads "Yes, implement this plan" or "No, keep planning".
-The whole history draws nothing for it: the tool row of the card is there. Words
-typed with a Deny of a permission do not show.
+With several questions, each question and its answer stand on their own lines.
+The whole history draws nothing for it: the tool row of the card is there. An
+answer to a form of an ACP agent reads `[hidden]`, because Fleet hides all
+answers to such a form, and a form that names no tool call has no row in the
+whole history. Words typed with a Deny of a permission do not show.
 
 A focused response renders as an assistant message (the same Markdown
 renderer and caches). In the whole history a small muted "Focused Response"
