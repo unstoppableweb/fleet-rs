@@ -1,5 +1,6 @@
 use super::*;
 use ExtensionOutcome::{PanelChanged, Pressed, StateNotSaved, StateTooLarge};
+use fleet_core::plugins::{ApprovalAction, ApprovalKey, ApprovalScope};
 
 #[test]
 fn panel_tab_accepts_additions_only_on_the_wire() {
@@ -241,6 +242,42 @@ async fn press_and_tool_compare_the_version_in_dispatch_order() {
         }
         rig.kernel.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn press_saves_after_mark_seen() {
+    approval_during_press(ApprovalAction::Seen, Pressed).await;
+}
+
+#[tokio::test]
+async fn press_refuses_after_approval_removal() {
+    approval_during_press(ApprovalAction::Disable, ExtensionOutcome::NotReleased).await;
+}
+
+async fn approval_during_press(action: ApprovalAction, expected: ExtensionOutcome) {
+    let lab = ready().await;
+    let rig = &lab.rig;
+    let mut wire = lab.person(Codec::Json, ClientKind::Gui).await;
+    let record = rig.record().await;
+    assert!(!record.selection.extensions[0].stamp.seen);
+    let key = ApprovalKey {
+        scope: ApprovalScope::Session(rig.id),
+        id: "checklist".into(),
+        generation: record.generation,
+    };
+    let request = RunExtension {
+        session: Some(rig.id),
+        action: button(rig).await,
+    };
+    let outcome = pending(&lab, &mut wire, &AFTER_REPLY, request, async |rig| {
+        let plugins = &rig.kernel.deps.plugins;
+        plugins.edit_approval(key, action).await.unwrap();
+    })
+    .await;
+    assert_eq!(outcome, expected);
+    let saved_row = (expected == Pressed).then_some((1, vec![b'1']));
+    assert_eq!(saved(rig).await, saved_row);
+    lab.finish().await;
 }
 
 #[tokio::test]
@@ -524,6 +561,7 @@ pub(super) async fn check_changes(lab: &Lab, pid: u32, inherited: bool) {
                 _ => {}
             }
         }
+        assert_eq!(wire.panel_changes, !seen.is_empty());
         received.push(seen);
     }
     let session = rig.id;
