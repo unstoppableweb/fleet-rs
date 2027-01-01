@@ -1085,11 +1085,16 @@ impl AppState {
                     panel_due |= self.panel.open && self.is_open(session);
                     false
                 }
+                Update::Pressed(id, outcome) => {
+                    panel_due |= self.panel.pressed(id, &outcome);
+                    true
+                }
                 Update::Panel {
                     session,
                     tab,
+                    after,
                     outcome,
-                } => self.is_open(session) && self.panel.apply(tab.as_ref(), outcome),
+                } => self.is_open(session) && self.panel.apply(tab.as_ref(), after, outcome),
                 Update::Event(EventBody::ScheduledSendUpserted(send)) => {
                     self.scheduled.apply(*send)
                 }
@@ -1835,6 +1840,12 @@ impl AppState {
                 self.expire_refusal(id);
             }
             self.conn_count += 1;
+        }
+        if (fresh || !matches!(state, ConnState::Connected(_)))
+            && let Some(id) = self.panel.pressing
+        {
+            self.panel
+                .pressed(id, &fleet_protocol::response::ExtensionOutcome::Unknown);
         }
         self.conn = state;
         self.sync_mcp_section();

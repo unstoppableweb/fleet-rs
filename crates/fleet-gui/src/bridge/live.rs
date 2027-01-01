@@ -600,8 +600,6 @@ fn dispatch(
                 client, mailbox, id, due_at, text, revision,
             ));
         }
-        // Handled by the pump itself: it ends the connection.
-        Command::RestartDaemon => {}
         Command::DetectImports {
             generation,
             extra_roots,
@@ -633,8 +631,14 @@ fn dispatch(
                 Some(Update::Approvals(read, result))
             });
         }
-        Command::ReadPanel { session, tab } => {
-            reads.spawn(List::Panel, mailbox, work::panel(client, session, tab));
+        Command::PressPanel(sent, id, press) if sent == connection => {
+            reads.panel(mailbox, true, async move {
+                Some(Update::Pressed(id, work::extension(client, *press).await?))
+            });
+        }
+        Command::RestartDaemon | Command::PressPanel(..) => {}
+        Command::ReadPanel(session, tab, after) => {
+            reads.panel(mailbox, false, work::panel(client, session, tab, after));
         }
         Command::EditApproval(key, action) => {
             let reads = Arc::clone(reads);

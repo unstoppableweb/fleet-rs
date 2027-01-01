@@ -4,9 +4,11 @@
 
 use std::collections::HashMap;
 
+use fleet_protocol::request::{ExtensionAction, RunExtension};
 use fleet_protocol::response::{ExtensionOutcome, PanelDirection, PanelElement, PanelNode};
 
 use super::*;
+use crate::bridge::ConnState;
 use crate::theme::radius;
 use crate::ui::{Tab, TabBar};
 use crate::views::settings::on_state;
@@ -54,10 +56,37 @@ impl SessionView {
         }
         let failed = panel.failed;
         let nodes = match &panel.last {
-            Some(ExtensionOutcome::Panel { tab, nodes, .. })
-                if panel.tab.as_ref().is_none_or(|wanted| wanted == tab) =>
-            {
-                Some(tree(nodes))
+            Some(ExtensionOutcome::Panel {
+                tab,
+                nodes,
+                version,
+                ..
+            }) if panel.tab.as_ref().is_none_or(|wanted| wanted == tab) => {
+                let offline = !matches!(self.state.read(cx).conn, ConnState::Connected(_));
+                let reason = if offline {
+                    Some("Fleet is offline.")
+                } else {
+                    panel.busy().then_some("Wait for the list to update.")
+                };
+                Some(tree(nodes, |label, handle| {
+                    let action = ExtensionAction::Press {
+                        extension: "checklist".into(),
+                        tab: tab.clone(),
+                        handle,
+                        version: version.clone(),
+                    };
+                    Button::new(("panel-button", handle as usize), SharedString::from(label))
+                        .size(ButtonSize::Compact)
+                        .disabled(reason.is_some())
+                        .tooltip(reason)
+                        .on_click(on_state(&self.state, move |state, cx| {
+                            let press = RunExtension {
+                                session: Some(session),
+                                action: action.clone(),
+                            };
+                            state.press_panel(press, cx);
+                        }))
+                }))
             }
             _ => None,
         };
@@ -119,7 +148,7 @@ impl SessionView {
 
 /// The elements of a panel. The daemon checked the tree: a parent comes before
 /// its children, so the last node goes first.
-fn tree(nodes: &[PanelNode]) -> Vec<AnyElement> {
+fn tree(nodes: &[PanelNode], button: impl Fn(&str, u32) -> Button) -> Vec<AnyElement> {
     let mut inner = HashMap::<Option<u32>, Vec<AnyElement>>::new();
     for node in nodes.iter().rev() {
         let mut children = inner.remove(&Some(node.id)).unwrap_or_default();
@@ -127,8 +156,9 @@ fn tree(nodes: &[PanelNode]) -> Vec<AnyElement> {
         let element = div().min_w_0();
         let element = match &node.element {
             PanelElement::Text(text) => element.child(SharedString::from(text)),
-            // Nothing answers a press yet.
-            PanelElement::Button { .. } => continue,
+            PanelElement::Button { label, handle } => {
+                element.flex_shrink_0().child(button(label, *handle))
+            }
             // So a list without items has nothing to draw.
             _ if children.is_empty() => continue,
             PanelElement::Box(PanelDirection::Row) => {
