@@ -62,7 +62,7 @@ impl Model {
         if row.needs_plan_answer() {
             text.push_str(" · plan to review");
         } else if work.total() == 0 && row.is_idle_after_failure() {
-            text.push_str(" · last turn failed");
+            text.push_str(" · last turn stopped early");
         }
         if row.silent {
             text.push_str(" · no sign of work for hours");

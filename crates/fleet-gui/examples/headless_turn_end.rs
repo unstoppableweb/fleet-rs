@@ -4,12 +4,13 @@
 //! cargo run --release --features headless --example headless_turn_end
 //! ```
 //!
-//! Writes `turn-end-{failed,long}-{dark,light}.png` and
-//! `turn-end-cleared-dark.png` into `$FLEET_GUI_SHOT_DIR` (default
-//! `target/screenshots`): a session opened after its turn failed (the row in
-//! the transcript where the turn stopped, and the idle dot in the failed ink in
-//! the sidebar), then an interrupted turn, an error notice and a long reason,
-//! then the same session once a later turn completed.
+//! Writes `turn-end-{limit,failed}-{normal,focus}-{dark,light}.png`,
+//! `turn-end-long-{dark,light}.png` and `turn-end-cleared-dark.png` into
+//! `$FLEET_GUI_SHOT_DIR` (default `target/screenshots`): a session opened after
+//! its turn stopped early, in the normal view and in Focus Mode (the banner above
+//! the composer, the row in the transcript where the turn stopped, and the idle
+//! dot in the failed ink in the sidebar), then an interrupted turn, an error
+//! notice and a long reason, then the same session once a later turn completed.
 
 #![expect(
     clippy::print_stdout,

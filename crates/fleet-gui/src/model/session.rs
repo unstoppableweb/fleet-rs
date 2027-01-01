@@ -153,8 +153,8 @@ pub struct SessionRow {
     /// blocked.
     pub awaits_plan: bool,
     pub unanswered_plan: Option<fleet_core::RequestId>,
-    /// The session's last turn failed (`Session.last_turn`): it is idle, but
-    /// not because it finished its work.
+    /// The session's last turn failed or stopped at a limit
+    /// (`Session.last_turn`): it is idle, but not because it finished its work.
     pub last_turn_failed: bool,
     /// What the last turn showed of the agent's sign-in, and when it ended
     /// (completed: accepted; refused with fleet's auth text: needed); for
@@ -213,7 +213,7 @@ impl From<Session> for SessionRow {
                 .map(|plan| plan.request),
             last_turn_failed: s
                 .last_turn
-                .is_some_and(|l| matches!(l.outcome, TurnOutcome::Failed { .. })),
+                .is_some_and(|l| l.outcome.is_abnormal() && l.outcome != TurnOutcome::Interrupted),
             last_turn_sign_in,
             interrupted: s.interrupted,
             silent: false,
@@ -314,16 +314,16 @@ impl SessionRow {
         matches!(self.kind(), StateKind::AwaitingApproval) || self.needs_plan_answer()
     }
 
-    /// Whether the session is failed, or idle after a turn that failed: what
-    /// the sidebar's "Idle Agents" row flags so a failure folded into it is
-    /// still seen.
+    /// Whether the session is failed, or idle after a turn that stopped early:
+    /// what the sidebar's "Idle Agents" row flags so a failure folded into it
+    /// is still seen.
     #[must_use]
     pub fn is_failed(&self) -> bool {
         self.kind() == StateKind::Failed || self.is_idle_after_failure()
     }
 
-    /// Idle, and the last turn failed. Background work does not count: a
-    /// session that still has some is `Waiting`, which wins.
+    /// Idle, and the last turn failed or stopped at a limit. Background work
+    /// does not count: a session that still has some is `Waiting`, which wins.
     #[must_use]
     pub fn is_idle_after_failure(&self) -> bool {
         self.kind() == StateKind::Idle && self.last_turn_failed && !self.has_background()

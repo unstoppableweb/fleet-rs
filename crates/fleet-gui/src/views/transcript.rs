@@ -37,7 +37,7 @@ use crate::transcript::text::{
     clamp_lines, hash_of, input_preview, message_text, plan_progress, reasoning_preview,
     relative_to, tool_words,
 };
-use crate::transcript::{Collapse, Family, SessionSlot};
+use crate::transcript::{Collapse, Family, SessionSlot, limit_words};
 use crate::ui::{
     AttachmentPill, Bubble, CodeBlock, ColumnAlign, ColumnSpec, GlyphSize, GlyphState,
     HistoryPoint, Hits, Icon, IconName, IconSize, InlineNote, LifecycleRow, NoteTone, ProseTable,
@@ -2147,7 +2147,7 @@ fn tool_body(
 
 /// The row a turn that did not complete leaves in the transcript: an
 /// [`InlineNote`] (something failed *here*), so it reads at the place the turn
-/// stopped and survives reopening, unlike the dismissable banner.
+/// stopped and stays there when a later turn clears the banner.
 fn turn_end(outcome: &TurnOutcome, row_selection: &RowSelection<'_>) -> AnyElement {
     let (tone, text) = match outcome {
         TurnOutcome::Failed { message, retryable } => (
@@ -2159,10 +2159,8 @@ fn turn_end(outcome: &TurnOutcome, row_selection: &RowSelection<'_>) -> AnyEleme
             },
         ),
         TurnOutcome::Interrupted => (NoteTone::Info, "Turn interrupted".to_owned()),
-        TurnOutcome::LimitReached { limit } => (
-            NoteTone::Warning,
-            format!("Turn stopped at its {limit} limit"),
-        ),
+        // Without the advice of the banner: an old row does not say what to do now.
+        TurnOutcome::LimitReached { limit } => (NoteTone::Warning, limit_words(limit)[0].clone()),
         TurnOutcome::Completed => (NoteTone::Info, "Turn completed".to_owned()),
     };
     note_row(tone, text, row_selection)
