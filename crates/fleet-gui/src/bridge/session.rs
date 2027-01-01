@@ -12,7 +12,7 @@ use fleet_client::{
 use fleet_core::attachment::AttachmentRequest;
 use fleet_core::event::{ContentBlock, TurnInput};
 use fleet_core::{ProjectId, SessionId, WorktreeId};
-use fleet_protocol::{CreateSession, SessionFilter, StopScope};
+use fleet_protocol::{CreateSession, EventBody, SessionFilter, StopScope};
 use futures::FutureExt as _;
 
 use super::error::explain;
@@ -604,7 +604,7 @@ pub(super) async fn update_plugins(
     match target {
         PluginTarget::Session(session) => {
             let info = client.update_session_plugins(session, patch).await?;
-            mailbox.push(Update::SessionPlugins(Box::new(info)));
+            mailbox.push(Update::Event(EventBody::SessionPlugins(info)));
         }
         PluginTarget::Project(project) => {
             let selection = client.update_project_plugins(project, patch).await?;

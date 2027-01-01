@@ -1048,6 +1048,7 @@ impl AppState {
         // read again once, after the loop, however many events said so. The
         // pages cannot open or close while a batch applies.
         let showing = self.catalogs_showing();
+        let mut reload_plugins = None;
         let mut refetch = CatalogRefetch::default();
         // Whether anything shown changed. The frequent updates (events, status
         // polls, connection ticks, transcript deliveries) say so themselves;
@@ -1064,8 +1065,10 @@ impl AppState {
                     // Only the session the panel is open for is tracked; the
                     // rest of the fleet's selections are of no interest here.
                     refetch.note_usage_changed(&showing);
-                    self.plugins.apply_session(info);
-                    true
+                    if showing.panel == Some(PluginTarget::Session(info.session)) {
+                        reload_plugins = Some(info.session);
+                    }
+                    false
                 }
                 Update::Event(EventBody::ScheduledSendUpserted(send)) => {
                     self.scheduled.apply(*send)
@@ -1623,6 +1626,9 @@ impl AppState {
         }
         if std::mem::take(&mut self.harnesses_due) {
             self.refresh_harnesses(cx);
+        }
+        if let (Some(id), Some(bridge)) = (reload_plugins, cx.try_global::<Bridge>()) {
+            bridge.send(Command::LoadSessionPlugins(id));
         }
         if !refetch.is_empty() {
             self.refetch_catalogs(refetch, cx);

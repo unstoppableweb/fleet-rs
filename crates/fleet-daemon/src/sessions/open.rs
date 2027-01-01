@@ -1482,8 +1482,6 @@ async fn open_session_inner(
             compaction: None,
         });
     }
-    let announce =
-        cfg!(feature = "ext-host") && !is_new && session.harness.kind == HarnessKind::Claude;
     let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
     let mut live = Live::new(
         session,
@@ -1523,7 +1521,6 @@ async fn open_session_inner(
         admitted,
         actor_owner,
         startup: Startup {
-            announce_plugins: announce,
             creation,
             notices,
             first_turn,

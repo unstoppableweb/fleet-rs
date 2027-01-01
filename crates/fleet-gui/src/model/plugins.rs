@@ -6,9 +6,8 @@
 //! daemon applies to the stored selection; the GUI never sends a whole
 //! selection, so two clients toggling different skills cannot overwrite each
 //! other. A click also applies its patch to the local copy at once
-//! (optimistic), and whatever the daemon answers (the reply, or a
-//! `session_plugins` event) replaces the local copy as long as it is not older
-//! than what we already know.
+//! (optimistic). A session event or edit reply triggers a fresh read because
+//! pending can change without a generation change.
 
 use compact_str::CompactString;
 use fleet_core::plugins::{

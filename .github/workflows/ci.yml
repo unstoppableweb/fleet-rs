@@ -146,7 +146,7 @@ jobs:
           server::conn::run_mcp::delivery_authority server::conn::run_mcp::pending_
           server::conn::run_mcp::writable_queue server::conn::run_mcp::call_pending_socket
           server::conn::run_mcp::github_read_pending_first_write
-      - run: cargo test --locked -p fleet-daemon --features ext-host --test integration raw_run_extension_
+      - run: cargo test --locked -p fleet-daemon --features ext-host --test integration -- raw_run_extension_ handoff::exit_during_reopen_does_not_announce_applied_plugins handoff::two_failed_commits_stop_the_apply_and_keep_the_old_row
 
   # Format and lint on their own runner so they report in minutes and do not
   # add to the test job's critical path.

@@ -913,7 +913,6 @@ pub(super) struct FirstTurn {
 
 /// Hand-off from the opener to the new actor.
 pub(super) struct Startup {
-    pub(super) announce_plugins: bool,
     pub(super) creation: Option<Creation>,
     /// Notices to emit before anything else.
     pub(super) notices: Vec<Notice>,
@@ -2292,11 +2291,7 @@ impl Actor {
                 return;
             }
         }
-        let announce = startup.announce_plugins && !self.pending_copies;
-        let idle = self.transition_acknowledged(SessionState::Idle, None, true, None);
-        if Box::pin(idle).await && announce {
-            self.announce_plugins(None).await;
-        }
+        self.transition(SessionState::Idle, None, true).await;
         if startup.history_checkpoint
             && !self.history_failed
             && let Err(error) = self
@@ -6447,23 +6442,16 @@ impl Actor {
         }
     }
 
-    /// Publishes the session's plugin state after the harness caught up.
+    /// Publishes the committed selection, including changes still pending.
     async fn announce_plugins(&mut self, settled: Option<fleet_core::plugins::SelectionRecord>) {
-        let record = match settled {
-            Some(record) => record,
-            None => match self.env.deps.plugins.session_selection(self.id).await {
-                Ok(Some(record)) => record,
-                _ => return,
+        let info = match settled {
+            Some(record) => self.env.plugins_info_of(&self.live.shown_row(), record),
+            None => match self.env.plugins_info(self.id).await {
+                Ok(info) => info,
+                Err(_) => return,
             },
         };
-        let plugins = &self.live.plugins;
-        if plugins.desired.load(Ordering::Acquire) == record.generation
-            && !plugins.is_pending(record.generation)
-        {
-            let session = self.live.row.lock().clone();
-            let info = self.env.plugins_info_of(&session, record);
-            self.env.bus().publish(EventBody::SessionPlugins(info));
-        }
+        self.env.bus().publish(EventBody::SessionPlugins(info));
     }
 
     async fn submit_report_steer(&mut self, command: ReportSteerCmd) {
@@ -12588,6 +12576,10 @@ impl Actor {
         // History must follow every earlier item, including pending messages.
         self.flush_items().await;
         let idle = matches!(new, SessionState::Idle);
+        let started = cfg!(feature = "ext-host")
+            && snapshot.harness.kind == HarnessKind::Claude
+            && previous == SessionState::Starting
+            && idle;
         let acp_exit = (!new.is_live())
             .then(|| self.live.handle.take_acp_exit())
             .flatten();
@@ -12722,7 +12714,7 @@ impl Actor {
             write.await
         };
         let acknowledged = result.is_ok();
-        if acknowledged && settled_selection.is_some() {
+        if acknowledged && (started || settled_selection.is_some()) {
             self.announce_plugins(settled_selection).await;
         }
         drop(selection_guard);
