@@ -418,7 +418,10 @@ harness wrote it.
   opens it if the person closed it. The allowing option ("Yes, implement this plan"; Claude's "Allow") is
   the one `Primary`; the others ("No, keep planning"; Claude's "Deny") are
   `Secondary`, not destructive: keeping planning is not a refusal. The
-  field's text goes with a denying option.
+  field's text goes with a denying option. Each request has its own field, here
+  and on the card of a tool approval: the text stays when the answer is refused,
+  and is there again after another card or another chat. It lives in memory only,
+  for at most 32 requests; the text of the oldest falls out first.
 - **Dismiss plan.** Only a stopped session’s unanswered proposal gets the
   `Ghost` action. If the daemon cannot load the proposal, the session menu
   offers it instead. Confirmation leaves the transcript and agent alone.

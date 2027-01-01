@@ -37,7 +37,7 @@ pub(super) const MENU_WIDTH: f32 = 200.0;
 
 pub(super) use super::new_session::NewSessionMenu;
 
-fn single_line(placeholder: &str, text: &str, cx: &mut gpui::App) -> Entity<TextInput> {
+pub(super) fn single_line(placeholder: &str, text: &str, cx: &mut gpui::App) -> Entity<TextInput> {
     cx.new(|cx| {
         let mut input = TextInput::single_line(cx);
         input.set_placeholder(placeholder.to_owned(), cx);
