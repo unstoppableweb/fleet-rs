@@ -90,7 +90,7 @@ pub(super) struct Fingerprint {
     log: Option<u64>,
     dot_git: Option<u64>,
     #[serde(skip)]
-    refused: bool,
+    pub(super) refused: bool,
 }
 
 impl Fingerprint {

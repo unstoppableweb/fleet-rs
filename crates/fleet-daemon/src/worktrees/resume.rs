@@ -282,6 +282,9 @@ impl Inner {
                         "not taking over the git state found at an attached worktree's path");
                     #[cfg(windows)]
                     if matches!(why, Refusal::NonLocal(_)) {
+                        if let Some(e) = self.state.write().get_mut(id) {
+                            (e.refused, e.fingerprint) = (true, None);
+                        }
                         continue;
                     }
                     self.mark_missing(id).await;
@@ -374,6 +377,10 @@ impl Inner {
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
         check_canonical(path).await?;
+        #[cfg(windows)]
+        for p in [&probe.git_dir, &probe.common_dir] {
+            check_canonical(p).await?;
+        }
         for inside in [path, probe.common_dir.as_path()] {
             if inside_any_async(inside, &vetter.fleet_dirs).await {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
@@ -675,7 +682,7 @@ impl Inner {
                 let st = self.state.read();
                 st.iter()
                     .filter(|e| matches!(e.row.state, WorktreeState::Ready))
-                    .filter(|e| e.fingerprint.is_none() && scope.contains(e))
+                    .filter(|e| !e.refused && e.fingerprint.is_none() && scope.contains(e))
                     .map(|e| (e.row.id, e.row.path.clone()))
                     .collect()
             };
@@ -1057,6 +1064,41 @@ mod tests {
         let vref = matches!(vrr, Err(Unresolved::Refused(Refusal::NonLocal(_))));
         assert!(refused && lref && vref && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
         assert!(stale((lj.clone(), old.clone())).is_none() && !checkout_gone(lj));
+        kn.worktrees.wait_ready().await.unwrap();
+        let lc = super::super::boot::local_commons(vec![canon.clone(), uj.clone(), vj.clone()]);
+        assert_eq!(lc.await, vec![canon.clone()]);
+        let (mut bp, mut a2) = (pr, old.clone());
+        let vg = PathBuf::from(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\r");
+        for g in [vg, uj.join(".git")] {
+            (bp.git_dir, bp.common_dir) = (g.clone(), g);
+            let r = wi.vet(&vs[&pid], &canon, &bp, Some(&old)).await;
+            assert!(matches!(r, Err(Refusal::NonLocal(_))));
+        }
+        wi.state.write().set_attachment(wid, old.clone());
+        let fp = Some(Fingerprint::read(&dir, &dir));
+        if let Some(e) = wi.state.write().get_mut(wid) {
+            (e.row.path, e.fingerprint) = (vj.clone(), fp);
+        }
+        wi.resolve_rows(vec![(wid, vj.clone())]).await;
+        assert!(wi.state.read().get(wid).unwrap().refused);
+        assert!(wi.state.read().get(wid).unwrap().status.is_none());
+        assert!(wi.state.read().get(wid).unwrap().fingerprint.is_none());
+        let g0 = wi.deps.git.stats().spawned_total;
+        let s0 = wi.scheduler.stats().refreshed_total;
+        wi.catch_up(Scope::All).await;
+        let (g1, ss) = (wi.deps.git.stats().spawned_total, wi.scheduler.stats());
+        assert!(g1 == g0 && ss.pending == 0 && ss.running == 0 && ss.refreshed_total == s0);
+        let [r2, w2] = ["r2", "w2"].map(|s| tp.join(s));
+        std::fs::create_dir_all(r2.join(".git/worktrees/w2")).unwrap();
+        std::fs::create_dir_all(&w2).unwrap();
+        let [r2c, w2c] = [&r2, &w2].map(|p| std::fs::canonicalize(p).unwrap());
+        let (g2, c2) = (r2c.join(r".git\worktrees\w2"), r2c.join(".git"));
+        std::fs::write(w2.join(".git"), format!("gitdir: {}\n", g2.display())).unwrap();
+        (bp.toplevel, bp.git_dir, bp.common_dir) = (w2c.clone(), g2, c2.clone());
+        (a2.common, a2.admin) = (c2, "w2".into());
+        assert_eq!(wi.vet(&vs[&pid], &w2c, &bp, Some(&a2)).await.unwrap(), a2);
+        let cl = wi.state.write().claim_attachment(wid, a2.clone()).is_ok();
+        assert!(stale((w2c, a2)).is_none() && cl && !wi.state.read().get(wid).unwrap().refused);
         assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && !checkout_gone(vj));
         assert_eq!(stale((tp.join("gone"), old.clone())), Some(Stale::Gone));
         assert_eq!(stale((md.clone(), old)), Some(Stale::Gone));

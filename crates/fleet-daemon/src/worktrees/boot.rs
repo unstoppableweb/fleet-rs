@@ -139,6 +139,13 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
     same.then(|| (row.path.clone(), name.into()))
 }
 
+#[cfg(windows)]
+pub(super) async fn local_commons(commons: Vec<PathBuf>) -> Vec<PathBuf> {
+    let keep = |c: &PathBuf| crate::projects::canonicalize_local_sync(c, true).is_ok();
+    let f = move || commons.into_iter().filter(keep).collect();
+    tokio::task::spawn_blocking(f).await.unwrap_or_default()
+}
+
 pub(super) async fn boot(inner: Arc<Inner>) {
     let started = std::time::Instant::now();
     let load = || {
@@ -390,6 +397,9 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                     }
                     vanished.insert(id);
                 }
+                if let Some(e) = st.get_mut(id) {
+                    e.refused = current.get(&id).is_some_and(|fp| fp.refused);
+                }
             }
         }
         loaded.push(Loaded {
@@ -469,13 +479,11 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .filter(|l| inner.state.read().has_live_owned(l.project.id))
         .map(|l| WatchTarget::Project(l.project.clone()))
         .collect();
-    targets.extend(
-        inner
-            .state
-            .read()
-            .attached_commons()
-            .map(|common| WatchTarget::Repo(common.to_owned())),
-    );
+    let s = &inner.state;
+    let commons: Vec<_> = s.read().attached_commons().map(PathBuf::from).collect();
+    #[cfg(windows)]
+    let commons = local_commons(commons).await;
+    targets.extend(commons.iter().cloned().map(WatchTarget::Repo));
     inner.ensure_watchers(targets, WatchUrgency::Boot).await;
 
     // Resolve bases after watchers are up so a later fetch cannot fall into
@@ -484,12 +492,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     // the tracking pass is repository-wide, so a thousand worktrees
     // still cost one ref walk per mirror or attached repository.
     let mut tracking_dirty = HashSet::new();
-    let commons: Vec<PathBuf> = inner
-        .state
-        .read()
-        .attached_commons()
-        .map(PathBuf::from)
-        .collect();
     let jobs: Vec<_> = loaded
         .iter()
         .filter(|loaded| loaded.has_owned)
@@ -561,6 +563,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .filter(|e| {
             let unvetted = e.row.origin.is_attached() && e.attachment.is_none();
             let skip = unvetted
+                || e.refused
                 || (super::status::has_current_diff(e) && !tracking_dirty.contains(&e.row.id))
                 || vanished.contains(&e.row.id)
                 || checked.held.contains(&e.row.id);

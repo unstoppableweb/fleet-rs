@@ -6615,7 +6615,9 @@ Implementation notes:
   same `(common dir, admin name)`. A worktree that fails is marked missing and
   **keeps its old record**: fleet never repoints a tracked path at whatever
   repository happens to be there now (an unrelated repository `git init`ed
-  at the same path is the case this exists for). The same vetting applies to
+  at the same path is the case this exists for). On Windows, a checkout refused
+  as non-local keeps its row without being marked missing, and startup watchers
+  and catch-up scans skip it. The same vetting applies to
   rows resolved for the first time after migration 0009 (resolved in parallel,
   watcher up before the scan is queued), and a scan result for an attached
   worktree is not taken when its `.git` no longer leads to the recorded git

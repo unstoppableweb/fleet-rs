@@ -74,6 +74,7 @@ pub(super) struct Entry {
     pub(super) leases: u32,
     /// Removal has begun: no new leases are granted.
     pub(super) draining: bool,
+    pub(super) refused: bool,
 }
 
 /// Resolved repository inputs, independent of any worktree's status/cache.
@@ -627,6 +628,7 @@ impl Index {
                 rollback_error: None,
                 leases: 0,
                 draining: false,
+                refused: false,
             },
         );
         self.inherit_diff_base(id);
@@ -752,6 +754,7 @@ impl Index {
             return;
         };
         let project = entry.row.project_id;
+        entry.refused = false;
         let old = entry.attachment.replace(attachment.clone());
         if old
             .as_ref()
