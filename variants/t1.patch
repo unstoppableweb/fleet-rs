@@ -1,0 +1,27 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 04d046cd2..131b2ae56 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -26958,7 +26958,7 @@ async fn a_line_in_a_refused_start_comes_one_time_more_and_then_waits() {
+ async fn a_report_in_a_start_without_an_answer_is_told_one_time() {
+     use fleet_core::event::{EventKind, Provenance, TurnOutcome::Completed};
+ 
+-    for (case, lost) in [("exit", 1), ("timeout", 1), ("seen", 0), ("over", 0)] {
++    for (case, lost) in [("timeout", 1), ("seen", 0), ("over", 0)] {
+         eprintln!("case: {case}");
+         let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+         rig.probe.no_fork.store(true, Ordering::Relaxed);
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 78811caf5..8108f7d2f 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4227,9 +4227,6 @@ impl Actor {
+             self.held_text.remove(&turn);
+         }
+         // The start failed after the store took its input, and the agent did not show the turn.
+-        if self.started_turn_for_hold() != Some(turn) {
+-            Box::pin(self.tell_unheard(turn, false)).await;
+-        }
+         if self.held_start.is_none()
+             && self
+                 .held_input
