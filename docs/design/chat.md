@@ -240,8 +240,8 @@ there again when the session is opened later. It goes when the next turn starts
 or the user closes it; closed, it stays closed for that turn until the app
 restarts. A turn that somebody stopped has none, and a failed session shows only
 its own banner when it opens. A used-up budget says "A new message can stop again
-at once", because Claude counts the budget over all turns until its program
-starts again. A usage-limit banner is the exception to the turn: it survives the
+at once", because Claude counts the budget over more than one turn. A
+usage-limit banner is the exception to the turn: it survives the
 next turn's start.
 
 Sections that do not collapse:

@@ -177,7 +177,7 @@ pub(crate) fn limit_words(limit: &str) -> [String; 2] {
     let (what, next) = match limit {
         "max_turns" | "max_turn_requests" => ("turn", go_on),
         "max_tokens" => ("token", go_on),
-        // Claude counts the budget over all turns until its program starts again.
+        // Claude counts the budget over more than one turn.
         "max_budget_usd" => ("budget", "A new message can stop again at once."),
         name => (name, go_on),
     };
@@ -1915,10 +1915,11 @@ mod tests {
             ("max_naps", "max_naps"),
         ] {
             let slot = open(&limit(name), Parked, None);
+            assert_eq!(slot.notices()[0].severity, Severity::Warning);
             let text = &slot.notices()[0].message;
             assert!(text.starts_with(&format!("Stopped: the {word} limit is reached. ")));
-            let go_on = text.ends_with(" Send a message to go on.");
-            assert_eq!(go_on, word != "budget", "{text}");
+            let advice = ["to go on.", "stop again at once."][usize::from(word == "budget")];
+            assert!(text.ends_with(advice), "{text}");
         }
         let (message, retryable) = ("boom".to_owned(), true);
         let failed = TurnOutcome::Failed { message, retryable };
@@ -1931,8 +1932,11 @@ mod tests {
                 outcome: outcome.clone(),
                 usage,
             };
-            apply_one(&mut slot, 1, end);
-            assert_eq!(slot.notices(), again.notices(), "the same end as an event");
+            let mut live = open(&TurnOutcome::Completed, Idle, None);
+            for slot in [&mut slot, &mut live] {
+                apply_one(slot, 1, end.clone());
+                assert_eq!(slot.notices(), again.notices(), "one, also without a load");
+            }
             slot.dismiss_notice(0);
             slot = open(&outcome, Idle, slot.closed_end);
             assert_eq!(slot.notices().len(), 0, "closed");
