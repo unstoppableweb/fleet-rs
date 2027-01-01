@@ -38,9 +38,10 @@ without a panel has no strip.
 - When the person takes the approval back, the strip and the list go at once.
 - Empty: an `EmptyState`. Loading without a list: the transcript's loading
   sequence. A failed read: a destructive `Notice` with **Try again** above the
-  last list. Without a confirmed list, show the notice on **Chat**, without a
+  last list. If the first read fails, show the notice on **Chat**, without a
   checklist tab. If the connection or events are lost, hide the old list until
-  a new read confirms it.
+  a new read confirms it. Keep an open panel on its selected tab, with the
+  loading sequence and **Chat** still available.
 - **Done** is a compact `Secondary` button inside the list. Use the handle and
   version of the list the person saw. Disable all panel buttons when offline
   and from the click until the next read answers. Never repeat a press.

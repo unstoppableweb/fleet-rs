@@ -17,7 +17,8 @@ impl SessionView {
     /// Chat and the tabs of the panel. None for a session without a panel.
     pub(super) fn panel_tabs(&self, cx: &App) -> Option<AnyElement> {
         let panel = &self.state.read(cx).panel;
-        let Some(ExtensionOutcome::Panel { tabs, tab, .. }) = &panel.last else {
+        let strip = panel.last.as_ref().or(panel.loading_strip.as_ref())?;
+        let ExtensionOutcome::Panel { tabs, tab, .. } = strip else {
             return None;
         };
         let selected = panel.tab.as_ref().unwrap_or(tab);

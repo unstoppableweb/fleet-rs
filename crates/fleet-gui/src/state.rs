@@ -1068,7 +1068,7 @@ impl AppState {
         // Whether the open session's panel may be out of date (events lost too).
         let mut panel_due = overflowed;
         if overflowed {
-            self.panel.clear();
+            self.panel.gap();
             // Events were dropped, catalog changes among them perhaps.
             refetch.note_all(&showing);
         }
@@ -1088,7 +1088,7 @@ impl AppState {
                     panel_due |= self.panel.open && self.is_open(session);
                     false
                 }
-                Update::PanelGap => self.panel.clear(),
+                Update::PanelGap => self.panel.gap(),
                 Update::Pressed(id, outcome) => {
                     panel_due |= self.panel.pressed(id, &outcome);
                     true
@@ -1846,7 +1846,7 @@ impl AppState {
             self.conn_count += 1;
         }
         if fresh || !matches!(state, ConnState::Connected(_)) {
-            self.panel.clear();
+            self.panel.gap();
             if let Some(id) = self.panel.pressing {
                 self.panel
                     .pressed(id, &fleet_protocol::response::ExtensionOutcome::Unknown);

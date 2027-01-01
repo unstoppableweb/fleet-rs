@@ -24,6 +24,7 @@ pub struct ExtPanel {
     pub tab: Option<String>,
     /// The last [`ExtensionOutcome::Panel`].
     pub last: Option<ExtensionOutcome>,
+    pub loading_strip: Option<ExtensionOutcome>,
     /// The latest read failed, so `last` may be out of date.
     pub failed: bool,
     /// The approval is gone and no read was sent since, so each answer is old.
@@ -86,6 +87,7 @@ impl ExtPanel {
                 let changed = self.refreshing || self.failed || self.last != last;
                 self.refreshing = false;
                 self.failed = false;
+                self.loading_strip = None;
                 self.last = last;
                 changed
             }
@@ -93,8 +95,21 @@ impl ExtPanel {
         }
     }
 
+    pub(super) fn gap(&mut self) -> bool {
+        if !self.open {
+            return self.clear();
+        }
+        self.after = None;
+        self.failed = false;
+        if let Some(ExtensionOutcome::Panel { nodes, .. }) = &mut self.last {
+            nodes.clear();
+            self.loading_strip = self.last.take();
+        }
+        true
+    }
+
     /// Shows no panel. Returns whether anything changed.
-    pub(super) fn clear(&mut self) -> bool {
+    fn clear(&mut self) -> bool {
         let old = std::mem::take(self);
         self.generation = old.generation;
         self.active = old.active;
@@ -134,6 +149,7 @@ impl AppState {
         };
         if self.panel.busy()
             || !self.panel.open
+            || self.panel.last.is_none()
             || !daemon.panel
             || !press.session.is_some_and(|session| self.is_open(session))
         {
@@ -256,11 +272,14 @@ mod tests {
     }
 
     fn list(version: &str) -> Outcome {
-        let (tabs, nodes) = (Vec::new(), Vec::new());
+        let tabs = vec![fleet_core::plugins::PanelTab {
+            id: "a".into(),
+            title: "List".into(),
+        }];
         Outcome::Panel {
             tabs,
             tab: "a".into(),
-            nodes,
+            nodes: Vec::new(),
             version: version.into(),
         }
     }
@@ -468,5 +487,20 @@ mod tests {
             page.reads(cx, [failed, old]);
             assert_eq!(shown(cx), (false, case == "full", true), "{case}");
         }
+        page.1
+            .update(cx, |state, cx| state.show_panel(Some("a".into()), cx));
+        let answer = page.replies(cx);
+        page.reads(cx, [answer(id, Some("a"), list("shown"))]);
+        assert_eq!(page.reads(cx, [Update::PanelGap, listing()]), 1);
+        assert_eq!(shown(cx), (true, false, false));
+        page.1.read_with(cx, |app, _| {
+            assert_eq!(app.panel.loading_strip, Some(list("shown")));
+        });
+        let fresh = page.replies(cx);
+        page.reads(cx, [fresh(id, Some("a"), list("new"))]);
+        page.1.read_with(cx, |state, _| {
+            assert!(state.panel.open && state.panel.tab.as_deref() == Some("a"));
+            assert_eq!(state.panel.last, Some(list("new")));
+        });
     }
 }
