@@ -681,6 +681,8 @@ async fn delegate_can_use_its_own_session_but_cannot_name_its_parent() {
     lab.rig.id = child.id;
     let entry = lab.rig.kernel.deps.plugins.get("probe").await.unwrap();
     enable_probe(&lab.rig, &entry).await;
+    let host = lab.rig.turn("approved delegate").await;
+    assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
     for codec in CODECS {
         let mut agent = lab.agent(codec).await;
         agent.private_refusal(parent, "session_override").await;

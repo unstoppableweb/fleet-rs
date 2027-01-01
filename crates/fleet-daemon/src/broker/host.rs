@@ -71,12 +71,22 @@ mod native {
     }
 
     impl crate::Deps {
+        pub(crate) fn probe_fingerprint(
+            approval: &fleet_core::plugins::ExtensionConsent,
+        ) -> Option<String> {
+            if !crate::Kernel::pinned(approval) || !approval.allows(ExtensionOperation::Tool) {
+                return None;
+            }
+            let key = (&approval.digest, &approval.grants, approval.mode.as_str());
+            serde_json::to_string(&key).ok()
+        }
+
         pub(crate) async fn extension_host(
             &self,
             session: SessionId,
             generation: u64,
             base: &Arc<dyn ToolHost>,
-        ) -> Option<Arc<dyn ToolHost>> {
+        ) -> Option<(Arc<dyn ToolHost>, String)> {
             let selection = self
                 .plugins
                 .session_selection(session)
@@ -84,12 +94,10 @@ mod native {
                 .ok()??
                 .selection;
             let approval = selection.consent("probe")?;
-            if !selection.is_enabled("probe")
-                || !crate::Kernel::pinned(approval)
-                || !approval.allows(ExtensionOperation::Tool)
-            {
+            if !selection.is_enabled("probe") {
                 return None;
             }
+            let fingerprint = Self::probe_fingerprint(approval)?;
             let entry = self.plugins.get("probe").await.ok()?;
             if !approval.matches(&entry) {
                 return None;
@@ -109,12 +117,13 @@ mod native {
                 input_schema: Value::Object(tool.input_schema),
             })
             .collect();
-            Some(Arc::new(Host {
+            let host = Arc::new(Host {
                 base: Arc::clone(base),
                 kernel: self.extension_kernel.get()?.clone(),
                 proof: Arc::new((session, generation)),
                 tools,
-            }))
+            });
+            Some((host, fingerprint))
         }
     }
 

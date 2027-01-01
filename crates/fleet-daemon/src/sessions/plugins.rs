@@ -964,11 +964,43 @@ pub(super) async fn prepare(
         mcp_servers: mcp,
     };
     let current = live.plugins.fingerprint.lock().clone();
+    let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    if claude && caps.in_band_tools && live.tool_grant {
+        let listed = current
+            .as_deref()
+            .and_then(|key| key.find('[').map(|at| &key[at..]));
+        let probe = record
+            .selection
+            .consent("probe")
+            .and_then(crate::Deps::probe_fingerprint);
+        if listed != probe.as_deref() {
+            let (mode, root) = {
+                let row = live.row.lock();
+                (row.permission_mode, row.root)
+            };
+            if listed.is_some()
+                || (mode == fleet_core::model::PermissionMode::FullAccess
+                    && matches!(
+                        env.deps
+                            .canopy
+                            .remote_control()
+                            .is_external_root(root)
+                            .await,
+                        Ok(false)
+                    ))
+            {
+                restart = Some("Claude must restart to change extension tools");
+            }
+        } else if let Some(probe) = probe {
+            set.fingerprint.push_str(&probe);
+        }
+    }
     let same = match &current {
         Some(fp) => *fp == set.fingerprint,
         None => set.roots.is_empty() && set.mcp_servers.is_empty() && managed_names.is_empty(),
     };
-    if same && !auth_changed {
+    if same && restart.is_none() {
         discard_change(change).await;
         return if notices.is_empty() {
             Prepared::Current { generation }
@@ -980,7 +1012,6 @@ pub(super) async fn prepare(
             }
         };
     }
-    let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
     if claude && let Some(staged) = &change {
         match staged.claude_roots(&live.plugins.claude_launch_links) {
             Some(roots) if roots.len() == set.roots.len() => set.roots = roots,

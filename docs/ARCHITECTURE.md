@@ -12664,8 +12664,12 @@ one caller kind to one session ID, process identity and live generation.
 At open, the full-access Claude host lists `ext_probe__read` from the verified
 manifest only for a known local root. A pending copy gives no right to call.
 Each call checks current rights. Withdrawal blocks calls immediately. Approval
-of the same pinned content with tool access restores a listed tool. A tool
-absent at open stays unknown until reopen.
+of the same pinned content with tool access restores a listed tool.
+Claude includes the listed approval's digest, grants and mode in the plugin
+fingerprint. A pending project copy has the same fingerprint when it becomes
+ready. Other sessions keep the original fingerprint. A change to the listed
+approval requires a restart before the next turn. Background work or active
+delegates defer the restart. The running agent keeps the old list.
 For native replies, check release at handoff to the adapter, not at its later
 write. Record the handoff as delivery with caller `native`.
 

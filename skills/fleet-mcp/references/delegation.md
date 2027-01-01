@@ -9,6 +9,8 @@ Use the bare name in the tool call.
 
 With `ext-host`, a full-access Claude session can also list `mcp__fleet__ext_probe__read` at open.
 Call `ext_probe__read` with `{}` to read zero. Fleet checks approval on each call.
+After approval, withdrawal or an update, Fleet refreshes the list before the next turn.
+Background work or active delegates can delay the restart. A visible name does not give access.
 A pending or withdrawn approval does not permit a call. Do not repeat a call that may have run.
 
 The connection supplies the caller's identity. Delegation actions affect only the

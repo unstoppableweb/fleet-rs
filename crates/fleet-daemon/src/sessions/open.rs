@@ -684,6 +684,8 @@ async fn open_session_inner(
         },
     };
     let plugins = env.plugins_for_open(&session, &caps).await;
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    let mut plugins = plugins;
     notices.extend(plugins.notices);
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
@@ -707,12 +709,17 @@ async fn open_session_inner(
                     .await,
                 Ok(false)
             )
-            && let Some(host) = env
+            && let Some((host, probe)) = env
                 .deps
                 .extension_host(session.id, credential_generation, &tools.host)
                 .await
         {
             tools.host = host;
+            plugins.fingerprint.get_or_insert_default().push_str(&probe);
+            plugin_state
+                .fingerprint
+                .lock()
+                .clone_from(&plugins.fingerprint);
         }
         grant
     };
