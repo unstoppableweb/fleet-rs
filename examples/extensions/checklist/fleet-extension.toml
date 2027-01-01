@@ -1,0 +1,16 @@
+api = "0.1"
+grants = ["tools", "ui.session_panel"]
+
+[[tabs]]
+id = "main"
+title = "Checklist"
+
+[[tools]]
+name = "add"
+description = "Add one open item. Use plain text without control characters (500 bytes maximum). If you do not know whether an add ran, call list first."
+input_schema = { type = "object", properties = { text = { type = "string" } }, required = ["text"], additionalProperties = false }
+
+[[tools]]
+name = "list"
+description = "List open items and the last 20 finished items."
+input_schema = { type = "object", additionalProperties = false }

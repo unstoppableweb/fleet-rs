@@ -43,6 +43,90 @@ fn upload(component: &[u8]) -> Vec<Value> {
 }
 
 #[test]
+fn checklist_keeps_the_last_twenty_completions_across_opens() {
+    let bytes = include_bytes!("../../../examples/extensions/checklist/extension.wasm");
+    let runtime = super::Runtime::compile(bytes)
+        .map_err(|err| json!(err))
+        .unwrap();
+    let mut worker = super::Worker::Ready(runtime);
+    let mut buffer = vec![0; super::MAX_FRAME - 1];
+    let mut send = |request: Value| {
+        let reply = worker
+            .handle(serde_json::from_value(request).unwrap())
+            .map_err(|err| json!(err))
+            .unwrap();
+        let bytes = super::encode(1, &reply, &mut buffer, &mut worker).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["reply"].take()
+    };
+    let scope = json!({"session":1,"activation":1});
+    let mut state = Value::Null;
+    let mut run = |request: Value| {
+        send(json!({"op":"open","scope":scope,"saved":true}));
+        if !state.is_null() {
+            send(json!({"op":"restore","scope":scope,"offset":0,"data":state,"last":true}));
+        }
+        let output = send(request)["output"].take();
+        if output == "event" || output["tool"]["Ok"].is_string() {
+            let snapshot = send(json!({"op":"snapshot","scope":scope,"offset":0}));
+            assert_eq!(snapshot["last"], true);
+            state = snapshot["data"].clone();
+        }
+        send(json!({"op":"close","scope":scope}));
+        (output, state.clone())
+    };
+    let tool = |name: &str, args: Value| {
+        json!({"op":"invoke","scope":scope,
+        "operation":{"op":"call-tool","name":name,"arguments_json":args.to_string()}})
+    };
+    let add = |text: &str| tool("add", json!({"text":text}));
+    let list = || tool("list", json!({}));
+    let render = || json!({"op":"invoke","scope":scope,"operation":{"op":"render","tab":"main"}});
+    assert_eq!(run(render()).0["panel"], json!([]));
+    assert_eq!(run(list()).1, BASE64.encode(b"[]"));
+    for text in ["bad\nline", "\u{85}", &"é".repeat(251)] {
+        assert!(run(add(text)).0["tool"]["Err"].is_string());
+    }
+    let first = run(add("first")).1;
+    assert_eq!(run(add("first")).1, first);
+    run(add("second"));
+    let panel = run(render()).0["panel"].take();
+    assert_eq!(panel[1]["element"]["Text"], "first");
+    assert_eq!(panel[2]["parent"], panel[0]["id"]);
+    let button = &panel[2]["element"]["Button"];
+    assert_eq!(button["label"], "Done");
+    let handle = u32::try_from(button["handle"].as_u64().unwrap()).unwrap();
+    let finished = run(event(handle)).1;
+    assert_eq!(run(event(handle)).1, finished);
+    let panel = run(render()).0["panel"].take();
+    assert_eq!(panel[1]["element"]["Text"], "second");
+    assert_eq!(panel[3]["element"]["Text"], "Done: first");
+    assert_eq!(panel.as_array().unwrap().len(), 4);
+    let mut done = Vec::new();
+    for index in 0..20 {
+        let text = format!("{index:03}{}", "\\".repeat(497));
+        run(add(&text));
+        done.insert(0, text);
+        let current = run(render()).0["panel"][5]["element"]["Button"]["handle"]
+            .as_u64()
+            .unwrap();
+        run(event(u32::try_from(current).unwrap()));
+    }
+    let mut open = vec!["second".to_owned()];
+    for index in 1..100 {
+        let text = format!("{index:03}{}", "\"".repeat(497));
+        assert!(run(add(&text)).0["tool"]["Ok"].is_string());
+        open.push(text);
+    }
+    assert!(run(add("overflow")).0["tool"]["Err"].is_string());
+    assert_eq!(run(render()).0["panel"].as_array().unwrap().len(), 320);
+    let (reply, full) = run(list());
+    let items: Value = serde_json::from_str(reply["tool"]["Ok"].as_str().unwrap()).unwrap();
+    assert_eq!(items, json!({"open":open,"done":done}));
+    assert_eq!(run(add("second")).1, full);
+    assert_eq!(run(event(handle)).1, full);
+}
+
+#[test]
 fn saved_world_transfers_a_full_list_and_checks_offsets() {
     let bytes = wat::parse_str(include_str!("../fixtures/state.wat")).unwrap();
     let mut requests = upload(&bytes);
