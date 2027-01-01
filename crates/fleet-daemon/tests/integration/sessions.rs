@@ -26438,6 +26438,72 @@ async fn an_unproved_message_keeps_its_sender() {
     }
 }
 
+/// The words of an answer have the sender of a typed message: a plan answer, also when it opens a
+/// parked session, and answers to questions in a running turn. The notice of the first answer that
+/// was lost comes after the second went out, and has the sender of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_names_its_sender() {
+    use fleet_protocol::ClientKind::{Cli, Gui};
+    let answer = async |rig: &Rig, session, request, n: usize| {
+        let mut person = hold_person();
+        person.client.kind = [Gui, Cli][n];
+        let text = "mine".into();
+        let body = RequestBody::RespondApproval {
+            session,
+            request,
+            decision: Decision::Answered { text },
+        };
+        let done = tokio::time::timeout(WAIT, rig.kernel.handle(&person, body));
+        done.await.expect("the answer in time").unwrap();
+    };
+    let plans = rig(limits(8, 4), FakeConfig::default()).await;
+    for (n, parked) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (session, request) = planned(&plans).await;
+        if parked {
+            plans.kernel.sessions.park(session.id).await.unwrap();
+        }
+        answer(&plans, session.id, request.id, n).await;
+        let store = &plans.kernel.deps.store;
+        let sent = crate::send_records::wait_sent(store, session.id, |s| s.len() == 2).await;
+        assert_eq!(sent[1].source, app_and_cli()[n], "parked: {parked}");
+        // Only the person's own words keep their text in the record.
+        assert_eq!(sent[1].parts[0].text.as_deref(), Some("mine"));
+    }
+    plans.kernel.shutdown().await;
+
+    let probe = Arc::new(Probe::default());
+    probe.steer_supported.store(true, Ordering::Relaxed);
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let id = rig.create(None, None).await.id;
+    let turn = rig.probe_turn(&probe, id).await;
+    for n in 0..2 {
+        let asked = RequestId::new();
+        let event = serde_json::json!({"type": "approval_requested", "request": {"id": asked,
+            "turn": turn, "options": [], "subject": {"kind": "questions", "delivery": "async",
+            "questions": [{"id": "1", "prompt": "Which?", "input": {"kind": "text"}}]}}});
+        let event = serde_json::from_value(event).unwrap();
+        probe.sink(id).emit(event).await.unwrap();
+        wait_for("the question", || async {
+            let detail = rig.kernel.sessions.detail(id).await.unwrap();
+            (detail.pending_approvals.len() == 1).then_some(())
+        })
+        .await;
+        answer(&rig, id, asked, n).await;
+    }
+    for n in 0..2 {
+        let echo = probe.steers.lock().unwrap()[n].meta.echo().unwrap();
+        let refused = HarnessEvent::InputSettled { echo, item: None };
+        probe.sink(id).send(refused).await.unwrap();
+    }
+    wait_for("the notices with their senders", || async {
+        let items = rig.items(id).await.into_iter();
+        let lost = items.filter(|item| matches!(item.body, ItemBody::Notice(_)));
+        lost.map(|item| item.source).eq(app_and_cli()).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
 /// The sender of a steer reads "sent". When the harness then says that the agent did not take it,
 /// or ends without a word, the chat has the whole text one time. `early`: the actor handles that
 /// word while `steer_gate` still holds the answer to the sender.

@@ -705,7 +705,9 @@ clears a text selection: the header lines it adds or removes would shift
 what the selection copies.
 
 The focus view filters the history only: it shows user messages whose
-`source` is the desktop app (`gui`), the person's own scheduled sends that
+`source` is the desktop app (`gui`; also the words that a person types in a
+plan card or in the answer to a question that does not stop the turn), the
+person's own scheduled sends that
 they scheduled from the app (`scheduled` with `by_person` and client `gui`,
 recorded when the send was scheduled: fleet verifies `by_person`, the person
 as the caller; the client kind is what the person's program reports, which

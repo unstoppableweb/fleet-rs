@@ -1516,7 +1516,7 @@ mod request_contracts {
     use std::path::Path;
 
     use fleet_core::Change;
-    use fleet_core::event::{Decision, DecisionEffect};
+    use fleet_core::event::{ApprovalRequest, Decision, DecisionEffect};
     use fleet_core::model::OnRestart;
     use fleet_core::plugins::PluginPatch;
     use fleet_daemon::credentials::ProcessGuard;
@@ -1699,13 +1699,16 @@ mod request_contracts {
     }
 
     async fn pending_plan(kernel: &Kernel, id: SessionId) -> fleet_core::event::ApprovalRequest {
+        pending(kernel, id, "plan\n!plan \"# Reach contract\"").await
+    }
+
+    /// What the turn of `text` asks, once the session is idle.
+    async fn pending(kernel: &Kernel, id: SessionId, text: &str) -> ApprovalRequest {
         let _turn = tokio::time::timeout(
             CALL_TIMEOUT,
-            kernel.sessions.send_turn(
-                &RequestCtx::internal(),
-                id,
-                TurnInput::text("plan\n!plan \"# Reach contract\""),
-            ),
+            kernel
+                .sessions
+                .send_turn(&RequestCtx::internal(), id, TurnInput::text(text)),
         )
         .await
         .expect("plan turn starts")
@@ -1713,7 +1716,9 @@ mod request_contracts {
         tokio::time::timeout(CALL_TIMEOUT, async {
             loop {
                 let detail = kernel.sessions.detail(id).await.expect("session detail");
-                if let Some(request) = detail.pending_approvals.into_iter().next() {
+                if detail.session.state == fleet_core::model::SessionState::Idle
+                    && let Some(request) = detail.pending_approvals.into_iter().next()
+                {
                     return request;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -2558,6 +2563,34 @@ mod request_contracts {
                 .pending_approvals,
             Vec::<fleet_core::event::ApprovalRequest>::new()
         );
+
+        // The words of an answer name the agent that gave it, never the person. The plan is the one
+        // of a parked session: the answer opens it.
+        let from = Some(full_owner.id);
+        let agent = fleet_core::source::MessageSource::Agent { from };
+        for asks in [
+            r##"plan
+!plan "# Words""##,
+            r#"ask
+!ask-async [{"id": "1", "prompt": "Which?", "input": {"kind": "text"}}]"#,
+        ] {
+            let target = rig.session(PermissionMode::Plan).await.id;
+            let request = pending(&rig.kernel, target, asks).await.id;
+            if asks.starts_with("plan") {
+                rig.kernel.sessions.park(target).await.expect("park");
+            }
+            let text = "words of an agent".into();
+            let body = RequestBody::RespondApproval {
+                session: target,
+                request,
+                decision: Decision::Answered { text },
+            };
+            let ctx = full_process.ctx(Some(full_owner.id));
+            call(&rig.kernel, &ctx, body).await.expect("answer");
+            let store = &rig.kernel.deps.store;
+            let sent = crate::send_records::wait_sent(store, target, |s| s.len() == 2).await;
+            assert_eq!(sent[1].source.as_ref().unwrap().source, agent, "{asks}");
+        }
 
         ask_process.stop().await;
         full_process.stop().await;
