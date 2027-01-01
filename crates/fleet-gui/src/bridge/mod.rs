@@ -323,6 +323,7 @@ pub enum Update {
     /// Where each catalog plugin is selected, as last listed.
     PluginUsage(Vec<PluginUsage>),
     Approvals(u64, Result<ApprovalPage, String>),
+    PanelGap,
     /// The answer to [`Command::ReadPanel`], with the session and the tab it
     /// asked for.
     Panel {

@@ -1970,7 +1970,11 @@ impl SessionView {
 
     fn banners(&self, snap: &Snap, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
-        if let Some((title, body)) = self.state.read(cx).panel.notice {
+        let panel = &self.state.read(cx).panel;
+        if panel.failed && panel.last.is_none() {
+            out.push(Self::column(self.panel_error()));
+        }
+        if let Some((title, body)) = panel.notice {
             out.push(Self::column(
                 Notice::new(NoticeIntent::Attention, title).body(body),
             ));

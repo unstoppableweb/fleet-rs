@@ -70,10 +70,12 @@ impl Resync {
             self.held.clear();
             batch.clear();
             self.again = true;
+            batch.push(Update::PanelGap);
+            false
         } else {
             self.held.append(batch);
+            true
         }
-        true
     }
 
     /// The running re-list finished.
@@ -178,8 +180,8 @@ mod tests {
         assert!(r.request());
         r.hold(&mut vec![ev(), ev()]);
         let mut big = vec![ev(), ev()];
-        assert!(r.hold(&mut big));
-        assert!(big.is_empty());
+        assert!(!r.hold(&mut big));
+        assert!(matches!(big.as_slice(), [Update::PanelGap]));
         assert!(matches!(r.finish(), Finish::Rerun));
     }
 }
