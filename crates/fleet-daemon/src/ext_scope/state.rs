@@ -90,6 +90,11 @@ pub(super) async fn edit(
     if old.as_ref().map_or(INITIAL, |row| row.data.as_slice()) == data {
         return Ok(reply);
     }
+    let project = timeout_at(deadline, caller.kernel.sessions.get(target.id))
+        .await
+        .map_err(|_| WorkerError::StateNotSaved)?
+        .map_err(|_| WorkerError::StateNotSaved)?
+        .project_id;
     let mut state = old.unwrap_or_default();
     state.data = data;
     let command = WriteCmd::SaveExtensionState(target.id, CHECKLIST.to_owned(), state);
@@ -196,6 +201,11 @@ pub(super) async fn edit(
                 may_have_run: true,
             },
         })?;
+    deps.bus
+        .publish(fleet_protocol::EventBody::SessionPanelChanged {
+            session: target.id,
+            project,
+        });
     Ok(reply)
 }
 

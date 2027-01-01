@@ -135,6 +135,19 @@ impl Lab {
         session: bool,
         remote: bool,
     ) -> Wire {
+        self.connect_with(codec, kind, pid, session, remote, &[])
+            .await
+    }
+
+    async fn connect_with(
+        &self,
+        codec: Codec,
+        kind: ClientKind,
+        pid: Option<u32>,
+        session: bool,
+        remote: bool,
+        features: &[&str],
+    ) -> Wire {
         let stream = self.server.extension_test_stream(pid).unwrap();
         let mut wire = Wire {
             frames: Framed::new(stream, ClientCodec::new(codec)),
@@ -150,7 +163,7 @@ impl Lab {
                 name: "extension-test".into(),
                 version: "0".into(),
             },
-            features: vec![],
+            features: features.iter().map(|name| (*name).into()).collect(),
             client_nonce: None,
             session: None,
         }))

@@ -1222,6 +1222,7 @@ impl Model {
             // `snapshot_required`: the bridge turns it into a re-list; the
             // model has nothing to do.
             EventBody::SessionPlugins(_)
+            | EventBody::SessionPanelChanged { .. }
             | EventBody::SessionCommands(_)
             | EventBody::CatalogChanged(_)
             | EventBody::ScheduledSendUpserted(_)

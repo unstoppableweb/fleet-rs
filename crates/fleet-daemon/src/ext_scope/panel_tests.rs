@@ -151,6 +151,7 @@ async fn press_keeps_both_locks_until_the_accepted_save_commits() {
     let ctx = person();
     let action = button(rig).await;
     let (accepted, commit) = ACCEPTED.arm(rig.id);
+    let mut events = watch_panel(rig);
     let (withdrawn, _) = WITHDRAWN.arm(rig.id);
     let mut press = Box::pin(rig.run(&ctx, action));
     tokio::select! {
@@ -177,8 +178,10 @@ async fn press_keeps_both_locks_until_the_accepted_save_commits() {
         _ = &mut update => panic!("catalog changed before commit"),
     }
     assert!(futures::poll!(&mut update).is_pending());
+    assert_eq!(panel_events(&mut events).await, 0);
     commit.send(()).unwrap();
     assert!(revoke.await.unwrap().1);
+    assert_eq!(panel_events(&mut events).await, 1);
     assert!(update.await.unwrap().0.changed);
     assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
     rig.kernel.shutdown().await;
@@ -223,7 +226,9 @@ async fn press_trap_snapshot_failure_full_disk_and_unknown_handle_keep_the_list(
     ] {
         let lab = ready().await;
         let rig = &lab.rig;
+        let mut events = watch_panel(rig);
         assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
+        assert_eq!(panel_events(&mut events).await, 1);
         let mut action = button(rig).await;
         if let ExtensionAction::Press { handle, .. } = &mut action {
             *handle = key;
@@ -232,6 +237,7 @@ async fn press_trap_snapshot_failure_full_disk_and_unknown_handle_keep_the_list(
             DISK_FULL.arm(rig.id);
         }
         assert_eq!(rig.run(&person(), action).await, expected, "handle={key}");
+        assert_eq!(panel_events(&mut events).await, 0);
         assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
         lab.finish().await;
     }
@@ -300,6 +306,75 @@ async fn ready() -> Lab {
     rig.enable(&entry).await;
     lab.worker();
     lab
+}
+
+#[tokio::test]
+async fn panel_change_reaches_only_the_direct_app_on_replay_and_live() {
+    use fleet_protocol::{EventBody, SubscriptionFilter};
+    let lab = ready().await;
+    let rig = &lab.rig;
+    let bus = rig.kernel.bus();
+    let local = Some(std::process::id());
+    let agent = lab.child.id();
+    let gui = ClientKind::Gui;
+    let flag = &["extensions.panel_changed"][..];
+    let other = SessionId::new();
+    let mut clients = Vec::new();
+    let after = Some(bus.head());
+    assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
+    for (kind, pid, proof, remote, features, session) in [
+        (gui, local, false, false, flag, rig.id),
+        (gui, local, false, true, flag, rig.id),
+        (gui, agent, true, false, flag, rig.id),
+        (gui, agent, false, false, flag, rig.id),
+        (gui, local, true, false, flag, rig.id),
+        (ClientKind::Cli, local, false, false, flag, rig.id),
+        (gui, local, false, false, &[], rig.id),
+        (gui, local, false, false, flag, other),
+    ] {
+        let mut wire = lab
+            .connect_with(Codec::Json, kind, pid, proof, remote, features)
+            .await;
+        let filter = SubscriptionFilter {
+            sessions: vec![session],
+            ..Default::default()
+        };
+        let body = RequestBody::Subscribe { filter, after };
+        wire.send(ClientMessage::Request(Request::new(1, body)))
+            .await;
+        assert!(matches!(
+            wire.response(1).await.unwrap(),
+            ResponseBody::Subscribed { .. }
+        ));
+        clients.push(wire);
+    }
+    assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
+    bus.publish(EventBody::SessionPanelChanged {
+        session: other,
+        project: None,
+    });
+    let marker = ProjectId::new();
+    bus.publish(EventBody::ProjectRemoved { id: marker });
+    let mut received = Vec::new();
+    for mut wire in clients {
+        let mut seen = Vec::new();
+        loop {
+            let ServerMessage::Event(event) = wire.recv().await else {
+                panic!("expected event")
+            };
+            match event.body {
+                EventBody::SessionPanelChanged { session, .. } => seen.push(session),
+                EventBody::ProjectRemoved { id } if id == marker => break,
+                _ => {}
+            }
+        }
+        received.push(seen);
+    }
+    let session = rig.id;
+    lab.finish().await;
+    assert_eq!(received[0], [session, session]);
+    assert_eq!(received[1..7], vec![Vec::<SessionId>::new(); 6]);
+    assert_eq!(received[7], [other]);
 }
 
 #[tokio::test]

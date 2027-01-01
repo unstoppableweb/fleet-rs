@@ -2079,6 +2079,10 @@ pub(crate) fn all_events() -> Vec<EventBody> {
             id: "job".into(),
             status: fleet_protocol::response::JobStatus::Exited(7),
         },
+        EventBody::SessionPanelChanged {
+            session: session_id(),
+            project: Some(project_id()),
+        },
     ]
 }
 
