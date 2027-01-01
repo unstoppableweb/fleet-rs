@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+index 82745723c..ba89ea157 100644
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -251,7 +251,7 @@ impl Actor {
+         }
+         if refused || unknown {
+             Box::pin(self.tell_unheard(turn, refused)).await;
+-        } else if accepted.is_some() || verdict == super::StartVerdict::Taken {
++        } else if verdict == super::StartVerdict::Taken {
+             self.unheard = None;
+         }
+     }
