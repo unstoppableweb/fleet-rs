@@ -1003,6 +1003,8 @@ struct PendingApproval {
     /// Accepted by the handle; keep it visible until `ApprovalResolved`, but
     /// never send the adapter a second response.
     responding: bool,
+    /// Who gave the answer that is on its way, if the person gave it in the app.
+    answered_by: Option<SentSource>,
     /// What the harness offered; a decision must pick one of these.
     options: Vec<ApprovalOption>,
     /// A free-form question (accepts `Decision::Answered`).
@@ -1031,6 +1033,7 @@ impl PendingApproval {
         Self {
             id: request.id,
             responding: false,
+            answered_by: None,
             counted_on_shutdown: false,
             options: request.options.clone(),
             question: matches!(request.subject, ApprovalSubject::Question { .. }),
@@ -6969,6 +6972,7 @@ impl Actor {
         }
         if let Some(pending) = self.approvals.iter_mut().find(|p| p.id == request) {
             pending.responding = true;
+            pending.answered_by = source.filter(|by| by.source == MessageSource::Gui);
         }
         let handle = Arc::clone(&self.live.handle);
         // Keep the request visible until ApprovalResolved, with its response
@@ -6980,6 +6984,7 @@ impl Actor {
             && let Some(pending) = self.approvals.iter_mut().find(|p| p.id == request)
         {
             pending.responding = false;
+            pending.answered_by = None;
         }
         result?;
         self.touch();
@@ -10427,12 +10432,20 @@ impl Actor {
 
     async fn on_approval_resolved(&mut self, request: RequestId, decision: Decision) {
         self.refresh_shutdown_before_drain();
+        let pending = self.approvals.iter_mut().find(|p| p.id == request);
+        let by = pending.and_then(|p| p.answered_by.take());
         let decision = match self.approvals.iter().position(|p| p.id == request) {
             Some(at) => self.approvals.remove(at).redacted(decision),
             // Not tracked (over the cap): which answers were secret is not
             // known here, so none of the typed text goes out.
             None => redact_all(decision),
         };
+        // The decision that was taken, with its secrets hidden: a stop can have made it a cancel.
+        let answered = by.and_then(|by| {
+            let offered = self.live.approvals.lock();
+            let asked = offered.iter().find(|r| r.id == request)?;
+            Some((by, fleet_core::approval::answer_text(asked, &decision)?))
+        });
         self.live.approvals.lock().retain(|r| r.id != request);
         let lead = EventKind::ApprovalResolved { request, decision };
         match self.state {
@@ -10443,6 +10456,27 @@ impl Actor {
                     .await;
             }
             _ => self.emitter.emit(lead),
+        }
+        // The answer went into the tool call: Focus Mode shows this item in its place.
+        if let Some((by, message)) = answered {
+            Box::pin(self.on_item(Item {
+                id: ItemId::new(),
+                turn: self.turn.as_ref().map(|t| t.id),
+                body: ItemBody::Notice(Notice {
+                    severity: Severity::Info,
+                    code: fleet_core::approval::PERSON_ANSWER.into(),
+                    message,
+                    limit: None,
+                    compaction: None,
+                }),
+                native_id: None,
+                parent: None,
+                order: None,
+                created_at: None,
+                source: Some(by),
+                hosted_message_id: None,
+            }))
+            .await;
         }
         self.sync_pending_plan().await;
     }

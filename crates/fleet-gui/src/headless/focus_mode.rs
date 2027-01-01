@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
+use fleet_core::event::{ToolKind, ToolStatus};
 use fleet_core::scheduled::ScheduledClient;
 use fleet_core::source::{MessageSource, SentSource};
 use gpui::{InputEvent as _, Modifiers, MouseMoveEvent, point, px};
@@ -133,6 +134,41 @@ fn render_theme(dir: &Path, theme: &str, mode: ThemeMode) -> Result<Vec<PathBuf>
     let want = [format!("{held}{mail}"), "what about now?".into()];
     ensure!(runs == want, "{theme}: whole history: {runs:?}");
     shot(&mut app, "held-history")?;
+    set_focus(&mut app, true);
+
+    // What the person answered on a card: the question or the plan in one line, then the answer.
+    // The whole history has the tool row of the card, and nothing more.
+    let answers = [
+        ("Which database should the cache use?", "SQLite"),
+        (
+            "What should the command be called?",
+            "Call it cache warm, not prefetch.",
+        ),
+        (
+            "Implement this plan? Add retries",
+            "Keep the old timeout. Retry only on 503.",
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (asked, said) in answers {
+        let name = ["AskUserQuestion", "ExitPlanMode"][usize::from(asked.starts_with("Implement"))];
+        let done = ToolStatus::Completed;
+        rows.push(sample::tool(ToolKind::Other, name, asked, done, Some(said)));
+        rows.push(sample::person_answer(asked, said));
+    }
+    app.open_transcript(rows, None)?;
+    let runs = texts(&mut app)?;
+    let want = answers.map(|(asked, said)| [asked, said]).concat();
+    ensure!(runs == want, "{theme}: answers in focus: {runs:?}");
+    shot(&mut app, "answers-focus")?;
+    set_focus(&mut app, false);
+    let runs = texts(&mut app)?;
+    let said = |run: &String| answers.iter().any(|(_, said)| run == said);
+    ensure!(
+        !runs.is_empty() && !runs.iter().any(said),
+        "{theme}: the whole history shows an answer again: {runs:?}"
+    );
+    shot(&mut app, "answers-history")?;
     set_focus(&mut app, true);
 
     app.open_transcript(

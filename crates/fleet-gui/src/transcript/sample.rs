@@ -238,6 +238,16 @@ pub fn focus_mode(peer: Option<SessionId>) -> Vec<Item> {
     ]
 }
 
+/// The item that keeps an answer the person gave in the app.
+#[must_use]
+pub fn person_answer(asked: &str, said: &str) -> Item {
+    let text = format!("{asked}\n{said}");
+    let code = fleet_core::approval::PERSON_ANSWER;
+    let mut item = notice(fleet_core::event::Severity::Info, code, &text);
+    item.source = Some(SentSource::of(MessageSource::Gui));
+    item
+}
+
 /// An assistant message (markdown).
 #[must_use]
 pub fn assistant(text: &str) -> Item {
