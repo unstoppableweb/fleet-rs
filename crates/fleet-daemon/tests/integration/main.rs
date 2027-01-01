@@ -1,8 +1,6 @@
 //! The fleet-daemon integration tests as one binary: each extra test binary
 //! links the whole crate graph again (docs/agents/rust.md, "Test layout").
 
-// Uses Unix shell and GitLog test helpers.
-#[cfg(unix)]
 mod attach;
 mod attachments;
 mod branch_follow;
@@ -17,11 +15,9 @@ mod commands;
 #[path = "../common/mod.rs"]
 mod common;
 mod compact;
+mod diff_stats;
 #[path = "../common/ipc.rs"]
 mod ipc;
-// Uses Unix GitLog shell wrapper helper.
-#[cfg(unix)]
-mod diff_stats;
 // Uses Unix shell and socket test helpers.
 #[cfg(unix)]
 mod endpoints;
@@ -40,8 +36,6 @@ mod model_catalog;
 // Uses Unix permission and symlink test helpers.
 #[cfg(unix)]
 mod plugins;
-// Uses Unix GitLog, symlink, and /tmp test helpers.
-#[cfg(unix)]
 mod projects_worktrees;
 mod remote_gate;
 mod remote_state;
@@ -56,8 +50,6 @@ mod session_rows;
 mod protocol_samples;
 mod reach;
 mod real_watcher;
-// Uses Unix shell and /tmp test helpers.
-#[cfg(unix)]
 mod reorder;
 mod reorder_persistence;
 // Uses Unix symlink and permission test helpers.
@@ -108,4 +100,70 @@ pub(crate) fn git_cmd() -> std::process::Command {
         cmd.env_remove(var);
     }
     cmd
+}
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub(crate) fn file_url(path: &Path) -> common::TestResult<String> {
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .map_err(|()| path.display().to_string().into())
+}
+
+pub(crate) fn git_arg(arg: &str) -> String {
+    let win = |r: &&str| cfg!(windows) && r.as_bytes().get(1) == Some(&b':');
+    arg.strip_prefix(r"\\?\")
+        .filter(win)
+        .map_or_else(|| arg.to_owned(), |r| r.replace('\\', "/"))
+}
+
+pub(crate) fn git_path(path: &Path) -> String {
+    let s = git_arg(&path.to_string_lossy());
+    cfg!(windows).then(|| s.replace('\\', "/")).unwrap_or(s)
+}
+
+pub(crate) fn assert_msg(msg: &str, u: &str, w: &str) {
+    assert!(msg.contains(if cfg!(windows) { w } else { u }), "{msg}");
+}
+
+#[cfg(unix)]
+pub(crate) fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+#[cfg(windows)]
+pub(crate) fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    fleet_core::win_fs::create_ntfs_junction(link, target)
+}
+
+pub(crate) fn unlink_dir(link: &Path) -> std::io::Result<()> {
+    cfg!(windows)
+        .then(|| std::fs::remove_dir(link))
+        .unwrap_or_else(|| std::fs::remove_file(link))
+}
+
+#[cfg(unix)]
+pub(crate) fn dangling_dir_link(link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink("nowhere", link)
+}
+#[cfg(windows)]
+pub(crate) fn dangling_dir_link(link: &Path) -> std::io::Result<()> {
+    let nowhere = link.with_extension("nowhere");
+    std::fs::create_dir(&nowhere)?;
+    fleet_core::win_fs::create_ntfs_junction(link, &nowhere)?;
+    std::fs::remove_dir(&nowhere)
+}
+
+pub(crate) async fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                let rem = deadline.checked_duration_since(Instant::now()).ok_or(e)?;
+                tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }

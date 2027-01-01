@@ -6,12 +6,9 @@
     reason = "each test binary uses a different subset of this shared module"
 )]
 
-#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fleet_daemon::test_support::FakeWatchSource;
 
@@ -25,7 +22,6 @@ pub const EVENT_WAIT: Duration = Duration::from_secs(120);
 /// before running the real one, so a test can say exactly which git processes
 /// the daemon ran (`for-each-ref` once, no `worktree list`, no `rev-parse`)
 /// and *where*, not just how many.
-#[cfg(unix)]
 pub struct GitLog {
     pub log: PathBuf,
     pub wrapper: PathBuf,
@@ -53,8 +49,8 @@ fn warm_up(path: &Path) {
     panic!("{} stayed busy (ETXTBSY) for 5 s", path.display());
 }
 
-#[cfg(unix)]
 impl GitLog {
+    #[cfg(unix)]
     pub fn install(dir: &Path) -> TestResult<Self> {
         use std::os::unix::fs::PermissionsExt as _;
         let real = std::env::var_os("PATH")
@@ -78,6 +74,50 @@ impl GitLog {
         )?;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
         warm_up(&wrapper);
+        Ok(Self { log, wrapper, hold })
+    }
+
+    #[cfg(windows)]
+    pub fn install(dir: &Path) -> TestResult<Self> {
+        use std::os::windows::process::CommandExt as _;
+        static EXE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+        let path = std::env::var_os("PATH").ok_or("no git.exe on PATH")?;
+        let real = std::env::split_paths(&path)
+            .map(|d| d.join("git.exe"))
+            .find(|p| p.is_file())
+            .ok_or("no git.exe on PATH")?;
+        let (log, hold) = (dir.join("git-calls.log"), dir.join("git-status.hold"));
+        let wrapper = dir.join("git-logged.exe");
+        std::fs::write(&log, "")?;
+        let cfg = wrapper.with_extension("cfg");
+        if !cfg.exists() {
+            let (l, h, r) = (log.display(), hold.display(), real.display());
+            std::fs::write(&cfg, format!("{l}\n{h}\n{r}\n"))?;
+        }
+        if !wrapper.exists() {
+            let exe = EXE
+                .get_or_init(|| {
+                    let id = format!("fleet-git-log-{}-{}", std::process::id(), std::env::consts::ARCH);
+                    let base = std::env::temp_dir().join(id);
+                    let (src, exe) = (base.with_extension("rs"), base.with_extension("exe"));
+                    let code = r#"use std::{ffi::OsString,io::Write,os::windows::process::CommandExt,path::Path,process::Command,time::Duration};
+fn main(){let e=std::env::current_exe().unwrap_or_else(|_|std::process::exit(1));let c=std::fs::read_to_string(e.with_extension("cfg")).unwrap_or_else(|_|std::process::exit(1));let mut l=c.lines();let(Some(log),Some(hold),Some(real))=(l.next(),l.next(),l.next()) else{std::process::exit(1)};let a:Vec<OsString>=std::env::args_os().skip(1).collect();let d=std::env::current_dir().and_then(std::fs::canonicalize).or_else(|_|std::env::current_dir()).unwrap_or_default();let j=a.iter().map(|x|x.to_string_lossy()).collect::<Vec<_>>().join(" ");if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(log){let _=f.write_all(format!("{}|{j}\n",d.display()).as_bytes());}if a.iter().any(|x|x=="status"){for _ in 0..1200{if !Path::new(hold).exists(){break}std::thread::sleep(Duration::from_millis(50));}}std::process::exit(Command::new(real).args(&a).creation_flags(0x0800_0000).status().ok().and_then(|s|s.code()).unwrap_or(1));}"#;
+                    std::fs::write(&src, code).map_err(|e| e.to_string())?;
+                    let mut cmd = std::process::Command::new("rustc");
+                    cmd.creation_flags(0x0800_0000).args(["--edition=2024", "-C", "debuginfo=0"]);
+                    if cfg!(target_arch = "x86_64") {
+                        cmd.args(["--target", "x86_64-pc-windows-msvc"]);
+                    }
+                    let o = cmd.args([src.as_os_str(), "-o".as_ref(), exe.as_os_str()]).output().map_err(|e| e.to_string())?;
+                    let _ = std::fs::remove_file(&src);
+                    o.status.success().then_some(exe).ok_or_else(|| String::from_utf8_lossy(&o.stderr).into_owned())
+                })
+                .as_deref()
+                .map_err(|e| std::io::Error::other(e.clone()))?;
+            if std::fs::hard_link(exe, &wrapper).is_err() {
+                std::fs::copy(exe, &wrapper)?;
+            }
+        }
         Ok(Self { log, wrapper, hold })
     }
 

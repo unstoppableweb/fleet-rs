@@ -14,6 +14,7 @@ use crate::common;
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,7 +57,7 @@ const WAIT: Duration = Duration::from_secs(300);
 // ---- fixtures ---------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let out = Command::new("git")
+    let out = crate::git_cmd()
         .args([
             "-c",
             "user.name=t",
@@ -66,15 +67,9 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
-        .args(args)
+        .args(args.iter().map(|a| crate::git_arg(a)))
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()?;
     if !out.status.success() {
         return Err(format!(
@@ -434,6 +429,10 @@ async fn adding_a_project_does_not_scan_the_repository() -> TestResult {
 #[tokio::test]
 async fn discovery_needs_a_local_repo() -> TestResult {
     let env = Env::new().await?;
+    #[cfg(not(windows))]
+    let remote_url = env.repo.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let remote_url = crate::file_url(&env.repo)?;
     let remote = env
         .kernel
         .projects
@@ -441,7 +440,7 @@ async fn discovery_needs_a_local_repo() -> TestResult {
             &Env::ctx(),
             None,
             ProjectSource::Remote {
-                url: env.repo.to_string_lossy().into_owned(),
+                url: remote_url.clone(),
             },
             None,
         )
@@ -462,12 +461,7 @@ async fn discovery_needs_a_local_repo() -> TestResult {
     let clone = env.root.join("work").join("clone");
     git(
         &env.root,
-        &[
-            "clone",
-            "-q",
-            env.repo.to_str().unwrap(),
-            clone.to_str().unwrap(),
-        ],
+        &["clone", "-q", &remote_url, clone.to_str().unwrap()],
     )?;
     let updated = env
         .kernel
@@ -514,7 +508,7 @@ async fn attach_main_checkout_and_linked_worktree_is_idempotent() -> TestResult 
     let again = env.attach(project.id, &env.wt_a).await?;
     assert_eq!(again.worktree.id, linked.worktree.id);
     let link = env.root.join("link-to-a");
-    std::os::unix::fs::symlink(&env.wt_a, &link)?;
+    crate::link_dir(&env.wt_a, &link)?;
     let via_link = env.attach(project.id, &link).await?;
     assert_eq!(via_link.worktree.id, linked.worktree.id);
 
@@ -942,13 +936,14 @@ async fn the_daemon_refuses_relative_paths() -> TestResult {
         )
         .await
         .unwrap_err();
+    let win_rel = "absolute local Windows drive path";
     assert_eq!(err.code, ErrorCode::InvalidRequest);
-    assert!(err.message.contains("relative"), "{}", err.message);
+    crate::assert_msg(&err.message, "relative", win_rel);
 
     let project = env.add_project().await?;
     let err = env.attach(project.id, &relative).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
-    assert!(err.message.contains("relative"), "{}", err.message);
+    crate::assert_msg(&err.message, "relative", win_rel);
 
     let err = env
         .kernel
@@ -965,7 +960,7 @@ async fn the_daemon_refuses_relative_paths() -> TestResult {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
-    assert!(err.message.contains("relative"), "{}", err.message);
+    crate::assert_msg(&err.message, "relative", win_rel);
     Ok(())
 }
 
@@ -1207,7 +1202,13 @@ async fn bulk_attach_settles_each_path_on_its_own() -> TestResult {
         .await?;
     assert_eq!(results.len(), paths.len());
     for (result, path) in results.iter().zip(&paths) {
-        assert_eq!(&result.path, path, "results come back in request order");
+        let failed = matches!(result.outcome, AttachOutcome::Failed(_));
+        let expected = if cfg!(windows) && failed {
+            Path::new("")
+        } else {
+            path.as_path()
+        };
+        assert_eq!(result.path, expected, "results come back in request order");
     }
     let id_of = |r: &[AttachResult], i: usize| r[i].outcome.entry().map(|e| e.worktree.id);
     for i in [0, 4, 6] {
@@ -1394,10 +1395,8 @@ async fn bulk_attach_of_many_paths_is_cheap_in_git_processes() -> TestResult {
     // `rev-parse` + `symbolic-ref` + `status` + one cached diff-stat call per
     // path, one shared lookup of the repository, and slack for a stray watcher
     // event and the first repository-wide base/probe refresh.
-    assert!(
-        spent <= 4 * N as u64 + 12,
-        "{spent} git processes for {N} paths"
-    );
+    let limit = (4 + u64::from(cfg!(windows))) * N as u64 + 12;
+    assert!(spent <= limit, "{spent} git processes for {N} paths");
     Ok(())
 }
 
@@ -1811,7 +1810,7 @@ async fn a_checkout_that_vanished_while_down_is_marked_and_the_repo_is_left_alon
     let env = Env::new().await?;
     let (_project, wts) = attached_trio(&env).await?;
     let down = env.stop().await;
-    std::fs::remove_dir_all(&down.wt_a)?;
+    crate::remove_dir_all_retry(&down.wt_a).await?;
     let list_before = git(&down.repo, &["worktree", "list", "--porcelain"])?;
     let admins_before = admin_dirs(&down.repo)?;
     let (env, log) = down.start_logged().await?;
@@ -2027,7 +2026,7 @@ async fn an_unrelated_repository_at_a_tracked_path_is_never_adopted() -> TestRes
     let (project, wts) = attached_trio(&env).await?;
     let before = sorted(git_records(&env.kernel, project.id).await?);
     let down = env.stop().await;
-    std::fs::remove_dir_all(&down.wt_a)?;
+    crate::remove_dir_all_retry(&down.wt_a).await?;
     make_repo(&down.wt_a)?;
     let (env, _log) = down.start_logged().await?;
 
@@ -2088,8 +2087,8 @@ async fn a_checkout_replaced_by_a_symlink_to_a_sibling_is_never_adopted() -> Tes
     .await?;
     let before = sorted(git_records(&env.kernel, project.id).await?);
     let down = env.stop().await;
-    std::fs::remove_dir_all(&down.wt_b)?;
-    std::os::unix::fs::symlink(&down.wt_a, &down.wt_b)?;
+    crate::remove_dir_all_retry(&down.wt_b).await?;
+    crate::link_dir(&down.wt_a, &down.wt_b)?;
     let env = down.start().await?;
 
     eventually("replaced checkout marked", || async {
@@ -2121,11 +2120,11 @@ async fn a_git_file_into_fleet_home_is_never_adopted() -> TestResult {
     let down = env.stop().await;
     let inside = down.paths.home.join("somebody-elses-repo");
     make_repo(&inside)?;
-    std::fs::remove_dir_all(&down.wt_a)?;
+    crate::remove_dir_all_retry(&down.wt_a).await?;
     std::fs::create_dir_all(&down.wt_a)?;
     std::fs::write(
         down.wt_a.join(".git"),
-        format!("gitdir: {}\n", inside.join(".git").display()),
+        format!("gitdir: {}\n", crate::git_path(&inside.join(".git"))),
     )?;
     let env = down.start().await?;
 
@@ -2259,6 +2258,8 @@ async fn legacy_rows_are_resolved_in_parallel() -> TestResult {
 /// A checkout whose `.git` is a FIFO (opening it for reading blocks until a
 /// writer shows up) must not stall the daemon's start, the checks of the
 /// other worktrees, or its own marking.
+// Uses POSIX mkfifo to place a blocking FIFO at .git.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_named_dot_git_does_not_stall_the_daemon() -> TestResult {
     let env = Env::new().await?;

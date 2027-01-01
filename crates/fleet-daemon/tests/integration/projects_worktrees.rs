@@ -11,6 +11,7 @@ use crate::common;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -50,7 +51,7 @@ const N: usize = 100;
 // ---- fixtures ---------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let out = Command::new("git")
+    let out = crate::git_cmd()
         .args([
             "-c",
             "user.name=t",
@@ -60,15 +61,9 @@ fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
-        .args(args)
+        .args(args.iter().map(|a| crate::git_arg(a)))
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()?;
     if !out.status.success() {
         return Err(format!(
@@ -178,6 +173,12 @@ impl Env {
                 None,
             )
             .await
+            .inspect(|p| {
+                #[cfg(not(windows))]
+                let _ = p;
+                #[cfg(windows)]
+                let _ = git(&p.mirror_path, &["config", "core.autocrlf", "false"]);
+            })
     }
 
     async fn create_wt(&self, project: ProjectId) -> Result<WorktreeEntry, ServiceError> {
@@ -428,7 +429,7 @@ async fn add_refuses_sources_inside_fleet_home() -> TestResult {
             path: inside.clone(),
         },
         ProjectSource::Remote {
-            url: format!("file://{}", inside.display()),
+            url: crate::file_url(&inside)?,
         },
     ] {
         let err = env.add_in_background(source, None).await.unwrap_err();
@@ -504,6 +505,8 @@ async fn add_refuses_an_implicit_git_path_inside_fleet_home_before_clone() -> Te
     Ok(())
 }
 
+// Windows rejects bare local paths in ProjectSource::Remote.
+#[cfg(unix)]
 #[tokio::test]
 async fn add_accepts_a_plain_remote_path_to_a_git_bundle() -> TestResult {
     let env = Env::new().await?;
@@ -576,9 +579,11 @@ async fn add_refuses_an_admin_directory_with_a_protected_common_directory() -> T
     std::fs::write(common.join("refs"), "ordinary file")?;
     for head in ["ref: refs/heads/main\n", "notes\n"] {
         std::fs::write(admin.join("HEAD"), head)?;
-        let source = ProjectSource::Remote {
-            url: admin.display().to_string(),
-        };
+        #[cfg(not(windows))]
+        let url = admin.display().to_string();
+        #[cfg(windows)]
+        let url = crate::file_url(&admin)?;
+        let source = ProjectSource::Remote { url };
         let err = env.add_in_background(source, None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
         assert!(err.message.contains("inside fleet's own data directory"));
@@ -662,7 +667,7 @@ async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
             &Env::ctx(None),
             None,
             ProjectSource::Remote {
-                url: format!("file://{}", env.root.join("no-such-repo.git").display()),
+                url: crate::file_url(&env.root.join("no-such-repo.git"))?,
             },
             None,
         )
@@ -1556,10 +1561,10 @@ async fn project_removal_needs_empty_archived_paths() -> TestResult {
         assert!(err.message.contains(wt.slug.as_str()) && err.message.contains("fleet wt rm"));
     };
     refused().await;
-    std::fs::remove_dir_all(&wt.path)?;
-    std::os::unix::fs::symlink("nowhere", &wt.path)?;
+    crate::remove_dir_all_retry(&wt.path).await?;
+    crate::dangling_dir_link(&wt.path)?;
     refused().await;
-    std::fs::remove_file(&wt.path)?;
+    crate::unlink_dir(&wt.path)?;
     kernel.projects.remove(project.id).await?;
     Ok(())
 }
@@ -1695,12 +1700,12 @@ async fn removal_that_skipped_the_status_check_keeps_the_checkout() -> TestResul
     let root = &env.paths.worktrees;
     let moved = root.with_extension("moved");
     std::fs::rename(root, &moved)?;
-    std::os::unix::fs::symlink(&moved, root)?;
+    crate::link_dir(&moved, root)?;
     let wt = env.create_wt(project.id).await?.worktree;
     let precious = wt.path.join("precious.txt");
     std::fs::write(&precious, "work in progress")?;
 
-    std::fs::remove_file(root)?;
+    crate::unlink_dir(root)?;
     let refused = env.kernel.worktrees.remove(wt.id, false).await;
     let err = refused.expect_err("the worktrees directory cannot be resolved");
     assert_eq!(err.code, ErrorCode::Conflict);
@@ -1709,13 +1714,13 @@ async fn removal_that_skipped_the_status_check_keeps_the_checkout() -> TestResul
     // The check finds another directory's row; teardown would find its own.
     let elsewhere = root.with_extension("elsewhere");
     std::fs::create_dir(&elsewhere)?;
-    std::os::unix::fs::symlink(&elsewhere, root)?;
+    crate::link_dir(&elsewhere, root)?;
     let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
     let kernel = Arc::clone(&env.kernel);
     let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
     eventually("the removal is checked", || async { waits() }).await?;
-    std::fs::remove_file(root)?;
-    std::os::unix::fs::symlink(&moved, root)?;
+    crate::unlink_dir(root)?;
+    crate::link_dir(&moved, root)?;
     drop(order);
     removal.await??;
     assert_eq!(std::fs::read_to_string(precious)?, "work in progress");
@@ -2020,6 +2025,8 @@ async fn removal_of_missing_checkout_stays_row_only() -> TestResult {
     Ok(())
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to inject removal races.
+#[cfg(unix)]
 #[tokio::test]
 async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestResult {
     let env = Env::new().await?;
@@ -2341,12 +2348,14 @@ async fn remove_clean_worktree() -> TestResult {
 
 /// A `cat` that works in a checkout until this handle closes its input. A shell
 /// starts it: as after a crash, it is no child of the daemon.
+#[cfg(unix)]
 struct Program {
     shell: std::process::Child,
     lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
     pid: u32,
 }
 
+#[cfg(unix)]
 impl Program {
     fn start(dir: &Path) -> TestResult<Self> {
         use std::io::BufRead as _;
@@ -2375,6 +2384,7 @@ impl Program {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Program {
     fn drop(&mut self) {
         drop(self.shell.stdin.take());
@@ -2384,6 +2394,8 @@ impl Drop for Program {
 
 /// A program that a crashed fleetd left in a checkout refuses its removal. With
 /// force it is named. So is a program without a true record, also without force.
+// Uses /bin/sh and Unix process groups to hold an orphan process in the checkout.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_removal_sees_the_programs_in_its_checkout() -> TestResult {
     use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
@@ -2533,7 +2545,7 @@ async fn restart_recovers_create_under_a_linked_project_directory() -> TestResul
     let root = &env.paths.worktrees;
     let storage = root.join("project-storage");
     std::fs::create_dir(&storage)?;
-    std::os::unix::fs::symlink(&storage, root.join(project.slug.as_str()))?;
+    crate::link_dir(&storage, &root.join(project.slug.as_str()))?;
     let ctx = Env::ctx(Some("linked"));
     let service = &env.kernel.worktrees;
     let entry = service.create(&ctx, project.id, None, None, None).await?;
@@ -2559,12 +2571,13 @@ async fn restart_keeps_registrations_after_linking_a_moved_project_directory() -
     let creating = entry.worktree;
     rewind_create(&env.kernel, "moved", &creating).await?;
     let relative_links = |row: &Worktree| -> TestResult<PathBuf> {
-        let dir = PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?);
+        let dir =
+            PathBuf::from(git(&row.path, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?;
         let forward = dir.strip_prefix(&env.paths.home)?;
         let back = row.path.strip_prefix(&env.paths.home)?;
-        let link = format!("gitdir: ../../../{}\n", forward.display());
+        let link = format!("gitdir: ../../../{}\n", crate::git_path(forward));
         std::fs::write(row.path.join(".git"), link)?;
-        let link = format!("../../../../{}/.git\n", back.display());
+        let link = format!("../../../../{}/.git\n", crate::git_path(back));
         std::fs::write(dir.join("gitdir"), link)?;
         Ok(dir)
     };
@@ -2581,13 +2594,15 @@ async fn restart_keeps_registrations_after_linking_a_moved_project_directory() -
     let (redirected, redirected_dir) = interrupted("redirected").await?;
     let folder = creating.path.parent().unwrap();
     let moved = folder.with_extension("moved");
+    #[cfg(windows)]
+    service.wait_for_status_idle().await;
     std::fs::rename(folder, &moved)?;
-    std::os::unix::fs::symlink(&moved, folder)?;
+    crate::link_dir(&moved, folder)?;
     let other = folder.with_extension("other");
     std::fs::create_dir(&other)?;
     let target = other.join(redirected.path.file_name().unwrap());
     std::fs::rename(&redirected.path, &target)?;
-    std::os::unix::fs::symlink(&target, &redirected.path)?;
+    crate::link_dir(&target, &redirected.path)?;
     assert_eq!(
         fleet_git::attach::resolve_link(&redirected.path),
         fleet_git::attach::CheckoutLink::GitDir(redirected_dir)
@@ -2732,6 +2747,8 @@ async fn restart_refuses_a_stale_registration_for_an_interrupted_create() -> Tes
     Ok(())
 }
 
+// Uses a self-referential symlink (ELOOP) to induce read errors on file and dir paths.
+#[cfg(unix)]
 #[tokio::test]
 async fn interrupted_create_preserves_checkout_on_read_error() -> TestResult {
     for admin in [false, true] {
@@ -3354,6 +3371,8 @@ async fn rewind_create(kernel: &Kernel, key: &str, wt: &fleet_core::model::Workt
     Ok(())
 }
 
+// Uses the Unix /bin/sh install_failing_git helper from worktree_groups.
+#[cfg(unix)]
 #[tokio::test]
 async fn retried_create_after_git_failure_keeps_the_failed_row() -> TestResult {
     let shim = tempfile::tempdir_in("/tmp")?;
@@ -3865,6 +3884,8 @@ async fn restart_indexes_only_verified_ready_registrations_from_a_partial_listin
     Ok(())
 }
 
+// Rewrites the Unix /bin/sh GitLog wrapper to swap gitdir during worktree add.
+#[cfg(unix)]
 #[tokio::test]
 async fn creation_retries_an_unreadable_registration() -> TestResult {
     let env = Env::new().await?;
@@ -4412,9 +4433,9 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
         assert!(err.message.contains("or let the person decide"));
         assert!(std::fs::symlink_metadata(&failed.path).is_ok());
     };
-    std::os::unix::fs::symlink("nowhere", &failed.path)?;
+    crate::dangling_dir_link(&failed.path)?;
     refused().await;
-    std::fs::remove_file(&failed.path)?;
+    crate::unlink_dir(&failed.path)?;
     std::fs::write(&failed.path, "a file at the checkout path")?;
     refused().await;
     std::fs::remove_file(&failed.path)?;
@@ -4558,7 +4579,7 @@ async fn refused_reattach_tells_an_agent_to_ask_the_person() -> TestResult {
         let refused = svc.create(&ctx, project.id, None, None, branch).await;
         let error = refused.expect_err("the staged version must stay");
         assert_eq!(error.code, ErrorCode::Conflict);
-        assert!(error.message.contains(&*wt.path.to_string_lossy()));
+        assert!(error.message.contains(&crate::git_path(&wt.path)));
         assert_eq!(error.message.contains("git --git-dir="), command);
         assert_eq!(error.message.contains("Ask the person"), !command);
     }
@@ -4926,7 +4947,7 @@ async fn a_background_add_reports_its_steps_in_order() -> TestResult {
 async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> TestResult {
     let env = Env::new().await?;
     let remote = env.root.join("late.git");
-    let url = format!("file://{}", remote.display());
+    let url = crate::file_url(&remote)?;
     let mut sub = env.subscribe()?;
 
     let project = env
@@ -5337,7 +5358,7 @@ async fn removing_a_preparing_project_stops_the_clone_and_leaves_nothing() -> Te
 async fn a_failed_project_can_be_removed() -> TestResult {
     let env = Env::new().await?;
     let mut sub = env.subscribe()?;
-    let url = format!("file://{}", env.root.join("never.git").display());
+    let url = crate::file_url(&env.root.join("never.git"))?;
     let project = env
         .add_in_background(ProjectSource::Remote { url }, None)
         .await?;
@@ -5427,9 +5448,11 @@ async fn restart_and_retry_refuse_stored_relative_sources_before_preparation() -
         let EventBody::ProjectUpserted(failed) = &*first else {
             unreachable!()
         };
-        assert!(
-            matches!(&failed.state, ProjectState::Failed { reason } if reason.contains("relative"))
-        );
+        let ProjectState::Failed { reason } = &failed.state else {
+            panic!("expected failed state, got {:?}", failed.state);
+        };
+        let win_msg = "source must be a git URL; switching to a local path is not supported";
+        crate::assert_msg(reason, "relative", win_msg);
         assert!(!paths.mirror(id).try_exists()?);
         assert_eq!(
             code(kernel.projects.retry(id).await),
@@ -5602,7 +5625,7 @@ impl Env {
                 &remote.display().to_string(),
             ],
         )?;
-        let url = format!("file://{}", remote.display());
+        let url = crate::file_url(&remote)?;
         let seed = self.root.join("seed");
         git(
             &self.root,
@@ -5781,7 +5804,8 @@ async fn every_way_in_refuses_an_address_with_a_key() -> TestResult {
     let ctx = Env::ctx(None);
     let bare = projects.add(&ctx, None, ProjectSource::Local { path }, None);
     let text = bare.await.err().ok_or("took a relative path")?.message;
-    assert!(text.contains("is relative") && !text.contains("made-up-key"));
+    crate::assert_msg(&text, "is relative", "absolute local Windows drive path");
+    assert!(!text.contains("made-up-key"));
     let listed = projects.list(PageRequest::default()).await?;
     assert_eq!(listed.items, [project]);
     let any = |e: &EventBody| matches!(e, EventBody::ProjectUpserted(_));
@@ -6199,9 +6223,9 @@ async fn set_source_refusals_leave_config_refs_and_project_unchanged() -> TestRe
     let before = repo_fingerprint(&mirror)?;
     let mut sub = env.subscribe()?;
     for url in [
-        format!("file://{}", different.display()),
-        format!("file://{}", inside.display()),
-        format!("file://{}", mirror.display()),
+        crate::file_url(&different)?,
+        crate::file_url(&inside)?,
+        crate::file_url(&mirror)?,
         s.seed.display().to_string(),
         "--upload-pack=bad".to_owned(),
     ] {
@@ -6274,7 +6298,7 @@ async fn set_source_accepts_related_url_moves_and_backfills_an_empty_local_repo(
             relocated.to_str().ok_or("path")?,
         ],
     )?;
-    let url = format!("file://{}", relocated.display());
+    let url = crate::file_url(&relocated)?;
     let session = Caller::Session(SessionCaller {
         session: Some(fleet_core::SessionId::new()),
         harness: None,
@@ -6305,7 +6329,7 @@ async fn set_source_accepts_related_url_moves_and_backfills_an_empty_local_repo(
     );
     assert_eq!(moved.local_repo, updated.local_repo);
     let fresh = env.source("unrelated-source", 3)?;
-    let fresh_url = format!("file://{}", fresh.display());
+    let fresh_url = crate::file_url(&fresh)?;
     let update = RequestBody::UpdateProject {
         id: project.id,
         local_repo: None,
@@ -6348,7 +6372,7 @@ async fn set_source_refuses_to_prune_the_configured_default_branch() -> TestResu
     let before = repo_fingerprint(&mirror)?;
     let fresh = env.source("no-wip", 3)?;
     git(&fresh, &["tag", "refs/remotes/origin/wip"])?;
-    let fresh_url = format!("file://{}", fresh.display());
+    let fresh_url = crate::file_url(&fresh)?;
     for (url, allow_unrelated_history) in [(s.url, false), (fresh_url, true)] {
         let error = env
             .kernel
@@ -6383,7 +6407,10 @@ async fn set_source_refuses_disguised_local_paths_and_credentials_without_events
     git(&s.seed, &["checkout", "-q", "main"])?;
     let project = env.add_project(&s.seed).await?;
     let mirror = env.paths.mirror(project.id);
+    // NTFS forbids ':' in filenames.
+    #[cfg(not(windows))]
     let disguised = env.paths.home.join("repo@local:copy.git");
+    #[cfg(not(windows))]
     git(
         &env.root,
         &[
@@ -6397,6 +6424,7 @@ async fn set_source_refuses_disguised_local_paths_and_credentials_without_events
     let before = repo_fingerprint(&mirror)?;
     let mut events = env.subscribe()?;
     for url in [
+        #[cfg(not(windows))]
         disguised.display().to_string(),
         "https://name:placeholder@host/repo.git".into(),
         "https://ghp_placeholder@host/repo.git".into(),
