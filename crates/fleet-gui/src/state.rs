@@ -1882,6 +1882,18 @@ impl AppState {
         self.session = None;
     }
 
+    /// Keeps the open session's press without an answer, or its notice, for
+    /// when the session is opened again.
+    fn leave_panel(&mut self) {
+        let mut left = std::mem::take(&mut self.panel);
+        left.clear();
+        if let Some(slot) = &self.session
+            && left.unsettled()
+        {
+            self.left_panels.insert(slot.id(), left);
+        }
+    }
+
     pub(crate) fn plan_dismissal(&self, session: SessionId) -> Option<PlanDismissal> {
         let row = self.model.session(session)?;
         let request = row.unanswered_plan?;
@@ -1934,14 +1946,9 @@ impl AppState {
         }
         self.session_details = None;
         if want != have {
+            self.leave_panel();
             let next = want.and_then(|id| self.left_panels.remove(&id));
-            let mut left = std::mem::replace(&mut self.panel, next.unwrap_or_default());
-            left.clear();
-            if let Some(id) = have
-                && left.unsettled()
-            {
-                self.left_panels.insert(id, left);
-            }
+            self.panel = next.unwrap_or_default();
         }
         self.park_slot();
         self.session = want.map(|id| {
@@ -2201,6 +2208,7 @@ impl AppState {
     pub fn retry_session(&mut self, cx: &mut Context<'_, Self>) {
         // A fresh slot has a new serial, so the bridge reopens it (and
         // replies for the failed one are dropped).
+        self.leave_panel();
         self.park_slot();
         self.opened_at = None;
         self.sync_session(cx);

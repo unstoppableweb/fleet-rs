@@ -268,6 +268,7 @@ async fn pump(
                     }
                     Finish::Rerun => match sub.client() {
                         Some(client) => {
+                            mailbox.push(Update::PanelGap);
                             relist.start(client.clone(), defaults);
                         }
                         // Reconnecting: the subscription asks again once back.

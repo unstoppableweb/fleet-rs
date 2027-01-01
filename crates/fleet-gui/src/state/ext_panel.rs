@@ -433,8 +433,17 @@ mod tests {
                     (panel.pressing, panel.notice.is_some())
                 })
             };
+            let retry = |cx: &mut TestAppContext| {
+                page.1.update(cx, |state, cx| {
+                    state.retry_session(cx);
+                    let panel = &state.panel;
+                    assert!(panel.last.is_none(), "a list never comes back unread");
+                    (panel.pressing, panel.notice.is_some())
+                })
+            };
             assert_eq!(go(cx, other), (None, false));
             assert_eq!(go(cx, page.2), (Some(id), false));
+            assert_eq!(retry(cx), (Some(id), false));
             go(cx, other);
             if lost {
                 page.reads(cx, [connected(false, 1)]);
@@ -444,6 +453,7 @@ mod tests {
             page.1
                 .read_with(cx, |app, _| assert!(app.panel.notice.is_none()));
             assert_eq!(go(cx, page.2), (None, true), "lost: {lost}");
+            assert_eq!(retry(cx), (None, true), "lost: {lost}");
             page.reads(cx, [connected(false, 2)]);
             page.1.update(cx, |state, _| {
                 assert!(state.panel.notice.take().is_some());
