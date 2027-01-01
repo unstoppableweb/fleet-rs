@@ -610,6 +610,8 @@ impl Inner {
                 out["phase"] = json!(phase.as_str());
             }
             Delivery::Start { position } => {
+                // As for a new delegate: the run is in the store before the answer.
+                let _ = tokio::time::timeout(Duration::from_secs(5), self.persist.flush()).await;
                 out["status"] = json!(if position.is_some() {
                     "queued"
                 } else {

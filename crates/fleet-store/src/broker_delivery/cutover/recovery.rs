@@ -34,7 +34,8 @@ const NO_WAKE_RECEIPT: &str =
 pub enum SettlementCommit {
     /// The matching receipt committed. `report` says it originally owed a report.
     Committed { report: bool },
-    /// A pending delegation without a child session closed without a report.
+    /// A pending delegation without a child session closed. It has a report only if a restart
+    /// ended it (`legacy::report_not_started`).
     ClosedBeforeAdmission,
     /// The generation closed without a settlement receipt or report.
     Quarantined,
@@ -307,7 +308,7 @@ async fn recover(
         let left = command(Write::TellLeft(since));
         let told = write(store, left, OPERATION_BUDGET, "tell who was left").await;
         if let Err(error) = &told {
-            tracing::error!(%error, "could not mark the reports of delegates that this restart cut: an idle parent can stay silent until its next turn or the next start, and the reports do not name lost follow-ups");
+            tracing::error!(%error, "could not mark the reports of delegates that this restart cut: an idle parent can stay silent until its next turn or the next start, and the reports may not name lost follow-ups");
         }
         reconcile(store, import, Projection::Settlement, &mut failed).await?;
         reconcile(store, import, Projection::LegacyRepair, &mut failed).await?;

@@ -37985,6 +37985,9 @@ async fn who_continues(case: &str) {
     );
 
     rig.kernel.release_startup_wakes().await;
+    let args = json!({"delegate": cut[1], "generation": 1});
+    let out = rig.tool(tab, "fleet_delegate_output", args).await;
+    assert_eq!(out["reason"], "daemon_restarted_unsent", "{case}: {out}");
     for (index, delegate) in cut.into_iter().enumerate() {
         let generation = record(&rig, tab, delegate).await.generation;
         assert_eq!(generation, runs[index.min(1)], "{case}");
@@ -38017,6 +38020,33 @@ async fn turn_texts(rig: &Rig, tab: SessionId, count: usize) -> Vec<String> {
     })
     .await;
     texts
+}
+
+/// A follow-up and a new delegate that wait for a place are in the store before the parent reads
+/// that they wait. So a crash directly after the answer does not lose them without a word.
+#[tokio::test]
+async fn a_run_that_waits_for_a_place_is_stored_before_the_answer() {
+    let (rig, _) = retry_rig(1).await;
+    let tab = rig.root().await;
+    let idle = rig.long_delegate(tab).await;
+    rig.finish(tab, idle).await;
+    rig.long_delegate(tab).await;
+    follow_up(&rig, tab, idle, "x").await;
+    // All tasks share this thread, and nothing was awaited since the answer: no later write is here.
+    let store = &rig.kernel.deps.store;
+    let run = store.read_blocking(|conn| fleet_store::delegations::get(conn, idle));
+    assert_eq!(run.unwrap().unwrap().status, DelegationStatus::Queued);
+
+    let persist = &rig.inner().persist;
+    let (held, go_on) = persist.before_notified.arm(tab);
+    persist.mark_notified(vec![tab]);
+    mail_step("the writer waits", held).await.unwrap();
+    let ask = json!({"prompt": "x", "agent": LONG});
+    let mut answer = std::pin::pin!(rig.tool(tab, "fleet_delegate", ask));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut answer);
+    assert!(early.await.is_err(), "it did not wait for the store");
+    drop(go_on);
+    assert_eq!(answer.await["status"], "queued");
 }
 
 /// Two delegates wait for a place in the tree when Fleet stops or crashes. The next start writes

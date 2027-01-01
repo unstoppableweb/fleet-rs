@@ -435,6 +435,8 @@ impl Inner {
         }
         let planned_settings = (plan.model, plan.reasoning_effort);
         let (model, reasoning_effort) = if let Some(pos) = position {
+            // After a crash the next start can tell the parent only of a run that is in the store.
+            let _ = tokio::time::timeout(START_STORE_BUDGET, self.persist.flush()).await;
             view["status"] = json!("queued");
             view["phase"] = json!("queued");
             view["waiting_on"] = json!(DelegationWait::TreeConcurrency.limit());
