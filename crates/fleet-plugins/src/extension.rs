@@ -71,9 +71,16 @@ struct Manifest {
     #[serde(default)]
     tools: Vec<Tool>,
     #[serde(default)]
-    tabs: Vec<fleet_core::plugins::PanelTab>,
+    tabs: Vec<Tab>,
     #[serde(default)]
     grants: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tab {
+    id: String,
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -102,8 +109,15 @@ pub(crate) fn panel(
     grants: &[String],
 ) -> Option<Vec<fleet_core::plugins::PanelTab>> {
     let manifest = parse_extension(files, name).ok()??;
-    (manifest.grants == grants && grants.iter().any(|grant| grant == "ui.session_panel"))
-        .then_some(manifest.tabs)
+    (manifest.grants == grants && grants.iter().any(|grant| grant == "ui.session_panel")).then(
+        || {
+            manifest
+                .tabs
+                .into_iter()
+                .map(|Tab { id, title }| fleet_core::plugins::PanelTab { id, title })
+                .collect()
+        },
+    )
 }
 
 pub(crate) fn is_extension_file(name: &str) -> bool {

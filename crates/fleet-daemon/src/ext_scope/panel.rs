@@ -53,6 +53,20 @@ pub(super) fn validate(tabs: &mut [PanelTab], nodes: &mut [PanelNode]) -> Option
     Some(())
 }
 
+pub(super) fn read_failure(error: &WorkerError) -> Outcome {
+    match error {
+        WorkerError::Denied { .. } => REFUSED,
+        WorkerError::Busy | WorkerError::ReplyBusy => Outcome::Busy,
+        WorkerError::StateUnreadable => Outcome::StateUnreadable,
+        WorkerError::Start => Outcome::StartFailed,
+        WorkerError::Ended {
+            cause: super::End::TimeLimit | super::End::MemoryLimit,
+            ..
+        } => Outcome::Unavailable,
+        _ => Outcome::InvalidPanel,
+    }
+}
+
 impl Kernel {
     pub(super) async fn run_panel(
         self: &Arc<Self>,
@@ -140,10 +154,7 @@ impl Kernel {
             .await
             .map_err(|error| match error {
                 _ if handle.is_some() => run::failure(&error),
-                WorkerError::Denied { .. } => REFUSED,
-                WorkerError::Busy | WorkerError::ReplyBusy => Outcome::Busy,
-                WorkerError::StateUnreadable => Outcome::StateUnreadable,
-                _ => Outcome::InvalidPanel,
+                _ => read_failure(&error),
             })?;
         if handle.is_some() {
             if reply["changed"] == true {

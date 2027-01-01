@@ -12833,7 +12833,10 @@ Only tests admit a panel. Read the saved row under exclusive dispatch.
 For a read, open a fresh guest, restore any row, render and close without a snapshot.
 The version combines the approved digest with the row mark and revision
 or a missing-row marker. Check for closure and selection changes before
-each first byte, including the reply. After that byte, finish the frame.
+each first byte, including the reply. Wait for the selection lock within
+the existing deadline. Release it after each write attempt, even if the
+socket is not ready. After the first byte, finish the frame.
+Clients ignore extra tab fields in replies. Manifests still reject them.
 Treat titles, keys, labels and text as plain text. Remove controls and bidi
 marks. Limit text to 4096 bytes per node or title and 256 KiB in total.
 Accept at most 2000 nodes and 24 levels. Require distinct IDs, earlier
