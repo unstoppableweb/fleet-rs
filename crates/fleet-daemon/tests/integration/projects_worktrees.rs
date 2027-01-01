@@ -2278,7 +2278,7 @@ async fn removal_reports_unverified_registration_on_success() -> TestResult {
             ))
         } else if opt_in {
             ResponseBody::RemovalWarning(format!(
-                "Branch {} may still be in use by Git. Use another name if a new worktree fails. Removed: {}",
+                "Branch {} may still be in use by Git, and that Git can later clean up the same path. Use another name for a new worktree. Removed: {}",
                 wt.branch, wt.slug
             ))
         } else {
