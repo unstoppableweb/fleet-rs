@@ -600,7 +600,12 @@ impl GitRunner {
         }
         for (k, v) in &call.env {
             #[cfg(windows)]
-            let v = if k == "GIT_CEILING_DIRECTORIES" {
+            let v = if k.to_str().is_some_and(|n| {
+                n == "GIT_CEILING_DIRECTORIES"
+                    || n == "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+                    || matches!(n, "GIT_OBJECT_DIRECTORY" | "GIT_INDEX_FILE")
+                    || matches!(n, "GIT_WORK_TREE" | "GIT_DIR" | "GIT_COMMON_DIR")
+            }) {
                 crate::strip_verbatim_path(Path::new(v)).into_os_string()
             } else {
                 v.clone()
