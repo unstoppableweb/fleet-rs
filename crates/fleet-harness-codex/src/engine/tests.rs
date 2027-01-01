@@ -23,6 +23,23 @@ pub(crate) struct Replay {
     pub fleet_turn: TurnId,
 }
 
+/// A Codex that sends no `clientId`: its first message of the turn is the one that shows since the
+/// start, and the next one is another.
+#[test]
+fn an_unnamed_message_is_the_start_that_shows_already() {
+    let (mut replay, start) = (Replay::new(true, &[]), ItemId::new());
+    let body = json!({"type": "message", "role": "user", "content": []});
+    let item = serde_json::from_value(json!({"id": start, "body": body}));
+    replay.shared.lock().start_item = item.unwrap();
+    replay.accept_turn(replay.fleet_turn, "turn");
+    for id in ["first", "second"] {
+        let params = json!({"turnId": "turn", "item": {"type": "userMessage", "id": id}});
+        replay.feed(&json!({"method": "item/completed", "params": params}));
+    }
+    let same = [1, 2, 3].map(|n| json!(replay.events[n])["item"]["id"] == json!(start));
+    assert_eq!(same, [true, true, false]);
+}
+
 #[test]
 fn discarded_system_completion_leaves_a_history_gap() {
     let mut replay = Replay::new(false, &[]);

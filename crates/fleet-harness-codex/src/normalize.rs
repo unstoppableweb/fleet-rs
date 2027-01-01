@@ -159,6 +159,8 @@ pub(crate) struct Normalizer {
     /// the id the proof named. Taken when the item gets its id, under the
     /// per-turn item cap.
     bound: VecDeque<(CompactString, ItemId)>,
+    /// The message of the turn's start, shown before Codex sent it back.
+    pub(crate) start_shown: Option<ItemId>,
 }
 
 impl Normalizer {
@@ -200,6 +202,7 @@ impl Normalizer {
     /// Resets per-turn state at the start of a turn.
     pub(crate) fn begin_turn(&mut self) {
         self.usage_active = true;
+        self.start_shown = None;
         self.items.clear();
         self.plan_item = None;
         self.turn_usage = None;
@@ -264,6 +267,11 @@ impl Normalizer {
     ) {
         match item {
             ThreadItem::UserMessage { id, content, .. } => {
+                // The first message of the turn is the one of its start. One with a client ID of
+                // Fleet has its ID already; this is for a Codex that sends none.
+                if let Some(start) = self.start_shown.take() {
+                    self.bind_echo(id, start);
+                }
                 let body = ItemBody::Message {
                     role: Role::User,
                     content: self.user_blocks(content),

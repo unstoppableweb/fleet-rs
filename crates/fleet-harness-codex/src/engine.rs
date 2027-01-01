@@ -179,6 +179,8 @@ pub(crate) struct SharedState {
     /// turn: a turn's start goes with the turn id as its
     /// `clientUserMessageId`, so its echo names the turn.
     start_echoes: VecDeque<(TurnId, ItemId)>,
+    /// The message that the turn in flight starts with, until Codex accepts the turn.
+    pub start_item: Option<Item>,
     pub turn: Option<ActiveTurn>,
     pub interrupt_requested: bool,
     pub pending_steers: usize,
@@ -274,6 +276,7 @@ impl Shared {
                 attached: Vec::new(),
                 settled: Vec::new(),
                 start_echoes: VecDeque::new(),
+                start_item: None,
                 turn: None,
                 interrupt_requested: false,
                 pending_steers: 0,
@@ -1292,6 +1295,12 @@ impl Engine {
         if let Some((turn, provenance)) = started {
             self.norm.begin_turn();
             out.push(EventKind::TurnStarted { turn, provenance });
+        }
+        // Codex can compact for minutes before it sends this message back. It proves nothing:
+        // only the one that comes back does (`prove_echo`).
+        if let Some(item) = self.shared.lock().start_item.take() {
+            self.norm.start_shown = Some(item.id);
+            out.push(EventKind::ItemUpserted { item });
         }
         self.replay_frames(codex, out);
         self.take_unassigned(codex)
