@@ -152,6 +152,7 @@ impl Lab {
         let mut wire = Wire {
             frames: Framed::new(stream, ClientCodec::new(codec)),
             advertised: false,
+            panel_changes: false,
             markers: Vec::new(),
             deadline_ms: None,
         };
@@ -227,6 +228,9 @@ impl Lab {
             panic!("welcome")
         };
         wire.advertised = welcome.manifest.serves_method("run_extension");
+        wire.panel_changes = welcome.manifest.has_feature("extensions.panel_changed");
+        let event = welcome.manifest.serves_event("session_panel_changed");
+        assert_eq!(wire.panel_changes, event);
         assert!(!wire.advertised || matches!(kind, ClientKind::Cli | ClientKind::Gui));
         wire
     }
@@ -401,6 +405,7 @@ async fn extension_request_span_identifies_the_request_without_its_arguments() {
 struct Wire {
     frames: Framed<UnixStream, ClientCodec>,
     advertised: bool,
+    panel_changes: bool,
     markers: Vec<String>,
     deadline_ms: Option<u64>,
 }

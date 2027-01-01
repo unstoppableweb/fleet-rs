@@ -59,11 +59,9 @@ pub(super) fn read_failure(error: &WorkerError) -> Outcome {
         WorkerError::Denied { .. } => REFUSED,
         WorkerError::Busy | WorkerError::ReplyBusy => Outcome::Busy,
         WorkerError::StateUnreadable => Outcome::StateUnreadable,
-        WorkerError::Start => Outcome::StartFailed,
-        WorkerError::Ended {
-            cause: super::End::TimeLimit | super::End::MemoryLimit,
-            ..
-        } => Outcome::Unavailable,
+        WorkerError::EarlierWorker | WorkerError::Start => run::failure(error),
+        WorkerError::Refused(reply) if reply["error"] == "engine" => Outcome::StartFailed,
+        WorkerError::Ended { .. } | WorkerError::StateNotSaved => Outcome::Unavailable,
         _ => Outcome::InvalidPanel,
     }
 }
