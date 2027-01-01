@@ -3594,6 +3594,52 @@ async fn restart_settles_unused(n: u32, word: &str, mid_turn: Option<bool>) {
     close(store).await;
 }
 
+/// The word that the start writes: who tells the parent of a cut run, and if a follow-up is lost.
+#[tokio::test]
+async fn the_start_marks_the_last_cut_run_and_its_lost_follow_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (store, ..) = charged_input_fixture(&path).await;
+    close(store).await;
+    let db = Connection::open(&path).unwrap();
+    let hold = "INSERT INTO broker_delivery_owner_operations (operation_id, session_id,
+        session_incarnation, kind, followup_target) SELECT min(id), min(id), 1, 'held_followup', min(id)
+        FROM sessions";
+    db.execute(hold, []).unwrap();
+    // The row of the delegate, if its turn was cut, its word and time, the follow-up, its runs.
+    for (state, cut, word, at, journal, runs, want) in [
+        ("running", 0, "", 2, "held", "[1]", "_unsent"),
+        ("parked", 1, "", 2, "held", "[1]", "_unsent"),
+        ("idle", 0, "", 2, "held", "[1]", "_left_unsent"),
+        ("parked", 0, "_waiting", 2, "held", "[1]", "_waiting_unsent"),
+        ("parked", 0, "_again", 2, "held", "[1]", "_again_unsent"),
+        ("parked", 1, "", 2, "admitted", "[1]", ""),
+        ("idle", 0, "", 1, "held", "[1]", ""),
+        ("running", 0, "", 2, "held", "[1,2]", ""),
+    ] {
+        db.execute_batch(&format!(
+            r#"UPDATE sessions SET state = '{state}', data = '{{"interrupted":{{"mid_turn":{cut}}}}}';
+            UPDATE broker_delivery_owner_operations SET outcome = '{journal}' WHERE kind = 'held_followup';
+            DELETE FROM broker_delivery_generations;
+            INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state, data, report)
+            SELECT sessions.id, sessions.id, value, 'settled', '{{"status":"stopped","results":[{{"reason":
+                "daemon_restarted{word}","finished_at":{at}}}]}}', value = 1
+            FROM sessions, json_each('{runs}');"#
+        ))
+        .unwrap();
+        for _ in 0..2 {
+            cutover::tell_left(&db, Timestamp(1)).unwrap();
+            let word = "SELECT group_concat(data ->> '$.results[0].reason') FROM
+                (SELECT data FROM broker_delivery_generations WHERE report = 1 ORDER BY child_id)";
+            let word: String = db.query_row(word, [], |row| row.get(0)).unwrap();
+            // The second delegate is cut in the same way, and no follow-up waited for it.
+            let other = want.trim_end_matches("_unsent");
+            let want = format!("daemon_restarted{want},daemon_restarted{other}");
+            assert_eq!(word, want, "{state} {cut} {at} {journal} {runs}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn restart_input_committed_ignores_unsent_continuation_mark() {
     for (continued, expected) in [

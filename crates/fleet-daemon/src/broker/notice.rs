@@ -54,8 +54,7 @@ use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
     CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_LEFT,
-    DAEMON_RESTARTED_LEFT_UNSENT, DAEMON_RESTARTED_NOT_STARTED, DAEMON_RESTARTED_WAITING, Outcome,
-    REFUSED,
+    DAEMON_RESTARTED_NOT_STARTED, DAEMON_RESTARTED_WAITING, Outcome, REFUSED, UNSENT,
 };
 use super::state::{
     Away, Continuation, GrantedJob, Guard, Job, Key, Life, Mail, NoticeEntry, Notices, State,
@@ -118,7 +117,12 @@ pub(super) fn restarted(e: &NoticeEntry) -> bool {
 }
 
 pub(super) fn because(e: &NoticeEntry, word: &str) -> bool {
-    matches!(&e.reason, Some((reason, _)) if reason == word)
+    matches!(&e.reason, Some((reason, _)) if reason.strip_suffix(UNSENT).unwrap_or(reason) == word)
+}
+
+/// Whether the restart lost a follow-up for the delegate.
+pub(super) fn unsent(e: &NoticeEntry) -> bool {
+    matches!(&e.reason, Some((reason, _)) if reason.ends_with(UNSENT))
 }
 
 /// Whether recovery does not continue it: it waited, with no turn of its own,
@@ -130,7 +134,6 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
             || because(e, DAEMON_RESTARTED_AGAIN)
             || because(e, DAEMON_RESTARTED_ENDED)
             || because(e, DAEMON_RESTARTED_LEFT)
-            || because(e, DAEMON_RESTARTED_LEFT_UNSENT)
             || because(e, DAEMON_RESTARTED_NOT_STARTED))
 }
 
@@ -202,14 +205,20 @@ fn line(e: &NoticeEntry) -> String {
         if because(e, DAEMON_RESTARTED_WAITING) {
             s.push_str(". Stored reports of its delegates come first in its next turn");
         }
-        if because(e, DAEMON_RESTARTED_LEFT_UNSENT) {
-            s.push_str(
-                ". It did not get the follow-ups that still waited for it (one or more), and Fleet \
-                 does not keep their text: send each of them again if you still need it",
-            );
-        }
     } else {
         s.push_str("; call fleet_delegate_output for details");
+    }
+    if unsent(e) {
+        s.push_str(
+            ". It did not get the follow-ups that still waited for it (one or more), and Fleet does \
+             not keep their text",
+        );
+        s.push_str(if because(e, CUT[1]) || because(e, CUT[2]) {
+            ". A run that Fleet continues has only the old task: its report does not answer them. \
+             After that run, send each of them again if you still need it"
+        } else {
+            ": send each of them again if you still need it"
+        });
     }
     if because(e, "resume_failed") {
         s.push_str(". Look for an answer in its transcript before you start the work again");

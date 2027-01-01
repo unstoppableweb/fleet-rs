@@ -67,8 +67,8 @@ pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
 pub(super) const DAEMON_RESTARTED_NOT_STARTED: &str = "daemon_restarted_not_started";
 /// Only in the report of a cut delegate that had no turn for recovery to continue.
 pub(super) const DAEMON_RESTARTED_LEFT: &str = "daemon_restarted_left";
-/// As `DAEMON_RESTARTED_LEFT`, for a delegate that did not get one or more follow-ups.
-pub(super) const DAEMON_RESTARTED_LEFT_UNSENT: &str = "daemon_restarted_left_unsent";
+/// The end of each such word if the delegate did not get one or more follow-ups (`tell_left`).
+pub(super) const UNSENT: &str = "_unsent";
 /// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
 pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
 /// Rows read per store query while recovering; recovery pages through all.
@@ -2871,7 +2871,8 @@ impl Inner {
             let run = st.runs.get(&e.child).map_or(0, |run| run.rec.generation);
             let later = run > e.generation || seen.contains(&(e.child, e.generation + 1));
             let now = if later { 2 } else { usize::from(tries) };
-            e.reason = Some((CUT[now].into(), false));
+            let lost = if super::notice::unsent(e) { UNSENT } else { "" };
+            e.reason = Some((format!("{}{lost}", CUT[now]).into(), false));
         }
     }
 
@@ -3683,11 +3684,7 @@ impl Inner {
                         && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
                         && (sessions.ended_for_restart(&row)
                             || row.state == SessionState::Stopped
-                                && (super::notice::because(&entry, DAEMON_RESTARTED_LEFT)
-                                    || super::notice::because(
-                                        &entry,
-                                        DAEMON_RESTARTED_LEFT_UNSENT,
-                                    )))
+                                && super::notice::because(&entry, DAEMON_RESTARTED_LEFT))
                     {
                         ended.insert((entry.child, entry.generation));
                     }

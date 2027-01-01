@@ -470,23 +470,28 @@ pub async fn recover_held_followups(store: &Store) -> Result<()> {
 
 /// Before recovery changes a session, the start writes for each run that the restart cut who tells
 /// its parent. Recovery continues a delegate only for a turn that its row still owes. In each other
-/// case the report itself is news, and it says if follow-ups for the delegate are lost: the journal
-/// still has them as `held`. A report from `since` or before is of an earlier restart.
+/// case the report itself is news. The end `_unsent` says that follow-ups for the delegate are lost:
+/// the journal still has them as `held`. A report from `since` or before is of an earlier restart, and
+/// so is the report of a run that has a later one.
 pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE broker_delivery_generations INDEXED BY broker_delivery_unread
-         SET data = json_set(data, '$.results[#-1].reason', iif(EXISTS (
-             SELECT 1 FROM broker_delivery_owner_operations
-             WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held'
-         ), 'daemon_restarted_left_unsent', 'daemon_restarted_left'))
+        "UPDATE broker_delivery_generations AS cut INDEXED BY broker_delivery_unread
+         SET data = json_set(data, '$.results[#-1].reason', data ->> '$.results[#-1].reason'
+             || iif(data ->> '$.results[#-1].reason' = 'daemon_restarted' AND NOT EXISTS (
+                 SELECT 1 FROM sessions AS child
+                 WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')
+                     OR (child.data ->> '$.interrupted.mid_turn' = 1
+                         AND child.data ->> '$.interrupted.continued' IS NOT 1))), '_left', '')
+             || iif(EXISTS (
+                 SELECT 1 FROM broker_delivery_owner_operations
+                 WHERE followup_target = child_id AND kind = 'held_followup' AND outcome = 'held'
+             ), '_unsent', ''))
          WHERE report = 1 AND accepted_by IS NULL AND data ->> '$.status' = 'stopped'
-           AND data ->> '$.results[#-1].reason' = 'daemon_restarted'
+           AND data ->> '$.results[#-1].reason' IN
+               ('daemon_restarted', 'daemon_restarted_again', 'daemon_restarted_waiting')
            AND data ->> '$.results[#-1].finished_at' > ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM sessions AS child
-               WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')
-                   OR (child.data ->> '$.interrupted.mid_turn' = 1
-                       AND child.data ->> '$.interrupted.continued' IS NOT 1)))",
+           AND NOT EXISTS (SELECT 1 FROM broker_delivery_generations AS later
+               WHERE later.child_id = cut.child_id AND later.generation > cut.generation)",
     )?
     .execute([since.as_millis()])?;
     Ok(())
