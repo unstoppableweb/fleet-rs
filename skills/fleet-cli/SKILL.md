@@ -379,7 +379,9 @@ Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
 Only the probe is available now. Its data is temporary. A store can reopen empty.
 Claude can also list `mcp__fleet__ext_probe__read` when a full-access session opens.
-Fleet refreshes the list before the next turn. Background work or active delegates can delay the restart.
+After a mode reduction, new lists omit the probe until a fresh process starts with full access.
+Fleet can continue an interrupted turn before it refreshes the list for the next ordinary turn.
+Background work or active delegates can delay the restart.
 A withdrawal blocks calls immediately, even if the name stays visible.
 
 - `fleet run ext` lists approved extension IDs. An empty list is a success.

@@ -806,7 +806,10 @@ pub(super) async fn prepare(
     live: &super::index::Live,
     caps: &Capabilities,
     admitted: Option<&super::env::Admitted>,
+    recovering: bool,
 ) -> Prepared {
+    #[cfg(not(all(feature = "ext-host", any(target_os = "linux", target_os = "macos"))))]
+    let _ = recovering;
     let service = &env.deps.plugins;
     let (id, target, harness) = {
         let row = live.row.lock();
@@ -997,6 +1000,24 @@ pub(super) async fn prepare(
                 || (mode == fleet_core::model::PermissionMode::FullAccess
                     && matches!(remote.is_external_root(root).await, Ok(false)))
             {
+                if recovering && managed.revisions == live.plugins.managed_at_open {
+                    let prior = listed.map(|key| with_probe(&set.fingerprint, key));
+                    if current.as_deref().unwrap_or_default()
+                        == prior.as_ref().unwrap_or(&set.fingerprint)
+                    {
+                        discard_change(change).await;
+                        notices.push(notice(
+                            Severity::Warning,
+                            "plugins_deferred",
+                            "Fleet will continue the interrupted turn with the current tool list. The list changes when Claude next restarts.",
+                        ));
+                        return Prepared::Skip {
+                            generation,
+                            mark_applied: false,
+                            notices,
+                        };
+                    }
+                }
                 restart = Some("Claude must restart to change extension tools");
             }
         } else if let Some(probe) = probe {
@@ -1256,7 +1277,7 @@ mod tests {
                 set,
                 restart,
                 ..
-            } = super::prepare(&kd.sessions.env, &live, &caps, None).await
+            } = super::prepare(&kd.sessions.env, &live, &caps, None, false).await
             else {
                 panic!("expected switch")
             };
@@ -1270,7 +1291,7 @@ mod tests {
         let added = added_root.expect("live-added root");
         assert!(is_store_root(&added) && added.join(".claude-plugin/plugin.json").is_file());
         pl.remove("ud-perf").await.unwrap();
-        drop(super::prepare(&kd.sessions.env, &live, &caps, None).await);
+        drop(super::prepare(&kd.sessions.env, &live, &caps, None, false).await);
         let gc = pl.gc_older_than(std::time::Duration::ZERO).await.unwrap();
         assert!(
             added.is_dir()

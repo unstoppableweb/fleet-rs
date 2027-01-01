@@ -12,8 +12,8 @@
 //!
 //! The model-visible history is read from the old thread's rollout (a JSONL
 //! file under `$CODEX_HOME/sessions`, read-only; fleet never writes there),
-//! exactly as Canopy's `readCodexRolloutSeedItems` does, with two additions
-//! found by looking at real 0.164 rollouts:
+//! exactly as Canopy's `readCodexRolloutSeedItems` does, with these
+//! additions found by looking at real rollouts:
 //!
 //! * Every rollout starts with the thread's **context prefix** as
 //!   `response_item`s (tool declarations, the base instructions, the
@@ -25,6 +25,10 @@
 //!   (`<skills_instructions>`, `<apps_instructions>`,
 //!   `<plugins_instructions>`) are dropped wherever they appear, for the same
 //!   reason.
+//! * Tool lists (`additional_tools`, `tool_search_output`) are dropped wherever
+//!   they appear: Codex writes them again later in a thread, and in the history
+//!   they declare the old thread's tools to the model. A `tool_search_call`
+//!   stays; Codex (read at 0.177.1) gives it an empty result.
 //!
 //! A `compacted` record replaces everything before it with its
 //! `replacement_history` (a legacy record with only a `message` becomes one
@@ -160,7 +164,8 @@ pub(crate) struct Seed {
 
 fn is_dropped(item: &Value) -> bool {
     let kind = item.get("type").and_then(Value::as_str);
-    if kind == Some("reasoning") {
+    // A tool list would declare the old thread's tools to the model.
+    if let Some("reasoning" | "additional_tools" | "tool_search_output") = kind {
         return true;
     }
     // A listing of skills/apps/plugins goes stale with the roots.

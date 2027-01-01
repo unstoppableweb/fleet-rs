@@ -12702,12 +12702,17 @@ one caller kind to one session ID, process identity and live generation.
 
 At open, the full-access Claude host lists `ext_probe__read` from the verified
 manifest only for a known local root. A pending copy gives no right to call.
+Each list checks the same process floor as a call. A lower floor hides the
+probe until Claude opens a fresh process with full access.
 Each call checks current rights. Withdrawal blocks calls immediately. Approval
 of the same pinned content with tool access restores a listed tool.
 Claude includes the listed approval's digest, grants and mode in the plugin
 fingerprint. A pending project copy has the same fingerprint when it becomes
 ready. Other sessions keep the original fingerprint. A change to the listed
-approval requires a restart before the next turn. Background work or a
+approval requires a restart before the next ordinary turn. If only the probe
+approval changes during restart recovery, Fleet continues the interrupted
+turn with the existing list. Fleet posts a notice only if it detects the
+change during turn preparation. Background work or a
 delegate pin on the root session defers its restart. A delegate does not
 get this pin for its own children. The running agent keeps the old list.
 After a restart, the panel can show “applies at the next turn” until it
@@ -13355,7 +13360,7 @@ compatible selection, not just whether it selected any plugin.
 | Harness | Mechanism | Verified |
 |---|---|---|
 | Claude Code | Launched with `--plugin-dir <link>` per enabled plugin in `plugins/live/<digest>/`. `reload_plugins` reads directories before acknowledging and cannot forget old paths. Fleet passes immutable roots for additions (`add_plugins`) and uses restart + `--resume` for replacements, removals and plugin MCP changes. A background reader never sees a proposed replacement through a launch link. | `crates/fleet-daemon/tests/integration/plugins.rs` and `crates/fleet-daemon/tests/live_plugins.rs` |
-| Codex | `selectedCapabilityRoots` + `features.plugins=true` on `thread/start` (roots are Codex-layout, MCP stripped; the user's own `~/.codex` plugins also load for these threads). `thread/resume` cannot change capabilities, so a changed selection is Canopy's **capability transition** at open: `thread/start` with the new roots, the old thread's model-visible history replayed with `thread/inject_items`, the new thread id becomes the session's native ref. The applied fingerprint lives in `NativeRef.extra`. | `crates/fleet-harness-codex/tests/live.rs` (roots + transition), `crates/fleet-daemon/tests/live_plugins.rs` |
+| Codex | `selectedCapabilityRoots` + `features.plugins=true` on `thread/start` (roots are Codex-layout, MCP stripped; the user's own `~/.codex` plugins also load for these threads). `thread/resume` cannot change capabilities, so a changed selection is Canopy's **capability transition** at open: `thread/start` with the new roots, the old thread's model-visible history replayed with `thread/inject_items` (without its context prefix, reasoning, tool lists and stale skill, app and plugin listings), the new thread id becomes the session's native ref. The applied fingerprint lives in `NativeRef.extra`. | `crates/fleet-harness-codex/tests/live.rs` (roots + transition), `crates/fleet-daemon/tests/live_plugins.rs` |
 | ACP | `_meta.claudeCode.options.plugins` on `session/new`/`session/load` for `claude-agent-acp` (`AcpAgentConfig::claude_code_plugins`); for `agy` (`AcpAgentConfig::agents_dir_plugins`) a read-only per-selection copy in `.agents/` passed as `additionalDirectories` on `session/new`/`load`/`resume` (§7, Antigravity preset). A change is a new `session/load` or `session/resume`. Other agents: `plugins_unsupported` warning. | mock agent; `agy` 1.5.13 lists the copied skills at `session/new` (live, phase 09) |
 
 Pins and GC: a session's `PluginLease` pins the effective roots it uses

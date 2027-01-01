@@ -4311,7 +4311,7 @@ impl Actor {
                 self.live.handle.confirms_settings(),
                 interactive_person,
             )?;
-            self.settle_plugins().await?;
+            self.settle_plugins(restart_continuation.is_some()).await?;
             self.settle_settings().await?;
             // After the reopen decisions: a reopen starts the current install.
             // A lookup that does not answer in time gives no warning on this send.
@@ -5634,7 +5634,7 @@ impl Actor {
     /// Brings the harness up to date with the stored plugin selection, right
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
     /// caller to park and resume the session before dispatch.
-    async fn settle_plugins(&mut self) -> Result<(), CallError> {
+    async fn settle_plugins(&mut self, recovering: bool) -> Result<(), CallError> {
         const MANAGED_RESTART: &str =
             "Restart the Claude session to apply this managed MCP selection.";
         if self.plugins_indeterminate {
@@ -5644,9 +5644,9 @@ impl Actor {
         if desired == self.live.plugins.evaluated.load(Ordering::Acquire) {
             return Ok(());
         }
+        let admitted = self.admitted.as_ref();
         let prepared =
-            super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
-                .await;
+            super::plugins::prepare(&self.env, &self.live, &self.caps, admitted, recovering).await;
         let (generation, change, set, notices, route_guards, restart) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
@@ -5660,6 +5660,13 @@ impl Actor {
                 notices,
             } => {
                 for notice in notices {
+                    if notice.code == "plugins_deferred" {
+                        let stored = self.emitter.retain_notice(self.env.store(), notice.clone());
+                        match stored.await {
+                            Ok(()) => continue,
+                            Err(error) => tracing::warn!(%error, "tool list warning not kept"),
+                        }
+                    }
                     self.emitter.emit(EventKind::Notice { notice });
                 }
                 if mark_applied {
