@@ -570,6 +570,8 @@ pub struct AppState {
     pub session: Option<SessionSlot>,
     /// The extension panel of the open session.
     pub panel: ext_panel::ExtPanel,
+    /// Of sessions that are not open: a press without an answer, or its notice.
+    left_panels: HashMap<SessionId, ext_panel::ExtPanel>,
     /// The usage windows each closed session dismissed a banner for, so that a
     /// banner stays dismissed when the session is opened again. Kept only for
     /// sessions with a dismissal; an entry goes when its window crosses again or
@@ -962,6 +964,7 @@ impl AppState {
             reveal: false,
             session: None,
             panel: ext_panel::ExtPanel::default(),
+            left_panels: HashMap::new(),
             usage_dismissed: HashMap::new(),
             closed_ends: HashMap::new(),
             focus_refused: HashMap::new(),
@@ -1091,6 +1094,10 @@ impl AppState {
                 Update::PanelGap => self.panel.gap(),
                 Update::Pressed(id, outcome) => {
                     panel_due |= self.panel.pressed(id, &outcome);
+                    self.left_panels.retain(|_, panel| {
+                        panel.pressed(id, &outcome);
+                        panel.unsettled()
+                    });
                     true
                 }
                 Update::Panel {
@@ -1711,10 +1718,11 @@ impl AppState {
             }
         }
         changed |= self.clear_stale_error();
-        // A session that opens reads its panel itself.
+        // A session that opens reads its panel itself. A new connection hid the
+        // list, and not each one opens the session or lists again.
         if self.sync_session(cx) {
             changed = true;
-        } else if panel_due {
+        } else if panel_due || relist_catalog {
             self.read_panel(cx);
         }
         changed |= self.sync_focus();
@@ -1847,10 +1855,10 @@ impl AppState {
         }
         if fresh || !matches!(state, ConnState::Connected(_)) {
             self.panel.gap();
-            if let Some(id) = self.panel.pressing {
-                self.panel
-                    .pressed(id, &fleet_protocol::response::ExtensionOutcome::Unknown);
-            }
+            self.panel.lose_press();
+            self.left_panels
+                .values_mut()
+                .for_each(ext_panel::ExtPanel::lose_press);
         }
         self.conn = state;
         self.sync_mcp_section();
@@ -1926,7 +1934,14 @@ impl AppState {
         }
         self.session_details = None;
         if want != have {
-            self.panel = ext_panel::ExtPanel::default();
+            let next = want.and_then(|id| self.left_panels.remove(&id));
+            let mut left = std::mem::replace(&mut self.panel, next.unwrap_or_default());
+            left.clear();
+            if let Some(id) = have
+                && left.unsettled()
+            {
+                self.left_panels.insert(id, left);
+            }
         }
         self.park_slot();
         self.session = want.map(|id| {

@@ -27,8 +27,6 @@ pub struct ExtPanel {
     pub loading_strip: Option<ExtensionOutcome>,
     /// The latest read failed, so `last` may be out of date.
     pub failed: bool,
-    /// The approval is gone and no read was sent since, so each answer is old.
-    revoked: bool,
     /// Of the newest selection seen. An older one can arrive after it.
     generation: u64,
     active: bool,
@@ -51,10 +49,9 @@ impl ExtPanel {
             Outcome::PanelChanged => Some(("The list changed.", "This press saved nothing.")),
             Outcome::Refused { .. } => {
                 self.clear();
-                self.revoked = true;
                 Some((
                     "Fleet did not save your change.",
-                    "This session no longer allows the checklist.",
+                    "Fleet refused the press.",
                 ))
             }
             Outcome::Unknown | Outcome::ReplyBusy | Outcome::NotReleased => Some((
@@ -63,8 +60,20 @@ impl ExtPanel {
             )),
             _ => Some(("Fleet did not save your change.", "Try again.")),
         };
-        self.refreshing = !self.revoked;
-        self.refreshing
+        self.refreshing = true;
+        true
+    }
+
+    /// Whether the person still waits for, or was not told, the end of a press.
+    pub(super) fn unsettled(&self) -> bool {
+        self.pressing.is_some() || self.notice.is_some()
+    }
+
+    /// The connection of a press is gone, and with it the answer.
+    pub(super) fn lose_press(&mut self) {
+        if let Some(id) = self.pressing {
+            self.pressed(id, &ExtensionOutcome::Unknown);
+        }
     }
 
     /// Takes the answer to a read of `tab`. Returns whether anything shown
@@ -80,7 +89,7 @@ impl ExtPanel {
         }
         match outcome {
             // The person selected another tab meanwhile.
-            _ if self.revoked || tab != self.tab.as_ref() => false,
+            _ if tab != self.tab.as_ref() => false,
             ExtensionOutcome::Refused { .. } => self.clear(),
             ExtensionOutcome::Panel { .. } => {
                 let last = Some(outcome);
@@ -109,7 +118,7 @@ impl ExtPanel {
     }
 
     /// Shows no panel. Returns whether anything changed.
-    fn clear(&mut self) -> bool {
+    pub(super) fn clear(&mut self) -> bool {
         let old = std::mem::take(self);
         self.generation = old.generation;
         self.active = old.active;
@@ -128,6 +137,10 @@ impl ExtPanel {
         {
             return due;
         }
+        // A take-back that this one replaced can still be on its way.
+        if info.generation > self.generation {
+            self.gap();
+        }
         self.after = None;
         self.generation = info.generation;
         self.active = info
@@ -136,7 +149,6 @@ impl ExtPanel {
             .is_some_and(|approval| approval.allows(ExtensionOperation::Panel));
         if !self.active {
             self.clear();
-            self.revoked = true;
         }
         self.active
     }
@@ -175,10 +187,9 @@ impl AppState {
             return;
         };
         if !daemon.panel {
-            self.panel = ExtPanel::default();
+            self.panel.clear();
             return;
         }
-        self.panel.revoked = false;
         let (session, tab) = (slot.id(), self.panel.tab.clone());
         self.panel.after = Some(RequestId::new());
         let after = self.panel.after;
@@ -204,7 +215,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use fleet_core::plugins::PluginSelection;
-    use fleet_protocol::{EventBody, response::ExtensionOutcome as Outcome};
+    use fleet_protocol::EventBody;
+    use fleet_protocol::response::{ExtensionOutcome as Outcome, PanelElement, PanelNode};
     use gpui::{AppContext as _, Entity, TestAppContext};
 
     use super::*;
@@ -279,7 +291,15 @@ mod tests {
         Outcome::Panel {
             tabs,
             tab: "a".into(),
-            nodes: Vec::new(),
+            nodes: vec![PanelNode {
+                id: 1,
+                parent: None,
+                key: None,
+                element: PanelElement::Button {
+                    label: "Done".into(),
+                    handle: 8,
+                },
+            }],
             version: version.into(),
         }
     }
@@ -374,17 +394,65 @@ mod tests {
     }
 
     #[gpui::test]
-    fn panel_press_refused_removes_the_strip_and_blocks_a_late_read(cx: &mut TestAppContext) {
-        let (page, id) = pending(cx);
-        let answer = page.replies(cx);
-        let refused = Outcome::Refused {
-            outside_input: false,
-        };
-        page.reads(cx, [Update::Pressed(id, refused)]);
-        page.reads(cx, [answer(page.2, None, list("late"))]);
-        page.1.read_with(cx, |state, _| {
-            assert!(!state.panel.open && state.panel.last.is_none());
-        });
+    fn panel_press_refused_removes_the_strip_and_reads_once(cx: &mut TestAppContext) {
+        for newer in [false, true] {
+            let (page, id) = pending(cx);
+            let refused = || Outcome::Refused {
+                outside_input: false,
+            };
+            if newer {
+                assert_eq!(page.reads(cx, [selection(page.2, 2, true)]), 1);
+            }
+            let late = page.replies(cx)(page.2, None, list("late"));
+            let pressed = Update::Pressed(id, refused());
+            assert_eq!(page.reads(cx, [pressed]), 1, "newer approval: {newer}");
+            page.reads(cx, [late]);
+            page.1.read_with(cx, |state, _| {
+                assert!(!state.panel.open && state.panel.last.is_none());
+            });
+            let read = page.replies(cx)(page.2, None, refused());
+            assert_eq!(page.reads(cx, [read]), 0, "no loop");
+            let told = page.1.read_with(cx, |app, _| app.panel.notice.is_some());
+            assert!(told);
+        }
+    }
+
+    #[gpui::test]
+    fn panel_press_result_stays_with_its_session(cx: &mut TestAppContext) {
+        for lost in [false, true] {
+            let (page, id) = pending(cx);
+            let other = page.1.read_with(cx, |state, _| {
+                let mut rows = state.model.sessions();
+                rows.find(|row| row.id != page.2).unwrap().id
+            });
+            let go = |cx: &mut TestAppContext, session| {
+                page.1.update(cx, |state, cx| {
+                    state.select_session(session);
+                    assert!(state.sync_session(cx));
+                    let panel = &state.panel;
+                    assert!(panel.last.is_none(), "a list never comes back unread");
+                    (panel.pressing, panel.notice.is_some())
+                })
+            };
+            assert_eq!(go(cx, other), (None, false));
+            assert_eq!(go(cx, page.2), (Some(id), false));
+            go(cx, other);
+            if lost {
+                page.reads(cx, [connected(false, 1)]);
+            } else {
+                page.reads(cx, [Update::Pressed(id, Outcome::PanelChanged)]);
+            }
+            page.1
+                .read_with(cx, |app, _| assert!(app.panel.notice.is_none()));
+            assert_eq!(go(cx, page.2), (None, true), "lost: {lost}");
+            page.reads(cx, [connected(false, 2)]);
+            page.1.update(cx, |state, _| {
+                assert!(state.panel.notice.take().is_some());
+            });
+            go(cx, other);
+            page.1
+                .read_with(cx, |app, _| assert!(app.left_panels.is_empty()));
+        }
     }
 
     #[gpui::test]
@@ -458,13 +526,17 @@ mod tests {
         let answer = page.replies(cx);
         page.reads(cx, [answer(id, None, list("2")), selection(id, 2, false)]);
         assert_eq!(shown(cx), (false, true, false), "approved again");
+        page.reads(cx, [selection(id, 5, true), selection(id, 4, false)]);
+        let failed = page.replies(cx)(id, None, Outcome::Unavailable);
+        page.reads(cx, [failed]);
+        assert_eq!(shown(cx), (false, false, true), "a late older take-back");
         let listing = || Update::Model(Box::new(model(&page.3)));
         let other = selection(SessionId::new(), 9, false);
         assert_eq!(page.reads(cx, [listing(), other]), 1);
         assert_eq!(page.reads(cx, [listing(), selection(id, 2, false)]), 1);
-        assert_eq!(page.reads(cx, [listing(), selection(id, 4, false)]), 0);
+        assert_eq!(page.reads(cx, [listing(), selection(id, 6, false)]), 0);
         for case in ["full", "replace", "overflow", "switch", "gap"] {
-            page.reads(cx, [selection(id, 5, true)]);
+            page.reads(cx, [selection(id, 7, true)]);
             let old = page.replies(cx)(id, None, list("old"));
             page.1.update(cx, |state, cx| {
                 state.panel.last = Some(list("shown"));
@@ -494,7 +566,10 @@ mod tests {
         assert_eq!(page.reads(cx, [Update::PanelGap, listing()]), 1);
         assert_eq!(shown(cx), (true, false, false));
         page.1.read_with(cx, |app, _| {
-            assert_eq!(app.panel.loading_strip, Some(list("shown")));
+            let Some(Outcome::Panel { tabs, nodes, .. }) = &app.panel.loading_strip else {
+                panic!("the tabs stay")
+            };
+            assert!(tabs.len() == 1 && nodes.is_empty());
         });
         let fresh = page.replies(cx);
         page.reads(cx, [fresh(id, Some("a"), list("new"))]);

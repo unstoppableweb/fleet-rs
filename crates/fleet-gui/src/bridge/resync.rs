@@ -14,6 +14,8 @@
 //!
 //! [`Model`]: crate::model::Model
 
+use fleet_protocol::EventBody;
+
 use super::Update;
 
 /// What to do when a re-list task finishes.
@@ -60,22 +62,31 @@ impl Resync {
     }
 
     /// If a re-list is running, takes `batch` into the held events and returns
-    /// `true`; otherwise leaves it for the caller to deliver. When too many
-    /// events pile up they are dropped and the run is repeated.
+    /// `true`; otherwise leaves in it what the caller must deliver now. When
+    /// too many events pile up they are dropped and the run is repeated. A lost
+    /// or held change of an approval cannot wait: the list goes at once.
     pub(super) fn hold(&mut self, batch: &mut Vec<Update>) -> bool {
         if !self.running {
             return false;
         }
-        if self.held.len() + batch.len() > self.cap {
+        let full = self.held.len() + batch.len() > self.cap;
+        let gap = full
+            || batch.iter().any(|update| {
+                matches!(
+                    update,
+                    Update::PanelGap | Update::Event(EventBody::SessionPlugins(_))
+                )
+            });
+        if full {
             self.held.clear();
             batch.clear();
             self.again = true;
-            batch.push(Update::PanelGap);
-            false
-        } else {
-            self.held.append(batch);
-            true
         }
+        self.held.append(batch);
+        if gap {
+            batch.push(Update::PanelGap);
+        }
+        !gap
     }
 
     /// The running re-list finished.
