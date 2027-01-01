@@ -34,11 +34,20 @@ fn extension_refusal_is_compatible_in_both_directions() {
         let old = Frame::encode_message(codec, &Legacy::Refused).unwrap();
         let generic = old.decode_message::<ExtensionOutcome>().unwrap();
         assert_eq!(
+            generic.error_note(),
+            Some((4, "Extension tool call refused."))
+        );
+        assert_eq!(
             serde_json::to_value(generic).unwrap(),
             json!({"kind":"refused"})
         );
         let flagged = json!({"kind":"refused","outside_input":true});
         let explained: ExtensionOutcome = serde_json::from_value(flagged.clone()).unwrap();
+        assert!(
+            explained
+                .error_note()
+                .is_some_and(|(code, text)| code == 4 && text.contains("outside input"))
+        );
         let new = Frame::encode_message(codec, &explained).unwrap();
         let Legacy::Refused = new.decode_message().unwrap();
         assert_eq!(new.decode_message::<serde_json::Value>().unwrap(), flagged);

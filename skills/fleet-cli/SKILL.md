@@ -378,6 +378,8 @@ Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
 Only the probe is available now. Its data is temporary. A store can reopen empty.
+Claude can also list `mcp__fleet__ext_probe__read` when a full-access session opens.
+The list changes on reopen. A withdrawal blocks calls immediately, even if the name stays visible.
 
 - `fleet run ext` lists approved extension IDs. An empty list is a success.
 - `fleet run ext probe` lists tool names, descriptions and input schemas.
@@ -2190,7 +2192,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
 
 ## Delegation (agents starting agents)
 
-Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
+The daemon supplies eleven base tools for sessions with a Fleet tool grant (`fleet_delegate`,
 `fleet_delegate_output`, `fleet_delegates`, `fleet_delegate_message`,
 `fleet_delegate_stop`, `fleet_send_message`, `fleet_sessions`, `fleet_get_base_branch`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`

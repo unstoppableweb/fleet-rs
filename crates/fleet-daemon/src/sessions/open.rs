@@ -693,6 +693,29 @@ async fn open_session_inner(
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
     let credential_generation = credential_guard.generation;
     admitted.attach(credential_guard);
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    let grant = {
+        let mut grant = grant;
+        if plugins.probe_enabled
+            && session.permission_mode == fleet_core::model::PermissionMode::FullAccess
+            && let Some(tools) = &mut grant.tools
+            && matches!(
+                env.deps
+                    .canopy
+                    .remote_control()
+                    .is_external_root(session.root)
+                    .await,
+                Ok(false)
+            )
+            && let Some(host) = env
+                .deps
+                .extension_host(session.id, credential_generation, &tools.host)
+                .await
+        {
+            tools.host = host;
+        }
+        grant
+    };
     // Every harness but Claude may share one process between sessions.
     let process_bindings = ProcessBindings::new(
         Arc::clone(&env.deps.credentials),

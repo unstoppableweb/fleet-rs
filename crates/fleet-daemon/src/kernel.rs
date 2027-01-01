@@ -144,6 +144,8 @@ impl fmt::Debug for DriverRegistry {
 /// Shared dependencies handed to every service. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct Deps {
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) extension_kernel: Arc<OnceLock<std::sync::Weak<Kernel>>>,
     /// On-disk layout.
     pub paths: Arc<Paths>,
     /// Kernel configuration.
@@ -1614,6 +1616,8 @@ impl Kernel {
         );
         let credentials = crate::credentials::Credentials::from_env(&paths.home);
         let deps = Deps {
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            extension_kernel: Arc::default(),
             credentials,
             remote_secret: Arc::new(fleet_protocol::handshake::RemoteSecret::generate()),
             paths: Arc::new(paths),
@@ -1760,7 +1764,7 @@ impl Kernel {
         let attachments = sessions.attachment_store().clone();
         start_sweeps(&attachments, &deps.store, deps.shutdown.clone());
         let build_id = deps.config.build_id.clone();
-        Ok(Arc::new(Self {
+        let kernel = Arc::new(Self {
             deps,
             projects,
             worktrees,
@@ -1791,7 +1795,10 @@ impl Kernel {
                 started_at,
                 build: Some(build_id.into()),
             },
-        }))
+        });
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        let _ = kernel.deps.extension_kernel.set(Arc::downgrade(&kernel));
+        Ok(kernel)
     }
 
     /// Daemon identity.

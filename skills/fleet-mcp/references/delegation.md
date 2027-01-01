@@ -1,11 +1,15 @@
 # Delegation and session tools
 
-The daemon injects eleven tools into every session it runs (when `[daemon] delegation`
+The daemon injects eleven base tools into every session it runs (when `[daemon] delegation`
 is on, the default). Agents use them to delegate work, read results, exchange messages,
 and read token usage. Management MCP exposes separate tools. Some names occur on both
 surfaces, including `fleet_sessions` and `fleet_session_usage`.
 Claude shows session tools as `mcp__fleet__fleet_delegate` and so on.
 Use the bare name in the tool call.
+
+With `ext-host`, a full-access Claude session can also list `mcp__fleet__ext_probe__read` at open.
+Call `ext_probe__read` with `{}` to read zero. Fleet checks approval on each call.
+A pending or withdrawn approval does not permit a call. Do not repeat a call that may have run.
 
 The connection supplies the caller's identity. Delegation actions affect only the
 caller's delegates and descendants. Discovery, peer messages and usage reads use
