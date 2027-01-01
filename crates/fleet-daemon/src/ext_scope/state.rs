@@ -1,4 +1,5 @@
 use super::{Arc, CallerCheck, Instant, Ordering, Value, Worker, WorkerError, json, timeout_at};
+use data_encoding::HEXLOWER;
 use fleet_protocol::extension::{EXCHANGE_LIMIT, MAX_STATE};
 use fleet_store::{
     StoreError, WriteCmd,
@@ -55,11 +56,21 @@ pub(super) async fn edit(
         }
         result
     };
-    let (reply, data) = transfer.await?;
+    let (mut reply, data) = transfer.await?;
     #[cfg(test)]
     super::tests::AFTER_REPLY.pause(target.id).await;
     if Instant::now() >= deadline {
         return Err(WorkerError::StateNotSaved);
+    }
+    if target.binding.is_none() {
+        reply["version"] = match old {
+            None => "new".into(),
+            Some(row) => {
+                let mark = row.id.ok_or(WorkerError::StateUnreadable)?;
+                format!("{}:{}", HEXLOWER.encode(&mark), row.revision).into()
+            }
+        };
+        return Ok(reply);
     }
     let Some(data) = data else {
         return Ok(reply);
@@ -135,7 +146,8 @@ async fn exchange(
     }
     let reply = worker.guarded(request, Some(caller)).await?;
     let tool = &reply["output"]["tool"];
-    let data = if tool["Ok"].is_string()
+    let data = if caller.target.binding.is_some()
+        && tool["Ok"].is_string()
         && tool.as_object().is_some_and(|object| object.len() == 1)
         && reply["output"]
             .as_object()

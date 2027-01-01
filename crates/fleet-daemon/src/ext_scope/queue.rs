@@ -82,13 +82,13 @@ pub(crate) struct Queue {
 
 #[derive(Debug, Default)]
 struct Usage {
-    waiting: Vec<(CompactString, SessionId)>,
+    waiting: Vec<(CompactString, SessionId, bool)>,
     bytes: usize,
 }
 
 pub(super) struct Charge {
     queue: Arc<Queue>,
-    place: Option<(CompactString, SessionId)>,
+    place: Option<(CompactString, SessionId, bool)>,
     bytes: usize,
 }
 
@@ -169,9 +169,21 @@ impl Queue {
     }
 
     pub(super) fn reserve(self: &Arc<Self>, id: &str, session: SessionId) -> ServiceResult<Charge> {
+        self.reserve_for(id, session, false)
+    }
+
+    pub(super) fn reserve_for(
+        self: &Arc<Self>,
+        id: &str,
+        session: SessionId,
+        panel: bool,
+    ) -> ServiceResult<Charge> {
         let bytes = MAX_COMPONENT + MAX_FRAME;
-        let place = (CompactString::from(id), session);
+        let place = (CompactString::from(id), session, panel);
         let mut usage = self.usage.lock();
+        if panel && usage.waiting.contains(&place) {
+            return Err(busy());
+        }
         if usage.waiting.iter().filter(|held| **held == place).count() >= 2 {
             return Err(ServiceError::new(
                 ErrorCode::ResourceExhausted,

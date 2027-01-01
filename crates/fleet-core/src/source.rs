@@ -185,7 +185,7 @@ pub fn clean_label_with_limit(raw: &str, limit: usize) -> CompactString {
 /// The Unicode bidi marks, embeddings, overrides and isolates: characters
 /// that are neither control characters nor whitespace but can reorder the
 /// text around a label.
-const fn is_hidden_format(c: char) -> bool {
+pub const fn is_hidden_format(c: char) -> bool {
     matches!(
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' // bidi marks

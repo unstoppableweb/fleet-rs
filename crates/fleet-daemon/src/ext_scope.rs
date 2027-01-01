@@ -21,6 +21,7 @@ use crate::ctx::{Caller, Evidence, ProcessIdentity, RequestCtx};
 use crate::ext_worker::{Attempt, End, ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
+mod panel;
 mod queue;
 mod run;
 mod state;
@@ -37,7 +38,7 @@ const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7c
 struct Target {
     id: SessionId,
     deadline: Instant,
-    binding: Binding,
+    binding: Option<Binding>,
     explain: bool,
 }
 
@@ -68,7 +69,9 @@ impl Target {
         marked: bool,
         action: impl FnOnce(bool) -> Option<T>,
     ) -> Result<Option<ServiceResult<T>>, ToolBusy> {
-        let bound = self.binding;
+        let Some(bound) = self.binding else {
+            return Ok(Some(Err(refused())));
+        };
         let peer = match &ctx.caller {
             Caller::Person
                 if bound.origin == Origin::Person && ctx.tool_credential_generation.is_none() =>
@@ -144,8 +147,7 @@ struct Admission {
     target: Target,
     scope: Arc<Scope>,
     component: Bytes,
-    tool: String,
-    arguments: String,
+    operation: Value,
     charge: queue::Charge,
 }
 
@@ -165,6 +167,7 @@ impl std::ops::Deref for Scope {
 
 #[derive(Default)]
 pub(crate) struct ReleaseGate {
+    panel: Option<[Arc<std::sync::atomic::AtomicBool>; 2]>,
     gate: Mutex<()>,
     released: Notify,
     retired: CancellationToken,
@@ -315,25 +318,26 @@ impl Kernel {
             id,
             deadline,
             explain: false,
-            binding: Binding {
+            binding: Some(Binding {
                 root,
                 process,
                 generation,
                 origin,
                 selection: discovery.then_some(selection),
-            },
+            }),
         })
     }
 
     async fn extension_authority(&self, ctx: &RequestCtx, target: Target) -> ServiceResult<u64> {
+        let binding = target.binding.ok_or_else(refused)?;
         for _ in 0..=crate::credentials::AUTHORITY_RECHECKS {
             let epoch = self.deps.credentials.authority_generation();
-            let authority = match target.binding.origin {
+            let authority = match binding.origin {
                 Origin::Cli => self.reach.authority(&ctx.caller).await,
                 Origin::Person | Origin::Native => self.reach.session_authority(target.id).await,
             };
             if authority.tree != [target.id]
-                || authority.process != Some(target.binding.process)
+                || authority.process != Some(binding.process)
                 || authority.floor != Some(PermissionMode::FullAccess)
             {
                 return Err(refused());
@@ -395,7 +399,8 @@ impl Kernel {
             .filter(|approval| {
                 approval.id == extension && approval.allows(ExtensionOperation::Tool)
             });
-        let mut origin = Self::root_check(self.remote_control(), target.binding.root);
+        let binding = target.binding.ok_or_else(refused)?;
+        let mut origin = Self::root_check(self.remote_control(), binding.root);
         let mut budget = root_budget(target);
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
@@ -427,7 +432,7 @@ impl Kernel {
         let plugin = crate::plugins::plugin_ref(&entry)?;
         let scope = self
             .sessions
-            .extension_scope(id, target.binding.generation, approval, activation)
+            .extension_scope(id, binding.generation, approval, activation)
             .ok_or_else(refused)?;
         Ok(Some((plugin, scope)))
     }
@@ -521,8 +526,7 @@ impl Kernel {
                 target,
                 scope: Arc::clone(scope),
                 component,
-                tool: requested,
-                arguments,
+                operation: json!({"op":"call-tool", "name":requested, "arguments_json":arguments}),
                 charge,
             };
             Some((Package::Call(Box::new(call)), approved))
@@ -534,7 +538,7 @@ impl Kernel {
         tests::BEFORE_RECHECK.pause(owner).await;
         let (plugin, scope) = tokio::select! {
             biased;
-            () = approved.1.retired.cancelled(), if target.binding.selection.is_some() => return Err(refused()),
+            () = approved.1.retired.cancelled(), if target.binding.and_then(|binding| binding.selection).is_some() => return Err(refused()),
             result = self.approved_extension(ctx, target, extension, epoch, None) => result?,
         };
         if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
@@ -595,13 +599,27 @@ impl CallerCheck<'_> {
         let denied = WorkerError::Denied {
             may_have_run: false,
         };
+        let Some(binding) = self.target.binding else {
+            let flags = self.scope.panel.as_ref().ok_or(denied.clone())?;
+            let lock = self.kernel.deps.plugins.selection_lock();
+            return std::future::poll_fn(|cx| {
+                let _guard = lock.try_lock().map_err(|_| WorkerError::Busy)?;
+                if flags.iter().any(|flag| flag.load(Ordering::Acquire))
+                    || ctx.cancel.is_cancelled()
+                {
+                    return Poll::Ready(Err(denied.clone()));
+                }
+                action(cx).map(Ok)
+            })
+            .await;
+        };
         let epoch = match self.kernel.extension_authority(ctx, self.target).await {
             Ok(epoch) => Some(epoch),
             Err(error) if error.code == ErrorCode::ResourceExhausted => None,
             Err(_) => return Err(denied),
         };
         let mut retry = ToolRetry::default();
-        let mut origin = Kernel::root_check(self.kernel.remote_control(), self.target.binding.root);
+        let mut origin = Kernel::root_check(self.kernel.remote_control(), binding.root);
         let mut budget = root_budget(self.target);
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
@@ -886,10 +904,9 @@ impl Dispatch {
         job: Job,
     ) -> Result<Value, WorkerError> {
         let call = job.call;
-        let key =
-            json!({"session": call.target.binding.generation, "activation": call.scope.activation});
-        let request = json!({"op": "invoke", "scope": key,
-            "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
+        let generation = call.target.binding.map_or(0, |bound| bound.generation);
+        let key = json!({"session": generation, "activation": call.scope.activation});
+        let request = json!({"op": "invoke", "scope": key, "operation": call.operation});
         let frame = json!({"id": u64::MAX, "request": request});
         if frame.to_string().len() >= fleet_protocol::extension::MAX_FRAME {
             return Err(WorkerError::InvalidInput);

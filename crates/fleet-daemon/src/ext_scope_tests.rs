@@ -226,6 +226,12 @@ impl Fixture {
             name = 'add'
             description = 'Add a note.'
             input_schema = {type='object'}
+            [[tabs]]
+            id = 'main'
+            title = 'List'
+            [[tabs]]
+            id = 'other'
+            title = 'Other'
         ";
         fs::write(path.join("fleet-extension.toml"), manifest).unwrap();
         kernel
@@ -578,13 +584,13 @@ async fn an_approved_session_is_admitted_once() {
     let before = rig.record().await;
     let admission = rig.call(&rig.ctx()).await.unwrap();
     assert_eq!(
-        Some(admission.target.binding.generation),
+        Some(admission.target.binding.unwrap().generation),
         rig.ctx().tool_credential_generation
     );
     assert_ne!(admission.scope.activation, 0);
     assert_eq!(admission.component, COMPONENT.as_slice());
-    assert_eq!(admission.tool, "add");
-    assert_eq!(admission.arguments, "{}");
+    assert_eq!(admission.operation["name"], "add");
+    assert_eq!(admission.operation["arguments_json"], "{}");
     assert_eq!(rig.record().await, before);
     rig.kernel.shutdown().await;
 }
@@ -954,6 +960,74 @@ impl Calls {
 
 async fn approved() -> Fixture {
     Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await
+}
+
+pub(super) const PANEL_ROOT: &str =
+    "09623e62bab6356ce41c37be1e970bbc4e59f3eb3026d5f59026134d2d137c02";
+
+fn panel() -> ExtensionAction {
+    ExtensionAction::Panel {
+        extension: "checklist".into(),
+        tab: None,
+    }
+}
+
+#[tokio::test]
+async fn panel_reads_an_approved_parked_session() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::Ask, true).await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    rig.kernel.sessions.park(rig.id).await.unwrap();
+    rig.kernel
+        .queue()
+        .workers
+        .set(crate::ext_worker::tests::built())
+        .unwrap();
+    let reply = json!(rig.run(&person(), panel()).await);
+    assert_eq!(reply["kind"], "panel");
+    assert_eq!(reply["tab"], "main");
+    assert_eq!(reply["tabs"][1], json!({"id":"other","title":"Other"}));
+    assert_eq!(reply["nodes"][1]["element"]["Text"], "0");
+    assert_eq!(reply["nodes"][2]["element"]["Button"]["handle"], 7);
+    let select = |tab: &str| ExtensionAction::Panel {
+        extension: "checklist".into(),
+        tab: Some(tab.into()),
+    };
+    let second = json!(rig.run(&person(), select("other")).await);
+    assert_eq!(second["tab"], "other");
+    assert_eq!(second["version"], reply["version"]);
+    assert_eq!(
+        rig.run(&person(), select("missing")).await,
+        ExtensionOutcome::InvalidPanel
+    );
+    let id = rig.id;
+    let db = &rig.kernel.deps.store;
+    assert!(
+        db.read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.write(WriteCmd::SaveExtensionState(
+        id,
+        "checklist".into(),
+        fleet_store::plugins::ExtensionState {
+            data: vec![b'9'],
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let next = json!(rig.run(&person(), panel()).await);
+    assert_ne!(reply["version"], next["version"]);
+    assert_eq!(next["nodes"][1]["element"]["Text"], "9");
+    rig.kernel
+        .sessions
+        .update(id, None, Some(true), None)
+        .await
+        .unwrap();
+    assert_eq!(rig.run(&person(), panel()).await, REFUSED);
+    rig.kernel.shutdown().await;
 }
 
 async fn saved_edit(calls: &Calls, rig: &Fixture, arguments: Value) -> Result<Value, WorkerError> {
@@ -1558,6 +1632,11 @@ async fn saved_lists_do_not_overwrite_an_incompatible_version() {
     .unwrap();
     let result = saved_edit(&calls, &rig, json!({})).await;
     assert_eq!(result, Err(WorkerError::StateUnreadable));
+    rig.kernel.queue().workers.set(calls.workers).unwrap();
+    assert_eq!(
+        rig.run(&person(), panel()).await,
+        ExtensionOutcome::StateUnreadable
+    );
     assert_eq!(
         json!(run::failure(&result.unwrap_err())),
         json!({"kind":"state_unreadable"})
@@ -4770,7 +4849,7 @@ async fn a_second_binding_blocks_both_callers_before_start() {
     let chosen = rig.selected(&person, Some(rig.id)).await.unwrap();
     let own = rig.call(&agent).await.unwrap();
     let _binding = rig.kernel.deps.credentials.register_process(
-        own.target.binding.process,
+        own.target.binding.unwrap().process,
         SessionId::new(),
         PermissionMode::FullAccess,
     );

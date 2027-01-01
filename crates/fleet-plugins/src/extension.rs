@@ -71,7 +71,7 @@ struct Manifest {
     #[serde(default)]
     tools: Vec<Tool>,
     #[serde(default)]
-    tabs: Vec<Tab>,
+    tabs: Vec<fleet_core::plugins::PanelTab>,
     #[serde(default)]
     grants: Vec<String>,
 }
@@ -96,12 +96,14 @@ impl std::fmt::Debug for ExtensionTool {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tab {
-    id: String,
-    #[serde(rename = "title")]
-    _title: String,
+pub(crate) fn panel(
+    files: &FileMap,
+    name: &str,
+    grants: &[String],
+) -> Option<Vec<fleet_core::plugins::PanelTab>> {
+    let manifest = parse_extension(files, name).ok()??;
+    (manifest.grants == grants && grants.iter().any(|grant| grant == "ui.session_panel"))
+        .then_some(manifest.tabs)
 }
 
 pub(crate) fn is_extension_file(name: &str) -> bool {

@@ -318,6 +318,8 @@ pub struct PluginService {
     pub(crate) waiting_for_catalog: tokio::sync::Notify,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    panel_reads: Mutex<HashMap<SessionId, Weak<std::sync::atomic::AtomicBool>>>,
     approval_lists: Mutex<Vec<ApprovalList>>,
     sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     /// Where catalog and project-default changes are announced.
@@ -368,6 +370,8 @@ impl PluginService {
             #[cfg(test)]
             waiting_for_catalog: tokio::sync::Notify::new(),
             selection_lock: Arc::new(AsyncMutex::new(())),
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            panel_reads: Mutex::default(),
             approval_lists: Mutex::default(),
             sessions: OnceLock::new(),
             catalogs,
@@ -420,7 +424,29 @@ impl PluginService {
         let _ = self.sessions.set(sessions);
     }
 
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) async fn watch_panel(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
+        let _guard = self.selection_lock.lock().await;
+        let mut reads = self.panel_reads.lock();
+        if reads.len() == reads.capacity() {
+            reads.retain(|_, flag| flag.strong_count() > 0);
+        }
+        let flag = reads.entry(id).or_default();
+        let current = flag.upgrade().unwrap_or_default();
+        *flag = Arc::downgrade(&current);
+        current
+    }
+
     pub(crate) fn selection_changing(&self, id: SessionId, selection: &PluginSelection) {
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if let Some(flag) = self
+            .panel_reads
+            .lock()
+            .remove(&id)
+            .and_then(|flag| flag.upgrade())
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
             sessions.selection_changing(id, selection);
         }
