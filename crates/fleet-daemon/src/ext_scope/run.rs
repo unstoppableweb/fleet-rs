@@ -20,6 +20,7 @@ impl Kernel {
     ) -> (Outcome, Audit) {
         let (phase, fallback) = match request.action {
             Action::List => ("list", Outcome::Unavailable),
+            Action::Panel { .. } => ("panel", Outcome::Unavailable),
             Action::Tools { .. } => ("tools", Outcome::Unavailable),
             Action::Call { .. } => ("call", Outcome::Unknown),
         };
@@ -54,6 +55,7 @@ impl Kernel {
         let list = matches!(request.action, Action::List);
         let (name, tool, args) = match request.action {
             Action::List => ("probe".into(), None, json!({})),
+            Action::Panel { .. } => return REFUSED,
             Action::Tools { extension } => (extension, None, json!({})),
             Action::Call {
                 extension,

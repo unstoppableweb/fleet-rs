@@ -399,6 +399,11 @@ pub struct RunExtension {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExtensionAction {
     List,
+    Panel {
+        extension: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+    },
     Tools {
         extension: String,
     },

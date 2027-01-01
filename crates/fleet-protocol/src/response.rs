@@ -153,8 +153,39 @@ impl std::fmt::Debug for ExtensionTool {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[expect(missing_debug_implementations, reason = "panel data is private")]
+pub struct PanelNode {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub key: Option<String>,
+    pub element: PanelElement,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[expect(missing_debug_implementations, reason = "panel data is private")]
+pub enum PanelElement {
+    Box(PanelDirection),
+    Text(String),
+    Button { label: String, handle: u32 },
+    List,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PanelDirection {
+    Row,
+    Column,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExtensionOutcome {
+    Panel {
+        tabs: Vec<fleet_core::plugins::PanelTab>,
+        tab: String,
+        nodes: Vec<PanelNode>,
+        version: String,
+    },
+    InvalidPanel,
     StateUnreadable,
     StateNotSaved,
     StateTooLarge,
@@ -194,7 +225,11 @@ impl ExtensionOutcome {
 
     pub fn error_note(&self) -> Option<(u8, &'static str)> {
         Some(match self {
-            Self::Result { .. } | Self::Extensions { .. } | Self::Tools { .. } => return None,
+            Self::Panel { .. }
+            | Self::Result { .. }
+            | Self::Extensions { .. }
+            | Self::Tools { .. } => return None,
+            Self::InvalidPanel => (3, "Fleet cannot show this panel."),
             Self::StateUnreadable => (3, "Fleet cannot read the saved list. The tool did not run."),
             Self::StateNotSaved => (1, "Fleet did not save the change. Try again."),
             Self::StateTooLarge => (

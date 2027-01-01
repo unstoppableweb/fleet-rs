@@ -183,6 +183,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         R::RunExtension(request) => match request.action {
             ExtensionAction::List | ExtensionAction::Tools { .. } => Authority::Read,
             ExtensionAction::Call { .. } => Authority::Change,
+            ExtensionAction::Panel { .. } => Authority::Person(PersonOnly::Code),
         },
         R::StartMcpSignIn { .. }
         | R::WaitMcpSignIn { .. }
@@ -572,6 +573,7 @@ fn refusal(method: &str, why: PersonOnly, caller: &Caller) -> String {
         }
         PersonOnly::AccountAccess => "hands out access to the person's account",
         PersonOnly::Routing => "changes credentials or where model traffic goes",
+        PersonOnly::Code if method == "run_extension" => "reads a session panel",
         PersonOnly::Code => "changes code or settings that load into the person's sessions",
         PersonOnly::Lifecycle if method == "discard_staged_uploads" => {
             "removes unsent staged uploads"

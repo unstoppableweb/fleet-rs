@@ -1351,6 +1351,17 @@ impl Client {
 
     fn check_request(&self, body: &RequestBody) -> Result<()> {
         let method = body.method();
+        if let RequestBody::RunExtension(request) = body
+            && matches!(
+                request.action,
+                fleet_protocol::request::ExtensionAction::Panel { .. }
+            )
+            && !self.manifest().has_feature(feature::EXTENSION_PANEL)
+        {
+            return Err(ClientError::Unsupported {
+                method: feature::EXTENSION_PANEL,
+            });
+        }
         if let RequestBody::CreateSession(params)
         | RequestBody::CreateSessionWithTurn(params)
         | RequestBody::CreateSessionWithTurnAndSubscribe(params) = body

@@ -94,6 +94,7 @@ fn run_extension_frames_hide_payloads() {
     for action in [
         json!({"kind":"list"}),
         json!({"kind":"tools","extension":"private-id"}),
+        json!({"kind":"panel","extension":"private-id","tab":"private-tab"}),
         json!({"kind":"call","extension":"private-id","tool":"private-name","arguments":{"data":"private-value"}}),
     ] {
         let raw = json!({"type":"request","data":{"id":7,"body":{"method":"run_extension",
@@ -105,6 +106,9 @@ fn run_extension_frames_hide_payloads() {
     }
     for outcome in [
         json!({"kind":"extensions","extensions":["private-id"],"temporary":true}),
+        json!({"kind":"panel","version":"private-version","tab":"main",
+            "tabs":[{"id":"main","title":"private-title"}],
+            "nodes":[{"id":1,"parent":null,"key":null,"element":{"Text":"private-text"}}]}),
         json!({"kind":"tools","tools":[{"name":"private-name","description":"private-text","input_schema":{"type":"object"}}],"temporary":true}),
         json!({"kind":"result","text":"private-result","is_error":true,"temporary":true}),
         json!({"kind":"invalid_input"}),
