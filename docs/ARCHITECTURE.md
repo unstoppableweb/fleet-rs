@@ -2005,13 +2005,20 @@ daemon restart without a persisted counter or deleted-child records.
     and as unknown for the queued mail. The store has a report of a delegate as given from the
     start on, also when the agent refuses the start, early or late. Fleet does not give it again.
     The chat gets one notice, and the agent one line, which starts one turn at most. The agent of
-    a delegate gets no line in its run, which ends as failed, or as stopped after an interrupt. For an ACP
-    agent only a refusal counts here: without one, there is no proof of a loss.
+    a delegate gets no line in its run, which ends as failed, or as stopped after an interrupt.
+    The same notice and line come when the start call itself fails after the store took the input
+    (`tell_unheard`): the program of the agent ends while Fleet hands over the turn, or the
+    call has no clear answer. If the agent showed the turn before the call failed, it has the report,
+    and there is no notice. A yes that comes in the same moment as the limit of the call
+    (`CALL_TIMEOUT`) can still run the turn beside the notice. Two losses have no word: the program
+    ends after its yes and before it read the input (Claude and ACP give no proof there), and an ACP
+    agent ends in the turn without a refusal. For an ACP agent only a refusal counts after its yes.
     A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
     or in front of another text. After a refusal it starts one turn more, if it may start one.
-    Then it waits for the next turn that takes reports. After an end without a proof it only
-    waits. Its first words then say that the agent may have read it, and for an ACP agent always:
-    an error without output is no proof that it did not read. A line about a lost message only
+    Then it waits for the next turn that takes reports. After an end without a proof, or a start
+    call without a clear answer, it only waits. Its first words then say that the agent may have
+    read it, and for an ACP agent always: an error without output is no proof that it
+    did not read. A line about a lost message only
     waits. An end of the session drops each line.
     At a normal stop, the line for a session that sent a start, a steer or a held message goes
     the way of the mail that still waits (`tell_left_mail`), because its chat closes, too.

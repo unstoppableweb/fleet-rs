@@ -249,12 +249,23 @@ impl Actor {
             let line = format!("{what} {end}. Fleet recorded this send as `sent`. {next}");
             hooks.leave_line((to, "scheduled_send_failed"), line);
         }
-        if (refused || unknown) && self.unheard.take().is_some_and(|back| back(refused)) {
+        if refused || unknown {
+            Box::pin(self.tell_unheard(turn, refused)).await;
+        } else if verdict == super::StartVerdict::Taken {
+            self.unheard = None;
+        }
+    }
+
+    /// The agent did not take the start of `turn`: tells what was in front of its text, one time.
+    pub(super) async fn tell_unheard(&mut self, turn: TurnId, refused: bool) {
+        if self.unheard.take().is_some_and(|back| back(refused)) {
             if let Some(hooks) = self.env.hooks() {
                 hooks.told(self.id, REPORT_LOST.into(), true);
             }
             let item = (ItemId::new(), Some(turn), ItemId::new());
             Box::pin(self.tell_lost(item, None, "delivery_unknown", REPORT_LOST)).await;
+            // After the exit of the agent nothing else writes it.
+            self.flush_items().await;
         }
     }
 

@@ -26950,6 +26950,50 @@ async fn a_line_in_a_refused_start_comes_one_time_more_and_then_waits() {
     }
 }
 
+/// A turn with a report starts, and the call fails without a refusal: the program ends during the
+/// call (`exit`), or there is no clear answer (`timeout`). The chat gets one notice and the agent one
+/// line. If the turn showed itself before the failure (`seen`), or was over before the yes (`over`),
+/// the agent has the report, and there is no word.
+#[tokio::test]
+async fn a_report_in_a_start_without_an_answer_is_told_one_time() {
+    use fleet_core::event::{EventKind, Provenance, TurnOutcome::Completed};
+
+    for (case, lost) in [("exit", 1), ("timeout", 1), ("seen", 0), ("over", 0)] {
+        eprintln!("case: {case}");
+        let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+        rig.probe.no_fork.store(true, Ordering::Relaxed);
+        let tab = Box::pin(rig.root_with("fake:dispatch_gate=1,local_ack=1")).await;
+        let (inner, child) = (Arc::clone(rig.inner()), Box::pin(rig.root()).await);
+        Box::pin(commit_test_report(&inner, tab, child)).await;
+        rig.report(tab, child);
+        let sent = tokio::spawn(async move { inner.deliver_now(tab).await });
+        let start = retry_dispatch(&mut attempts).await;
+        let (turn, provenance, sink) = (start.turn, Provenance::Human, rig.probe.sink(tab));
+        if case == "exit" {
+            let exit = HarnessEvent::Exited { error: None };
+            sink.send(exit).await.unwrap();
+            rig.wait_state(tab, &SessionState::Parked).await;
+        } else if lost == 0 {
+            let started = EventKind::TurnStarted { turn, provenance };
+            sink.emit(started).await.unwrap();
+            rig.wait_state(tab, &SessionState::Running { turn }).await;
+        }
+        if case == "over" {
+            let end = sink.emit_turn_end(turn, Completed, None, false);
+            end.await.unwrap();
+            rig.turn_ended(tab, turn).await;
+        }
+        let over = (case == "over").then_some(());
+        let answer = over.ok_or(HarnessError::Timeout("dispatch"));
+        start.reply.send(answer).unwrap();
+        mail_step(case, sent).await.unwrap();
+        let told = stored_notices(&rig, tab, &["delivery_unknown"]).await;
+        let both = (told.len(), rig.queued(tab).len());
+        assert_eq!(both, (lost, lost), "{case}: {told:?}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
 /// The store has a text before the agent. If the agent never gets it, its sender reads that.
 #[tokio::test]
 async fn a_text_that_did_not_go_is_refused_to_its_sender() {

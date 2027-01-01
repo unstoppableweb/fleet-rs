@@ -4226,6 +4226,10 @@ impl Actor {
             // Its sender reads the answer, so no notice comes later.
             self.held_text.remove(&turn);
         }
+        // The start failed after the store took its input, and the agent did not show the turn.
+        if self.started_turn_for_hold() != Some(turn) {
+            Box::pin(self.tell_unheard(turn, false)).await;
+        }
         if self.held_start.is_none()
             && self
                 .held_input
