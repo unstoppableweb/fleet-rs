@@ -722,7 +722,11 @@ impl Inner {
 }
 
 pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| path.starts_with(d))
+    #[cfg(windows)]
+    let within = crate::projects::windows_path_within_dir_deny;
+    #[cfg(not(windows))]
+    let within = |p: &Path, d: &Path| p.starts_with(d);
+    dirs.iter().any(|d| within(path, d))
 }
 
 #[cfg(all(test, windows))]
@@ -944,5 +948,13 @@ mod tests {
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
         Ok(())
+    }
+
+    #[test]
+    fn inside_any_handles_windows_path_forms_and_undecidable() {
+        let (_t, [d, c, s, sib]) = crate::projects::tests::windows_path_fixture();
+        let (u, dirs) = (Path::new(r"\\192.0.2.1\share\x"), [d.clone()]);
+        assert!(inside_any(&c, &dirs) && inside_any(&s, &dirs) && inside_any(&d.join("m"), &dirs));
+        assert!(inside_any(u, &dirs) && !inside_any(&sib, &dirs));
     }
 }

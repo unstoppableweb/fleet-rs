@@ -905,7 +905,7 @@ impl Inner {
             let inside = {
                 let canon = canon.to_path_buf();
                 let dir = dir.to_path_buf();
-                tokio::task::spawn_blocking(move || windows_path_within_dir(&canon, &dir))
+                tokio::task::spawn_blocking(move || windows_path_within_dir_deny(&canon, &dir))
                     .await
                     .unwrap_or(true)
             };
@@ -2605,51 +2605,53 @@ fn deepest_existing_anchor_with(
 }
 
 #[cfg(windows)]
-fn windows_path_within_dir_with(
+fn windows_path_within_dir_mode(
     canon: &Path,
     dir: &Path,
+    on_undecidable: bool,
     mut id_fn: impl FnMut(&Path) -> std::io::Result<Option<WindowsDirId>>,
 ) -> bool {
     let Ok(abs_canon) = std::path::absolute(canon) else {
-        return true;
+        return on_undecidable;
     };
     let is_unc = |id: &WindowsDirId| matches!(id.0, WindowsAuthority::Unc(_));
-    let mut unc = matches!(
+    let unc = matches!(
         abs_canon.components().next(),
         Some(std::path::Component::Prefix(p))
             if matches!(p.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
     );
     match id_fn(dir) {
+        _ if unc => return on_undecidable,
+        Ok(Some(dir_id)) if is_unc(&dir_id) => return on_undecidable,
         Ok(Some(dir_id)) => {
             let mut saw_existing = false;
             for anc in abs_canon.ancestors() {
                 match id_fn(anc) {
+                    Ok(Some(id)) if is_unc(&id) => return on_undecidable,
                     Ok(Some(id)) => {
                         saw_existing = true;
-                        unc |= is_unc(&id);
                         if id == dir_id {
                             return true;
                         }
                     }
                     Ok(None) => {}
-                    Err(_) => return true,
+                    Err(_) => return on_undecidable,
                 }
             }
-            return !saw_existing || unc || is_unc(&dir_id);
+            return !saw_existing && on_undecidable;
         }
-        Err(_) => return true,
-        Ok(None) if unc => return true,
+        Err(_) => return on_undecidable,
         Ok(None) => {}
     }
     let Ok((dir_anchor, dir_tail)) = deepest_existing_anchor_with(dir, &mut id_fn) else {
-        return true;
+        return on_undecidable;
     };
     let Ok((canon_anchor, canon_tail)) = deepest_existing_anchor_with(&abs_canon, &mut id_fn)
     else {
-        return true;
+        return on_undecidable;
     };
     if is_unc(&dir_anchor) || is_unc(&canon_anchor) {
-        return true;
+        return on_undecidable;
     }
     if dir_anchor != canon_anchor || canon_tail.len() < dir_tail.len() {
         return false;
@@ -2661,8 +2663,13 @@ fn windows_path_within_dir_with(
 }
 
 #[cfg(windows)]
-fn windows_path_within_dir(canon: &Path, dir: &Path) -> bool {
-    windows_path_within_dir_with(canon, dir, |p| lookup_dir_id_with(p, handle_dir_id))
+pub(crate) fn windows_path_within_dir_deny(canon: &Path, dir: &Path) -> bool {
+    windows_path_within_dir_mode(canon, dir, true, |p| lookup_dir_id_with(p, handle_dir_id))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_path_within_dir_allow(canon: &Path, dir: &Path) -> bool {
+    windows_path_within_dir_mode(canon, dir, false, |p| lookup_dir_id_with(p, handle_dir_id))
 }
 
 #[cfg(windows)]
@@ -3591,7 +3598,7 @@ pub(crate) fn validate_reuse(reuse: &WorktreeReuse) -> ServiceResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(windows)]
@@ -5185,5 +5192,41 @@ mod tests {
                 assert!(!e.to_string().contains("ex.test") && !e.to_string().contains("pwval"));
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn windows_path_within_dir_with(
+        canon: &Path,
+        dir: &Path,
+        id_fn: impl FnMut(&Path) -> std::io::Result<Option<WindowsDirId>>,
+    ) -> bool {
+        windows_path_within_dir_mode(canon, dir, true, id_fn)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_slash_path(p: &Path) -> PathBuf {
+        let s = fleet_core::win_fs::strip_verbatim(&p.to_string_lossy());
+        PathBuf::from(s.replace('\\', "/").to_ascii_lowercase())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_path_fixture() -> (tempfile::TempDir, [PathBuf; 4]) {
+        let t = tempfile::tempdir().unwrap();
+        let (d, sib) = (t.path().join("Fleet"), t.path().join("Fleet2"));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::create_dir_all(&sib).unwrap();
+        let c = d.join("sub").canonicalize().unwrap();
+        (t, [d, c.clone(), windows_slash_path(&c), sib])
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_within_dir_deny_and_allow_handle_forms_and_undecidable() {
+        let (_t, [d, c, s, sib]) = windows_path_fixture();
+        let (dn, al) = (windows_path_within_dir_deny, windows_path_within_dir_allow);
+        let u = Path::new(r"\\192.0.2.1\share\x");
+        assert!(dn(&c, &d) && al(&c, &d) && dn(&s, &d) && al(&s, &d));
+        assert!(dn(&d.join("m"), &d) && al(&d.join("m"), &d) && !dn(&sib, &d) && !al(&sib, &d));
+        assert!(dn(u, &d) && !al(u, &d));
     }
 }

@@ -4265,6 +4265,65 @@ async fn a_stop_while_the_wait_for_a_job_is_written_ends_the_run() {
     Box::pin(a_stop_while_the_wait_is_written(true)).await;
 }
 
+/// A delegate is stopped while its first turn starts, and again while its program closes. The close
+/// is refused, or nobody confirms the exit. The parent reads that one time.
+#[tokio::test]
+async fn a_stop_in_a_start_that_does_not_succeed_is_told_once() {
+    use super::control::CAN_RUN;
+
+    for refused in [true, false] {
+        let rig = Rig::with(quiet()).await;
+        enable_cutover(&rig).await;
+        let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+        let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let root = rig.root().await;
+        let agent = if refused {
+            "fake:chunks=1,dispatch_gate=1"
+        } else {
+            "fake:chunks=1,dispatch_gate=1,close_without_exit=1"
+        };
+        let host = rig.kernel.broker.tool_host(root);
+        let args = json!({"agent": agent, "prompt": "!wait"});
+        let start = host.call(ToolCallCtx::default(), "fleet_delegate", args);
+        let stops = async {
+            let first = mail_step("the first turn", attempts.recv()).await.unwrap();
+            let child = first.session;
+            *refusal.lock() = refused.then_some(child);
+            let (closing, close) = rig.probe.close_without_exit.arm(child);
+            let stop = async || {
+                let args = json!({"delegate": child});
+                let answer = rig.tool(root, "fleet_delegate_stop", args).await;
+                assert!(answer["note"].as_str().unwrap().ends_with(CAN_RUN));
+            };
+            stop().await;
+            first.reply.send(Ok(())).unwrap();
+            mail_step("the close", closing).await.unwrap();
+            stop().await;
+            close.send(()).unwrap();
+            if !refused {
+                let error = Some("no proof of the exit".into());
+                let lost = HarnessEvent::UnconfirmedExit { error };
+                rig.probe.sink(child).send(lost).await.unwrap();
+            }
+            child
+        };
+        let (answer, child) = tokio::join!(start, stops);
+        assert!(answer.is_error, "{}", answer.text);
+        assert!(answer.text.contains(CAN_RUN), "{}", answer.text);
+        let line = async || (rig.queued(root) == [root]).then_some(());
+        wait_for("one line and no report", line).await;
+        rig.inner().deliver_now(root).await;
+        // The run is open, so the number of open delegates follows the line.
+        let text = turn_texts(&rig, root, 1).await.pop().unwrap();
+        let told = text.lines().next().unwrap();
+        let line = format!("The request to stop delegate {child} did not succeed: ");
+        assert!(told.starts_with(&line) && told.ends_with(CAN_RUN), "{text}");
+        assert!(rig.queued(root).is_empty(), "a second line");
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// A person resumes a stopped delegate while the store still writes the wait of its last turn. The
 /// old run ends, also when a stop ends the resume. The end does not touch the next run.
 #[tokio::test]

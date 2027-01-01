@@ -103,10 +103,10 @@ impl ExtPanel {
     }
 
     /// Takes the session's new selection. Without an active approval the panel
-    /// goes at once. Returns whether to read it.
-    pub(super) fn select(&mut self, info: &SessionPluginsInfo) -> bool {
+    /// goes at once, with a read that was `due`. Returns whether to read it.
+    pub(super) fn select(&mut self, info: &SessionPluginsInfo, due: bool) -> bool {
         if info.generation < self.generation {
-            return false;
+            return due;
         }
         self.generation = info.generation;
         let active = info
@@ -409,5 +409,10 @@ mod tests {
         assert_eq!(page.reads(cx, [selection(id, 3, true)]), 1);
         page.reads(cx, [answer(id, None, list("2")), selection(id, 2, false)]);
         assert_eq!(shown(cx), (false, true, false), "approved again");
+        let listing = || Update::Model(Box::new(model(&page.3)));
+        let other = selection(SessionId::new(), 9, false);
+        assert_eq!(page.reads(cx, [listing(), other]), 1);
+        assert_eq!(page.reads(cx, [listing(), selection(id, 2, false)]), 1);
+        assert_eq!(page.reads(cx, [listing(), selection(id, 4, false)]), 0);
     }
 }

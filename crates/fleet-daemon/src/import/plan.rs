@@ -477,8 +477,12 @@ fn judge_project<'a>(
     if let Some(reason) = &probe.unavailable {
         return Judged::settled(item, ImportState::Unavailable, reason.clone());
     }
+    #[cfg(windows)]
+    let in_home = |r: &Path| crate::projects::windows_path_within_dir_deny(r, &view.home);
+    #[cfg(not(windows))]
+    let in_home = |r: &Path| r.starts_with(&view.home);
     if let Some(repo) = probe.canonical.as_ref().or(intent.repo.as_ref())
-        && repo.starts_with(&view.home)
+        && in_home(repo)
     {
         return Judged::settled(
             item,
@@ -1837,5 +1841,26 @@ mod tests {
         let judged_rejected = judge(&rejected, &items, &HashMap::new());
         assert_eq!(judged_rejected[0].state, ImportState::Conflict);
         assert_eq!(PLUGIN_SCAN_VISITS.with(std::cell::Cell::get), plugin_count);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn judge_project_handles_windows_path_forms_and_undecidable() {
+        use ImportState::{New as N, Unavailable as U};
+        let (_t, [h, c, s, sb]) = crate::projects::tests::windows_path_fixture();
+        let mut vw = view(&[]);
+        vw.home = h.clone();
+        let uc = Path::new(r"\\192.0.2.1\share\x");
+        let st = |pt: &Path| {
+            let it = ProjectIntent {
+                name: "x".into(),
+                repo: Some(pt.to_path_buf()),
+                managed_by_source: false,
+                remote_hint: None,
+                worktrees: Vec::new(),
+            };
+            judge_project(&vw, &mcp_item("project:x", "x"), &it, None).state
+        };
+        assert!(st(&c) == U && st(&s) == U && st(&h.join("m")) == U && st(uc) == U && st(&sb) == N);
     }
 }
