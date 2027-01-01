@@ -26526,6 +26526,36 @@ async fn an_answer_names_its_sender() {
     rig.kernel.shutdown().await;
 }
 
+/// A notice of a lost start can quote only its sender: no mail or report in front, no note of
+/// Fleet, no credential. Of a file it quotes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_has_the_first_words_of_its_sender() {
+    use fleet_core::handoff::InputOrigin::{Mail, Report};
+    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let mut probe = Probe::default();
+    (probe.mcp_http, probe.start_observer) = (true, Some(observer));
+    let rig = rig_with(limits(4, 4), probe_registry(&Arc::new(probe), true)).await;
+    (rig.kernel.broker.routes()).set_endpoint("http://127.0.0.1:1/mcp");
+    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let file = r#"{"type":"resource","uri":"https://example.com"}"#;
+    let file = vec![serde_json::from_str(file).unwrap()];
+    let secret = format!("{}.{}", SessionId::new(), "b".repeat(64));
+    let own = vec![text("mine"), text(&secret[..40]), text(&secret[40..])];
+    for (own, want) in [(own, "mine\nID.[redacted]\n"), (file, "")] {
+        let (id, by) = (rig.create(None, None).await.id, RequestCtx::internal());
+        set_focus(&rig.kernel, id, true).await.unwrap();
+        let front = vec![text("[a report]"), text("[from x]\nmail")];
+        let mut input = TurnInput::blocks([front, own].concat());
+        input.meta.prepend_authorship([None, Some(9)].into_iter());
+        input.meta.set_origins(vec![Report, Mail]);
+        rig.kernel.sessions.send_turn(&by, id, input).await.unwrap();
+        let given = starts.recv().await.unwrap().1;
+        let note = text(fleet_daemon::sessions::focus::NOTE);
+        assert_eq!(given.content.last(), Some(&note));
+        assert_eq!(given.meta.quote().replace(&secret[..30], "ID"), want);
+    }
+}
+
 /// The sender of a steer reads "sent". When the harness then says that the agent did not take it,
 /// or ends without a word, the chat has the whole text one time. `early`: the actor handles that
 /// word while `steer_gate` still holds the answer to the sender.

@@ -8,11 +8,10 @@ use async_trait::async_trait;
 use fleet_core::background::{BackgroundKind, BackgroundTask};
 use fleet_core::commands::{CommandKind, CommandReport, CommandSyntax, MAX_COMMANDS};
 use fleet_core::event::{
-    ApprovalSubject, ContentBlock, Decision, DecisionEffect, EventKind, ItemBody, Provenance, Role,
-    Severity, ToolKind, ToolStatus, TurnInput, TurnOutcome,
+    ApprovalSubject, Decision, DecisionEffect, EventKind, ItemBody, Provenance, Role, Severity,
+    ToolKind, ToolStatus, TurnInput, TurnOutcome,
 };
 use fleet_core::model::{NativeRef, PermissionMode, UsageLimitKind};
-use fleet_core::session_credential::SessionCredential;
 use fleet_core::{SessionId, TurnId};
 use fleet_harness::managed_mcp::{MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp};
 use fleet_harness::sink::{EventStream, channel};
@@ -3832,6 +3831,7 @@ async fn steering_is_refused_without_a_turn_while_interrupting_and_past_the_cap(
 /// no turn runs. Returns the uuid claude got.
 async fn send_echoed(r: &mut Rig, text: &str, prompt: bool) -> String {
     let mut input = TurnInput::text(text);
+    input.meta.set_quote(text);
     input.meta.set_echo(fleet_core::ItemId::new());
     if prompt {
         r.session.start_turn(TurnId::new(), input).await.unwrap();
@@ -3880,6 +3880,8 @@ async fn until_exit(r: &mut Rig) -> Vec<HarnessEvent> {
 fn count(tags: &[String], start: &str) -> usize {
     tags.iter().filter(|t| t.starts_with(start)).count()
 }
+
+const OUTPUT: &str = r#"{"type":"assistant","message":{"id":"m","content":[]}}"#;
 
 /// The stored words on what became of a message.
 fn words(events: &[HarnessEvent]) -> Vec<&str> {
@@ -3996,21 +3998,27 @@ async fn a_close_with_no_waiting_message_says_nothing() {
 /// What the sender hears when claude does not cancel the message: nothing
 /// when its last `result` lists it as taken, else "not known". An old claude
 /// ignores the flag and runs it; fleet shows no such turn. A prompt queued
-/// behind it is not known, too; one that claude began has its turn's end.
+/// behind it, or not reported, is not known, too; one that claude began has its
+/// turn's end. An old claude shows only its output and its `result`.
 #[tokio::test]
 async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
-    for case in ["taken", "silent", "old", "died", "queued", "started"] {
+    let steers = ["taken", "silent", "old", "died"];
+    let prompts = ["queued", "started", RUNNING, OUTPUT, RESULT_OK];
+    for case in steers.into_iter().chain(prompts) {
         let mut r = rig(RigOptions::default());
         let _ = r.start("run the build").await;
         let uuid = send_echoed(&mut r, "and the tests", false).await;
-        if matches!(case, "queued" | "started") {
+        let mut turn = r.session.link().shared.turn.lock().current;
+        if prompts.contains(&case) {
             r.cli.send(RESULT_OK).await;
             let _ = r.events.until_turn_end().await;
             let prompt = send_echoed(&mut r, "next prompt", true).await;
-            r.cli.send(&lifecycle(&prompt, case)).await;
+            turn = r.session.link().shared.turn.lock().current;
+            let state = lifecycle(&prompt, case);
+            let line = if case.starts_with('{') { case } else { &state };
+            r.send_handled(line).await;
         }
-        let turn = r.session.link().shared.turn.lock().current;
-        if case != "died" {
+        if !matches!(case, "died" | RUNNING) {
             r.session.close(CloseMode::Stop).await.unwrap();
             r.cli.stdin_closed().await;
         }
@@ -4025,12 +4033,12 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
         }
         let evs = until_exit(&mut r).await;
         let expected: &[&str] = match case {
-            "queued" => &["next prompt"],
+            "queued" | RUNNING => &["next prompt"],
             _ => &[],
         };
         assert_eq!(unknown(&evs), expected, "{case}");
         assert_eq!(words(&evs).len(), expected.len(), "{case}");
-        assert_eq!(told(&evs, turn), case == "queued", "{case}");
+        assert_eq!(told(&evs, turn), expected.len() == 1, "{case}");
         // Nothing else of the closing claude shows.
         let t = tags(&evs);
         assert_eq!(count(&t, "turn_started"), 1, "{case}: {t:?}");
@@ -4038,21 +4046,13 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
     }
 }
 
-/// No header of fleet, no empty block, and no part of a credential.
+/// The words come from the daemon, not from the blocks of the input.
 #[tokio::test]
 async fn the_words_name_the_text_of_the_sender() {
-    let secret = SessionCredential::new(SessionId::new(), [7; 32]).to_env_value();
-    let (head, tail) = secret.split_at(30);
-    let blocks = |texts: [&str; 3]| {
-        TurnInput::blocks(texts.map(|t| ContentBlock::Text { text: t.into() }).into())
-    };
-    let mut mail = blocks(["[a report]", "[from x]\nhello", ""]);
-    mail.meta.prepend_authorship([None, Some(9)].into_iter());
-    let split = blocks(["", &format!("a\u{1b}\nb {head}"), tail]);
-    let long = "x".repeat(70);
-    let cut = blocks([&format!("{long} {secret}"), "", ""]);
     let mut r = rig(RigOptions::default());
-    for mut input in [mail, split, cut, blocks([head, tail, ""])] {
+    for words in ["hello", " "] {
+        let mut input = TurnInput::text("[from x]");
+        input.meta.set_quote(words);
         input.meta.set_echo(fleet_core::ItemId::new());
         r.session.start_turn(TurnId::new(), input).await.unwrap();
         let uuid = r.cli.recv().await["uuid"].as_str().unwrap().to_owned();
@@ -4060,7 +4060,7 @@ async fn the_words_name_the_text_of_the_sender() {
         r.cli.send(RESULT_OK).await;
         let _ = r.events.until_turn_end().await;
     }
-    let expected = ["hello", "a b", &long, "(no text to show)"];
+    let expected = ["hello", "(no text to show)"];
     assert_eq!(unknown(&until_exit(&mut r).await), expected);
 }
 
@@ -4120,6 +4120,7 @@ async fn idle_reports_a_steer_that_ended_without_a_proof() {
         let taken = &taken[..=usize::from(listed)];
         r.cli.send(&result_listing(taken)).await;
         r.cli.send(&lifecycle(&steer, state)).await;
+        r.cli.send(OUTPUT).await; // No word on a steer.
         r.cli.send(IDLE).await;
         r.cli.send(IDLE).await;
         let tags = tags(&until_exit(&mut r).await);

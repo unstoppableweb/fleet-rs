@@ -506,9 +506,19 @@ struct MetaFields {
     held_settings: Option<HeldSettings>,
     stored_only: bool,
     writer: Option<(crate::SessionId, String)>,
+    quote: String,
 }
 
 impl InputMeta {
+    /// What a notice of its loss quotes: the first words of the sender's own text, or nothing.
+    pub fn quote(&self) -> &str {
+        self.0.as_deref().map_or("", |fields| &fields.quote)
+    }
+
+    pub fn set_quote(&mut self, words: &str) {
+        words.clone_into(&mut self.fields().quote);
+    }
+
     /// The session that wrote a scheduled message, and the name of that message.
     pub fn writer(&mut self) -> &mut Option<(crate::SessionId, String)> {
         &mut self.fields().writer
