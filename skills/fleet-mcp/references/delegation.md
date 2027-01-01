@@ -87,8 +87,10 @@ cannot grant consent or change an extension mode.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
    continue it. In `fleet_delegate_output`, `daemon_restarted_left` means that the restart cut
    the run at a moment that Fleet does not continue by itself, for example a crash before the
-   agent showed a turn. Its notice starts your turn if you were idle. Read what it did, and send it a
-   message to continue it if its session is kept. In rare cases, after an error at the start of
+   agent showed a turn, or an open usage limit of the delegate. After the limit Fleet can continue
+   the older work of that delegate by itself, and no notice tells you of that. The notice of the
+   cut run starts your turn if you were idle. Read what it did, and send it a message to continue it
+   if its session is kept. In rare cases, after an error at the start of
    Fleet, such a notice can come for a run that went on: look at `fleet_delegates` first.
    A word that ends with `_unsent` (`daemon_restarted_unsent`, `daemon_restarted_again_unsent`,
    `daemon_restarted_waiting_unsent`, `daemon_restarted_left_unsent`) means the same as without that
@@ -98,8 +100,9 @@ cannot grant consent or change an extension mode.
    a follow-up: after that run, send each of them again if you still need it. Else send them again now.
    The notice does not name lost follow-ups if the delegate did not start, if its session has ended,
    if its run ended as `failed`, if more than 32 reports came together and the loss is among those
-   that the notice does not show, if Fleet crashed while it gave you the notice or while a program of
-   the delegate still ran, or if the delegate is not your own.
+   that the notice does not show, if Fleet crashed while it gave you the notice, if the start after a
+   crash could not confirm that the program of the delegate had ended, or if the delegate is not
+   your own.
    Then look for the `followup_requires_new_request` notice.
    When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
@@ -210,8 +213,9 @@ answer: look at the transcript of the delegate before you use the answer or star
 After `Fleet lost the start or the end of its last turn`, `answer` is the last complete answer that
 Fleet knows. The last turn can have done more: look at the transcript of the delegate before you
 start the work again. Fleet does not start it again.
-Retired queued work is shown as `stopped` in both the list and the output.
-If it never ran, there is no result and no completion notice to wait for.
+Retired queued work is shown as `stopped` in both the list and the output. It has no result and no
+completion notice. If a restart ends a new delegate that waits in the queue, a completion
+notice says that it did not start (see step 4).
 When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get
 one line that says so, in the same way as a completion notice: you can end your turn and wait.
 

@@ -10580,9 +10580,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   deletes the reservation. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
   still applies. A delegate that ends before it has a session row has no
-  report. When its `fleet_delegate` call has its answer already, the parent
-  gets one `delegate_not_started` notice in its transcript with the status and
-  the reason, and its agent reads the same text (see "Fleet's own lines").
+  report, unless a restart ended it (*Before the first task*). When its
+  `fleet_delegate` call has its answer already, the parent gets one
+  `delegate_not_started` notice in its transcript with the status and the reason,
+  and its agent reads the same text (see "Fleet's own lines").
   Fleet queues this line before the delegate leaves the parent's count, so a
   parent that waits for its last delegate goes on and does not end with its
   old answer. `fleet_delegate_output` also gives the reason.
@@ -11688,8 +11689,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     no sign, and a turn that was over before its end was stored. After a stop it covers a
     turn that the agent surely never got, and a delegate whose launch failed and stopped
     its session: then the text says that the session has ended. After both it covers a
-    follow-up that waited in the queue, or that had its place and no accepted input. If a
-    stop comes while such a follow-up opens a parked delegate, and its text was surely not
+    follow-up that waited in the queue, or that had its place and no accepted input, and a
+    delegate whose row has an open `usage_limit` record. Recovery does not continue that one.
+    After the limit Fleet can continue its older work in a turn without a run, which gives no
+    report. A stop has already copied the end to `delegations`, so the pass has the copy made
+    again: `fleet_delegate_output` gives the same word as the report.
+    If a stop comes while such a follow-up opens a parked delegate, and its text was surely not
     sent, the stop writes no mark. Each other text at this point keeps the mark, for example
     a person's text to a parked tab, because no report tells of it.
     *Lost follow-ups.* If the journal still has a follow-up for the delegate as `held`, the same
@@ -11711,20 +11716,23 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     stops the delegate before its tab opens, the tab still gets this turn. If no start
     time was recorded, because the pass or the end of a run failed, the next start uses
     the older time: a delegate that went on meanwhile without a new run, because a person wrote
-    to it, can then give its tab one turn too many. A delegate whose row has an open
-    `usage_limit` record is not continued, and its report still waits for the next turn
-    of the tab.
+    to it, can then give its tab one turn too many.
     *Lost follow-ups that only the transcript names:*
     - The delegate never started. The parent reads that, and not that a follow-up joined the
       first task.
     - More than 32 reports and lines come in one turn. Fleet accepts all, and the text shows 32.
     - Fleet crashes after it accepted the turn of the parent and before the agent got it.
-    - After a crash, a program of the last turn still runs when Fleet starts. The run ends later,
-      without `_unsent`.
-    - The start could not store the end of the run. The run ends later, without `_unsent`.
+    - After a crash, the start cannot confirm that the program of the last turn has ended. The run
+      ends later, without `_unsent`.
+    - The start could not store the end of the run, and it then cleared the waiting follow-up. The
+      run ends later, without `_unsent`.
     - The start ends the run as `failed`, or the parent does not hear of the end at all (see the
       waits below).
-    - The pass failed, or Fleet crashed before the row of the new run was stored.
+    - The pass failed, and its write did not come later.
+    - Fleet crashed before the row of the new run was stored. The answer to the sender waits for
+      that row, at most 5 seconds. So this needs a crash before the answer, or a store that hangs
+      or refuses the write. The same is true for a new delegate that waits for a place: without
+      its row no start can tell of it.
     - The session of the delegate has ended. The text says that, and asks for no message.
     - The sender is not the parent. The parent hears it, the agent of the sender does not.
 
@@ -11735,18 +11743,19 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
     that was idle at the restart gets one turn for these reports, for a
-    `daemon_restarted_again`, for a `daemon_restarted_left`, and for a restart
-    report whose delegate session has ended (`Stopped` or `Failed`) and cannot be
-    continued automatically.
+    `daemon_restarted_again`, for a `daemon_restarted_left`, for a
+    `daemon_restarted_not_started`, and for a restart report whose delegate session
+    has ended (`Stopped` or `Failed`) and cannot be continued automatically.
     The report of a delegate that recovery should continue waits as
     `Hold::UntilRecovered`. When the hold of the start ends, it is news if Fleet
     gave up on the delegate (`SessionManager::gave_up`): its row has an open
     `interrupted` record with a `resume_error`. A new turn, a stop and a close
     clear the record, so a delegate that goes on, or that a person stopped,
     wakes nobody. A report older than 24 hours waits too: else the first start
-    after a long time could wake many idle tabs at once. In all other cases the
-    report waits for the next turn, as before. All reports of a tab go into one
-    turn. Until then, this hold also keeps the reports of new runs in such a
+    after a long time could wake many idle tabs at once. This age limit
+    is not for the restart reports in the list above, because nobody else tells of them.
+    In all other cases the report waits for the next turn, as before. All reports of a
+    tab go into one turn. Until then, this hold also keeps the reports of new runs in such a
     tab. A failure after the hold does not wake the tab. A tab that took the
     report in its own turn before gets no second text. The report does not name
     the reason: `fleet_sessions` shows it as `interrupted.resume_error`.

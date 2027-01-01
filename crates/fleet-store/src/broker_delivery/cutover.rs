@@ -469,17 +469,19 @@ pub async fn recover_held_followups(store: &Store) -> Result<()> {
 }
 
 /// Before recovery changes a session, the start writes for each run that the restart cut who tells
-/// its parent. Recovery continues a delegate only for a turn that its row still owes. In each other
-/// case the report itself is news. The end `_unsent` says that follow-ups for the delegate are lost:
-/// the journal still has them as `held`. A report from `since` or before is of an earlier restart, and
-/// so is the report of a run that has a later one.
+/// its parent. Recovery continues a delegate only for a turn that its row still owes, and not at an
+/// open usage limit. In each other case the report itself is news. The end `_unsent` says that
+/// follow-ups for the delegate are lost: the journal still has them as `held`. A report from `since`
+/// or before is of an earlier restart, and so is the report of a run that has a later one. A stop has
+/// copied the end to `delegations` before this, so the copy is made again.
 pub(super) fn tell_left(conn: &Connection, since: Timestamp) -> Result<()> {
     conn.prepare_cached(
         "UPDATE broker_delivery_generations AS cut INDEXED BY broker_delivery_unread
-         SET data = json_set(data, '$.results[#-1].reason', data ->> '$.results[#-1].reason'
+         SET projected = 0, data = json_set(data, '$.results[#-1].reason', data ->> '$.results[#-1].reason'
              || iif(data ->> '$.results[#-1].reason' = 'daemon_restarted' AND NOT EXISTS (
                  SELECT 1 FROM sessions AS child
-                 WHERE child.id = child_id AND (child.state IN ('running', 'awaiting_approval')
+                 WHERE child.id = child_id AND child.data ->> '$.interrupted.cause' IS NOT 'usage_limit'
+                     AND (child.state IN ('running', 'awaiting_approval')
                      OR (child.data ->> '$.interrupted.mid_turn' = 1
                          AND child.data ->> '$.interrupted.continued' IS NOT 1))), '_left', '')
              || iif(EXISTS (

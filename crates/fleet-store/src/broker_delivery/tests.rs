@@ -3611,14 +3611,17 @@ async fn the_start_marks_the_last_cut_run_and_its_lost_follow_up() {
         ("running", 0, "", 2, "held", "[1]", "_unsent"),
         ("parked", 1, "", 2, "held", "[1]", "_unsent"),
         ("idle", 0, "", 2, "held", "[1]", "_left_unsent"),
+        // 2: cut, and its row has an open usage limit.
+        ("parked", 2, "", 2, "held", "[1]", "_left_unsent"),
         ("parked", 0, "_waiting", 2, "held", "[1]", "_waiting_unsent"),
         ("parked", 0, "_again", 2, "held", "[1]", "_again_unsent"),
         ("parked", 1, "", 2, "admitted", "[1]", ""),
         ("idle", 0, "", 1, "held", "[1]", ""),
         ("running", 0, "", 2, "held", "[1,2]", ""),
     ] {
+        let (cause, cut) = [("crash", cut), ("usage_limit", 1)][usize::from(cut == 2)];
         db.execute_batch(&format!(
-            r#"UPDATE sessions SET state = '{state}', data = '{{"interrupted":{{"mid_turn":{cut}}}}}';
+            r#"UPDATE sessions SET state = '{state}', data = '{{"interrupted":{{"cause":"{cause}","mid_turn":{cut}}}}}';
             UPDATE broker_delivery_owner_operations SET outcome = '{journal}' WHERE kind = 'held_followup';
             DELETE FROM broker_delivery_generations;
             INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state, data, report)
