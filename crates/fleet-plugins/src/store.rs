@@ -360,8 +360,7 @@ impl PluginStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err("remove pin", &file)(e)),
         }
-        // Tidy the (now maybe empty) directory; fails harmlessly if a pin raced in.
-        let _ = fs::remove_dir(self.pin_dir(plugin.id()));
+        // GC removes the directory with the root. A concurrent pin can still use it.
         // Unpinning is a use: give the root a full `min_age` of grace.
         Self::refresh(&self.root_path(plugin));
         Ok(())
@@ -396,19 +395,20 @@ impl PluginStore {
         validate_owner(owner)?;
         let file = self.pin_file(id, owner);
         let dir = self.pin_dir(id);
-        // `unpin` may remove the directory between our mkdir and the write.
-        let mut last = None;
-        for _ in 0..4 {
-            fs::create_dir_all(&dir).map_err(io_err("create pin directory", &dir))?;
+        // GC or an older Fleet can remove the directory during either operation.
+        for attempt in 1..=4 {
+            match fs::create_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if attempt < 4 && e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_err("create pin directory", &dir)(e)),
+            }
             match fs::write(&file, owner) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => last = Some(e),
+                Err(e) if attempt < 4 && e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_err("write pin", &file)(e)),
             }
         }
-        Err(io_err("write pin", &file)(last.unwrap_or_else(|| {
-            io::Error::other("pin directory kept disappearing")
-        })))
+        unreachable!()
     }
 
     fn has_pins(&self, id: RootId) -> bool {
