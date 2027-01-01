@@ -802,11 +802,16 @@ impl WorktreeService {
         let check = move || {
             let (_, path, attached, expected) = &snapshot;
             observe();
+            #[cfg(windows)]
+            crate::projects::canonicalize_local_sync(path, true).ok()?;
             let CheckoutLink::GitDir(dir) = resolve_link(path) else {
                 return None;
             };
-            let valid = *expected == dir
-                || (!attached && expected.canonicalize().is_ok_and(|real| real == dir));
+            #[cfg(windows)]
+            let real = |p| crate::projects::canonicalize_local_sync(p, true);
+            #[cfg(not(windows))]
+            let real = Path::canonicalize;
+            let valid = *expected == dir || (!attached && real(expected).is_ok_and(|r| r == dir));
             valid.then_some(snapshot)
         };
         let result = tokio::task::spawn_blocking(check).await.ok().flatten();
@@ -1639,5 +1644,37 @@ mod tests {
                 assert_eq!(person.contains("git --git-dir="), command, "{person}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_verify_checkout_refuses_non_local_junctions() {
+        use crate::win_fs::tests::{create_raw_ntfs_junction as rj, vol_guid_target as vg};
+        use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
+        let (tmp, pid) = (test_tempdir::tempdir().unwrap(), ProjectId::new());
+        let (drv, sup) = (DriverRegistry::new(), fleet_proc::Supervisor::new());
+        let (paths, cfg) = (Paths::new(tmp.path().join("f")), DaemonConfig::default());
+        let kn = test_support::open(paths, cfg, drv, sup).await.unwrap();
+        let [dir, uj, vj] = ["co", "u", "v"].map(|s| tmp.path().join(s));
+        let wd = kn.deps.paths.mirror(pid).join("worktrees");
+        let (admin, va) = (wd.join("wt"), wd.join("va"));
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+        rj(&uj, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
+        rj(&vj, &vg(&dir), &vg(&dir)).unwrap();
+        rj(&va, &vg(&admin), &vg(&admin)).unwrap();
+        let [ok, uw, vw, ev] = std::array::from_fn(|_| WorktreeId::new());
+        let (co, wt) = (&dir, "wt");
+        for (id, path, adm) in [(ok, co, wt), (uw, &uj, wt), (vw, &vj, wt), (ev, co, "va")] {
+            let row = serde_json::json!({"id":id,"project_id":pid,"slug":"s","branch":"b","base_ref":"main","path":path,"origin":"owned","state":{"state":"ready"},"created_at":1});
+            let mut st = kn.worktrees.inner.state.write();
+            st.insert(serde_json::from_value(row).unwrap(), None);
+            st.set_admin(id, Some(adm.into()));
+        }
+        for (id, want) in [(ok, true), (uw, false), (vw, false), (ev, false)] {
+            assert_eq!(kn.worktrees.verify_checkout(id).await.is_some(), want);
+        }
+        kn.shutdown().await;
     }
 }

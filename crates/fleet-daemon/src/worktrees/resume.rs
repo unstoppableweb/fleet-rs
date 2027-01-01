@@ -148,7 +148,7 @@ enum Refusal {
     #[error("{} is not the canonical path of that checkout", .0.display())]
     NotCanonical(PathBuf),
     #[cfg(windows)]
-    #[error("{} does not resolve on a local drive", .0.display())]
+    #[error("Fleet cannot verify {} as a local path", .0.display())]
     NonLocal(PathBuf),
     /// The checkout, or the repository it names, is inside fleet's own data
     /// directory.
@@ -279,6 +279,10 @@ impl Inner {
                 Err(Unresolved::Refused(why)) => {
                     tracing::warn!(worktree = %id, reason = %why,
                         "not taking over the git state found at an attached worktree's path");
+                    #[cfg(windows)]
+                    if matches!(why, Refusal::NonLocal(_)) {
+                        continue;
+                    }
                     self.mark_missing(id).await;
                 }
             }
@@ -812,8 +816,8 @@ fn fingerprint_moved((admin, checkout, adopted): (PathBuf, PathBuf, Fingerprint)
 )]
 fn checkout_gone(path: PathBuf) -> bool {
     #[cfg(windows)]
-    if crate::projects::canonicalize_local_sync(&path, true).is_err() {
-        return true;
+    if let Err(e) = crate::projects::canonicalize_local_sync(&path, true) {
+        return e.kind() == std::io::ErrorKind::NotFound;
     }
     matches!(
         attach::resolve_link(&path),
@@ -1022,11 +1026,18 @@ mod tests {
         let loc = kn.worktrees.inner.vet(&vet, &lj, &pr, Some(&old)).await;
         let ok = kn.worktrees.inner.vet(&vet, &canon, &pr, Some(&old)).await;
         assert!(matches!(bad, Err(Refusal::NonLocal(_))) && ok.is_ok());
+        let msg = bad.unwrap_err().to_string();
+        assert!(msg.starts_with("Fleet cannot verify "));
         assert!(matches!(loc, Err(Refusal::NotCanonical(_))));
         let (pid, wid) = (vet.project.id, WorktreeId::new());
+        let up = WriteCmd::UpsertProject(vet.project.clone());
+        kn.deps.store.write(up).await.unwrap();
         let wj = serde_json::json!({"id":wid,"project_id":pid,"slug":"u","branch":"b","base_ref":"main","path":&uj,"state":{"state":"ready"},"created_at":0,"origin":"attached"});
         let wt = serde_json::from_value(wj).unwrap();
-        kn.worktrees.inner.state.write().insert(wt, None);
+        let wi = &kn.worktrees.inner;
+        wi.state.write().insert(wt, None);
+        wi.resolve_rows(vec![(wid, uj.clone())]).await;
+        assert!(wi.state.read().get(wid).unwrap().status.is_none());
         let vs = HashMap::from([(pid, Arc::new(vet))]);
         let (_, rr) = kn.worktrees.inner.resolve_row(&vs, wid, &uj).await;
         let (_, lrr) = kn.worktrees.inner.resolve_row(&vs, wid, &lj).await;
@@ -1044,10 +1055,10 @@ mod tests {
         let vref = matches!(vrr, Err(Unresolved::Refused(Refusal::NonLocal(_))));
         assert!(refused && lref && vref && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
         assert!(stale((lj.clone(), old.clone())).is_none() && !checkout_gone(lj));
-        assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && checkout_gone(vj));
+        assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && !checkout_gone(vj));
         assert_eq!(stale((tp.join("gone"), old.clone())), Some(Stale::Gone));
         assert_eq!(stale((md.clone(), old)), Some(Stale::Gone));
-        assert!(checkout_gone(uj) && checkout_gone(md));
+        assert!(!checkout_gone(uj) && checkout_gone(md));
         kn.shutdown().await;
     }
 

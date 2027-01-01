@@ -26386,6 +26386,94 @@ fn app_and_cli() -> [Option<fleet_core::source::SentSource>; 2] {
     [MessageSource::Gui, cli].map(|source| Some(SentSource::of(source)))
 }
 
+/// An answer that stops the turn goes into the tool call. The chat keeps it beside the call when the
+/// person gave it in the app and the harness took it, and never a secret or how long it is. Two
+/// answers at the same moment: only the one that was taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chat_keeps_the_answer_that_the_person_gave_in_the_app() {
+    use fleet_protocol::ClientKind::{Cli, Gui};
+    const DATA: &str = r##"{
+"one": {"kind": "questions", "questions": [{"id": "1", "prompt": "Which\n one?", "input": {"kind": "text"}}]},
+"key": {"kind": "questions", "questions": [ {"id": "1", "prompt": "Key?", "secret": true, "input": {"kind": "text"}}]},
+"two": {"kind": "questions", "questions": [{"id": "1", "prompt": "Which?", "input": {"kind": "text"}},
+  {"id": "2", "prompt": "Keys?", "secret": true, "input": {"kind": "choice",
+    "multi_select": true, "options": [{"label": "key-a"}, {"label": "key-b"}]}}]},
+"plan": {"kind": "tool", "name": "ExitPlanMode", "tool_kind": "other", "title": "x", "input": {"plan": "# Retries"}},
+"bash": {"kind": "tool", "name": "Bash", "tool_kind": "other", "title": "x", "input": {}},
+"options": [{"id": "yes", "label": "Allow", "effect": "allow_once"}, {"id": "no", "label": "Deny", "effect": "deny_once"}],
+"words": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "given", "text": "Mars\n\nor B"}}]},
+"both": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "given", "text": "Mars"}},
+  {"question": "2", "reply": {"kind": "given", "chosen": ["key-a", "key-b"]}}]},
+"closed": {"decision": "answers", "answers": [{"question": "1", "reply": {"kind": "unanswered", "reason": "dismissed"}}]},
+"yes": {"decision": "selected", "option": "yes", "effect": "allow_once"}, "no": {"decision": "selected", "option": "no", "effect": "deny_once"},
+"why": {"decision": "selected", "option": "no", "effect": "deny_once", "message": "Use A"},
+"stop": {"decision": "cancelled"}}"##;
+    // What is asked, who answers first (the other one is late), the answer, what the harness makes
+    // of it, what the chat keeps. Refused: the harness refuses both, and then ends the request.
+    const CASES: &str = "one app words words Which one?/Mars//or B
+one cli words words -
+one app words stop -
+one app closed closed -
+key app words words Key?/[hidden]
+two app both both 2 questions/Which?/Mars//Keys?/[hidden]
+plan app yes yes Implement this plan? Retries/Yes, implement this plan
+plan app no no Implement this plan? Retries/No, keep planning
+plan app why why Implement this plan? Retries/Use A
+bash app why why -
+plan refused yes yes -";
+    let data: serde_json::Value = serde_json::from_str(DATA).unwrap();
+    let probe = Arc::new(Probe::default());
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let id = rig.create(None, None).await.id;
+    let turn = rig.probe_turn(&probe, id).await;
+    let open = async |n: usize| {
+        wait_for("the request, open or ended", || async {
+            let detail = rig.kernel.sessions.detail(id).await.unwrap();
+            (detail.pending_approvals.len() == n).then_some(())
+        })
+        .await;
+    };
+    let mut kept = Vec::new();
+    for case in CASES.lines() {
+        let case: Vec<_> = case.splitn(5, ' ').collect();
+        let request = RequestId::new();
+        let event = serde_json::json!({"type": "approval_requested", "request": {"id": request,
+            "turn": turn, "subject": data[case[0]], "options": data["options"]}});
+        let event = serde_json::from_value(event).unwrap();
+        probe.sink(id).emit(event).await.unwrap();
+        open(1).await;
+        let refused = case[1] == "refused";
+        probe.refuse_response.store(refused, Ordering::Relaxed);
+        for late in [false, true] {
+            let mut person = hold_person();
+            person.client.kind = [Cli, Gui][usize::from((case[1] == "app") != late)];
+            let body = RequestBody::RespondApproval {
+                session: id,
+                request,
+                decision: serde_json::from_value(data[case[2]].clone()).unwrap(),
+            };
+            let done = tokio::time::timeout(WAIT, rig.kernel.handle(&person, body));
+            let done = done.await.expect("the answer in time");
+            assert_eq!(done.is_ok(), !late && !refused, "{case:?}");
+        }
+        let decision = serde_json::from_value(data[case[3]].clone()).unwrap();
+        let event = EventKind::ApprovalResolved { request, decision };
+        probe.sink(id).emit(event).await.unwrap();
+        open(0).await;
+        if case[4] != "-" {
+            kept.push((case[4].replace('/', "\n"), app_and_cli()[0].clone()));
+        }
+        let chat = rig.kernel.sessions.open_snapshot(id, 50, false).await;
+        let items = chat.unwrap().items.into_iter();
+        let notices = items.filter_map(|item| match item.body {
+            ItemBody::Notice(notice) => Some((notice.message, item.source)),
+            _ => None,
+        });
+        assert_eq!(notices.collect::<Vec<_>>(), kept, "{case:?}");
+    }
+    rig.kernel.shutdown().await;
+}
+
 /// Focus Mode and the "Sent from" line need the sender of a message before the harness proves
 /// that it took it (Claude: at the end of the turn). A view that opens again has it, also after a
 /// restart. So has a message that comes again when no record of it is left (`again`).

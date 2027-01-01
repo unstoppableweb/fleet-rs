@@ -6,7 +6,11 @@
 
 use std::path::Path;
 
-use crate::event::{ApprovalOption, ApprovalRequest, ApprovalSubject, DecisionEffect, ToolKind};
+use crate::event::{
+    ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, ToolKind,
+};
+use crate::plan::{self, PlanAnswer};
+use crate::question::{self, Reply};
 
 /// The tool Claude asks permission for to leave plan mode with a plan.
 pub const CLAUDE_EXIT_PLAN: &str = "ExitPlanMode";
@@ -23,6 +27,43 @@ pub fn proposed_plan(request: &ApprovalRequest) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// The code of the notice item that keeps what the person answered in the app.
+pub const PERSON_ANSWER: &str = "person_answer";
+
+/// What the person answered, for the history: the question or the plan on the first line, then
+/// the answer. A secret answer reads as [`question::HIDDEN`]. `None` for a permission, and when
+/// nothing was said (closed, cancelled).
+#[must_use]
+pub fn answer_text(request: &ApprovalRequest, decision: &Decision) -> Option<String> {
+    let (asked, said) = if let (Some((_, questions)), Decision::Answers { answers }) =
+        (request.subject.questions(), decision)
+    {
+        answers
+            .iter()
+            .find(|a| matches!(a.reply, Reply::Given { .. }))?;
+        let all = question::render_answers(questions, answers, false);
+        match questions {
+            [one] => {
+                let said = all.strip_prefix(one.prompt.trim())?.trim_start();
+                (one.prompt.clone(), said.to_owned())
+            }
+            many => (format!("{} questions", many.len()), all),
+        }
+    } else {
+        let title = plan::title(proposed_plan(request)?).unwrap_or_default();
+        let said = match plan::read(decision) {
+            PlanAnswer::Implement => "Yes, implement this plan".to_owned(),
+            PlanAnswer::KeepPlanning { feedback } => {
+                feedback.unwrap_or_else(|| "No, keep planning".to_owned())
+            }
+            PlanAnswer::Withdrawn => return None,
+        };
+        (format!("{} {title}", plan::QUESTION), said)
+    };
+    let asked: Vec<&str> = asked.split_whitespace().collect();
+    Some(format!("{}\n{said}", asked.join(" ")))
 }
 
 /// The text of a file or a prompt, by the exact names of each tool of our adapters: the closed

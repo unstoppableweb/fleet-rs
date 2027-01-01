@@ -190,9 +190,10 @@ fn is_head(item: &Item) -> bool {
 
 /// Whether `item` shows in Focus Mode: the person's own messages from the
 /// desktop app (typed in the composer, or scheduled there by the person), the
-/// notice that one of them was lost (it has its sender; no other notice has one)
-/// and the agent's focused responses. O(1). A scheduled send counts only when the
-/// daemon recorded that the person scheduled it from the app.
+/// notice that one of them was lost, the notice that keeps what the person answered
+/// there (each has its sender; no other notice has one) and the agent's focused
+/// responses. O(1). A scheduled send counts only when the daemon recorded that the
+/// person scheduled it from the app.
 #[must_use]
 pub fn in_focus(item: &Item) -> bool {
     match &item.body {

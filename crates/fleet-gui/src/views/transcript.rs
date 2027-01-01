@@ -698,6 +698,17 @@ pub fn render_row(ix: usize, env: &mut RowEnv<'_>) -> AnyElement {
                 Spacing::Step,
             )
         }
+        // The whole history has the tool row of the question or the plan.
+        ItemBody::Notice(notice) if notice.code == fleet_core::approval::PERSON_ANSWER => {
+            if !env.slot.focus() {
+                return div().h(px(0.)).into_any_element();
+            }
+            let (asked, said) = notice.message.split_once('\n').unwrap_or_default();
+            let asked = asked.to_owned().into();
+            let header = row_header(Some(IconName::CircleHelp), asked, &row_selection, env);
+            let bubble = user_message(ix, item.id, (said, 0), &[], &row_selection, env);
+            (with_header(Some(header), bubble), Spacing::Message)
+        }
         ItemBody::Notice(notice) => (notice_row(notice, &row_selection), Spacing::Message),
         ItemBody::SessionLabels { .. } => return div().h(px(0.)).into_any_element(),
     };

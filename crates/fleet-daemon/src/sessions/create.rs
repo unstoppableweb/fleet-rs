@@ -1616,6 +1616,16 @@ impl Env {
         let path = hold
             .leased_path()
             .ok_or_else(|| ServiceError::internal("worktree hold has no lease"))?;
+        #[cfg(windows)]
+        if fleet_core::check_local_path(path, true, true).is_err()
+            || match crate::projects::canonicalize_path(path).await {
+                Ok(c) => fleet_core::check_local_path(&c, true, true).is_err(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        {
+            let msg = format!("Fleet cannot verify {} as a local path", path.display());
+            return Err(ServiceError::invalid(msg));
+        }
         let wt = self.worktrees.get(id).await?;
         Ok((path.to_owned(), Some(wt.project_id), Some(id)))
     }
@@ -1868,5 +1878,46 @@ mod tests {
             admission_budget(Duration::from_secs(30)),
             Duration::from_secs(24)
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worktree_session_create_and_child_refuse_non_local_junction() {
+        use crate::win_fs::tests::{create_raw_ntfs_junction as rj, vol_guid_target as vg};
+        use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
+        use fleet_store::{Page, Store, StoreConfig, sessions};
+        let tmp = test_tempdir::tempdir().unwrap();
+        let (p, sup) = (Paths::new(tmp.path()), fleet_proc::Supervisor::new());
+        let [dir, uj, vj] = ["ok", "u", "v"].map(|s| tmp.path().join(s));
+        std::fs::create_dir_all(&dir).unwrap();
+        rj(&uj, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
+        rj(&vj, &vg(&dir), &vg(&dir)).unwrap();
+        let (pid, uw, vw) = (ProjectId::new(), WorktreeId::new(), WorktreeId::new());
+        let st = Store::open(&p.db, StoreConfig::default()).unwrap();
+        let pr = serde_json::from_value(serde_json::json!({"id":pid,"slug":"d","name":"d","source":{"kind":"local","path":&dir},"mirror_path":&dir,"default_branch":"main","created_at":1,"state":{"state":"ready"}})).unwrap();
+        st.write(WriteCmd::UpsertProject(pr)).await.unwrap();
+        for (id, path, sl) in [(uw, &uj, "u"), (vw, &vj, "v")] {
+            let w = serde_json::from_value(serde_json::json!({"id":id,"project_id":pid,"slug":sl,"branch":"b","base_ref":"main","path":path,"origin":"attached","state":{"state":"ready"},"created_at":1})).unwrap();
+            st.write(WriteCmd::UpsertWorktree(w)).await.unwrap();
+        }
+        st.close().await.unwrap();
+        let drv = DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::default()));
+        let kn = test_support::open(p, DaemonConfig::default(), drv, sup.clone());
+        let kn = kn.await.unwrap();
+        kn.worktrees.wait_ready().await.unwrap();
+        let (ctx, s) = (RequestCtx::internal(), &kn.sessions);
+        let req = |v| serde_json::from_value::<CreateSession>(v).unwrap();
+        let r0 = req(serde_json::json!({"harness":{"kind":"fake"},"cwd":&dir}));
+        let parent = s.create(&ctx, r0).await.unwrap().id;
+        let wt_req = |w| req(serde_json::json!({"harness":{"kind":"fake"},"worktree":w}));
+        let want = |p: &PathBuf| format!("Fleet cannot verify {} as a local path", p.display());
+        let e1 = s.create(&ctx, wt_req(uw)).await.unwrap_err();
+        assert!(e1.code == fleet_protocol::ErrorCode::InvalidRequest && e1.message == want(&uj));
+        let e2 = s.create_child(&ctx, parent, wt_req(vw)).await.unwrap_err();
+        assert!(e2.code == fleet_protocol::ErrorCode::InvalidRequest && e2.message == want(&vj));
+        let list = |c: &_| sessions::list(c, &sessions::SessionFilter::default(), &Page::default());
+        let n = kn.deps.store.read(list).await.unwrap().rows.len();
+        assert_eq!((n, sup.spawned_total()), (1, 0));
+        kn.shutdown().await;
     }
 }

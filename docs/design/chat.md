@@ -716,14 +716,15 @@ what the selection copies.
 
 The focus view filters the history only: it shows user messages whose
 `source` is the desktop app (`gui`; also the words that a person types in a
-plan card or in the answer to a question that does not stop the turn), the
+Codex plan card or in the answer to a question that does not stop the turn), the
 person's own scheduled sends that
 they scheduled from the app (`scheduled` with `by_person` and client `gui`,
 recorded when the send was scheduled: fleet verifies `by_person`, the person
 as the caller; the client kind is what the person's program reports, which
 is display only and gives no extra authority, since a program that holds the
 person's own token already acts as the person), the notice that one of these
-messages was not delivered or may not have arrived, and focused responses. Everything else
+messages was not delivered or may not have arrived, what the person answered in
+the app on a card that stopped the turn, and focused responses. Everything else
 hides (tool rows, assistant text, reasoning, other notices, lifecycle rows, other
 senders' messages), with no turn summary rows. The composer, the banners above
 it, approvals and questions do not change. With nothing to show it is an
@@ -746,6 +747,14 @@ larger history loaded in the whole history is trimmed when Focus Mode turns on.
 The slot classifies an item in O(1) as it is upserted and keeps the focus rows
 in its display projection; a toggle rebuilds that projection once over the
 loaded window.
+
+An answer on a card that stopped the turn (a question, Claude's plan) has no
+message of its own. The focus view shows the question or the plan in one muted
+line (`CircleHelp`, the "Sent from" line's ink, cut at the width; "2 questions"
+when there are several) and the person's answer in their bubble under it. A plan
+answered without words reads "Yes, implement this plan" or "No, keep planning".
+The whole history draws nothing for it: the tool row of the card is there. Words
+typed with a Deny of a permission do not show.
 
 A focused response renders as an assistant message (the same Markdown
 renderer and caches). In the whole history a small muted "Focused Response"
