@@ -874,7 +874,8 @@ pub enum RequestBody {
     /// backward, newest to oldest: the page holds the newest `page.limit`
     /// items older than the cursor (the cursor is the previous page's `next`;
     /// an empty string starts at the newest item), ascending within the page,
-    /// and `next` is the cursor for the next older page.
+    /// and `next` is the cursor for the next older page. Large items make a
+    /// page shorter than `page.limit`: only an absent `next` ends the history.
     GetTranscript {
         /// Session whose items to read.
         session: SessionId,
@@ -1054,7 +1055,8 @@ pub enum RequestBody {
     OpenSession {
         /// Session to open.
         session: SessionId,
-        /// Newest items to return (at most [`MAX_OPEN_TAIL`]).
+        /// Newest items to return (at most [`MAX_OPEN_TAIL`]); large items make
+        /// them fewer.
         tail: u32,
         /// Whether streaming deltas are wanted on the subscription.
         #[serde(default)]

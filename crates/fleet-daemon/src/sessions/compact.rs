@@ -216,8 +216,11 @@ impl Env {
                 }
                 let mut seen = std::collections::HashSet::new();
                 let mut page = fleet_store::Page::first(500);
-                for _ in 0..16 {
+                // Rows, not pages: a page of large items is short.
+                let mut read = 0;
+                while read < 16 * 500 {
                     let paged = fleet_store::items::page(conn, id, &page)?;
+                    read += paged.rows.len();
                     seen.extend(paged.rows.into_iter().filter_map(|row| row.item.native_id));
                     page.after = paged.next;
                     if page.after.is_none() {

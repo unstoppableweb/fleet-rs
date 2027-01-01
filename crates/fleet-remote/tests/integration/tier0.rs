@@ -40,6 +40,8 @@ pub(super) struct Data {
     page_calls: Vec<&'static str>,
     missing_transcript: bool,
     oversized_transcript: bool,
+    /// Each page has room for one item only.
+    short_pages: bool,
     hide_on_oversize: Option<SessionId>,
     stall_transcript: bool,
     hide_on_stall: bool,
@@ -429,7 +431,8 @@ async fn serve_daemon(
                         let items = data.transcripts.get(&session).map_or(&[][..], Vec::as_slice);
                         let upper = if cursor.is_empty() { u64::MAX } else { cursor.parse().unwrap() };
                         let end = items.partition_point(|item| item.order.unwrap() < upper);
-                        let start = end.saturating_sub(page.limit as usize);
+                        let limit = if data.short_pages { 1 } else { page.limit as usize };
+                        let start = end.saturating_sub(limit);
                         ResponseBody::Transcript(Page {
                             items: items[start..end].iter().map(|item| {
                                 if hello.understands("item.focused_response") { item.clone() }
@@ -1277,6 +1280,15 @@ async fn hosted_transcript_scope_and_wire() {
              "blocks":[{"type":"text", "text":"reply"}]}
         ]})
     );
+    // The cursor item comes alone: one more read brings the older rows.
+    daemon.data.lock().unwrap().short_pages = true;
+    let mut older = page_args(1);
+    older["before"] = json!(8);
+    let page = ask(&rpc, "ipc.invoke", transcript_request(older))
+        .await
+        .unwrap();
+    assert_eq!(page.to_json()["before"], json!(6));
+    daemon.data.lock().unwrap().short_pages = false;
     let calls = daemon.calls.load(Ordering::SeqCst);
     let mut foreign = page_args(1);
     foreign["projectId"] = json!(id::<ProjectId>("prj", 1));

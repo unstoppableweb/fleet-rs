@@ -272,9 +272,8 @@ impl Mirror {
                     && request.scope.worktree.admits(tree)
             }))
         };
-        let before = request
-            .before
-            .map(|order| fleet_protocol::transcript_before(order + 1));
+        let mut anchor = request.before;
+        let mut before = anchor.map(|order| fleet_protocol::transcript_before(order + 1));
         let mut limit = TRANSCRIPT_BATCH;
         let answer = loop {
             match session(deadline).await {
@@ -282,17 +281,22 @@ impl Mirror {
                 Ok(None) => return Ok(empty()),
                 Err(()) => return fail(),
             }
-            let count = limit + u32::from(before.is_some());
+            let count = limit + u32::from(anchor.is_some());
             let read = client.transcript_before(id, before.clone(), count);
             let Ok(result) = timeout_at(deadline, read).await else {
                 break None;
             };
             match result {
                 Ok(mut page) => {
-                    if let Some(order) = request.before
-                        && page.items.pop().and_then(|item| item.order) != Some(order)
-                    {
-                        return Ok(empty());
+                    if let Some(order) = anchor {
+                        if page.items.pop().and_then(|item| item.order) != Some(order) {
+                            return Ok(empty());
+                        }
+                        // The cursor item filled the page: ask once more, without it.
+                        if page.items.is_empty() && page.next.is_some() {
+                            (anchor, before) = (None, page.next);
+                            continue;
+                        }
                     }
                     break tokio::task::spawn_blocking(move || projection::transcript(page))
                         .await

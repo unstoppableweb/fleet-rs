@@ -1978,6 +1978,55 @@ impl Daemon {
     }
 }
 
+/// A page stops at its bytes and its cursor goes on, in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_with_large_texts_opens_and_pages_both_ways() {
+    let rig = rig().await;
+    let store = rig.kernel.deps.store.clone();
+    let mut chats = Vec::new();
+    // Two texts that fit no frame together, 200 that do not, and a large one between small ones.
+    for sizes in [
+        vec![4_718_592; 2],
+        vec![43_008; 200],
+        vec![10, 7_340_032, 10],
+    ] {
+        let session = rig.tab("fake:chunks=2").await.id;
+        rig.kernel.sessions.stop(session).await.unwrap();
+        let (mut sent, mut writes) = (Vec::new(), Vec::new());
+        for size in sizes {
+            let id = ItemId::new();
+            let text = "x".repeat(size);
+            let EventKind::ItemUpserted { item } = message(id, TurnId::new(), Role::User, text)
+            else {
+                unreachable!()
+            };
+            sent.push((id, size));
+            writes.push(fleet_store::WriteCmd::UpsertItem { session, item });
+        }
+        let write = fleet_store::WriteCmd::Batch(writes);
+        store.write(write).await.unwrap();
+        chats.push((session, sent));
+    }
+    let daemon = serve(rig).await;
+    let client = daemon.client().await;
+    for (session, sent) in chats {
+        let mut opened = client.open_session(session, 200, false).await.unwrap();
+        while opened.model().has_older() {
+            assert!(opened.load_older(200).await.unwrap() > 0, "an empty page");
+        }
+        let back = opened.model().iter().cloned().collect();
+        let forward = client.all_transcript(session).await.unwrap();
+        for items in [back, forward] {
+            let texts = items
+                .iter()
+                .filter(|item| matches!(item.body, ItemBody::Message { .. }));
+            let seen: Vec<_> = texts.map(|item| (item.id, text_of(item).len())).collect();
+            assert_eq!(seen, sent);
+        }
+    }
+    daemon.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn open_session_returns_the_tail_and_pages_back_to_the_start() {
     let rig = rig().await;

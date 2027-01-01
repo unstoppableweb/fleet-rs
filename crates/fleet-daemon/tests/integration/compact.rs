@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_core::event::{
-    CompactTrigger, Compaction, EventKind, Provenance, TurnInput, TurnOutcome,
+    CompactTrigger, Compaction, EventKind, Item, ItemBody, Provenance, TurnInput, TurnOutcome,
 };
 use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, Session, SessionState};
-use fleet_core::{SessionId, TurnId};
+use fleet_core::{ItemId, SessionId, Timestamp, TurnId};
 use fleet_daemon::bus::{Delivery, Subscription};
 use fleet_daemon::ctx::RequestCtx;
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
@@ -1065,19 +1065,39 @@ async fn codex_compaction_refresh_fills_missing_rows_without_overwriting_or_clea
         [fleet_store::kv::transcript_gap_key(source)],
     )
     .expect("gap flag");
+    // The refresh reads past more than 16 pages that one text each fills.
+    let large = (0..18).map(|_| fleet_store::WriteCmd::UpsertItem {
+        session: source,
+        item: Item {
+            id: ItemId::new(),
+            order: None,
+            body: ItemBody::Reasoning {
+                text: "x".repeat(2_200_000),
+            },
+            ..Item::session_created(source, Timestamp(1))
+        },
+    });
+    let write = fleet_store::WriteCmd::Batch(large.collect());
+    kernel.deps.store.write(write).await.expect("large texts");
     std::fs::write(root.path().join("refresh-paginated-history"), []).unwrap();
     kernel
         .sessions
         .resume(&caller, source, fleet_protocol::request::StopScope::Session)
         .await
         .expect("resume");
-    let items = kernel
+    let newest = kernel
         .sessions
         .open_snapshot(source, 100, false)
         .await
         .expect("transcript")
         .items;
-    let durable = serde_json::to_string(&items).unwrap();
+    let oldest = kernel
+        .sessions
+        .transcript(source, fleet_protocol::page::PageRequest::first(100))
+        .await
+        .expect("oldest page")
+        .items;
+    let durable = serde_json::to_string(&(oldest, newest)).unwrap();
     assert!(durable.contains("recovered missing reply"));
     assert!(durable.contains("retained transcript"));
     assert!(!durable.contains("must not replace"));
