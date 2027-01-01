@@ -3,6 +3,7 @@
 //! panel again, and the daemon decides who gets one.
 
 use fleet_core::SessionId;
+use fleet_core::plugins::{ExtensionOperation, SessionPluginsInfo};
 use fleet_protocol::response::ExtensionOutcome;
 use gpui::Context;
 
@@ -20,6 +21,10 @@ pub struct ExtPanel {
     pub last: Option<ExtensionOutcome>,
     /// The latest read failed, so `last` may be out of date.
     pub failed: bool,
+    /// The approval is gone and no read was sent since, so each answer is old.
+    revoked: bool,
+    /// Of the newest selection seen. An older one can arrive after it.
+    generation: u64,
 }
 
 impl ExtPanel {
@@ -27,9 +32,9 @@ impl ExtPanel {
     /// changed.
     pub(super) fn apply(&mut self, tab: Option<&String>, outcome: ExtensionOutcome) -> bool {
         match outcome {
-            ExtensionOutcome::Refused { .. } => std::mem::take(self) != Self::default(),
             // The person selected another tab meanwhile.
-            _ if tab != self.tab.as_ref() => false,
+            _ if self.revoked || tab != self.tab.as_ref() => false,
+            ExtensionOutcome::Refused { .. } => self.clear(),
             ExtensionOutcome::Panel { .. } => {
                 let last = Some(outcome);
                 let changed = self.failed || self.last != last;
@@ -39,6 +44,31 @@ impl ExtPanel {
             }
             _ => !std::mem::replace(&mut self.failed, true),
         }
+    }
+
+    /// Shows no panel. Returns whether anything changed.
+    fn clear(&mut self) -> bool {
+        let old = std::mem::take(self);
+        self.generation = old.generation;
+        *self != old
+    }
+
+    /// Takes the session's new selection. Without an active approval the panel
+    /// goes at once. Returns whether to read it.
+    pub(super) fn select(&mut self, info: &SessionPluginsInfo) -> bool {
+        if info.generation < self.generation {
+            return false;
+        }
+        self.generation = info.generation;
+        let active = info
+            .selection
+            .standing_consent("checklist")
+            .is_some_and(|approval| approval.allows(ExtensionOperation::Panel));
+        if !active {
+            self.clear();
+            self.revoked = true;
+        }
+        active
     }
 }
 
@@ -58,6 +88,7 @@ impl AppState {
             self.panel = ExtPanel::default();
             return;
         }
+        self.panel.revoked = false;
         let (session, tab) = (slot.id(), self.panel.tab.clone());
         self.send_command(Command::ReadPanel { session, tab }, cx);
     }
@@ -73,7 +104,6 @@ impl AppState {
     /// Shows the transcript again.
     pub fn show_chat(&mut self, cx: &mut Context<'_, Self>) {
         self.panel.open = false;
-        self.panel.tab = None;
         cx.notify();
     }
 }
@@ -81,6 +111,7 @@ impl AppState {
 #[cfg(feature = "headless")]
 #[cfg(test)]
 mod tests {
+    use fleet_core::plugins::PluginSelection;
     use fleet_protocol::{EventBody, response::ExtensionOutcome as Outcome};
     use gpui::{AppContext as _, Entity, TestAppContext};
 
@@ -188,6 +219,7 @@ mod tests {
             answer(other, Some("a"), list("2")),
             answer(other, Some("a"), refused()),
             answer(page.2, Some("b"), list("2")),
+            answer(page.2, Some("b"), refused()),
             answer(page.2, None, Outcome::Busy),
         ] {
             page.reads(cx, [late]);
@@ -195,8 +227,59 @@ mod tests {
                 assert!(state.panel.last == Some(list("1")) && !state.panel.failed);
             });
         }
-        page.reads(cx, [answer(page.2, None, refused())]);
+        page.1.update(cx, AppState::show_chat);
+        page.reads(cx, [answer(page.2, Some("a"), refused())]);
         page.1
             .read_with(cx, |state, _| assert_eq!(state.panel, ExtPanel::default()));
+    }
+
+    fn selection(session: SessionId, generation: u64, approved: bool) -> Update {
+        let extensions = serde_json::json!([{
+            "id": "checklist", "digest": "", "grants": ["ui.session_panel"], "mode": "panel_only",
+        }]);
+        let mut selection = PluginSelection {
+            enabled: vec!["checklist".into()],
+            ..PluginSelection::default()
+        };
+        if approved {
+            selection.extensions = serde_json::from_value(extensions).unwrap();
+        }
+        Update::Event(EventBody::SessionPlugins(SessionPluginsInfo {
+            session,
+            project: None,
+            selection,
+            generation,
+            pending: false,
+            supported: true,
+        }))
+    }
+
+    #[gpui::test]
+    fn a_take_back_removes_the_list_in_each_order(cx: &mut TestAppContext) {
+        let (page, _) = Page::open(cx, true);
+        let id = page.2;
+        let shown = |cx: &mut TestAppContext| {
+            page.1.read_with(cx, |state, _| {
+                let panel = &state.panel;
+                (panel.open, panel.last.is_some(), panel.failed)
+            })
+        };
+        page.1.update(cx, |state, cx| state.show_panel(None, cx));
+        page.reads(cx, [answer(id, None, list("1"))]);
+        assert_eq!(shown(cx), (true, true, false));
+        assert_eq!(page.reads(cx, [selection(id, 2, false)]), 0);
+        assert_eq!(shown(cx), (false, false, false), "the answer came first");
+        for late in [list("1"), Outcome::Busy] {
+            page.reads(cx, [answer(id, None, late)]);
+            assert_eq!(shown(cx), (false, false, false), "the event came first");
+        }
+        assert_eq!(
+            page.reads(cx, [selection(id, 1, true)]),
+            0,
+            "an older event"
+        );
+        assert_eq!(page.reads(cx, [selection(id, 3, true)]), 1);
+        page.reads(cx, [answer(id, None, list("2")), selection(id, 2, false)]);
+        assert_eq!(shown(cx), (false, true, false), "approved again");
     }
 }

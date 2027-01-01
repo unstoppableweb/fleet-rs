@@ -35,6 +35,7 @@ without a panel has no strip.
 - An agent can write the texts. Draw them as plain text inside one framed box
   (`line_base`, `radius::LG`) in the 800px column. Fleet's own words, such as a
   `Notice`, stay outside the box.
+- When the person takes the approval back, the strip and the list go at once.
 - Empty: an `EmptyState`. Loading without a list: the transcript's loading
   sequence. A failed read: a destructive `Notice` with **Try again** above the
   last list.

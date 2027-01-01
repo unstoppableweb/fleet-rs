@@ -1077,7 +1077,7 @@ impl AppState {
                     // Only the session the panel is open for is tracked; the
                     // rest of the fleet's selections are of no interest here.
                     refetch.note_usage_changed(&showing);
-                    panel_due |= self.is_open(info.session);
+                    panel_due |= self.is_open(info.session) && self.panel.select(&info);
                     self.plugins.apply_session(info);
                     true
                 }

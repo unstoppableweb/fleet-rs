@@ -833,11 +833,17 @@ impl PluginSelection {
             .map(|index| &self.extensions[index])
     }
 
+    /// The approval of an enabled plugin, without the check of the catalog root.
+    pub fn standing_consent(&self, id: &str) -> Option<&ExtensionConsent> {
+        self.consent(id)
+            .filter(|approval| !approval.stale && approval.stamp.pending_from.is_none())
+            .filter(|_| self.is_enabled(id))
+    }
+
     /// Only call for a plugin in the effective set. The catalog root must still match.
     pub fn active_extension(&self, entry: &PluginEntry) -> Option<&ExtensionConsent> {
-        self.consent(&entry.name)
-            .filter(|approval| approval.stamp.pending_from.is_none())
-            .filter(|approval| self.is_enabled(&entry.name) && approval.matches(entry))
+        self.standing_consent(&entry.name)
+            .filter(|approval| approval.matches(entry))
     }
 
     /// Whether `plugin:skill` is switched off.
