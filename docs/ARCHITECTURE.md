@@ -11651,12 +11651,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     store accepted the input, the delegate was interrupted, also if its agent never
     got it. An older start settled such a run without this word. If it is sure that
     the agent never got the input of a run, a stop does not mark that turn as cut, so
-    recovery does not continue the delegate. The next input takes this away. In one
-    order the early mark of the stop stays: the agent sends another event after the stop
-    began and before its refusal. Then the delegate gets the continuation without its
-    task, and the parent hears of it only after that turn. If Fleet
-    is not sure, or if the agent works in a turn of its own, the stop marks it as
-    before. A turn without a run, such as the report turn of a tab, is marked as before.
+    recovery does not continue the delegate. The next input takes this away. An event
+    of the agent after the stop began can mark the turn before the refusal comes. Then
+    the refusal takes that mark back. The time of the mark and the number of cancelled
+    approvals stay. If Fleet is not sure, or if the agent works in a turn of its own,
+    the stop marks it as before. A turn without a run, such as the report turn of a tab,
+    is marked as before.
     *Who tells the parent.* Before recovery changes a session, the start writes for
     each cut run who tells its parent: the recovery, or the report
     (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
