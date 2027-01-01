@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Writes `design-{dark,light}-{session,worktree}.png`, the attached-worktree shots
-//! (`attach-{project-page-before-scan,project-page,open-existing,worktree-page,detach}-{dark,light}.png`) and the session-view shots
+//! (`attach-{project-page-before-scan,project-page,open-existing,worktree-page,detach,refused}-{dark,light}.png`) and the session-view shots
 //! (`session-`, `approval-`, `picker-`, `remove-worktree-`, `tab-menu-` in dark and
 //! light), the plugins & skills shots (`plugins-{session,project,unsupported,empty}-*.png`),
 //! the plugin manager shots (`plugins-manager-*`, `plugins-add-*`,

@@ -863,14 +863,15 @@ pub fn render_session_shots(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// The attached-worktree screenshots, in dark and light: a project page with
 /// its "Existing worktrees" section, the "open existing worktree" form, an
-/// attached worktree's page (sidebar marker, Detach) and the detach
-/// confirmation. Returns the files written.
+/// attached worktree's page (sidebar marker, Detach), the detach
+/// confirmation, and the page of a checkout that Fleet can't use with a
+/// refused session start. Returns the files written.
 ///
 /// # Errors
 ///
 /// See [`HeadlessApp::new`] and [`HeadlessApp::screenshot`].
 pub fn render_attach_shots(dir: &Path) -> Result<Vec<PathBuf>> {
-    use fleet_core::model::{WorktreeCandidate, WorktreeOrigin};
+    use fleet_core::model::{WorktreeCandidate, WorktreeOrigin, WorktreeStatus};
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut app = HeadlessApp::demo(80, ThemeMode::Dark)?;
@@ -929,7 +930,7 @@ pub fn render_attach_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         },
     ];
     candidates.truncate(5);
-    let attached_id = attached.id;
+    let (attached_id, attached_path) = (attached.id, attached.path.clone());
     app.push(&mut vec![Update::Event(EventBody::WorktreeUpserted(
         attached,
     ))]);
@@ -980,6 +981,36 @@ pub fn render_attach_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         app.screenshot(&path)?;
         written.push(path);
         app.dismiss_overlay();
+    }
+
+    // The words of the daemon's refusal (`check_leaseable`).
+    let refusal = format!(
+        "Fleet can't use the folder of worktree {attached_id}: {}. Check that it is there, that it is still a worktree of its project and that Fleet may open it, then try again.",
+        attached_path.display()
+    );
+    app.push(&mut vec![
+        Update::Event(EventBody::WorktreeStatus {
+            id: attached_id,
+            project,
+            status: WorktreeStatus {
+                missing: true,
+                ..WorktreeStatus::default()
+            },
+        }),
+        Update::SessionStartFailed {
+            worktree: attached_id,
+            message: refusal,
+            precondition: false,
+        },
+    ]);
+    app.settle();
+    for theme in ["light", "dark"] {
+        if theme == "dark" {
+            app.toggle_theme();
+        }
+        let path = dir.join(format!("attach-refused-{theme}.png"));
+        app.screenshot(&path)?;
+        written.push(path);
     }
     Ok(written)
 }

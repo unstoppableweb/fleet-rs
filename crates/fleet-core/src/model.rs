@@ -521,10 +521,10 @@ pub struct WorktreeStatus {
     pub conflicted: u32,
     /// When this status was computed.
     pub observed_at: Option<Timestamp>,
-    /// The checkout (or the state behind it) was not found when last looked
-    /// for: an attached worktree whose directory the user deleted or moved.
-    /// The other fields are from before it vanished. Cleared by the next
-    /// successful scan.
+    /// The checkout (or the state behind it) could not be used when last
+    /// looked for: an attached worktree whose directory the user deleted or
+    /// moved, or that the system does not let Fleet read. The other fields are
+    /// from before. Cleared by the next successful scan.
     #[serde(default, skip_serializing_if = "is_false")]
     pub missing: bool,
     /// The branch a rebase in progress is rewriting (short name), from the

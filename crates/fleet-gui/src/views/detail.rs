@@ -1116,9 +1116,9 @@ fn worktree_page(
     }
     if node.status.as_ref().is_some_and(|s| s.missing) {
         page.push(
-            Notice::new(NoticeIntent::Attention, "Checkout not found")
+            Notice::new(NoticeIntent::Attention, "Checkout not available")
                 .body(
-                    "The directory was deleted or moved, or it is no longer a worktree of this project's repository. Put it back and refresh, or detach this worktree. Fleet does not touch your repository.",
+                    "Fleet can't use this folder. Check that it is there, that it is still a worktree of this project and that Fleet may open it, then refresh. Fleet does not touch your repository.",
                 )
                 .into_any_element(),
         );

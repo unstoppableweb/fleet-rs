@@ -1909,6 +1909,33 @@ async fn a_checkout_that_vanished_while_down_is_marked_and_the_repo_is_left_alon
     Ok(())
 }
 
+/// A start that the mark refuses looks at the checkout again, so the next one
+/// works with no refresh. Another refusal looks at nothing.
+#[tokio::test]
+async fn a_start_refused_by_the_mark_looks_again() -> TestResult {
+    let env = Env::new().await?;
+    let (_project, [_, a, b]) = attached_trio(&env).await?;
+    let (trees, mut sub) = (&env.kernel.worktrees, env.subscribe());
+    let away = env.root.join("away");
+    std::fs::rename(&env.wt_a, &away)?;
+    trees.refresh(vec![a.id]).await?;
+    expect(&mut sub, "the mark", status_of(a.id, |s| s.missing)).await?;
+    trees.wait_for_status_idle().await;
+    std::fs::rename(&away, &env.wt_a)?;
+    trees.set_draining(a.id, true)?;
+    assert_eq!(code(trees.lease(a.id)), ErrorCode::Conflict);
+    trees.wait_for_status_idle().await;
+    trees.set_draining(a.id, false)?;
+    // Results land in order: after this mark, a look at `a` would have landed.
+    std::fs::rename(&env.wt_b, &away)?;
+    trees.refresh(vec![b.id]).await?;
+    expect(&mut sub, "the other mark", status_of(b.id, |s| s.missing)).await?;
+    assert_eq!(code(trees.lease(a.id)), ErrorCode::Conflict);
+    expect(&mut sub, "no mark", status_of(a.id, |s| !s.missing)).await?;
+    trees.lease(a.id)?;
+    Ok(())
+}
+
 fn admin_dirs(repo: &Path) -> TestResult<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     for entry in std::fs::read_dir(repo.join(".git").join("worktrees"))? {

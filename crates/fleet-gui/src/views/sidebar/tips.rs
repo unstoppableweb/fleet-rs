@@ -181,7 +181,7 @@ impl Changes {
             text.push_str(what);
         }
         if self.missing {
-            text.push_str("\nThe checkout was not found, so these counts are from its last scan.");
+            text.push_str("\nFleet can't use the checkout: these counts are from its last scan.");
             return text;
         }
         text.push_str(
@@ -570,7 +570,7 @@ mod tests {
         };
         assert_eq!(
             body(RowTip::Changes(gone), None),
-            "2 staged \u{b7} 1 conflicted\nThe checkout was not found, so these counts are \
+            "2 staged \u{b7} 1 conflicted\nFleet can't use the checkout: these counts are \
              from its last scan."
         );
         let status = WorktreeStatus {
