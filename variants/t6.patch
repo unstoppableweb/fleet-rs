@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/held_input.rs b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+index 82745723c..035105963 100644
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -264,8 +264,6 @@ impl Actor {
+             }
+             let item = (ItemId::new(), Some(turn), ItemId::new());
+             Box::pin(self.tell_lost(item, None, "delivery_unknown", REPORT_LOST)).await;
+-            // After the exit of the agent nothing else writes it.
+-            self.flush_items().await;
+         }
+     }
+ 

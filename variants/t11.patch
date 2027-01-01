@@ -1,0 +1,67 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index a2c59cb73..63abfe821 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -27005,6 +27005,49 @@ async fn a_report_in_a_start_without_an_answer_is_told_one_time() {
+     }
+ }
+ 
++/// SCRATCH, not for the commit. The live warning goes only for a start with nothing but a report.
++#[tokio::test]
++async fn scratch_a_start_for_a_report_has_no_second_warning() {
++    use fleet_protocol::event::SubscriptionFilter;
++
++    for (case, live, stored) in [("report", 0, 1), ("job", 1, 0), ("person", 1, 1)] {
++        eprintln!("case: {case}");
++        let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
++        rig.probe.no_fork.store(true, Ordering::Relaxed);
++        let tab = Box::pin(rig.root_with("fake:dispatch_gate=1,local_ack=1")).await;
++        let (inner, child) = (Arc::clone(rig.inner()), Box::pin(rig.root()).await);
++        if case == "job" {
++            inner.tell(tab, "the job ended".into(), true, true);
++        } else {
++            Box::pin(commit_test_report(&inner, tab, child)).await;
++            rig.report(tab, child);
++            inner.interest_changed(&inner.state.lock(), tab);
++        }
++        let all = SubscriptionFilter::default();
++        let events = rig.kernel.bus().subscribe(all, None).unwrap();
++        let kernel = Arc::clone(&rig.kernel);
++        let sent = tokio::spawn(async move {
++            if case == "person" {
++                let (ctx, text) = (RequestCtx::internal(), TurnInput::text("person"));
++                let sent = kernel.sessions.send_turn(&ctx, tab, text).await;
++                assert!(sent.is_err(), "the call fails");
++            } else {
++                inner.deliver_now(tab).await;
++            }
++        });
++        let start = retry_dispatch(&mut attempts).await;
++        let blocks = 1 + usize::from(case == "person");
++        assert_eq!(start.input.content.len(), blocks, "{case}");
++        let timeout = HarnessError::Timeout("dispatch");
++        start.reply.send(Err(timeout)).unwrap();
++        mail_step(case, sent).await.unwrap();
++        let warned = mail_step(case, acp_mail_warnings(&rig, tab, events)).await;
++        let told = stored_notices(&rig, tab, &["delivery_unknown"]).await;
++        assert_eq!((warned, told.len()), (live, stored), "{case}: {told:?}");
++        Box::pin(rig.kernel.shutdown()).await;
++    }
++}
++
+ /// The store has a text before the agent. If the agent never gets it, its sender reads that.
+ #[tokio::test]
+ async fn a_text_that_did_not_go_is_refused_to_its_sender() {
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 1b0111413..783c13ab7 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5383,7 +5383,7 @@ impl Actor {
+             self.record_owned_dispatch(turn, verdict).await?;
+             if uncharged_unknown || held_unknown {
+                 // A start for a report gets a stored notice (`tell_unheard`). No mail rides in it.
+-                let reports = |s: &SentSource| matches!(s.source, MessageSource::Delegate { .. });
++                let reports = |_: &SentSource| true;
+                 if !mail_unknown && !held_unknown && !given.meta.source().is_some_and(reports) {
+                     self.emitter.emit(EventKind::Notice {
+                         notice: Notice {

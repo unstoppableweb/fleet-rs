@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 1b0111413..813352021 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4228,7 +4228,7 @@ impl Actor {
+         }
+         // The start failed after the store took its input, and the agent did not show the turn.
+         if self.started_turn_for_hold() != Some(turn) {
+-            Box::pin(self.tell_unheard(turn, false)).await;
++            Box::pin(self.tell_unheard(turn, true)).await;
+         }
+         if self.held_start.is_none()
+             && self
