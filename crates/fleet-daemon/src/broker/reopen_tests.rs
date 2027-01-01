@@ -38067,8 +38067,6 @@ async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
         let both = [child, other];
         let (opening, open): (Vec<_>, Vec<_>) =
             both.map(|id| rig.probe.opening.arm(id)).into_iter().unzip();
-        let saves = rig.kernel.sessions.before_owned_input_commit();
-        let (saving, save): (Vec<_>, Vec<_>) = both.map(|id| saves.arm(id)).into_iter().unzip();
         let (closing, close) = rig.kernel.sessions.close_started_gate().arm(tab);
         let opens = case == "opens";
         if opens {
@@ -38087,7 +38085,9 @@ async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
         }
         rig.inner().persist.flush().await;
         if opens {
-            futures::future::try_join_all(opening).await.unwrap();
+            let opens = futures::future::try_join_all(opening);
+            let opened = mail_step("opens: both programs open", opens);
+            assert!(opened.await.is_ok());
         }
         if case == "stopped" {
             let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
@@ -38096,14 +38096,20 @@ async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
         }
         let copy = TempDir::new().unwrap();
         let crash = matches!(case, "crash" | "stopped").then_some(&copy);
-        // The program goes on after the stop has looked at all sessions.
-        let go_on = async {
+        // The programs go on after the stop has looked at all sessions, so both texts are refused:
+        // the follow-up by the guard of its caller, which the stop cancelled, the other at its save.
+        let sessions = Arc::clone(&rig.kernel.sessions);
+        let go_on = async move {
             if opens {
-                closing.await.unwrap();
+                let closes = mail_step("opens: the stop closes the tab", closing);
+                assert!(closes.await.is_ok());
                 drop(open);
-                futures::future::try_join_all(saving).await.unwrap();
+                for id in both {
+                    let over = || async { (!sessions.has_slot(id)).then_some(()) };
+                    wait_for("opens: a refused open is over", over).await;
+                }
             }
-            drop((save, close));
+            drop(close);
         };
         tokio::join!(Box::pin(next_daemon(&mut rig, crash)), go_on);
         if opens {
