@@ -118,6 +118,17 @@ impl ProcessBindings {
         }
     }
 
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn can_list_probe(&self) -> bool {
+        let processes = self.identities();
+        let [identity] = processes.identities.as_slice() else {
+            return false;
+        };
+        !processes.unresolved
+            && matches!(self.credentials.process_authority(*identity),
+            Some((served, PermissionMode::FullAccess)) if served == [self.session])
+    }
+
     pub(super) fn history_process(&self) -> Option<fleet_store::HistoryProcess> {
         let state = self.state.lock();
         if state.unresolved || state.identities.len() != 1 {

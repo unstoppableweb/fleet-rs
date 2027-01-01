@@ -68,6 +68,7 @@ mod native {
         base: Arc<dyn ToolHost>,
         kernel: Weak<crate::Kernel>,
         proof: Arc<(SessionId, u64)>,
+        can_list: Box<dyn Fn() -> bool + Send + Sync>,
         tools: Vec<ToolDef>,
     }
 
@@ -87,6 +88,7 @@ mod native {
             session: SessionId,
             generation: u64,
             base: &Arc<dyn ToolHost>,
+            can_list: impl Fn() -> bool + Send + Sync + 'static,
         ) -> Option<(Arc<dyn ToolHost>, [u8; 32])> {
             let selection = self
                 .plugins
@@ -122,6 +124,7 @@ mod native {
                 base: Arc::clone(base),
                 kernel: self.extension_kernel.get()?.clone(),
                 proof: Arc::new((session, generation)),
+                can_list: Box::new(can_list),
                 tools,
             });
             Some((host, fingerprint))
@@ -132,7 +135,9 @@ mod native {
     impl ToolHost for Host {
         fn tools(&self) -> Vec<ToolDef> {
             let mut tools = self.base.tools();
-            tools.extend_from_slice(&self.tools);
+            if (self.can_list)() {
+                tools.extend_from_slice(&self.tools);
+            }
             tools
         }
 
