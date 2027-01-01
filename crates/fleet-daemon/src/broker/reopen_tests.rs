@@ -3724,10 +3724,10 @@ async fn cutover_restart_notifies_the_sender_once_for_a_held_followup() {
             assert!(!message.contains("never replay this follow-up"));
             assert_eq!(*notice_id.get_or_insert(*id), *id);
             assert!(
-                generation.as_ref().is_none_or(|row| {
-                    row.reservation.is_none() && !row.report && row.state != GenerationState::Active
+                generation.as_ref().is_some_and(|row| {
+                    row.reservation.is_none() && row.report && row.state == GenerationState::Settled
                 }),
-                "the held follow-up cannot leave an admission or a report: {generation:?}"
+                "the held follow-up leaves a report and no admission: {generation:?}"
             );
             assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
             assert!(
@@ -38072,6 +38072,7 @@ async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
     for case in ["first task", "follow-up", "turn over"] {
+        eprintln!("case: {case}");
         let (mut rig, _) = retry_rig(1).await;
         let tab = rig.root().await;
         let first = rig.long_delegate(tab).await;
@@ -38095,7 +38096,100 @@ async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
         let copy = TempDir::new().unwrap();
         // The first poll makes the cut, and only then the old Fleet goes on.
         tokio::join!(biased; Box::pin(next_daemon(&mut rig, Some(&copy))), async { drop(go_on) });
-        Box::pin(told_once(rig, tab, child, "was interrupted before")).await;
+        let line = ["was interrupted before", LOST][usize::from(case == "follow-up")];
+        Box::pin(told_once(rig, tab, child, line)).await;
+    }
+}
+
+/// The words for a delegate whose follow-ups the restart lost.
+const LOST: &str = "was interrupted before it finished: the daemon restarted, run 2; its session is \
+    kept: call fleet_delegate_message to continue it, or fleet_delegate_output to see how far it \
+    got. It did not get the follow-ups that still waited for it (one or more), and Fleet does not \
+    keep their text: send each of them again if you still need it";
+
+/// A follow-up waits in the queue of a full tree when Fleet stops or crashes. The idle tab reads one
+/// time that it did not go, its chat has a notice for each, and nothing sends it. The session of the
+/// delegate can have ended: it cannot resume, or a stop stored that and Fleet crashed directly after.
+/// `opens`: it has its place, and Fleet stops while its parked delegate opens. A person's text to a
+/// parked tab meets the same stop: no report tells of it, so recovery still continues that tab.
+/// `crash`: a second follow-up joins the first, and the one sentence is for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
+    for case in ["crash", "stop", "opens", "no resume", "stopped"] {
+        eprintln!("case: {case}");
+        let (mut rig, mut attempts) = retry_rig(1).await;
+        let tab = rig.root().await;
+        let (long, resume) = ("x".repeat(400), u8::from(case != "no resume"));
+        let agent = format!("{LONG},dispatch_gate=1,resume={resume}");
+        let (child, first) = tokio::join!(rig.delegate(tab, &agent, &long), async {
+            let first = retry_dispatch(&mut attempts).await;
+            first.reply.send(Ok(()))
+        });
+        first.unwrap();
+        rig.finish(tab, child).await;
+        rig.actor_idle(child).await;
+        let other = rig.root_with("fake:chunks=1,dispatch_gate=1").await;
+        let both = [child, other];
+        let (opening, open): (Vec<_>, Vec<_>) =
+            both.map(|id| rig.probe.opening.arm(id)).into_iter().unzip();
+        let (closing, close) = rig.kernel.sessions.close_started_gate().arm(tab);
+        let opens = case == "opens";
+        if opens {
+            rig.kernel.sessions.park(child).await.unwrap();
+            rig.kernel.sessions.park(other).await.unwrap();
+            story_message(&rig, other, fleet_core::event::Provenance::Human);
+        } else {
+            // It fills the tree, and no start continues it.
+            rig.delegate(tab, &format!("{LONG},resume=0"), &long).await;
+        }
+        let sent = follow_up(&rig, tab, child, "never sent").await;
+        assert_eq!(sent["delivery"] == "queued_for_slot", !opens, "{sent}");
+        if case == "crash" {
+            let more = follow_up(&rig, tab, child, "never sent, too").await;
+            assert_eq!(more["delivery"], "merged_into_queued_task", "{more}");
+        }
+        rig.inner().persist.flush().await;
+        if opens {
+            let opens = futures::future::try_join_all(opening);
+            let opened = mail_step("opens: both programs open", opens);
+            assert!(opened.await.is_ok());
+        }
+        if case == "stopped" {
+            let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+            let stop = "UPDATE sessions SET state='stopped', data=json_set(data,'$.state.state','stopped') WHERE id=?1";
+            assert_eq!(db.execute(stop, [child.as_bytes()]).unwrap(), 1);
+        }
+        let copy = TempDir::new().unwrap();
+        let crash = matches!(case, "crash" | "stopped").then_some(&copy);
+        // The programs go on after the stop has looked at all sessions, so both texts are refused:
+        // the follow-up by the guard of its caller, which the stop cancelled, the other at its save.
+        let sessions = Arc::clone(&rig.kernel.sessions);
+        let go_on = async move {
+            if opens {
+                let closes = mail_step("opens: the stop closes the tab", closing);
+                assert!(closes.await.is_ok());
+                drop(open);
+                for id in both {
+                    let over = || async { (!sessions.has_slot(id)).then_some(()) };
+                    wait_for("opens: a refused open is over", over).await;
+                }
+            }
+            drop(close);
+        };
+        tokio::join!(Box::pin(next_daemon(&mut rig, crash)), go_on);
+        if opens {
+            let next = retry_dispatch(&mut attempts).await;
+            assert_eq!(next.session, other, "{}", dispatch_text(&next));
+            assert!(dispatch_text(&next).contains(crate::sessions::RESTART_CONTINUATION));
+            next.reply.send(Ok(())).unwrap();
+            story_turn_over(&rig, other, next.turn).await;
+            rig.actor_idle(other).await;
+        }
+        wait_for_unsent(&rig, tab, 1 + usize::from(case == "crash")).await;
+        let ended = "was interrupted before it finished: the daemon restarted, run 2; its session has ended";
+        let line = [LOST, ended][usize::from(matches!(case, "no resume" | "stopped"))];
+        Box::pin(told_once(rig, tab, child, line)).await;
+        assert!(attempts.try_recv().is_err(), "{case}: sent again");
     }
 }
 
@@ -38108,6 +38202,8 @@ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
     Box::pin(next_daemon(&mut rig, Some(&copy))).await;
     rig.kernel.release_startup_wakes().await;
     let told = turn_texts(&rig, tab, 1).await;
+    let lost = told[0].contains("did not get the follow-ups");
+    assert_eq!(lost, line == LOST, "{told:?}");
     let line = format!("({child}) {line}");
     assert_eq!(told[0].matches(&line).count(), 1, "{line}: {told:?}");
     Box::pin(next_daemon(&mut rig, None)).await;

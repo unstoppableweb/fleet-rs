@@ -87,6 +87,11 @@ cannot grant consent or change an extension mode.
    agent showed a turn. Its notice starts your turn if you were idle. Read what it did, and send it a
    message to continue it if its session is kept. In rare cases, after an error at the start of
    Fleet, such a notice can come for a run that went on: look at `fleet_delegates` first.
+   `daemon_restarted_left_unsent` means the same, and that the delegate did not get the
+   follow-ups that still waited for it (one or more): Fleet does not keep their text, so send each of
+   them again if you still need it. One sentence is for all of them, also for those of another sender.
+   You read this only of your own delegates, and not if Fleet continues the delegate by itself or
+   if it waited for its own delegates: then look for the `followup_requires_new_request` notice.
    When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
    `fleet_delegate_message`. If you were idle and Fleet could not continue a delegate, its
@@ -376,7 +381,7 @@ the run, or before it. Fleet sends nothing again by itself. If more of your mess
 with the first words of the first one. You never read the words of another agent. The words are missing if your message is long and starts with a session ID. A delegate that was stopped or that
 failed takes no message: look at its state in `fleet_delegates` before you send it again.
 No line does not mean that the follow-up arrived. There is none when Fleet did not hold the text any more (it had its
-slot or was in its start), after a restart of Fleet, and while your own `fleet_delegate_stop` of the delegate runs.
+slot or was in its start), after a restart of Fleet (then the notice of the run can say it), and while your own `fleet_delegate_stop` of the delegate runs.
 A successful stop answer names the follow-up (`unsent_followups`). After a stop that failed, look in your transcript
 for a follow-up that was dropped.
 
@@ -544,8 +549,8 @@ help. A settled delegation carries a `reason` such as `stopped_by_parent`,
 `ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_again`,
 `daemon_restarted_waiting` or
 `launch_failed: ...`. After a restart, `fleet_delegate_output` can also give
-`daemon_restarted_left` or `daemon_restarted_not_started` for a delegate that
-`fleet_delegates` lists with `daemon_restarted`.
+`daemon_restarted_left`, `daemon_restarted_left_unsent` or `daemon_restarted_not_started` for a
+delegate that `fleet_delegates` lists with `daemon_restarted`.
 
 ## Patterns
 

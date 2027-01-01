@@ -1428,6 +1428,10 @@ async fn open_session_inner(
         })
     };
     let shutdown_pending_turn = env.is_closing() && first_turn.is_some();
+    // A follow-up that the store did not accept stays held, and the next start tells its parent.
+    let held_followup = (first_turn.as_ref())
+        .and_then(|turn| turn.dispatch_fence.as_ref())
+        .is_some_and(|fence| !fence.followups.is_empty());
     if resume_mode == ResumeMode::Continue
         && let Some(native) = resume
     {
@@ -1620,7 +1624,8 @@ async fn open_session_inner(
             (
                 mode,
                 ClosePolicy::Shutdown {
-                    mid_turn: shutdown_pending_turn,
+                    mid_turn: shutdown_pending_turn
+                        && !(held_followup && first_turn.as_ref().is_err_and(|e| e.not_sent)),
                 },
             )
         };
