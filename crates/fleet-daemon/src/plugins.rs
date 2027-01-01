@@ -2380,6 +2380,8 @@ fn link_path(
 /// that re-read plugin directories, its link farm. Pins are released and the
 /// links removed when the lease is dropped (the harness is gone).
 pub(crate) struct PluginLease {
+    #[cfg(test)]
+    pub(crate) released: CancellationToken,
     store: PluginStore,
     owner: String,
     state: Mutex<LeaseState>,
@@ -2491,6 +2493,8 @@ impl PluginLease {
         // is ending, and the two must not release each other's pins.
         static LEASES: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
+            #[cfg(test)]
+            released: CancellationToken::new(),
             store: service.store.clone(),
             owner: format!(
                 "session:{session}:{}:{}",
@@ -2506,6 +2510,7 @@ impl PluginLease {
     #[cfg(test)]
     pub(crate) fn detached(store: PluginStore, owner: &str) -> Arc<Self> {
         Arc::new(Self {
+            released: CancellationToken::new(),
             store,
             owner: owner.to_owned(),
             state: Mutex::new(LeaseState::default()),
@@ -2525,6 +2530,8 @@ impl std::fmt::Debug for PluginLease {
 impl Drop for PluginLease {
     fn drop(&mut self) {
         let ended = EndedLease {
+            #[cfg(test)]
+            _release: self.released.clone().drop_guard(),
             store: self.store.clone(),
             owner: std::mem::take(&mut self.owner),
             state: std::mem::take(self.state.get_mut()),
@@ -2539,6 +2546,8 @@ impl Drop for PluginLease {
 
 /// What a dropped lease still holds on disk; its drop removes it (blocking).
 struct EndedLease {
+    #[cfg(test)]
+    _release: tokio_util::sync::DropGuard,
     store: PluginStore,
     owner: String,
     state: LeaseState,

@@ -870,6 +870,20 @@ impl SessionManager {
         })
     }
 
+    #[cfg(all(test, feature = "ext-host"))]
+    pub(crate) fn set_test_modes(&self, id: SessionId, modes: (PermissionMode, PermissionMode)) {
+        if let Some(live) = self.env.index.live(id) {
+            let mut row = live.row.lock();
+            row.permission_mode = modes.0;
+            row.authorized_mode = Some(modes.1);
+        }
+    }
+
+    #[cfg(all(test, feature = "ext-host"))]
+    pub(crate) fn unpinned(&self, id: SessionId) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.env.index.live(id)?.plugins.lease.released.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn hold_tool_row_for_test(&self, id: SessionId, held: impl FnOnce()) {
         let live = self.env.index.live(id).unwrap();

@@ -48,6 +48,7 @@ pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::defaul
 pub(crate) mod socket;
 
 struct Driver {
+    fingerprint: Mutex<Option<String>>,
     host: Mutex<Option<Arc<dyn fleet_harness::ToolHost>>>,
     http: Mutex<Option<fleet_harness::McpHttpRoute>>,
     kind: HarnessKind,
@@ -76,6 +77,7 @@ impl HarnessDriver for Driver {
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         spec.on_process.as_ref().unwrap()(self.pid.lock().unwrap_or_else(std::process::id));
         *self.credential.lock() = spec.credential.clone();
+        *self.fingerprint.lock() = spec.plugin_fingerprint.clone();
         *self.host.lock() = spec.tools.as_ref().map(|tools| Arc::clone(&tools.host));
         *self.http.lock() = spec.tools.as_ref().and_then(|tools| tools.http.clone());
         self.fake.open(spec, sink).await
@@ -170,6 +172,7 @@ impl Fixture {
     async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
         let driver = Arc::new(Driver {
+            fingerprint: Mutex::default(),
             host: Mutex::default(),
             http: Mutex::default(),
             kind,
@@ -413,7 +416,7 @@ fn refused(result: ServiceResult<Admission>) -> bool {
 
 fn grant_refused(result: ServiceResult<Admission>) -> bool {
     matches!(result, Err(error) if error.code == ErrorCode::Unauthorized
-        && error.message.contains("Fleet tool grant"))
+        && error.message == "extension tools require a Fleet tool grant for this session")
 }
 
 #[tokio::test]
@@ -431,6 +434,14 @@ async fn delegation_off_refuses_extension_tools() {
         .await
         .unwrap();
     let result = rig.call(&rig.ctx()).await;
+    let entry = install_unapproved_probe(&rig).await;
+    rig.change(json!({"enable":["probe"]})).await;
+    rig.run_turn("load").await;
+    let generation = || rig.kernel.sessions.run_tool_generation(rig.id).unwrap();
+    let before = generation();
+    enable_probe(&rig, &entry).await;
+    rig.run_turn("apply").await;
+    assert_eq!(before, generation());
     rig.kernel.shutdown().await;
     assert!(grant_refused(result));
 }
@@ -1585,9 +1596,38 @@ async fn install_probe(rig: &Fixture) {
 const NATIVE: &str = "ext_probe__read";
 
 impl Fixture {
+    async fn turn(&self, text: &str) -> Arc<dyn ToolHost> {
+        self.run_turn(text).await;
+        self.driver.host.lock().clone().unwrap()
+    }
+
+    async fn run_turn(&self, text: &str) {
+        let sessions = &self.kernel.sessions;
+        let input = fleet_core::event::TurnInput::text(text);
+        let turn = sessions.send_turn(&person(), self.id, input).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let row = sessions.get(self.id).await.unwrap();
+                if row.state == fleet_core::model::SessionState::Idle
+                    && row.last_turn.is_some_and(|last| last.turn == turn)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     async fn reopen_host(&self) -> Arc<dyn ToolHost> {
         let sessions = &self.kernel.sessions;
+        let release = sessions.unpinned(self.id).unwrap();
         sessions.park(self.id).await.unwrap();
+        // The old lease removes its empty pin directory off-thread.
+        tokio::time::timeout(std::time::Duration::from_secs(10), release.cancelled())
+            .await
+            .unwrap();
         sessions
             .resume(&person(), self.id, fleet_protocol::StopScope::Session)
             .await
@@ -1646,6 +1686,114 @@ async fn unlisted(host: &Arc<dyn ToolHost>) {
 }
 
 #[tokio::test]
+async fn native_restart_uses_authorized_not_shown_mode() {
+    use PermissionMode::{FullAccess, Plan};
+    for modes in [(Plan, FullAccess), (FullAccess, Plan)] {
+        let rig = approved().await;
+        let entry = install_unapproved_probe(&rig).await;
+        rig.change(json!({"enable":["probe"]})).await;
+        let bare = rig.reopen_host().await;
+        rig.kernel.sessions.set_test_modes(rig.id, modes);
+        enable_probe(&rig, &entry).await;
+        let after = rig.turn("apply").await;
+        let unchanged = Arc::ptr_eq(&bare, &after);
+        assert_eq!(unchanged, modes.1 == Plan, "(shown, authorized): {modes:?}");
+        if unchanged {
+            unlisted(&after).await;
+        } else {
+            rig.native_worker();
+            assert_eq!(native_read(&after).await, ToolOutput::ok("0"));
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn native_next_turn_tracks_approval_and_withdrawal() {
+    let rig = Fixture::new(HarnessKind::Claude).await;
+    rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
+        .await;
+    assert_eq!(*rig.driver.fingerprint.lock(), None);
+    let entry = install_unapproved_probe(&rig).await;
+    rig.change(json!({"enable":["probe"]})).await;
+    let bare = rig.reopen_host().await;
+    let before = rig.driver.fingerprint.lock().clone();
+    let expected = "85abb69327730336a3109ff33362d6245f75dce474cbe284e039a8930d4ef0a5";
+    assert_eq!(before.as_deref(), Some(expected));
+    let (running, finish) = rig.kernel.sessions.turn_settlement_gate().arm(rig.id);
+    let approve = async {
+        running.await.unwrap();
+        enable_probe(&rig, &entry).await;
+        unlisted(&bare).await;
+        finish.send(()).unwrap();
+    };
+    let (held, ()) = tokio::join!(rig.turn("before approval"), approve);
+    assert!(Arc::ptr_eq(&held, &bare));
+    let listed = rig.turn("approved").await;
+    assert!(listed.tools().iter().any(|tool| tool.name == NATIVE));
+    rig.native_worker();
+    assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));
+    let declared = rig.driver.fingerprint.lock().clone();
+    assert_ne!(declared, before);
+    rig.change(
+        json!({"extensions":[{"op":"set_mode","id":"probe","mode":"tools_only",
+        "digest":entry.root,"grants":["tools"]}]}),
+    )
+    .await;
+    let listed = rig.turn("tools only").await;
+    assert_ne!(*rig.driver.fingerprint.lock(), declared);
+    assert_eq!(native_read(&listed).await, ToolOutput::ok("0"));
+    rig.remove_probe().await;
+    native_refused(&listed).await;
+    unlisted(&rig.turn("withdrawn").await).await;
+    assert_eq!(*rig.driver.fingerprint.lock(), before);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_next_turn_after_update_even_if_the_original_files_return() {
+    let rig = approved().await;
+    let listed = rig.native().await;
+    let path = rig.dir.path().join("probe/.claude-plugin/plugin.json");
+    let original = fs::read_to_string(&path).unwrap();
+    for contents in [format!("{original} "), original] {
+        fs::write(&path, contents).unwrap();
+        let (_, change) = rig.kernel.deps.plugins.update("probe").await.unwrap();
+        rig.kernel
+            .sessions
+            .plugins_catalog_changed(change.affected_sessions)
+            .await;
+    }
+    assert_eq!(
+        rig.kernel.deps.plugins.get("probe").await.unwrap().root,
+        PROBE_ROOT
+    );
+    native_refused(&listed).await;
+    unlisted(&rig.turn("updated").await).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_next_turn_defers_for_background_work_and_delegates() {
+    for background in [false, true] {
+        let rig = approved().await;
+        let host = rig.native().await;
+        if background {
+            rig.turn("!background shell work").await;
+        } else {
+            rig.kernel.sessions.set_active_delegates(rig.id, 1);
+        }
+        rig.remove_probe().await;
+        let held = rig.turn("!background clear").await;
+        assert!(Arc::ptr_eq(&held, &host));
+        native_refused(&held).await;
+        rig.kernel.sessions.set_active_delegates(rig.id, 0);
+        unlisted(&rig.turn("ready").await).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn native_only_the_current_open_can_call() {
     use fleet_harness::ToolHostResolver;
 
@@ -1675,23 +1823,37 @@ async fn native_only_the_current_open_can_call() {
 }
 
 #[tokio::test]
-async fn native_plan() {
+async fn native_plan_checks_authority_and_live_process_and_session_modes() {
     lower_mode(PermissionMode::Plan).await;
 }
 
 #[tokio::test]
-async fn native_ask() {
+async fn native_ask_checks_authority_and_live_process_and_session_modes() {
     lower_mode(PermissionMode::Ask).await;
 }
 
 #[tokio::test]
-async fn native_accept_edits() {
+async fn native_accept_edits_checks_authority_and_live_process_and_session_modes() {
     lower_mode(PermissionMode::AcceptEdits).await;
 }
 
 async fn lower_mode(mode: PermissionMode) {
     let rig = approved().await;
     let host = rig.native().await;
+    let kernel = &rig.kernel;
+    let generation = kernel.sessions.run_tool_generation(rig.id).unwrap();
+    let ctx = RequestCtx {
+        native_extension: Some(Arc::new((rig.id, generation))),
+        ..RequestCtx::internal()
+    };
+    let target = kernel.extension_target(&ctx, None).await.unwrap();
+    let authority = || kernel.extension_authority(&ctx, target);
+    let live = || {
+        let epoch = kernel.deps.credentials.authority_generation();
+        kernel.extension_at_epoch(&ctx, target, "probe", epoch, Some(1))
+    };
+    authority().await.unwrap();
+    assert!(live().await.unwrap().is_some());
     rig.kernel
         .sessions
         .update_settings(
@@ -1703,6 +1865,11 @@ async fn lower_mode(mode: PermissionMode) {
         )
         .await
         .unwrap();
+    for error in [authority().await.err(), live().await.err()] {
+        let error = error.unwrap();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        assert_eq!(error.message, "extension tool call refused");
+    }
     native_refused(&host).await;
     unlisted(&rig.reopen_host().await).await;
     rig.kernel.shutdown().await;
@@ -1711,7 +1878,31 @@ async fn lower_mode(mode: PermissionMode) {
 #[tokio::test]
 async fn native_codex_has_only_the_base_tools() {
     let rig = Fixture::approved(HarnessKind::Codex, PermissionMode::FullAccess, true).await;
-    install_probe(&rig).await;
+    assert_eq!(*rig.driver.fingerprint.lock(), None);
+    let entry = install_unapproved_probe(&rig).await;
+    rig.change(json!({"enable":["probe"]})).await;
+    let bare = rig.reopen_host().await;
+    let before = rig.driver.fingerprint.lock().clone().unwrap();
+    enable_probe(&rig, &entry).await;
+    assert!(Arc::ptr_eq(&bare, &rig.turn("approved").await));
+    unlisted(&rig.reopen_host().await).await;
+    assert_eq!(rig.driver.fingerprint.lock().as_ref(), Some(&before));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_unknown_origin_omits_the_tool() {
+    let rig = approved().await;
+    let host = rig.native().await;
+    let invalid = WriteCmd::PutKv {
+        key: "remote.slack/fixture".into(),
+        value: b"[".to_vec(),
+    };
+    rig.kernel.deps.store.write(invalid).await.unwrap();
+    let remote = rig.kernel.remote_control();
+    remote.reset_test_root_import().await;
+    assert_eq!(remote.root_mark(rig.id).await.unwrap(), None);
+    native_refused(&host).await;
     unlisted(&rig.reopen_host().await).await;
     rig.kernel.shutdown().await;
 }
@@ -1730,7 +1921,11 @@ async fn native_requires_local_input() {
     };
     let expected = ToolOutput::error(refusal.error_note().unwrap().1);
     assert_eq!(native_read(&host).await, expected);
-    unlisted(&rig.reopen_host().await).await;
+    let bare = rig.reopen_host().await;
+    unlisted(&bare).await;
+    rig.remove_probe().await;
+    enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
+    assert!(Arc::ptr_eq(&bare, &rig.turn("external").await));
     rig.kernel.shutdown().await;
 }
 
@@ -4425,6 +4620,9 @@ async fn a_pending_copy_is_refused_until_idle() {
         Some(worktree),
     );
     let ((), (denied, host, mut reading)) = tokio::join!(Box::pin(create), Box::pin(check));
+    assert!(Arc::ptr_eq(&host, &rig.turn("inherited").await));
+    enable_probe(&rig, &probe).await;
+    assert!(Arc::ptr_eq(&host, &rig.turn("same approval").await));
     assert_eq!(native_read(&host).await, ToolOutput::ok("0"));
     reading.try_recv().unwrap();
     rig.call(&rig.ctx()).await.unwrap();

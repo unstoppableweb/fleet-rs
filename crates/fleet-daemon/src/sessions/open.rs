@@ -390,8 +390,8 @@ async fn open_session_inner(
     session.last_active_at = Timestamp::now();
     // A new connection runs the mode fleet authorized, never a higher one a
     // harness reported on the last connection.
-    if let Some(mode) = session.authorized_mode {
-        session.set_permission_mode(mode);
+    if session.authorized_mode.is_some() {
+        session.set_permission_mode(session.reopen_mode());
     }
     if is_new && !is_fork {
         env.counters
@@ -684,10 +684,11 @@ async fn open_session_inner(
         },
     };
     let plugins = env.plugins_for_open(&session, &caps).await;
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    let mut plugins = plugins;
     notices.extend(plugins.notices);
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
-    let plugin_state = plugins.state;
     // A credential for this open only: revoked with the admission (open
     // failure, park, stop, failure, shutdown), like the tool-route bearer.
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
@@ -707,15 +708,23 @@ async fn open_session_inner(
                     .await,
                 Ok(false)
             )
-            && let Some(host) = env
+            && let Some((host, probe)) = env
                 .deps
                 .extension_host(session.id, credential_generation, &tools.host)
                 .await
         {
             tools.host = host;
+            plugins.state.probe_at_open = Some(probe);
+            let fingerprint = super::plugins::with_probe(
+                plugins.fingerprint.as_deref().unwrap_or_default(),
+                probe,
+            );
+            *plugins.state.fingerprint.lock() = Some(fingerprint.clone());
+            plugins.fingerprint = Some(fingerprint);
         }
         grant
     };
+    let plugin_state = plugins.state;
     // Every harness but Claude may share one process between sessions.
     let process_bindings = ProcessBindings::new(
         Arc::clone(&env.deps.credentials),
