@@ -109,6 +109,7 @@ impl HarnessDriver for Driver {
     ) -> Result<(), HarnessError> {
         let journal = spec.acp_journal.unwrap();
         let attempt = OperationId::new();
+        let _pin = journal.pin_attempt(attempt);
         journal
             .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
             .await?;
