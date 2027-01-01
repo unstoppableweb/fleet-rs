@@ -2980,8 +2980,10 @@ them are additive: no SQL migration, and every new field is absent when unset.
   took it: what needs that proof (the handoff text, the check for an input
   already sent) reads the send record, never `Item.source`. No permission
   reads either. The daemon drops a source that comes from an adapter.
-  The notice item that a message was lost, or may be, has the source of that
-  message, so Focus Mode shows it for the person's own messages only.
+  The notice item of a lost steer, start or held message has the source of that
+  message, so Focus Mode shows it for the person's own messages only. The
+  Claude adapter gives the notice of a lost start the ID of its turn, and the
+  daemon finds the source under this ID. A notice with another ID gets none.
 - **Focus Mode** is `Session.focus` in the session row's JSON, set with
   `update_session { focus }` (`fleet session focus <id> on|off`), which
   takes the same reach rule as `update_session_settings` for every field. An

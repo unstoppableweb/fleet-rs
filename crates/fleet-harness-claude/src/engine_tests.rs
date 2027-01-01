@@ -3895,6 +3895,13 @@ fn words(events: &[HarnessEvent]) -> Vec<&str> {
     words.collect()
 }
 
+/// The daemon finds the sender of a lost start under the ID of its turn.
+fn told(events: &[HarnessEvent], turn: Option<TurnId>) -> bool {
+    let id = fleet_core::ItemId::from_uuid(turn.unwrap().as_uuid());
+    let mut kinds = kinds(events).into_iter();
+    kinds.any(|kind| matches!(kind, EventKind::ItemUpserted { item } if item.id == id))
+}
+
 fn unknown(events: &[HarnessEvent]) -> Vec<&str> {
     let said = "Not known whether the agent took it before it ended: ";
     let words = words(events).into_iter();
@@ -3911,6 +3918,7 @@ async fn a_close_drops_what_waits_in_a_running_turn() {
     r.cli.send(RESULT_OK).await;
     let _ = r.events.until_turn_end().await;
     held.push(send_echoed(&mut r, "next prompt", true).await);
+    let turn = r.session.link().shared.turn.lock().current;
     held.push(send_echoed(&mut r, "newer", false).await);
     r.session.close(CloseMode::Stop).await.unwrap();
     let (started, _) = started_after_close(&mut r, held).await;
@@ -3919,6 +3927,7 @@ async fn a_close_drops_what_waits_in_a_running_turn() {
     // The daemon has the words for a steer.
     let said = "Not delivered, cancelled before the agent took it: next prompt";
     assert_eq!(words(&evs), [said]);
+    assert!(told(&evs, turn));
     assert_eq!(count(&tags(&evs), "settled:false"), 3);
 }
 
@@ -4000,6 +4009,7 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
             let prompt = send_echoed(&mut r, "next prompt", true).await;
             r.cli.send(&lifecycle(&prompt, case)).await;
         }
+        let turn = r.session.link().shared.turn.lock().current;
         if case != "died" {
             r.session.close(CloseMode::Stop).await.unwrap();
             r.cli.stdin_closed().await;
@@ -4020,6 +4030,7 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
         };
         assert_eq!(unknown(&evs), expected, "{case}");
         assert_eq!(words(&evs).len(), expected.len(), "{case}");
+        assert_eq!(told(&evs, turn), case == "queued", "{case}");
         // Nothing else of the closing claude shows.
         let t = tags(&evs);
         assert_eq!(count(&t, "turn_started"), 1, "{case}: {t:?}");

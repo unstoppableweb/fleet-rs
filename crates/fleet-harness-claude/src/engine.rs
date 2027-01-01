@@ -577,6 +577,8 @@ struct Unproven {
     steer: bool,
     /// Its sender's first words.
     words: CompactString,
+    /// The notice of its loss. The daemon knows the sender of a start under the ID of its turn.
+    lost: ItemId,
     /// The last `command_lifecycle` state the CLI reported for it.
     state: String,
 }
@@ -1800,13 +1802,16 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             echo,
             words: clean_label_with_limit(text.unwrap_or("(no text to show)"), 80),
             state: String::new(),
+            lost: self
+                .turn_now()
+                .map_or_else(ItemId::new, |turn| ItemId::from_uuid(turn.as_uuid())),
         });
     }
 
     /// The CLI reported what became of the input sent under `uuid`: taken (a
     /// `result` listing it) or cancelled before delivery. Nothing else
     /// (queueing, lifecycle receipts, the order of events) settles one.
-    async fn proven(&mut self, uuid: &str, taken: bool) -> Option<CompactString> {
+    async fn proven(&mut self, uuid: &str, taken: bool) -> Option<(ItemId, CompactString)> {
         let at = self.unproven.iter().position(|input| input.uuid == uuid)?;
         let input = self.unproven.remove(at);
         let echo = input.echo;
@@ -1816,14 +1821,14 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         })
         .await;
         // The daemon tells the loss of a steer.
-        (!input.steer).then_some(input.words)
+        (!input.steer).then_some((input.lost, input.words))
     }
 
     /// Says what became of a message, as an item: a live notice is not stored.
-    async fn note_message(&mut self, code: &str, message: String) {
+    async fn note_message(&mut self, id: ItemId, code: &str, message: String) {
         self.emit(EventKind::ItemUpserted {
             item: Item {
-                id: ItemId::new(),
+                id,
                 turn: None,
                 native_id: None,
                 parent: None,
@@ -1859,10 +1864,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // a `result` listing the uuid does. `cancelled` settles it as not
         // taken, whether it is still a queued steer here or not.
         if frame.state == "cancelled"
-            && let Some(words) = self.proven(&frame.command_uuid, false).await
+            && let Some((lost, words)) = self.proven(&frame.command_uuid, false).await
         {
             let said = format!("Not delivered, cancelled before the agent took it: {words}");
-            self.note_message("steer_dropped", said).await;
+            self.note_message(lost, "steer_dropped", said).await;
         }
         let Some(at) = self
             .steers
@@ -2824,7 +2829,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             if !input.steer && input.state == "queued" {
                 let said = "Not known whether the agent took it before it ended:";
                 let said = format!("{said} {}", input.words);
-                self.note_message("delivery_unknown", said).await;
+                self.note_message(input.lost, "delivery_unknown", said)
+                    .await;
             }
         }
 

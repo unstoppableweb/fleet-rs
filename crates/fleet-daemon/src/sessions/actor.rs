@@ -8545,7 +8545,9 @@ impl Actor {
                 }
             }
             HarnessEvent::Event(EventKind::ItemUpserted { mut item }) => {
-                item.source = None; // Only Fleet says who sent it.
+                // Only Fleet says who sent it. The notice of a lost start has the ID of its turn.
+                let notice = matches!(item.body, ItemBody::Notice(_));
+                item.source = notice.then(|| self.source_of_echo(item.id)).flatten();
                 self.on_item_with_display(item, None, None).await;
             }
             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {
