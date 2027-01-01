@@ -89,23 +89,39 @@ pub(super) struct Fingerprint {
     head: Option<u64>,
     log: Option<u64>,
     dot_git: Option<u64>,
+    #[serde(skip)]
+    refused: bool,
 }
 
 impl Fingerprint {
     /// Reads the fingerprint (four `stat`s; blocking).
     pub(super) fn read(admin_dir: &Path, checkout: &Path) -> Self {
+        #[cfg(windows)]
+        let k = crate::projects::canonicalize_local_sync;
+        #[cfg(windows)]
+        let (a, c, refused) = match (k(admin_dir, true), k(checkout, true)) {
+            (Err(e), _) | (_, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                (None, None, true)
+            }
+            (a, c) => (a.ok(), c.ok(), false),
+        };
+        #[cfg(windows)]
+        let (a, c) = (a.as_deref(), c.as_deref());
+        #[cfg(not(windows))]
+        let (a, c, refused) = (Some(admin_dir), Some(checkout), false);
         Self {
-            index: mtime_ns(&admin_dir.join("index")),
-            head: mtime_ns(&admin_dir.join("HEAD")),
-            log: mtime_ns(&admin_dir.join("logs").join("HEAD")),
-            dot_git: mtime_ns(&checkout.join(".git")),
+            index: a.and_then(|d| mtime_ns(&d.join("index"))),
+            head: a.and_then(|d| mtime_ns(&d.join("HEAD"))),
+            log: a.and_then(|d| mtime_ns(&d.join("logs").join("HEAD"))),
+            dot_git: c.and_then(|d| mtime_ns(&d.join(".git"))),
+            refused,
         }
     }
 
     /// The checkout's `.git` entry did not exist when this was read: the
     /// directory was deleted or moved away.
     pub(super) const fn checkout_gone(&self) -> bool {
-        self.dot_git.is_none()
+        !self.refused && self.dot_git.is_none()
     }
 
     /// Whether every present mtime is safely older than `scan_started`.
@@ -450,6 +466,7 @@ mod tests {
             head: Some(ns),
             log: None,
             dot_git: Some(ns),
+            refused: false,
         }
     }
 
@@ -464,6 +481,7 @@ mod tests {
             head: None,
             log: None,
             dot_git: None,
+            refused: false,
         };
         assert!(!none.settled(scan), "nothing to compare is never trusted");
     }
@@ -583,5 +601,25 @@ mod tests {
             SavedDiffCache::from_parts(&cache, None).is_none(),
             "a shallow missing merge base must not survive restart"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fingerprint_refuses_non_local_without_marking_gone() {
+        use crate::win_fs::tests::{create_raw_ntfs_junction as rj, vol_guid_target as vg};
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let [adm, co, uj, vj] = ["a", "c", "u", "v"].map(|s| tmp.path().join(s));
+        std::fs::create_dir_all(adm.join("logs")).unwrap();
+        std::fs::create_dir_all(co.join(".git")).unwrap();
+        std::fs::write(adm.join("index"), b"x").unwrap();
+        rj(&uj, r"\??\UNC\192.0.2.1\s\r", r"\\192.0.2.1\s\r").unwrap();
+        rj(&vj, &vg(&co), &vg(&co)).unwrap();
+        let ok = Fingerprint::read(&adm, &co);
+        assert!(!ok.refused && !ok.checkout_gone() && ok.index.is_some() && ok.dot_git.is_some());
+        for f in [Fingerprint::read(&adm, &uj), Fingerprint::read(&adm, &vj)] {
+            assert!(f.refused && !f.checkout_gone() && f.index.is_none() && f.dot_git.is_none());
+        }
+        let gone = Fingerprint::read(&adm, &tmp.path().join("missing"));
+        assert!(!gone.refused && gone.checkout_gone() && gone.index.is_some());
     }
 }
