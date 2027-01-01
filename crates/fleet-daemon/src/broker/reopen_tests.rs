@@ -38049,7 +38049,7 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
     let mut go_on = Some(go_on);
     if opened.is_some() {
         rig.finish(tab, first).await;
-        committed.await.unwrap();
+        mail_step("the input waits", committed).await.unwrap();
         let store = &rig.kernel.deps.store;
         let row = store.read(move |conn| fleet_store::sessions::get(conn, child));
         assert!(row.await.unwrap().is_some(), "its session is committed");
@@ -38058,7 +38058,7 @@ async fn restart_tells_who_did_not_start(crash: bool, opened: Option<&str>) {
             let (launched, _) = rig.inner().gates.launched.arm(tab);
             rig.inner().deps.shutdown.cancel();
             drop(go_on.take());
-            launched.await.unwrap();
+            mail_step("the launch is over", launched).await.unwrap();
         }
     }
     let copies = [TempDir::new().unwrap(), TempDir::new().unwrap()];
@@ -38115,7 +38115,7 @@ async fn a_restart_calls_a_delegate_with_its_task_interrupted() {
             let (ended, _) = rig.inner().gates.ended.arm(first.session);
             rig.inner().deps.shutdown.cancel();
             first.reply.send(Ok(())).unwrap();
-            ended.await.unwrap();
+            mail_step("the end comes", ended).await.unwrap();
             drop(leave);
             Box::pin(next_daemon(&mut rig, None)).await;
             rig.wait_state(tab, &SessionState::Idle).await;
@@ -38154,12 +38154,12 @@ async fn a_crash_tells_an_idle_tab_of_a_run_that_nobody_continues() {
             settled_record(&rig, tab, first).await;
             follow_up(&rig, tab, first, "go on").await;
         }
-        reached.await.unwrap();
+        mail_step(case, reached).await.unwrap();
         let copy = TempDir::new().unwrap();
         // The first poll makes the cut, and only then the old Fleet goes on.
         tokio::join!(biased; Box::pin(next_daemon(&mut rig, Some(&copy))), async { drop(go_on) });
         let line = ["was interrupted before", LOST][usize::from(case == "follow-up")];
-        Box::pin(told_once(rig, tab, child, line)).await;
+        mail_step(case, Box::pin(told_once(rig, tab, child, line))).await;
     }
 }
 
@@ -38172,7 +38172,8 @@ const NOT_GOT: &str = ". It did not get the follow-ups that still waited for it 
     Fleet does not keep their text";
 const AGAIN: &str = ": send each of them again if you still need it";
 const OLD_TASK: &str = ". A run that Fleet continues has only the old task: its report does not \
-    answer them. After that run, send each of them again if you still need it";
+    answer them. After that run, or if Fleet does not continue it, send each of them again if you \
+    still need it";
 
 /// Fleet crashes while a follow-up waits behind a delegate that works, and recovery continues the
 /// delegate. `again`: the follow-up waits behind that second run. Then Fleet crashes again.
@@ -38304,7 +38305,7 @@ async fn a_restart_tells_an_idle_tab_once_that_a_queued_follow_up_did_not_go() {
         wait_for_unsent(&rig, tab, 1 + usize::from(case == "crash")).await;
         let ended = "was interrupted before it finished: the daemon restarted, run 2; its session has ended";
         let line = [LOST, ended][usize::from(matches!(case, "no resume" | "stopped"))];
-        Box::pin(told_once(rig, tab, child, line)).await;
+        mail_step(case, Box::pin(told_once(rig, tab, child, line))).await;
         assert!(attempts.try_recv().is_err(), "{case}: sent again");
     }
 }
@@ -38422,7 +38423,7 @@ async fn a_restart_continues_only_a_delegate_that_can_have_its_task() {
         let cut = format!("was interrupted before it finished: the daemon restarted; {end}");
         tokio::select! {
             sent = attempts.recv() => panic!("{case}: it got {}", dispatch_text(&sent.unwrap())),
-            () = Box::pin(told_once(rig, tab, child, &cut)) => {}
+            () = mail_step(case, Box::pin(told_once(rig, tab, child, &cut))) => {}
         }
     }
 }

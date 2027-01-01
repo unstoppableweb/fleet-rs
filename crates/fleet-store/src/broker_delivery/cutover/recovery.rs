@@ -307,7 +307,7 @@ async fn recover(
         let left = command(Write::TellLeft(since));
         let told = write(store, left, OPERATION_BUDGET, "tell who was left").await;
         if let Err(error) = &told {
-            tracing::error!(%error, "could not mark the reports of delegates that this restart cut and that Fleet does not continue: an idle parent can stay silent until its next turn or the next start");
+            tracing::error!(%error, "could not mark the reports of delegates that this restart cut: an idle parent can stay silent until its next turn or the next start, and the reports do not name lost follow-ups");
         }
         reconcile(store, import, Projection::Settlement, &mut failed).await?;
         reconcile(store, import, Projection::LegacyRepair, &mut failed).await?;
