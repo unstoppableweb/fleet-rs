@@ -52,9 +52,9 @@ without a panel has no strip.
   It stays with the session of the press: another session never shows it, and it
   is there when the person comes back or the app reconnects. Distinguish a
   changed list, a refusal, a failed save and a lost answer. A lost answer can
-  mean the change was saved. Read the list again so the person can check it. A refusal
-  removes the strip and reads once more, because a change of another plugin also
-  refuses a press. Its notice stays on the session page.
+  mean the change was saved. Read the list again so the person can check it. A
+  refusal removes the strip and reads once more, because a change of another
+  plugin also refuses a press. Its notice stays on the session page.
 
 ### Scheduled messages
 
