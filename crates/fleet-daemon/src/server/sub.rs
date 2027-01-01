@@ -107,6 +107,7 @@ pub(super) struct Forwarder {
 /// not list is downgraded on the way out (events, snapshots, responses).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Understands {
+    pub(super) panel_changes: bool,
     /// The approval shapes it decodes (`feature::APPROVAL_QUESTIONS`,
     /// `feature::APPROVAL_PLAN`).
     pub(super) shapes: ApprovalShapes,
@@ -153,8 +154,10 @@ impl Forwarder {
             match delivery {
                 Delivery::Event(journaled) => {
                     last = journaled.cursor;
-                    if (!self.understands.pull_requests
-                        && matches!(*journaled.body, EventBody::WorktreePullRequest { .. }))
+                    if (!self.understands.panel_changes
+                        && matches!(*journaled.body, EventBody::SessionPanelChanged { .. }))
+                        || (!self.understands.pull_requests
+                            && matches!(*journaled.body, EventBody::WorktreePullRequest { .. }))
                         || (!self.understands.scheduled_sends
                             && matches!(*journaled.body, EventBody::ScheduledSendUpserted(_)))
                         || (!self.understands.worktree_groups

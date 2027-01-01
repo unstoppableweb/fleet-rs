@@ -206,6 +206,10 @@ impl Catalog {
               `expect`: the size gap crosses the lint's limit only in some feature sets"
 )]
 pub enum EventBody {
+    SessionPanelChanged {
+        session: SessionId,
+        project: Option<ProjectId>,
+    },
     /// Output-free completion for an opted-in session subscriber.
     BackgroundJobFinished {
         session: SessionId,
@@ -331,12 +335,14 @@ impl EventBody {
         "worktree_group_upserted",
         "worktree_group_removed",
         "background_job_finished",
+        "session_panel_changed",
     ];
 
     /// The wire `type` tag of this event (for logs and metrics).
     #[must_use]
     pub const fn type_name(&self) -> &'static str {
         match self {
+            Self::SessionPanelChanged { .. } => "session_panel_changed",
             Self::Session { .. } => "session",
             Self::SessionUpserted(_) => "session_upserted",
             Self::ProjectUpserted(_) => "project_upserted",
@@ -628,6 +634,9 @@ impl SubscriptionFilter {
     #[must_use]
     pub fn matches(&self, body: &EventBody) -> bool {
         match body {
+            EventBody::SessionPanelChanged { session, project } => {
+                self.matches_session_activity(*session, *project)
+            }
             EventBody::BackgroundJobFinished {
                 session, project, ..
             } => {

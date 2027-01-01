@@ -1249,13 +1249,34 @@ async fn saved_lists_survive_worker_replacement_and_failed_withdrawal() {
     rig.kernel.shutdown().await;
 }
 
+fn watch_panel(rig: &Fixture) -> crate::bus::Subscription {
+    let filter = fleet_protocol::SubscriptionFilter {
+        sessions: vec![rig.id],
+        ..Default::default()
+    };
+    rig.kernel.bus().subscribe(filter, None).unwrap()
+}
+
+async fn panel_events(sub: &mut crate::bus::Subscription) -> usize {
+    let mut count = 0;
+    while let std::task::Poll::Ready(delivery) = futures::poll!(std::pin::pin!(sub.next())) {
+        let Some(crate::bus::Delivery::Event(entry)) = delivery else {
+            panic!("expected a journal event");
+        };
+        count += usize::from(entry.body.type_name() == "session_panel_changed");
+    }
+    count
+}
+
 #[tokio::test]
 async fn saved_lists_ignore_an_unchanged_edit_and_refuse_overflow() {
     let rig = approved().await;
     let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
     rig.enable(&entry).await;
     let calls = Calls::new();
+    let mut events = watch_panel(&rig);
     saved_edit(&calls, &rig, json!({})).await.unwrap();
+    assert_eq!(panel_events(&mut events).await, 1);
     let db = &rig.kernel.deps.store;
     db.flush().await.unwrap();
     let before = db.stats().ops;
@@ -1263,6 +1284,7 @@ async fn saved_lists_ignore_an_unchanged_edit_and_refuse_overflow() {
         .await
         .unwrap();
     assert_eq!(db.stats().ops, before);
+    assert_eq!(panel_events(&mut events).await, 0);
     let failed = saved_edit(&calls, &rig, json!({"x":1})).await;
     assert_eq!(failed, Err(WorkerError::StateTooLarge));
     assert_eq!(
@@ -1516,9 +1538,12 @@ async fn saved_lists_require_current_rights_after_snapshot_and_at_the_writer() {
         let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
         rig.enable(&entry).await;
         let calls = Calls::new();
+        let mut events = watch_panel(&rig);
         saved_edit(&calls, &rig, json!({})).await.unwrap();
+        assert_eq!(panel_events(&mut events).await, 1);
         let result = pause_saved_edit(&rig, &calls, gate, async || rig.lower().await).await;
         assert_eq!(result, Err(WorkerError::StateNotSaved));
+        assert_eq!(panel_events(&mut events).await, 0);
         assert_eq!(
             json!(run::failure(&result.unwrap_err())),
             json!({"kind":"state_not_saved"})

@@ -342,6 +342,10 @@ async fn serve_inner(
         )
         .is_person();
     let understands = Understands {
+        panel_changes: accepted.direct_proof
+            && matches!(accepted.caller, crate::ctx::Caller::Person)
+            && client.kind == ClientKind::Gui
+            && accepted.hello.understands(feature::EXTENSION_PANEL_CHANGED),
         shapes: accepted.hello.approval_shapes(),
         queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
         replayed_turn_replies: accepted.hello.understands(feature::REPLAYED_TURN_REPLIES),
@@ -1422,6 +1426,7 @@ async fn queued_reply(
         lifecycle: false,
         pull_requests: false,
         scheduled_sends: false,
+        panel_changes: false,
         worktree_groups: false,
         endpoint_api_extensions: true,
     };

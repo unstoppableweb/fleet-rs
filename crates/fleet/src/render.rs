@@ -810,6 +810,9 @@ pub(crate) fn event(envelope: &EventEnvelope) -> String {
             },
             clip(&d.description, 60)
         ),
+        EventBody::SessionPanelChanged { session, .. } => {
+            format!("#{cursor} panel of {session} changed")
+        }
         EventBody::SessionPlugins(info) => format!(
             "#{cursor} plugins of {} gen {}: {} enabled, {} skill(s) off{}",
             info.session,

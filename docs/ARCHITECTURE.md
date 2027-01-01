@@ -12846,7 +12846,13 @@ unknown handle. Equal bytes cause no write. For a change, take the list lock
 and then the selection lock. Check the approval again. At writer admission,
 check closure and selection instead of the tool authority number. If the
 writer accepts the change first, keep both locks through commit. Otherwise
-cancel the queued save before releasing the locks. Send no notification.
+cancel the queued save before releasing the locks.
+
+After a tool or press commits changed bytes, publish one `session_panel_changed`
+event with only the session ID and optional project ID. For replay and live
+delivery, require a matching subscription and a direct local GUI connection
+from a person without session proof. The GUI must list `extensions.panel_changed`.
+A daemon stop between commit and publication loses the event, not the save.
 
 Discovery uses the same caller and selection checks. It starts no worker.
 An eligible caller can get an empty list if no approved probe is available.
