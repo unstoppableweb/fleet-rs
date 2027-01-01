@@ -416,7 +416,7 @@ fn refused(result: ServiceResult<Admission>) -> bool {
 
 fn grant_refused(result: ServiceResult<Admission>) -> bool {
     matches!(result, Err(error) if error.code == ErrorCode::Unauthorized
-        && error.message.contains("Fleet tool grant"))
+        && error.message == "extension tools require a Fleet tool grant for this session")
 }
 
 #[tokio::test]
@@ -434,6 +434,14 @@ async fn delegation_off_refuses_extension_tools() {
         .await
         .unwrap();
     let result = rig.call(&rig.ctx()).await;
+    let entry = install_unapproved_probe(&rig).await;
+    rig.change(json!({"enable":["probe"]})).await;
+    rig.run_turn("load").await;
+    let generation = || rig.kernel.sessions.run_tool_generation(rig.id).unwrap();
+    let before = generation();
+    enable_probe(&rig, &entry).await;
+    rig.run_turn("apply").await;
+    assert_eq!(before, generation());
     rig.kernel.shutdown().await;
     assert!(grant_refused(result));
 }
@@ -1589,6 +1597,11 @@ const NATIVE: &str = "ext_probe__read";
 
 impl Fixture {
     async fn turn(&self, text: &str) -> Arc<dyn ToolHost> {
+        self.run_turn(text).await;
+        self.driver.host.lock().clone().unwrap()
+    }
+
+    async fn run_turn(&self, text: &str) {
         let sessions = &self.kernel.sessions;
         let input = fleet_core::event::TurnInput::text(text);
         let turn = sessions.send_turn(&person(), self.id, input).await.unwrap();
@@ -1605,12 +1618,16 @@ impl Fixture {
         })
         .await
         .unwrap();
-        self.driver.host.lock().clone().unwrap()
     }
 
     async fn reopen_host(&self) -> Arc<dyn ToolHost> {
         let sessions = &self.kernel.sessions;
+        let release = sessions.lease_release(self.id);
         sessions.park(self.id).await.unwrap();
+        // The old lease removes its empty pin directory off-thread.
+        tokio::time::timeout(std::time::Duration::from_secs(10), release.cancelled())
+            .await
+            .unwrap();
         sessions
             .resume(&person(), self.id, fleet_protocol::StopScope::Session)
             .await
@@ -1666,6 +1683,57 @@ async fn unlisted(host: &Arc<dyn ToolHost>) {
     assert!(answer.is_error);
     let error = serde_json::from_str::<Value>(&answer.text).unwrap();
     assert_eq!(error["error"]["message"], expected);
+}
+
+#[tokio::test]
+async fn native_restart_clears_pending_in_the_open_panel() {
+    use futures::FutureExt;
+    let rig = approved().await;
+    let bus = rig.kernel.bus();
+    let mut events = bus.subscribe(Default::default(), None).unwrap();
+    install_probe(&rig).await;
+    let generation = rig.record().await.generation;
+    rig.run_turn("apply").await;
+    let mut pending = Vec::new();
+    while let Some(Some(crate::bus::Delivery::Event(event))) = events.next().now_or_never() {
+        if let fleet_protocol::event::EventBody::SessionPlugins(info) = event.body.as_ref()
+            && info.session == rig.id
+            && info.generation == generation
+        {
+            pending.push(info.pending);
+        }
+    }
+    assert_eq!(pending, [true, false]);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_restart_plan_shown_full_authorized() {
+    restart_modes(PermissionMode::Plan, PermissionMode::FullAccess).await;
+}
+
+#[tokio::test]
+async fn native_restart_full_shown_plan_authorized() {
+    restart_modes(PermissionMode::FullAccess, PermissionMode::Plan).await;
+}
+
+async fn restart_modes(shown: PermissionMode, authorized: PermissionMode) {
+    let rig = approved().await;
+    let entry = install_unapproved_probe(&rig).await;
+    rig.change(json!({"enable":["probe"]})).await;
+    let bare = rig.reopen_host().await;
+    let sessions = &rig.kernel.sessions;
+    sessions.set_test_modes(rig.id, (shown, authorized));
+    enable_probe(&rig, &entry).await;
+    let after = rig.turn("apply").await;
+    if authorized == PermissionMode::Plan {
+        assert!(Arc::ptr_eq(&bare, &after));
+        unlisted(&after).await;
+    } else {
+        rig.native_worker();
+        assert_eq!(native_read(&after).await, ToolOutput::ok("0"));
+    }
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -1856,15 +1924,11 @@ async fn native_codex_has_only_the_base_tools() {
 async fn native_unknown_origin_omits_the_tool() {
     let rig = approved().await;
     let host = rig.native().await;
-    rig.kernel
-        .deps
-        .store
-        .write(WriteCmd::PutKv {
-            key: "remote.slack/fixture".into(),
-            value: b"[".to_vec(),
-        })
-        .await
-        .unwrap();
+    let invalid = WriteCmd::PutKv {
+        key: "remote.slack/fixture".into(),
+        value: b"[".to_vec(),
+    };
+    rig.kernel.deps.store.write(invalid).await.unwrap();
     let remote = rig.kernel.remote_control();
     remote.reset_test_root_import().await;
     assert_eq!(remote.root_mark(rig.id).await.unwrap(), None);
@@ -1887,7 +1951,11 @@ async fn native_requires_local_input() {
     };
     let expected = ToolOutput::error(refusal.error_note().unwrap().1);
     assert_eq!(native_read(&host).await, expected);
-    unlisted(&rig.reopen_host().await).await;
+    let bare = rig.reopen_host().await;
+    unlisted(&bare).await;
+    rig.remove_probe().await;
+    enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
+    assert!(Arc::ptr_eq(&bare, &rig.turn("external").await));
     rig.kernel.shutdown().await;
 }
 

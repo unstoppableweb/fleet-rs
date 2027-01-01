@@ -390,8 +390,8 @@ async fn open_session_inner(
     session.last_active_at = Timestamp::now();
     // A new connection runs the mode fleet authorized, never a higher one a
     // harness reported on the last connection.
-    if let Some(mode) = session.authorized_mode {
-        session.set_permission_mode(mode);
+    if session.authorized_mode.is_some() {
+        session.set_permission_mode(session.reopen_mode());
     }
     if is_new && !is_fork {
         env.counters
@@ -1478,6 +1478,8 @@ async fn open_session_inner(
             compaction: None,
         });
     }
+    let announce =
+        cfg!(feature = "ext-host") && !is_new && session.harness.kind == HarnessKind::Claude;
     let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
     let mut live = Live::new(
         session,
@@ -1541,7 +1543,7 @@ async fn open_session_inner(
     let actor_env = Arc::clone(&env);
     let task = tokio::spawn(async move {
         // A selection change that landed while the harness was opening.
-        let sync = actor_env.sync_plugin_generation(live_id);
+        let sync = actor_env.sync_plugin_generation(live_id, announce);
         actor.pending_copies = if is_fork {
             tokio::time::timeout(Duration::from_secs(5), sync)
                 .await

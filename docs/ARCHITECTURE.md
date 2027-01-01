@@ -12668,8 +12668,9 @@ of the same pinned content with tool access restores a listed tool.
 Claude includes the listed approval's digest, grants and mode in the plugin
 fingerprint. A pending project copy has the same fingerprint when it becomes
 ready. Other sessions keep the original fingerprint. A change to the listed
-approval requires a restart before the next turn. Background work or active
-delegates defer the restart. The running agent keeps the old list.
+approval requires a restart before the next turn. Background work or a
+delegate pin on the root session defers its restart. A delegate does not
+get this pin for its own children. The running agent keeps the old list.
 For native replies, check release at handoff to the adapter, not at its later
 write. Record the handoff as delivery with caller `native`.
 
