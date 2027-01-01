@@ -474,8 +474,8 @@ pub(super) struct EndpointCmd {
 pub(super) struct RespondCmd {
     pub(super) request: RequestId,
     pub(super) decision: Decision,
-    /// The person answered: only their plan feedback is their words.
-    pub(super) by_person: bool,
+    /// Who answered, for a text that goes to the chat.
+    pub(super) source: Option<SentSource>,
     pub(super) origin: OpenOrigin,
     pub(super) guard: Option<crate::reach::SendGuard>,
     /// The attempt the answer recorded for the next open to implement
@@ -1565,9 +1565,6 @@ pub(super) struct Actor {
     /// The `n` of the newest record sent (its order among records at one
     /// event seq).
     last_input_n: u64,
-    /// Whether the answer being handled came from the person (plan
-    /// feedback is their words only then).
-    answer_by_person: bool,
     /// A compaction asked for while a turn ran: it starts as soon as the
     /// session is idle again, before the next command is taken.
     queued_compact: Option<QueuedCompact>,
@@ -1858,7 +1855,6 @@ impl Actor {
             recent_sources: std::collections::VecDeque::new(),
             unsourced: std::collections::VecDeque::new(),
             last_input_n: 0,
-            answer_by_person: true,
             queued_compact: None,
             compact_hold: None,
             dispatch_hold: None,
@@ -2914,9 +2910,8 @@ impl Actor {
                 }
             }
             Command::Respond(c) => {
-                self.answer_by_person = c.by_person;
-                let result = self.respond(c.request, c.decision, c.origin, c.guard).await;
-                self.answer_by_person = true;
+                let from = (c.origin, c.source);
+                let result = self.respond(c.request, c.decision, from, c.guard).await;
                 let _ = c.reply.send(result);
             }
             Command::Close(c) => {
@@ -6940,7 +6935,7 @@ impl Actor {
         &mut self,
         request: RequestId,
         decision: Decision,
-        origin: OpenOrigin,
+        (origin, source): (OpenOrigin, Option<SentSource>),
         guard: Option<crate::reach::SendGuard>,
     ) -> Result<Option<u64>, CallError> {
         let Some(pending) = self.approvals.iter().find(|p| p.id == request) else {
@@ -6958,13 +6953,14 @@ impl Actor {
         super::BEFORE_ANSWER_CHECK.pause(self.id).await;
         self.env.check_reopen_guard(guard.as_ref()).await?;
         if pending.plan {
-            return self.answer_plan(request, decision, origin).await;
+            return self.answer_plan(request, decision, (origin, source)).await;
         }
         if !pending.blocks() {
             // An async question gates nothing in the harness: its answer is
             // an ordinary message from the person.
             if let Some(text) = pending.async_message(&decision) {
-                self.deliver_answer(TurnInput::text(text).from_origin(InputOrigin::Answer))
+                let input = super::ops::answer_input(text, origin, source);
+                self.deliver_answer(input.from_origin(InputOrigin::Answer))
                     .await?;
             }
             self.on_approval_resolved(request, decision).await;
@@ -6998,7 +6994,7 @@ impl Actor {
         &mut self,
         request: RequestId,
         decision: Decision,
-        origin: OpenOrigin,
+        (origin, source): (OpenOrigin, Option<SentSource>),
     ) -> Result<Option<u64>, CallError> {
         // An approved plan waits for the next open to implement it: one
         // answer owns it.
@@ -7033,13 +7029,7 @@ impl Actor {
             PlanAnswer::KeepPlanning {
                 feedback: Some(text),
             } => {
-                // The person's words only when the person sent them.
-                let origin = if self.answer_by_person {
-                    InputOrigin::Person
-                } else {
-                    InputOrigin::Fleet
-                };
-                self.deliver_answer(TurnInput::text(text).from_origin(origin))
+                self.deliver_answer(super::ops::answer_input(text, origin, source))
                     .await?;
             }
             PlanAnswer::KeepPlanning { feedback: None } | PlanAnswer::Withdrawn => {}

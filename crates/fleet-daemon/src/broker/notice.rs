@@ -208,14 +208,15 @@ fn line(e: &NoticeEntry) -> String {
     } else {
         s.push_str("; call fleet_delegate_output for details");
     }
-    if unsent(e) {
+    if restarted(e) && unsent(e) {
         s.push_str(
             ". It did not get the follow-ups that still waited for it (one or more), and Fleet does \
              not keep their text",
         );
         s.push_str(if because(e, CUT[1]) || because(e, CUT[2]) {
             ". A run that Fleet continues has only the old task: its report does not answer them. \
-             After that run, send each of them again if you still need it"
+             After that run, or if Fleet does not continue it, send each of them again if you still \
+             need it"
         } else {
             ": send each of them again if you still need it"
         });
@@ -2777,7 +2778,7 @@ mod tests {
 
     #[test]
     fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
-        for word in [DAEMON_RESTARTED_ENDED, CUT[1], CUT[2]] {
+        for word in [DAEMON_RESTARTED_ENDED, CUT[1], CUT[2], "input_unsent"] {
             let mut e = entry("job", DelegationStatus::Failed, 1);
             e.reason = Some((word.into(), false));
             assert!(!left_by_restart(&e));

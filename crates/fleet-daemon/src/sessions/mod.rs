@@ -1897,7 +1897,7 @@ impl SessionManager {
         decision: Decision,
     ) -> ServiceResult<()> {
         self.env
-            .respond(id, request, decision, (true, OpenOrigin::Internal, None))
+            .respond(id, request, decision, (None, OpenOrigin::Internal, None))
             .await
     }
 
@@ -1916,7 +1916,7 @@ impl SessionManager {
             OpenOrigin::Agent
         };
         self.env
-            .respond(id, request, decision, (by_person, origin, None))
+            .respond(id, request, decision, (None, origin, None))
             .await
     }
 
@@ -1925,14 +1925,14 @@ impl SessionManager {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        (caller, guard): (&Caller, Option<resume::AnswerGuard<'_>>),
+        (ctx, guard): (&RequestCtx, Option<resume::AnswerGuard<'_>>),
     ) -> ServiceResult<()> {
         self.env
             .respond(
                 id,
                 request,
                 decision,
-                (caller.is_person(), caller.open_origin(), guard),
+                (ctx.sent_source(None), ctx.caller.open_origin(), guard),
             )
             .await
     }

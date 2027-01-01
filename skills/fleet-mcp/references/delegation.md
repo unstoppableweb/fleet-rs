@@ -97,8 +97,9 @@ cannot grant consent or change an extension mode.
    If Fleet continues the delegate, the result of that run is about the old task and does not answer
    a follow-up: after that run, send each of them again if you still need it. Else send them again now.
    The notice does not name lost follow-ups if the delegate did not start, if its session has ended,
-   if its run ended as `failed`, if more than 32 reports came together, if Fleet crashed while it gave
-   you the notice or while a program of the delegate still ran, or if the delegate is not your own.
+   if its run ended as `failed`, if more than 32 reports came together and the loss is among those
+   that the notice does not show, if Fleet crashed while it gave you the notice or while a program of
+   the delegate still ran, or if the delegate is not your own.
    Then look for the `followup_requires_new_request` notice.
    When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
@@ -371,7 +372,7 @@ ended without an answer, it is `delivery_unknown`. If it answers a stop as cance
 message counts as taken: no notice. A message from the queue then gives `delivery_unknown`.
 If the agent refuses a start with a report of your delegate, ends during that start, or gives no clear answer
 to it, the report does not come again. You get one line that tells you to look at your delegates. You
-get no such line if your session ended as failed: then only your chat has the notice. You also get none
+may get no such line if your session ended as failed: then only your chat has the notice. You also get none
 while you work as a delegate: then your task
 ends as failed, or as stopped after an interrupt.
 A line of Fleet can come again after a start that failed. If it begins with "You may have read this before", do not act on

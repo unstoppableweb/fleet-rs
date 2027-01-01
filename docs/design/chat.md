@@ -418,7 +418,10 @@ harness wrote it.
   opens it if the person closed it. The allowing option ("Yes, implement this plan"; Claude's "Allow") is
   the one `Primary`; the others ("No, keep planning"; Claude's "Deny") are
   `Secondary`, not destructive: keeping planning is not a refusal. The
-  field's text goes with a denying option.
+  field's text goes with a denying option. Each request has its own field, here
+  and on the card of a tool approval: the text stays when the answer is refused,
+  and is there again after another card or another chat. It lives in memory only,
+  for at most 32 requests; the text of the oldest falls out first.
 - **Dismiss plan.** Only a stopped session’s unanswered proposal gets the
   `Ghost` action. If the daemon cannot load the proposal, the session menu
   offers it instead. Confirmation leaves the transcript and agent alone.
@@ -712,7 +715,9 @@ clears a text selection: the header lines it adds or removes would shift
 what the selection copies.
 
 The focus view filters the history only: it shows user messages whose
-`source` is the desktop app (`gui`), the person's own scheduled sends that
+`source` is the desktop app (`gui`; also the words that a person types in a
+plan card or in the answer to a question that does not stop the turn), the
+person's own scheduled sends that
 they scheduled from the app (`scheduled` with `by_person` and client `gui`,
 recorded when the send was scheduled: fleet verifies `by_person`, the person
 as the caller; the client kind is what the person's program reports, which

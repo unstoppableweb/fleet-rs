@@ -190,12 +190,15 @@ pub struct SessionView {
     composer: Entity<Composer>,
     /// The card of the questions the agent asked.
     question: Entity<QuestionView>,
-    deny: Entity<TextInput>,
+    /// The field of the card on screen: why a request is denied, or what to change
+    /// in a proposed plan (sent with "keep planning").
+    field: Entity<TextInput>,
+    /// The field of each request that has words, and of the one on screen: the
+    /// words come back with their card and never go with another answer.
+    kept: std::collections::BTreeMap<RequestId, Entity<TextInput>>,
     expanded_approval: Option<RequestId>,
     /// A hash of the last warnings and the window size, and if they fit.
     warnings_fit: Option<(u64, bool)>,
-    /// What to change in a proposed plan (sent with "keep planning").
-    feedback: Entity<TextInput>,
     /// The plan card's parsed plan, for the request it shows.
     plan_doc: Option<(RequestId, Document)>,
     /// The title field, and the session it edits.
@@ -278,16 +281,6 @@ impl SessionView {
         let composer = cx.new(|cx| Composer::new(state.clone(), cx));
         let input = composer.read(cx).input().clone();
         let question = cx.new(|cx| QuestionView::new(state.clone(), input, cx));
-        let deny = cx.new(|cx| {
-            let mut input = TextInput::single_line(cx);
-            input.set_placeholder("Tell the agent why (sent with Deny)", cx);
-            input
-        });
-        let feedback = cx.new(|cx| {
-            let mut input = TextInput::single_line(cx);
-            input.set_placeholder("What should change? (sent if you do not implement it)", cx);
-            input
-        });
         let subs = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.subscribe(&composer, |this, _, _: &ComposerEvent, cx| {
@@ -306,10 +299,10 @@ impl SessionView {
             clamped_sizes: HashMap::new(),
             composer,
             question,
-            deny,
+            field: cx.new(TextInput::single_line),
+            kept: std::collections::BTreeMap::new(),
             expanded_approval: None,
             warnings_fit: None,
-            feedback,
             plan_doc: None,
             rename: None,
             show_details: false,
@@ -404,11 +397,11 @@ impl SessionView {
         self.composer.read(cx).tray_summary()
     }
 
-    /// The plan card's message field (the headless harness types into it).
+    /// The card's message field (the headless harness types into it).
     #[cfg(feature = "headless")]
     #[must_use]
     pub const fn plan_feedback(&self) -> &Entity<TextInput> {
-        &self.feedback
+        &self.field
     }
 
     /// Picks `option` of the plan card's request, as its button does (the
@@ -426,7 +419,7 @@ impl SessionView {
         let Some((session, request, option)) = found else {
             return false;
         };
-        self.respond_plan(session, request, &option, cx);
+        self.respond(session, request, &option, cx);
         true
     }
 
@@ -1204,6 +1197,8 @@ impl SessionView {
         self.state.update(cx, |s, cx| s.act(action, cx));
     }
 
+    /// Answers with `option`. A denying one sends what the field says: why, or
+    /// what to change in a plan (nothing, when it is empty).
     fn respond(
         &mut self,
         session: SessionId,
@@ -1216,7 +1211,7 @@ impl SessionView {
             return self.send_decision(session, request, Decision::Cancelled, cx);
         }
         let message = (!option.effect.allows())
-            .then(|| self.deny.read(cx).text().trim().to_owned())
+            .then(|| self.field.read(cx).text().trim().to_owned())
             .filter(|m| !m.is_empty());
         let decision = Decision::Selected {
             option: option.id.clone(),
@@ -1228,7 +1223,8 @@ impl SessionView {
 
     /// Sends the decision. The card stays (marked as sending) until the
     /// daemon confirms with `ApprovalResolved`; if the request fails the card
-    /// is restored with an error, so nothing is removed without a rollback.
+    /// is restored with an error and its words, so nothing is removed without a
+    /// rollback.
     fn send_decision(
         &mut self,
         session: SessionId,
@@ -1236,7 +1232,7 @@ impl SessionView {
         decision: Decision,
         cx: &mut Context<'_, Self>,
     ) {
-        let accepted = self.state.update(cx, |s, cx| {
+        self.state.update(cx, |s, cx| {
             let accepted = s
                 .session
                 .as_mut()
@@ -1252,54 +1248,7 @@ impl SessionView {
                 );
                 cx.notify();
             }
-            accepted
         });
-        if accepted {
-            self.deny.update(cx, TextInput::clear);
-        }
-    }
-
-    /// Answers a proposed plan: implementing sends nothing else, keeping
-    /// planning sends what the field says (nothing, when it is empty).
-    fn respond_plan(
-        &mut self,
-        session: SessionId,
-        request: RequestId,
-        option: &ApprovalOption,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if option.id.is_empty() && !option.effect.allows() {
-            return self.send_decision(session, request, Decision::Cancelled, cx);
-        }
-        let message = (!option.effect.allows())
-            .then(|| self.feedback.read(cx).text().trim().to_owned())
-            .filter(|m| !m.is_empty());
-        let decision = Decision::Selected {
-            option: option.id.clone(),
-            effect: option.effect,
-            message,
-        };
-        let sent = self.state.update(cx, |s, cx| {
-            let accepted = s
-                .session
-                .as_mut()
-                .is_some_and(|slot| slot.begin_answer(request));
-            if accepted {
-                s.act(
-                    Action::RespondApproval {
-                        session,
-                        request,
-                        decision,
-                    },
-                    cx,
-                );
-                cx.notify();
-            }
-            accepted
-        });
-        if sent {
-            self.feedback.update(cx, TextInput::clear);
-        }
     }
 
     /// The plan card: what the agent proposes, as markdown that scrolls in
@@ -1367,7 +1316,8 @@ impl SessionView {
         if let Some(detail) = detail {
             card = card.detail(detail);
         }
-        let (mut card, options) = self.card_fields(card, id, text, &self.feedback, window, cx);
+        let hint = "What should change? (sent if you do not implement it)";
+        let (mut card, options) = self.card_fields(card, id, text, hint, window, cx);
         for option in options {
             let variant = if option.effect.allows() {
                 ButtonVariant::Primary
@@ -1380,7 +1330,7 @@ impl SessionView {
                     label: option.label.to_string().into(),
                     variant,
                 },
-                cx.listener(move |this, _, _, cx| this.respond_plan(session, id, &option, cx)),
+                cx.listener(move |this, _, _, cx| this.respond(session, id, &option, cx)),
             );
         }
         if let Some(item) = shown {
@@ -1482,7 +1432,7 @@ impl SessionView {
     }
 
     fn answer(&mut self, session: SessionId, request: RequestId, cx: &mut Context<'_, Self>) {
-        let text = self.deny.read(cx).text().trim().to_owned();
+        let text = self.field.read(cx).text().trim().to_owned();
         if text.is_empty() {
             return;
         }
@@ -2077,19 +2027,26 @@ impl SessionView {
     }
 
     fn card_fields(
-        &self,
+        &mut self,
         mut card: ApprovalCard,
         id: RequestId,
         mut text: ApprovalText,
-        field: &Entity<TextInput>,
+        hint: &str,
         window: &Window,
-        cx: &Context<'_, Self>,
+        cx: &mut Context<'_, Self>,
     ) -> (ApprovalCard, Vec<ApprovalOption>) {
+        self.kept.retain(|k, f| *k == id || !f.read(cx).is_empty());
+        // The words of the oldest request fall out.
+        if self.kept.len() >= 32 && !self.kept.contains_key(&id) {
+            self.kept.pop_first();
+        }
+        let new = || super::overlay::single_line(hint, "", cx);
+        self.field = self.kept.entry(id).or_insert_with(new).clone();
         let expanded = self.expanded_approval == Some(id);
         let warning = cx.global::<Theme>().fg_warning;
         let mut body = div().flex_none().flex().flex_col().gap(px(space::TIGHT));
         let reason = div().flex_none().debug_selector(|| "reason".into());
-        body = body.child(reason.child(Field::new(field.clone())));
+        body = body.child(reason.child(Field::new(self.field.clone())));
         if expanded || text.hidden.is_some() {
             let note = div().min_w_0().debug_selector(|| "omission".into());
             let label = text.hidden.map(|msg| note.text_color(warning).child(msg));
@@ -2259,7 +2216,8 @@ impl SessionView {
         let card = ApprovalCard::new(title).detail(detail);
         let free_form = matches!(request.subject, ApprovalSubject::Question { .. })
             && request.options.is_empty();
-        let (mut card, options) = self.card_fields(card, id, text, &self.deny, window, cx);
+        let hint = "Tell the agent why (sent with Deny)";
+        let (mut card, options) = self.card_fields(card, id, text, hint, window, cx);
         if free_form {
             card = card.choice(
                 ApprovalChoice {
@@ -4029,6 +3987,41 @@ mod tests {
 
     fn ids(approvals: &[ApprovalRequest]) -> Vec<RequestId> {
         card_requests(approvals).map(|r| r.id).collect()
+    }
+
+    #[gpui::test]
+    fn words_stay_with_their_request(cx: &mut TestAppContext) {
+        use crate::transcript::TranscriptUpdate::Approvals;
+        for (mine, other) in [(plan(), plan()), (tool(), tool())] {
+            let (window, no) = (message_window(cx, vec![]), mine.options.last().unwrap());
+            let view = window.root(cx).unwrap();
+            let state = view.read_with(cx, |view, _| view.state.clone());
+            let id = state.read_with(cx, |s, _| s.session.as_ref().unwrap().id());
+            let words = |cx: &mut TestAppContext| {
+                draw_messages(window, cx);
+                view.read_with(cx, |view, cx| view.field.read(cx).text().to_owned())
+            };
+            // Another chat, or this one again: a new slot with one request.
+            let open = |cx: &mut TestAppContext, ask: &ApprovalRequest| {
+                let mut slot = SessionSlot::with_model(sample::model_for(id, vec![], None));
+                slot.apply(Approvals(vec![ask.clone()]));
+                state.update(cx, |s, _| s.session = Some(slot));
+                words(cx)
+            };
+            assert_eq!(open(cx, &mine), "");
+            let field = view.read_with(cx, |view, _| view.field.clone());
+            field.update(cx, |field, cx| field.set_text("Cap it", cx));
+            assert_eq!(open(cx, &other), "", "another request");
+            assert_eq!(open(cx, &mine), "Cap it", "back again");
+            view.update(cx, |view, cx| view.respond(id, mine.id, no, cx));
+            let sent = state.read_with(cx, |s, _| format!("{:?}", s.sent));
+            assert!(sent.contains("Cap it"), "{sent}");
+            state.update(cx, |s, _| {
+                s.session.as_mut().unwrap().answer_failed(mine.id);
+            });
+            assert_eq!(words(cx), "Cap it", "refused");
+            assert_eq!(open(cx, &other), "", "taken, and another request");
+        }
     }
 
     #[test]

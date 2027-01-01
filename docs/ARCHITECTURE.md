@@ -559,10 +559,11 @@ daemon restart without a persisted counter or deleted-child records.
     close batch also capture this snapshot before handling harness events, so
     retirement of a shared Codex process cannot park a sibling without its
     interruption record. Later snapshots retain the first timestamp and any
-    mid-turn observation. They check the active turn's continuation flag again
-    and count each pending approval once. Sequential late approvals increase
-    the total. The actor refreshes the snapshot before approval removal, turn
-    end, and exit.
+    mid-turn observation. A refusal that proves that the agent never got the
+    input of a run takes that observation back (*Before the first task*). They
+    check the active turn's continuation flag again and count each pending approval
+    once. Sequential late approvals increase the total. The actor refreshes the
+    snapshot before approval removal, turn end, and exit.
     Crash recovery records `crash`
     only for rows recovered as `Parked`, with zero known approvals. Another
     interruption keeps the original timestamp and remembers either turn
@@ -2011,8 +2012,8 @@ daemon restart without a persisted counter or deleted-child records.
     call has no clear answer. If the agent showed the turn before the call failed, it has the report,
     and there is no notice. A yes that comes in the same moment as the limit of the call
     (`CALL_TIMEOUT`) can still run the turn beside the notice, and for an ACP agent also if the turn
-    is over by then, because nothing proves that it ran. If the session ends as failed, only its chat
-    has the notice: the line goes with the session. Two losses have no word: the program
+    is over by then, because nothing proves that it ran. If the session ends as failed, the line can
+    go with it, and then only its chat has the notice. Two losses have no word: the program
     ends after its yes and before it read the input (Claude and ACP give no proof there), and an ACP
     agent ends in the turn without a refusal. For an ACP agent only a refusal counts after its yes.
     A line of Fleet, such as this one or the end of a job, comes again (`TurnClaim::unheard`), alone
@@ -2972,7 +2973,9 @@ them are additive: no SQL migration, and every new field is absent when unset.
   know decodes as `unknown`. The daemon sets the kind from the verified
   caller, and names the interface from the client kind that the program
   reports in its handshake (its own claim, display only); never from a
-  label or other words of the client.
+  label or other words of the client. The words of an answer that go to the
+  chat (plan feedback, the answer to an async question) get their source in
+  the same way, from the caller that answers.
 - **`label`** is display text that a person-side client gives itself
   (`SendTurn`/`Steer` `source_label`, for example `fleet board`).
   `source::clean_label` folds each whitespace run (line breaks and line or
@@ -11675,7 +11678,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the refusal takes that mark back. The time of the mark and the number of cancelled
     approvals stay. If Fleet is not sure, or if the agent works in a turn of its own,
     the stop marks it as before. A turn without a run, such as the report turn of a tab,
-    is marked as before.
+    is marked as before. One loss stays: if the program of the agent ends while it holds
+    the input, the stop marks the turn as before, and recovery can continue the delegate
+    without its task.
     *Who tells the parent.* Before recovery changes a session, the start writes for
     each cut run who tells its parent: the recovery, or the report
     (`cutover::tell_left`, after all ends are stored). Recovery does it only if the
@@ -11719,6 +11724,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - Fleet crashes after it accepted the turn of the parent and before the agent got it.
     - After a crash, a program of the last turn still runs when Fleet starts. The run ends later,
       without `_unsent`.
+    - The start could not store the end of the run. The run ends later, without `_unsent`.
     - The start ends the run as `failed`, or the parent does not hear of the end at all (see the
       waits below).
     - The pass failed, or Fleet crashed before the row of the new run was stored.

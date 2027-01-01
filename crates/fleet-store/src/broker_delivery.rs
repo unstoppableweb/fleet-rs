@@ -328,7 +328,8 @@ pub enum Write {
     DiscardHeldFollowup(Uuid),
     RecoverHeldFollowup(Uuid),
     FailHeldFollowup(Uuid),
-    /// Marks the reports of cut runs that recovery does not continue (`cutover::tell_left`).
+    /// Marks the reports of cut runs that recovery does not continue, and of each cut run that lost
+    /// a follow-up (`cutover::tell_left`).
     TellLeft(Timestamp),
     DeleteOwnedSession {
         operation: Uuid,
