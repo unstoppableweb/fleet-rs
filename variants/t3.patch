@@ -1,0 +1,11 @@
+--- a/crates/fleet-harness-codex/src/transition.rs
++++ b/crates/fleet-harness-codex/src/transition.rs
+@@ -165,7 +165,7 @@
+ fn is_dropped(item: &Value) -> bool {
+     let kind = item.get("type").and_then(Value::as_str);
+     // A tool list would declare the old thread's tools to the model.
+-    if let Some("reasoning" | "additional_tools" | "tool_search_output") = kind {
++    if let Some("reasoning" | "additional_tools") = kind {
+         return true;
+     }
+     // A listing of skills/apps/plugins goes stale with the roots.
