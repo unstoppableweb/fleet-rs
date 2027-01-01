@@ -68,8 +68,7 @@ pub async fn clone_mirror(
     {
         return Err(GitError::PathExists(mirror.to_owned()));
     }
-    // Git clones into `.`: the folder that it removes after an error is then
-    // always the one that it began in.
+    // `clone_call` starts Git in it.
     tokio::fs::create_dir_all(mirror)
         .await
         .map_err(|e| GitError::io(format!("create {}", mirror.display()), e))?;
@@ -83,6 +82,24 @@ pub async fn clone_mirror(
     result
 }
 
+/// `git clone` of `source` into the new and empty folder `mirror`. Git starts in
+/// it, with `.` as the target: what it removes after an error is then always the
+/// folder that it began in. Windows ends Git with Fleet, and it does not remove
+/// the work folder of a program that still ends: there Git gets the path.
+pub(crate) fn clone_call(source: impl Into<std::ffi::OsString>, mirror: &Path) -> GitCall {
+    let call = GitCall::new(["clone", "--bare", "--quiet", "-c"])
+        .arg(format!("remote.origin.fetch={MIRROR_REFSPEC}"))
+        .arg("-c")
+        .arg("core.logAllRefUpdates=true")
+        .arg("--")
+        .arg(source);
+    if cfg!(windows) {
+        call.arg(mirror)
+    } else {
+        call.arg(".").cwd(mirror)
+    }
+}
+
 async fn clone_steps(
     runner: &GitRunner,
     guard: &RepoGuard,
@@ -93,14 +110,7 @@ async fn clone_steps(
     let p = Priority::Interactive;
     guard
         .run(
-            GitCall::new(["clone", "--bare", "--quiet", "-c"])
-                .arg(format!("remote.origin.fetch={MIRROR_REFSPEC}"))
-                .arg("-c")
-                .arg("core.logAllRefUpdates=true")
-                .arg("--")
-                .arg(git_source)
-                .arg(".")
-                .cwd(git_mirror)
+            clone_call(git_source, git_mirror)
                 .priority(p)
                 .timeout(runner.config().long_timeout),
         )

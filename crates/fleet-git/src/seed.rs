@@ -27,7 +27,7 @@ use compact_str::CompactString;
 
 use crate::attach::{normalize_url, origin_url};
 use crate::error::GitError;
-use crate::mirror::{CloneOutcome, MIRROR_REFSPEC};
+use crate::mirror::{CloneOutcome, clone_call};
 use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
 
 /// Why [`seed_mirror`] did not produce a mirror.
@@ -359,8 +359,7 @@ pub async fn seed_mirror(
     {
         return Err(GitError::PathExists(mirror.to_owned()).into());
     }
-    // Git clones into `.`: the folder that it removes after an error is then
-    // always the one that it began in.
+    // `clone_call` starts Git in it.
     tokio::fs::create_dir_all(mirror)
         .await
         .map_err(|e| GitError::io(format!("create {}", mirror.display()), e))?;
@@ -403,14 +402,7 @@ async fn seed_steps(
     let p = Priority::Interactive;
     guard
         .run(
-            GitCall::new(["clone", "--bare", "--quiet", "-c"])
-                .arg(format!("remote.origin.fetch={MIRROR_REFSPEC}"))
-                .arg("-c")
-                .arg("core.logAllRefUpdates=true")
-                .arg("--")
-                .arg(git_seed)
-                .arg(".")
-                .cwd(git_mirror)
+            clone_call(git_seed, git_mirror)
                 .priority(p)
                 .timeout(runner.config().long_timeout),
         )

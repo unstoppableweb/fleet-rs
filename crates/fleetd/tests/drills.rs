@@ -1282,7 +1282,7 @@ async fn a_first_clone_that_ends_late_leaves_the_second_mirror_complete() {
     let add = AddProject::remote(url).in_background();
     let project = client.add_project(add).await.unwrap();
     drop(client);
-    // Git makes the folder of the mirror, then it asks. This answer never comes.
+    // Git fills the folder of the mirror, then it asks. This answer never comes.
     let (mut first, _) = eventually("the first clone to connect", WAIT, async || {
         server.accept().ok()
     })

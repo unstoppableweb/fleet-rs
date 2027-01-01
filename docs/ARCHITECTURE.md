@@ -5506,11 +5506,12 @@ updates instead:
   `WouldBlock`. A background reap keeps its slot until the wait ends,
   including on error.
 - **Project add**: `git clone --bare -c remote.origin.fetch=<mirror refspec>
-  -c core.logAllRefUpdates=true <source> <mirror>`, the default branch read
+  -c core.logAllRefUpdates=true <source> .`, the default branch read
   from the fresh `HEAD` file, and the clone's `refs/heads/*` moved to
   `refs/remotes/origin/*` in one `update-ref --stdin` transaction (three git
   processes; there is no `fetch` after the clone). Fleet makes the folder of the
-  mirror first, and each clone runs in it with `.` as its target. Fetch on schedule with
+  mirror first, and each clone runs in it (`mirror::clone_call`; on Windows Git
+  gets the path, because Windows keeps the work folder of a program). Fetch on schedule with
   backoff; fetch freshness (last successful fetch) persisted in `kv` so a
   restart neither stampedes nor postpones due fetches. **In the background**
   (`add_project{background: true}`, what the GUI sends) the project row is
