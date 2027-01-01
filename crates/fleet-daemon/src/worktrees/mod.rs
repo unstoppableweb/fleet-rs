@@ -316,6 +316,17 @@ pub struct WorktreeService {
     checkout_pause: Mutex<Option<(oneshot::Sender<WorktreeId>, oneshot::Receiver<()>)>>,
 }
 
+#[cfg(windows)]
+fn owned_relative(cwd: &Path, root: &Path) -> Option<PathBuf> {
+    use fleet_core::win_fs as wf;
+    crate::projects::windows_path_within_dir_deny(cwd, root).then(|| {
+        wf::parse_local_drive_path(cwd)
+            .ok()
+            .and_then(|_| wf::strip_prefix_ci(&wf::canonicalize_best_effort(cwd), root))
+            .unwrap_or_default()
+    })
+}
+
 impl WorktreeService {
     /// Creates the service.
     #[must_use]
@@ -327,6 +338,9 @@ impl WorktreeService {
     #[must_use]
     pub(crate) fn with_reaper(deps: Deps, reaper: Reaper) -> Self {
         let (tx, rx) = mpsc::channel(STATUS_RESULTS);
+        #[cfg(windows)]
+        let owned_root = fleet_core::win_fs::canonicalize_best_effort(&deps.paths.worktrees);
+        #[cfg(not(windows))]
         let owned_root = std::fs::canonicalize(&deps.paths.worktrees)
             .unwrap_or_else(|_| deps.paths.worktrees.clone());
         let canopy_roots = deps.config.canopy_roots.clone();
@@ -911,6 +925,9 @@ impl WorktreeService {
     /// leasing it (the same two-component lookup as [`Self::lease_cwd`]).
     pub(crate) fn checkout_at(&self, cwd: &std::path::Path) -> Option<WorktreeId> {
         let root = &self.inner.owned_root;
+        #[cfg(windows)]
+        let relative = owned_relative(cwd, root)?;
+        #[cfg(not(windows))]
         let relative = cwd.strip_prefix(root).ok()?;
         let mut parts = relative.components();
         let (project, slug) = (parts.next()?, parts.next()?);
@@ -929,6 +946,9 @@ impl WorktreeService {
         });
         match owner {
             Some(id) => admitted == Some(id),
+            #[cfg(windows)]
+            None => admitted.is_none() && owned_relative(cwd, &self.inner.owned_root).is_none(),
+            #[cfg(not(windows))]
             None => admitted.is_none() && !cwd.starts_with(&self.inner.owned_root),
         }
     }
@@ -985,6 +1005,11 @@ impl WorktreeService {
         cwd: &std::path::Path,
     ) -> ServiceResult<Option<WorktreeLease>> {
         let root = &self.inner.owned_root;
+        #[cfg(windows)]
+        let Some(relative) = owned_relative(cwd, root) else {
+            return Ok(None);
+        };
+        #[cfg(not(windows))]
         let Ok(relative) = cwd.strip_prefix(root) else {
             return Ok(None);
         };
@@ -1675,6 +1700,40 @@ mod tests {
         for (id, want) in [(ok, true), (uw, false), (vw, false), (ev, false)] {
             assert_eq!(kn.worktrees.verify_checkout(id).await.is_some(), want);
         }
+        kn.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_owned_root_and_containment_handle_path_forms_and_undecidable() {
+        use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
+        use std::sync::atomic::Ordering::Release;
+        let (td, id) = (test_tempdir::tempdir().unwrap(), WorktreeId::new());
+        let (drv, sup) = (DriverRegistry::new(), fleet_proc::Supervisor::new());
+        let (cfg, hp) = (DaemonConfig::default(), Paths::new(td.path().join("H")));
+        let kn = test_support::open(hp, cfg, drv, sup).await.unwrap();
+        let (mut dp, p) = (kn.deps.clone(), Paths::new(td.path().join("Fresh")));
+        dp.paths = Arc::new(p.clone());
+        let w = WorktreeService::new(dp);
+        assert!(!p.worktrees.exists() && w.inner.owned_root.to_string_lossy().starts_with(r"\\?\"));
+        let (wt, sb) = (p.worktrees.join("proj/slug"), p.home.join("worktrees2/p/s"));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&sb).unwrap();
+        let cn = wt.canonicalize().unwrap();
+        let row = serde_json::json!({"id":id,"project_id":ProjectId::new(),"slug":"slug","branch":"b","base_ref":"main","path":cn,"origin":"owned","state":{"state":"ready"},"created_at":1});
+        let rw = serde_json::from_value(row).unwrap();
+        w.inner.state.write().insert(rw, None);
+        w.inner.ready.send_replace(true);
+        w.inner.index_complete.store(true, Release);
+        let sl = crate::projects::tests::windows_slash_path(&cn);
+        let (m, u) = (p.worktrees.join("m"), Path::new(r"\\192.0.2.1\share\x"));
+        assert_eq!(w.checkout_at(&sl), Some(id));
+        assert!(w.checkout_at(&sb).is_none() && w.checkout_at(u).is_none());
+        let jm = |pt| w.job_directory_matches(pt, None);
+        assert!(jm(&sb) && !jm(&sl) && !jm(&m) && !jm(u) && w.job_directory_matches(&cn, Some(id)));
+        assert_eq!(w.lease_cwd(&sl).await.unwrap().map(|l| l.id()), Some(id));
+        w.inner.index_complete.store(false, Release);
+        assert!(w.lease_cwd(u).await.is_err() && w.lease_cwd(&sb).await.unwrap().is_none());
         kn.shutdown().await;
     }
 }

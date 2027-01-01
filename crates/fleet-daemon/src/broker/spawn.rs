@@ -171,11 +171,32 @@ fn prompt_under_temp(path: &Path, real: &Path) -> bool {
     let Ok(canonical) = root.canonicalize() else {
         return false;
     };
-    real.starts_with(&canonical)
+    #[cfg(windows)]
+    let ok = crate::projects::windows_path_within_dir_allow(real, &canonical)
+        && (fleet_core::win_fs::path_eq_ci(path, real)
+            || fleet_core::win_fs::strip_prefix_ci(path, &root)
+                .is_some_and(|s| fleet_core::win_fs::path_eq_ci(&canonical.join(s), real)));
+    #[cfg(not(windows))]
+    let ok = real.starts_with(&canonical)
         && (path == real
             || path
                 .strip_prefix(root)
-                .is_ok_and(|suffix| canonical.join(suffix) == real))
+                .is_ok_and(|suffix| canonical.join(suffix) == real));
+    ok
+}
+
+fn prompt_in_checkout(path: &Path, real: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    let ok = fleet_core::win_fs::path_eq_ci(path, real)
+        && crate::projects::windows_path_within_dir_allow(real, root)
+        && root
+            .canonicalize()
+            .is_ok_and(|c| fleet_core::win_fs::path_eq_ci(&c, root));
+    #[cfg(not(windows))]
+    let ok = path == real
+        && real.starts_with(root)
+        && root.canonicalize().is_ok_and(|canonical| canonical == root);
+    ok
 }
 
 impl Inner {
@@ -204,11 +225,7 @@ impl Inner {
             let location = SourceLocation::resolve(&path).ok()?;
             let checkout = index.reference_checkout(&cwd, owner, &cwd).ok()?;
             let real = location.path();
-            let in_checkout = checkout.as_deref().is_some_and(|root| {
-                path == real
-                    && real.starts_with(root)
-                    && root.canonicalize().is_ok_and(|canonical| canonical == root)
-            });
+            let in_checkout = checkout.is_some_and(|r| prompt_in_checkout(&path, real, &r));
             if !in_checkout && !prompt_under_temp(&path, real) {
                 return None;
             }
@@ -2335,5 +2352,28 @@ mod tests {
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
         assert_eq!(text, "delegate task");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prompt_allow_lists_handle_path_forms_and_undecidable() {
+        use crate::projects::tests::{windows_path_fixture as fix, windows_slash_path as sl};
+        let ca = |p: &Path| p.canonicalize().unwrap();
+        let td = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let tp = td.path().join("p.txt");
+        std::fs::write(&tp, "t").unwrap();
+        let (tc, tr) = (ca(&tp), ca(&std::env::temp_dir()));
+        let ts = tr.with_file_name(format!("{}2", tr.file_name().unwrap().to_string_lossy()));
+        let (tsib, u) = (ts.join("p.txt"), Path::new(r"\\192.0.2.1\share\p.txt"));
+        let (ut, ic) = (prompt_under_temp, prompt_in_checkout);
+        assert!(ut(&sl(&tc), &tc) && !ut(&tsib, &tsib));
+        assert!(!ut(&td.path().join("l"), &tc) && !ut(u, u));
+        let (_t, [co, _, _, sib]) = fix();
+        let (cp, sp) = (co.join("p.txt"), sib.join("p.txt"));
+        std::fs::write(&cp, "c").unwrap();
+        std::fs::write(&sp, "s").unwrap();
+        let (coc, cpc, spc) = (ca(&co), ca(&cp), ca(&sp));
+        assert!(ic(&sl(&cpc), &cpc, &coc) && !ic(&spc, &spc, &coc));
+        assert!(!ic(&co.join("l"), &cpc, &coc) && !ic(u, u, &coc));
     }
 }
