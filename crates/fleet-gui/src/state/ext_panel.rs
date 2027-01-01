@@ -412,8 +412,7 @@ mod tests {
             });
             let read = page.replies(cx)(page.2, None, refused());
             assert_eq!(page.reads(cx, [read]), 0, "no loop");
-            let told = page.1.read_with(cx, |app, _| app.panel.notice.is_some());
-            assert!(told);
+            assert!(page.1.read_with(cx, |app, _| app.panel.notice.is_some()));
         }
     }
 

@@ -1041,12 +1041,7 @@ mod tests {
         batch.push(changed);
         assert!(!resync.hold(&mut batch));
         assert!(matches!(batch.as_slice(), [Update::PanelGap]));
-        let Finish::Apply(held) = resync.finish() else {
-            panic!("no rerun was requested")
-        };
-        assert!(matches!(
-            held.as_slice(),
-            [Update::Event(EventBody::SessionPlugins(_))]
-        ));
+        assert!(matches!(resync.finish(), Finish::Apply(held)
+            if matches!(held.as_slice(), [Update::Event(EventBody::SessionPlugins(_))])));
     }
 }
