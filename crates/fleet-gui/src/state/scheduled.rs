@@ -50,8 +50,8 @@ impl AppState {
     }
 
     /// Saves the dialog's change, against the revision it was opened at (a
-    /// send that changed or went out since is refused, and the refusal shows
-    /// on the page).
+    /// send that changed or went out since is refused). The dialog waits on
+    /// `scheduled_save` for the answer.
     pub fn save_scheduled(
         &mut self,
         id: ScheduledSendId,
@@ -64,6 +64,7 @@ impl AppState {
             return;
         }
         self.action_error = None;
+        self.scheduled_save = Some(Ok(id));
         self.send_command(
             Command::UpdateScheduled {
                 id,

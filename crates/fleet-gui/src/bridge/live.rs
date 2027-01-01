@@ -475,11 +475,13 @@ fn dispatch(
             ))),
             Command::ResumeInterrupted { .. }
             | Command::DismissInterrupted { .. }
-            | Command::CancelScheduled(_)
-            | Command::UpdateScheduled { .. } => {
+            | Command::CancelScheduled(_) => {
                 mailbox.push(Update::ActionFailed(
                     "Not connected to fleetd; try again once it reconnects.".to_owned(),
                 ));
+            }
+            Command::UpdateScheduled { id, .. } => {
+                mailbox.push(Update::ScheduledSaved(*id, Err(NOT_CONNECTED.to_owned())));
             }
             _ => {}
         }
