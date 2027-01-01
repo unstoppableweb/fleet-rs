@@ -22,6 +22,14 @@ use serde::{Deserialize, Serialize};
 use crate::time::Timestamp;
 use crate::{ProjectId, SessionId};
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(missing_debug_implementations, reason = "panel titles are private")]
+pub struct PanelTab {
+    pub id: String,
+    pub title: String,
+}
+
 /// Longest plugin or skill name accepted.
 pub const MAX_NAME_LEN: usize = 128;
 

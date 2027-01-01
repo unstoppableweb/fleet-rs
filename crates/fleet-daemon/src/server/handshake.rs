@@ -349,6 +349,10 @@ async fn exchange(
         )
     {
         manifest.methods.retain(|method| method != "run_extension");
+    } else {
+        manifest
+            .features
+            .push(fleet_protocol::handshake::feature::EXTENSION_PANEL.into());
     }
     let welcome = ServerMessage::Welcome(Welcome {
         protocol,

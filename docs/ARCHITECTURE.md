@@ -3733,6 +3733,9 @@ that harness is gone or at its usage limit and costs no model call.
 
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
+    Send `panel` only with `extensions.panel` on this connection. Specify the
+    session and extension. An omitted tab selects the first declared tab.
+    The reply gives the tabs, selected ID, nodes and an opaque version.
     `call` is a change and requires an extension, a tool and an arguments object.
     Neither policy category grants remote access. A request with invalid
     metadata or an undecodable payload leaves one `fleet::audit` record with
@@ -12692,8 +12695,8 @@ after submission, discovery exits 3. A call exits 5 because the tool may
 have run. Never use error text to decide whether a call ran.
 
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
-service for socket discovery and calls from the local socket or Claude's in-band host.
-Direct kernel requests remain closed. The service binds
+service for socket discovery, panel reads and calls from the local socket or Claude's in-band host.
+Direct kernel requests remain closed. For tools and discovery the service binds
 one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
@@ -12701,7 +12704,8 @@ one caller kind to one session ID, process identity and live generation.
 | Local person | Require `Caller::Person`, a direct GUI or CLI client, and the local daemon proof without a session claim. An inherited proof does not qualify here, even on a nested daemon. Require an explicit session. Read its live generation from the daemon. |
 | CLI agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
 | Native agent | Bind the in-band host to the session and credential generation at open. Neither HTTP nor tool arguments supply this identity. |
-| Claude only | Require a live Claude session for all callers. A single process binding does not qualify another harness. |
+| Claude only | Require a live Claude session for tools and discovery. A single process binding does not qualify another harness. |
+| Panel read | Require a direct local person with no session proof, a visible session and active panel approval for the pinned root. A parked session qualifies. The tool checks for harness, process, permission mode, tool grant and local input do not apply. |
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse remote and unverified callers and internal callers without native proof. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
@@ -12779,8 +12783,16 @@ complete stored root into a bounded file map. It verifies the digest before
 it reads tool metadata or takes component bytes from that map. Both operations
 require the approved grants. A call also requires a declared tool and a JSON
 object. After the read, the same plugin and activation must still have approval.
-Admission does not start a worker or authorize a later write. There is no
-panel caller.
+Admission alone does not start a worker or authorize a later write.
+Only tests admit a panel. Read the saved row under exclusive dispatch.
+Open a fresh guest, restore any row, render and close without a snapshot.
+The version combines the approved digest with the row mark and revision
+or a missing-row marker. Check for closure and selection changes before
+each first byte, including the reply. After that byte, finish the frame.
+Treat titles, keys, labels and text as plain text. Remove controls and bidi
+marks. Limit text to 4096 bytes per node or title and 256 KiB in total.
+Accept at most 2000 nodes and 24 levels. Require distinct IDs, earlier
+parents and distinct button handles.
 
 Discovery uses the same caller and selection checks. It starts no worker.
 An eligible caller can get an empty list if no approved probe is available.
@@ -12791,7 +12803,7 @@ even for an empty list. A list grants no right to call a tool.
 
 **Extension queue.** One daemon service owns the worker pool. Before a read,
 reserve one of 32 waiting places and one of 16 for the extension across all
-versions. A session can hold at most two places per extension across versions.
+versions. Per session and extension, allow two tool places and one panel place.
 Check all three limits and reserve 17 MiB of 128 MiB for the component and
 encoded arguments under one lock. Refuse a third call without a retry. Mark
 the session limit separately from other capacity limits. A second session

@@ -12,6 +12,9 @@ use tokio_util::codec::Framed;
 use super::*;
 use crate::server::{Server, ServerOptions};
 
+#[path = "panel_tests.rs"]
+mod panels;
+
 const CODECS: [Codec; 2] = [Codec::Json, Codec::MessagePack];
 pub(crate) static FIRST_BYTE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static PARTIAL: LazyLock<Gate> = LazyLock::new(Gate::default);
@@ -551,6 +554,21 @@ async fn outside_parent_can_call_but_an_inherited_proof_is_refused() {
             .await
             .allowed(Some(lab.rig.id))
             .await;
+    }
+    let rig = &lab.rig;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    for claim in [false, true] {
+        let mut wire = lab
+            .connect(Codec::Json, ClientKind::Cli, Some(parent), claim, false)
+            .await;
+        assert!(wire.advertised);
+        let result = wire.request(Some(rig.id), panel()).await;
+        if claim {
+            assert_eq!(result, REFUSED);
+        } else {
+            assert!(matches!(result, ExtensionOutcome::Panel { .. }));
+        }
     }
     lab.finish().await;
 }

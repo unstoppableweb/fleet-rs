@@ -20,6 +20,7 @@ impl Kernel {
     ) -> (Outcome, Audit) {
         let (phase, fallback) = match request.action {
             Action::List => ("list", Outcome::Unavailable),
+            Action::Panel { .. } => ("panel", Outcome::Unavailable),
             Action::Tools { .. } => ("tools", Outcome::Unavailable),
             Action::Call { .. } => ("call", Outcome::Unknown),
         };
@@ -54,6 +55,32 @@ impl Kernel {
         let list = matches!(request.action, Action::List);
         let (name, tool, args) = match request.action {
             Action::List => ("probe".into(), None, json!({})),
+            Action::Panel { extension, tab } => {
+                if !ctx.is_direct_person()
+                    || !ctx.direct_proof
+                    || extension != super::state::CHECKLIST
+                {
+                    return REFUSED;
+                }
+                let Some(id) = request.session else {
+                    return Outcome::MissingSession;
+                };
+                let ms = ctx.meta.deadline_ms.unwrap_or(5000).min(5000);
+                let deadline = received + std::time::Duration::from_millis(ms);
+                let target = Target {
+                    id,
+                    deadline,
+                    explain: false,
+                    binding: None,
+                };
+                return tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => Outcome::Unavailable,
+                    () = self.deps.shutdown.cancelled() => Outcome::Unavailable,
+                    () = tokio::time::sleep_until(deadline) => Outcome::Busy,
+                    result = self.read_panel(ctx, target, tab, audit) => result.unwrap_or_else(std::convert::identity),
+                };
+            }
             Action::Tools { extension } => (extension, None, json!({})),
             Action::Call {
                 extension,
@@ -141,8 +168,8 @@ impl Kernel {
 
 pub(crate) struct Audit {
     caller: &'static str,
-    target: Option<Target>,
-    scope: Option<Arc<Scope>>,
+    pub(super) target: Option<Target>,
+    pub(super) scope: Option<Arc<Scope>>,
     phase: &'static str,
     result: &'static str,
 }
@@ -165,7 +192,7 @@ impl Audit {
     ) -> Result<T, Outcome> {
         let call = match outcome {
             Outcome::Result { .. } | Outcome::StateTooLarge | Outcome::StateNotSaved => true,
-            Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
+            Outcome::Panel { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
             Outcome::Refused { outside_input } if *outside_input => false,
             _ => return Ok(std::future::poll_fn(write).await),
         };
@@ -212,9 +239,10 @@ impl Audit {
             Outcome::Result { is_error: true, .. }
             | Outcome::StateTooLarge
             | Outcome::StateNotSaved => "tool_error",
-            Outcome::Result { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => {
-                "success"
-            }
+            Outcome::Panel { .. }
+            | Outcome::Result { .. }
+            | Outcome::Tools { .. }
+            | Outcome::Extensions { .. } => "success",
             Outcome::Refused { .. } | Outcome::MissingSession | Outcome::SessionOverride => {
                 "refused"
             }

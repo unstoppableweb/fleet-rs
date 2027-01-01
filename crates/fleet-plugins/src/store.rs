@@ -282,6 +282,17 @@ impl PluginStore {
         (root_id(&files) == plugin.id()).then_some(files)
     }
 
+    pub fn extension_panel(
+        &self,
+        plugin: &PluginRef,
+        name: &str,
+        grants: &[String],
+    ) -> Option<(bytes::Bytes, Vec<fleet_core::plugins::PanelTab>)> {
+        let mut files = self.extension_files(plugin)?;
+        let tabs = crate::extension::panel(&files, name, grants)?;
+        Some((files.remove(crate::extension::COMPONENT)?, tabs))
+    }
+
     pub fn extension_tools(
         &self,
         plugin: &PluginRef,

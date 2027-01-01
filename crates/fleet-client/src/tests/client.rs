@@ -2235,6 +2235,26 @@ async fn worktree_groups_are_refused_locally_by_a_daemon_without_the_feature() {
 }
 
 #[tokio::test]
+async fn panel_requires_feature_before_sending() {
+    let (client, mut fake) = pair().await;
+    let body = serde_json::from_value(serde_json::json!({"method":"run_extension", "params":{
+        "session":SessionId::new(), "action":{"kind":"panel", "extension":"checklist"}
+    }}))
+    .unwrap();
+    assert!(matches!(
+        client.request(body).await,
+        Err(ClientError::Unsupported {
+            method: "extensions.panel"
+        })
+    ));
+    let call = tokio::spawn(async move { client.ping().await });
+    let request = fake.request().await;
+    assert_eq!(request.body, RequestBody::Ping);
+    fake.respond(request.id, ResponseBody::Pong).await;
+    call.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn session_handoff_requires_feature_before_sending_even_on_raw_requests() {
     let mut script = Script::default();
     script
