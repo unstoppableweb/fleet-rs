@@ -4324,6 +4324,26 @@ async fn a_stop_in_a_start_that_does_not_succeed_is_told_once() {
     }
 }
 
+/// The stop comes when the start has looked for one already, and the close is refused. The parent
+/// reads the line.
+#[tokio::test]
+async fn a_late_stop_in_a_start_that_does_not_succeed_is_told() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let (started, go) = rig.inner().gates.launched.arm(root);
+    let child = rig.delegate(root, "fake:chunks=1", "!wait").await;
+    mail_step("the start", started).await.unwrap();
+    *refusal.lock() = Some(child);
+    let args = json!({"delegate": child});
+    rig.tool(root, "fleet_delegate_stop", args).await;
+    go.send(()).unwrap();
+    let line = async || (rig.queued(root) == [root]).then_some(());
+    wait_for("the line", line).await;
+    rig.kernel.shutdown().await;
+}
+
 /// A person resumes a stopped delegate while the store still writes the wait of its last turn. The
 /// old run ends, also when a stop ends the resume. The end does not touch the next run.
 #[tokio::test]
@@ -16003,7 +16023,8 @@ async fn cutover_failed_start_of_a_queued_delegate_is_reported_once() {
         wait_for("one report", report).await;
         next.send(()).unwrap();
         let end = settled_record(&rig, root, child).await;
-        assert_eq!(end.status, DelegationStatus::Failed, "{end:?}");
+        let why = Some("launch_failed: store is closed");
+        assert_eq!(end.reason.as_deref(), why, "{end:?}");
         rig.kernel.shutdown().await;
     }
 }
