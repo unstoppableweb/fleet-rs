@@ -22530,6 +22530,8 @@ impl HarnessDriver for AcpRecoveryProbe {
         use fleet_core::{OperationId, Timestamp};
         let journal = spec.acp_journal.unwrap();
         let attempt = OperationId::new();
+        // As the real driver does: the sweep leaves a pinned attempt alone.
+        let _pin = journal.pin_attempt(attempt);
         journal
             .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
             .await?;

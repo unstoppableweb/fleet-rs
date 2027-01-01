@@ -759,6 +759,7 @@ async fn person_acp_fence_routes_return_fixed_diagnostics() {
 
     let journal = Journal::new(&kernel.sessions.env, None);
     let attempt = OperationId::new();
+    let pin = journal.pin_attempt(attempt);
     journal
         .begin(&key, id, None, attempt, AcpWork::Close(Timestamp(i64::MAX)))
         .await
@@ -782,6 +783,7 @@ async fn person_acp_fence_routes_return_fixed_diagnostics() {
         )
         .await
         .unwrap();
+    drop(pin);
     let error = kernel
         .handle(
             &ctx,
@@ -849,6 +851,7 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
     store.write(WriteCmd::UpsertSession(row)).await.unwrap();
     let key = journal.binding(id).await.unwrap().unwrap().key;
     let previous = OperationId::new();
+    let pin = journal.pin_attempt(previous);
     journal
         .begin(
             &key,
@@ -873,6 +876,7 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
         )
         .await
         .unwrap();
+    drop(pin);
 
     let (entered, writing) = tokio::sync::oneshot::channel();
     let entered = Mutex::new(Some(entered));
