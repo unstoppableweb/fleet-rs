@@ -2099,6 +2099,7 @@ daemon restart without a persisted counter or deleted-child records.
   On older or unknown versions, the wire encoder replaces each at sign followed by a non-whitespace byte in Fleet-written prose with the fullwidth sign (`＠`). It never replaces a character in caller text, including peer mail.
   An unresolved name in user text stays literal. A structured local file reference must resolve, and Fleet still refuses references to protected targets.
   Claude receives the checked path as text, not as preloaded file contents.
+  Claude's ACP adapter gets the path of a file that a text names, and not its contents; it reads the file with its own tools.
   Native slash dispatch does not run on composed messages. The explicit compact
   request checks its instructions by the same rule. It passes an allowed path
   as literal instruction text, not a native file expansion. Fleet refuses a checked path with a control character or trailing whitespace. If an at sign still precedes a non-whitespace character, Fleet also refuses the request before queueing or dispatch. It never substitutes a normal turn.
