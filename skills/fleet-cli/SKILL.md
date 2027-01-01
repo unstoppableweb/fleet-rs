@@ -1170,6 +1170,12 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   never watches your repository.
 - `--all` includes the main checkout itself, not only linked worktrees. Name paths
   explicitly when you want fewer.
+- `Fleet can't use the folder of worktree ...`: check that the folder is there, that it is
+  still a worktree of its project and that Fleet may open it, then start the session again.
+  The refused start makes Fleet look at the folder again: give it a moment. Do not detach it for this.
+- After `wt detach` or `wt rm`, the sessions of that worktree cannot continue, also when the
+  same folder is attached again. Their transcripts stay; Fleet deletes its copies of the files
+  attached to them.
 - A Git worktree lock stops an ordinary `wt rm`. Check why it is locked before retrying.
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.

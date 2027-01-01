@@ -1024,7 +1024,7 @@ impl Render for ConfirmRemoveWorktree {
                 .text_color(t.fg_secondary)
                 .child(
                     "The checkout is deleted from disk, also the files that Git ignores. \
-                     Its sessions keep their history.",
+                     Its sessions leave the sidebar and cannot continue. Fleet keeps their text, but deletes its copies of the files attached to them.",
                 )
                 .child(folder),
         );
@@ -1580,7 +1580,7 @@ impl Render for ConfirmDetachWorktree {
                 .text_color(t.fg_secondary)
                 .child(
                     "Fleet stops tracking it. The checkout and your repository are not \
-                         changed. Its sessions keep their history.",
+                         changed. Its sessions leave the sidebar and cannot continue. Fleet keeps their text, but deletes its copies of the files attached to them.",
                 )
                 .child(
                     div()
