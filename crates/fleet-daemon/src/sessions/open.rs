@@ -704,7 +704,7 @@ async fn open_session_inner(
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     let grant = {
         let mut grant = grant;
-        if plugins.probe_enabled
+        if plugins.ext_enabled
             && session.permission_mode == fleet_core::model::PermissionMode::FullAccess
             && let Some(tools) = &mut grant.tools
             && matches!(
@@ -715,19 +715,19 @@ async fn open_session_inner(
                     .await,
                 Ok(false)
             )
-            && let Some((host, probe)) = env
+            && let Some((host, extensions)) = env
                 .deps
                 .extension_host(session.id, credential_generation, &tools.host, {
                     let bindings = Arc::clone(&process_bindings);
-                    move || bindings.can_list_probe()
+                    move || bindings.can_list_extensions()
                 })
                 .await
         {
             tools.host = host;
-            plugins.state.probe_at_open = Some(probe);
-            let fingerprint = super::plugins::with_probe(
+            plugins.state.extensions_at_open = Some(extensions);
+            let fingerprint = super::plugins::with_extensions(
                 plugins.fingerprint.as_deref().unwrap_or_default(),
-                probe,
+                extensions,
             );
             *plugins.state.fingerprint.lock() = Some(fingerprint.clone());
             plugins.fingerprint = Some(fingerprint);

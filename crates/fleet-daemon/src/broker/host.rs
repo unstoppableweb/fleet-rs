@@ -73,7 +73,9 @@ mod native {
     }
 
     impl crate::Deps {
-        fn tool_key(approval: &ExtensionConsent) -> Option<[u8; 32]> {
+        pub(crate) fn tool_fingerprint(
+            approval: &fleet_core::plugins::ExtensionConsent,
+        ) -> Option<[u8; 32]> {
             if !crate::Kernel::pinned(approval) || !approval.allows(ExtensionOperation::Tool) {
                 return None;
             }
@@ -82,7 +84,7 @@ mod native {
         }
 
         pub(crate) fn extension_key(approvals: &[ExtensionConsent]) -> Option<[u8; 32]> {
-            let keys: Vec<_> = approvals.iter().filter_map(Self::tool_key).collect();
+            let keys: Vec<_> = approvals.iter().filter_map(Self::tool_fingerprint).collect();
             (!keys.is_empty()).then(|| Sha256::digest(keys.as_flattened()).into())
         }
 
@@ -103,7 +105,7 @@ mod native {
             let mut approved = Vec::new();
             for approval in &selection.extensions {
                 if selection.is_enabled(&approval.id)
-                    && Self::tool_key(approval).is_some()
+                    && Self::tool_fingerprint(approval).is_some()
                     && let Some(defs) = self.verified_tools(approval).await
                 {
                     tools.extend(defs);

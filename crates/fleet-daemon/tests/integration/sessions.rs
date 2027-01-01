@@ -1248,15 +1248,18 @@ async fn focus_restores_both_codex_upserts() {
         .await
         .unwrap();
     let mut live = Vec::new();
-    while live.len() < 2 {
+    while live.len() < 3 {
         if let EventBody::Session { event, .. } = next_body(&mut sub).await
             && let EventKind::ItemUpserted { item } = event.kind
-            && item.native_id.as_deref() == Some("echo-turn/start")
+            && item.turn == Some(turn)
         {
             live.push(item);
         }
     }
-    assert_eq!(live[0].id, live[1].id);
+    // The first one shows before Codex sends the message back, and it is the same message.
+    assert!(live.iter().all(|item| item.id == live[0].id));
+    let sent_back = [0, 1, 2].map(|n| live[n].native_id.is_some());
+    assert_eq!(sent_back, [false, true, true]);
     kernel
         .sessions
         .steer(id, TurnInput::text("finish turn"))
@@ -1280,10 +1283,10 @@ async fn focus_restores_both_codex_upserts() {
             blocks_of(&[stored], Role::User)
         ),
         (
-            vec![vec!["hello".to_owned()]; 2],
+            vec![vec!["hello".to_owned()]; 3],
             vec![vec!["hello".to_owned()]]
         ),
-        "both live upserts and the stored item use the original"
+        "the live upserts and the stored item use the original"
     );
     kernel.shutdown().await;
 }
