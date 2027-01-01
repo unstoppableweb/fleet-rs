@@ -36,6 +36,7 @@ use crate::transcript::{Phase, SessionSlot, UsageDismissal};
 pub const DRAIN_INTERVAL: Duration = Duration::from_millis(16);
 
 mod canopy;
+mod ext_panel;
 mod groups;
 mod interrupted;
 mod mcp_servers;
@@ -567,6 +568,8 @@ pub struct AppState {
     /// The session open in the detail pane (one at a time, so transcript
     /// memory is bounded by one window).
     pub session: Option<SessionSlot>,
+    /// The extension panel of the open session.
+    pub panel: ext_panel::ExtPanel,
     /// The usage windows each closed session dismissed a banner for, so that a
     /// banner stays dismissed when the session is opened again. Kept only for
     /// sessions with a dismissal; an entry goes when its window crosses again or
@@ -958,6 +961,7 @@ impl AppState {
             relists: 0,
             reveal: false,
             session: None,
+            panel: ext_panel::ExtPanel::default(),
             usage_dismissed: HashMap::new(),
             closed_ends: HashMap::new(),
             focus_refused: HashMap::new(),
@@ -1061,6 +1065,8 @@ impl AppState {
         // the rest answer something the user did and always count. Nothing
         // changed means no notify and so no frame (`docs/design/motion.md`).
         let mut changed = overflowed;
+        // Whether the open session's panel may be out of date (events lost too).
+        let mut panel_due = overflowed;
         if overflowed {
             // Events were dropped, catalog changes among them perhaps.
             refetch.note_all(&showing);
@@ -1071,9 +1077,19 @@ impl AppState {
                     // Only the session the panel is open for is tracked; the
                     // rest of the fleet's selections are of no interest here.
                     refetch.note_usage_changed(&showing);
+                    panel_due |= self.is_open(info.session);
                     self.plugins.apply_session(info);
                     true
                 }
+                Update::Event(EventBody::SessionPanelChanged { session, .. }) => {
+                    panel_due |= self.panel.open && self.is_open(session);
+                    false
+                }
+                Update::Panel {
+                    session,
+                    tab,
+                    outcome,
+                } => self.is_open(session) && self.panel.apply(tab.as_ref(), outcome),
                 Update::Event(EventBody::ScheduledSendUpserted(send)) => {
                     self.scheduled.apply(*send)
                 }
@@ -1111,6 +1127,7 @@ impl AppState {
                     // expired subscription, a new connection): catalog
                     // changes in it are lost, so every open list is stale.
                     refetch.note_all(&showing);
+                    panel_due = true;
                     true
                 }
                 Update::Conn(state) => {
@@ -1685,7 +1702,12 @@ impl AppState {
             }
         }
         changed |= self.clear_stale_error();
-        changed |= self.sync_session(cx);
+        // A session that opens reads its panel itself.
+        if self.sync_session(cx) {
+            changed = true;
+        } else if panel_due {
+            self.read_panel(cx);
+        }
         changed |= self.sync_focus();
         self.removal_tried
             .retain(|id| self.model.worktree(*id).is_some());
@@ -1887,6 +1909,9 @@ impl AppState {
             return false;
         }
         self.session_details = None;
+        if want != have {
+            self.panel = ext_panel::ExtPanel::default();
+        }
         self.park_slot();
         self.session = want.map(|id| {
             let mut slot = SessionSlot::new(id);
@@ -1899,6 +1924,7 @@ impl AppState {
         self.renaming = self.renaming.filter(|r| Some(*r) == want);
         self.opened_at = want.map(|_| Instant::now());
         self.open_timeout = None;
+        self.read_panel(cx);
         // Say what is wanted now: the bridge closes the previous session and
         // opens this one once the choice has held still for a moment (so
         // arrowing through the sidebar opens only where it stops).

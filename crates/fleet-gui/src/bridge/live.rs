@@ -81,6 +81,9 @@ pub(super) async fn run(
     options
         .features
         .push(fleet_protocol::handshake::feature::ITEM_FOCUSED_RESPONSE.into());
+    options
+        .features
+        .push(fleet_protocol::handshake::feature::EXTENSION_PANEL_CHANGED.into());
     let connector = Connector::new(config.paths.clone(), options);
     let mut backoff = Duration::from_millis(250);
     let mut attempt = 0u32;
@@ -630,6 +633,9 @@ fn dispatch(
                 Some(Update::Approvals(read, result))
             });
         }
+        Command::ReadPanel { session, tab } => {
+            reads.spawn(List::Panel, mailbox, work::panel(client, session, tab));
+        }
         Command::EditApproval(key, action) => {
             let reads = Arc::clone(reads);
             tokio::spawn(async move {
@@ -807,6 +813,16 @@ fn needs_summary(shown: &ConnState, connection: u64) -> bool {
     !matches!(shown, ConnState::Connected(summary) if summary.connection == connection)
 }
 
+/// A panel needs all three: an app that misses changes would show an old list.
+fn serves_panel(manifest: &fleet_protocol::Manifest) -> bool {
+    use fleet_protocol::handshake::feature::{
+        EXTENSION_PANEL, EXTENSION_PANEL_CHANGED, EXTENSION_PRESS,
+    };
+    [EXTENSION_PANEL, EXTENSION_PRESS, EXTENSION_PANEL_CHANGED]
+        .iter()
+        .all(|name| manifest.has_feature(name))
+}
+
 fn summary(client: &Client, connection: u64) -> DaemonSummary {
     let daemon = client.daemon();
     DaemonSummary {
@@ -843,6 +859,7 @@ fn summary(client: &Client, connection: u64) -> DaemonSummary {
         focus: client
             .manifest()
             .has_feature(fleet_protocol::handshake::feature::SESSION_FOCUS),
+        panel: serves_panel(client.manifest()),
         mcp: {
             use fleet_protocol::handshake::feature;
             let manifest = client.manifest();

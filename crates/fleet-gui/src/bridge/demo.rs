@@ -91,6 +91,7 @@ pub fn demo_daemon_summary() -> DaemonSummary {
         created_by: true,
         created_by_session: true,
         focus: true,
+        panel: false,
         connection: 0,
         session_endpoint: true,
         usage_limited: true,
@@ -1306,7 +1307,8 @@ pub(super) async fn run(
                     | Command::ResumeInterrupted { .. }
                     | Command::DismissInterrupted { .. }
                     | Command::CancelScheduled(_)
-                    | Command::UpdateScheduled { .. },
+                    | Command::UpdateScheduled { .. }
+                    | Command::ReadPanel { .. },
                 ) => {}
                 // The demo daemon schedules nothing.
                 Some(Command::LoadScheduled) => {

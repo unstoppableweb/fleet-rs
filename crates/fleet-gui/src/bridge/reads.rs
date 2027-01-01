@@ -61,10 +61,12 @@ pub(super) enum List {
     /// `get_usage_resume`.
     UsageResume,
     Approvals,
+    /// `run_extension` (the panel of the open session).
+    Panel,
 }
 
 impl List {
-    const COUNT: usize = 12;
+    const COUNT: usize = 13;
 
     const fn index(self) -> usize {
         match self {
@@ -80,6 +82,7 @@ impl List {
             Self::Scheduled => 9,
             Self::UsageResume => 10,
             Self::Approvals => 11,
+            Self::Panel => 12,
         }
     }
 
@@ -91,6 +94,8 @@ impl List {
     const fn min_gap(self) -> Duration {
         match self {
             Self::Usage | Self::Approvals => Duration::from_secs(1),
+            // An agent can change its list many times a second.
+            Self::Panel => Duration::from_millis(100),
             _ => Duration::ZERO,
         }
     }

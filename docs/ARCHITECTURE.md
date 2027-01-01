@@ -12836,7 +12836,7 @@ or a missing-row marker. Check for closure and selection changes before
 each first byte, including the reply. After that byte, finish the frame.
 Treat titles, keys, labels and text as plain text. Remove controls and bidi
 marks. Limit text to 4096 bytes per node or title and 256 KiB in total.
-Accept at most 2000 nodes and 24 levels. Require distinct IDs, earlier
+Accept at most 1000 nodes and 24 levels. Require distinct IDs, earlier
 parents and distinct button handles.
 
 For a press, compare the version before opening the guest. A mismatch returns

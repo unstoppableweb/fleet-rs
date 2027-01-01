@@ -64,7 +64,7 @@ use fleet_core::plugins::{
     PluginSelection, PluginUsage, SessionPluginsInfo,
 };
 use fleet_core::{Change, EndpointId, ProjectId, RequestId, SessionId, Timestamp, WorktreeId};
-use fleet_protocol::response::AttachResult;
+use fleet_protocol::response::{AttachResult, ExtensionOutcome};
 use fleet_protocol::{
     AccountProxy, DaemonStatus, EndpointInfo, EndpointTest, EventBody, SessionRoute, StopScope,
 };
@@ -131,6 +131,9 @@ pub struct DaemonSummary {
     /// Whether the daemon serves Focus Mode (`feature::SESSION_FOCUS`): the
     /// chat header offers the toggle only then.
     pub focus: bool,
+    /// Whether the daemon serves a session's extension panel, its presses and
+    /// its change events: the session page reads a panel only then.
+    pub panel: bool,
     /// Which connection to this daemon the summary describes: the count of
     /// new clients the bridge's subscription moved to (not its retries on
     /// the same client). Another value is another connection (its manifest
@@ -320,6 +323,13 @@ pub enum Update {
     /// Where each catalog plugin is selected, as last listed.
     PluginUsage(Vec<PluginUsage>),
     Approvals(u64, Result<ApprovalPage, String>),
+    /// The answer to [`Command::ReadPanel`], with the session and the tab it
+    /// asked for.
+    Panel {
+        session: SessionId,
+        tab: Option<String>,
+        outcome: ExtensionOutcome,
+    },
     ApprovalEdited(Result<String, String>),
     /// The answer to a catalog operation the plugin manager asked for
     /// ([`Command::Plugin`]): what the daemon did, or its reason for refusing.
@@ -1064,6 +1074,11 @@ pub enum Command {
     /// List where each catalog plugin is selected.
     ListPluginUsage,
     ListApprovals(u64, Option<ApprovalCursor>),
+    /// Read the extension panel of a session: `tab`, or its first one.
+    ReadPanel {
+        session: SessionId,
+        tab: Option<String>,
+    },
     EditApproval(ApprovalKey, ApprovalAction),
     /// List the managed MCP servers (the answer is [`Update::McpServers`]).
     ListMcpServers,
@@ -1510,6 +1525,11 @@ impl Bridge {
                 Command::ListApprovals(read, _) => {
                     self.mailbox.push(Update::Approvals(read, Err(busy.into())));
                 }
+                Command::ReadPanel { session, tab } => self.mailbox.push(Update::Panel {
+                    session,
+                    tab,
+                    outcome: ExtensionOutcome::Unavailable,
+                }),
                 // The edit dialog waits for this one.
                 Command::UpdateScheduled { id, .. } => self
                     .mailbox

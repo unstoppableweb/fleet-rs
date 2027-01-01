@@ -4,6 +4,7 @@
 //! header        status glyph, title (rename in place), the info toggle and
 //!               the `…` menu of actions (`session_menu`)
 //! subagents     a one-line summary of delegated sessions (opens to a list)
+//! tabs          Chat and the extension's panel, when the session has one
 //! transcript    a virtualized `list`, tail-following, older pages on scroll-up
 //! banners       session notices and scheduled messages, in a capped scroll area
 //! approvals     the card for the request the agent is waiting on (a plan
@@ -41,8 +42,11 @@ use gpui::{
     InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
     Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, actions, canvas, div, linear_color_stop, linear_gradient, list, point, px, size,
+    Task, Window, actions, canvas, div, linear_color_stop, linear_gradient, list, point,
+    prelude::FluentBuilder as _, px, size,
 };
+
+mod ext_panel;
 
 use super::composer::{Composer, ComposerEvent};
 use super::detail::session_facts;
@@ -708,7 +712,9 @@ impl SessionView {
             .session
             .as_ref()
             .is_some_and(SessionSlot::focus);
-        if !focus && self.list.logical_scroll_top().item_ix <= NEAR_TOP {
+        // Under a panel the list is not laid out, so its top says nothing.
+        let hidden = self.state.read(cx).panel.open;
+        if !focus && !hidden && self.list.logical_scroll_top().item_ix <= NEAR_TOP {
             self.state.update(cx, AppState::load_older);
         }
     }
@@ -1394,6 +1400,7 @@ impl SessionView {
         let Some(row) = self.display_row_of(item, cx) else {
             return false;
         };
+        self.state.update(cx, AppState::show_chat);
         // A row the person closed opens again (its default is open).
         let reopened = self.toggled.remove(&item);
         if reopened {
@@ -2283,6 +2290,25 @@ impl SessionView {
             .collect()
     }
 
+    /// Nothing at first, then quiet bars.
+    fn loading(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let since = *self.loading_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= SKELETON_AFTER {
+            return skeleton(cx.global::<Theme>());
+        }
+        if self.timer.is_none() {
+            self.timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SKELETON_AFTER).await;
+                this.update(cx, |this, cx| {
+                    this.timer = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        div().size_full().into_any_element()
+    }
+
     /// The transcript area: the list, or what stands in for it.
     fn transcript(
         &mut self,
@@ -2314,22 +2340,7 @@ impl SessionView {
                 })
         };
         let body: AnyElement = if loading {
-            let since = *self.loading_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < SKELETON_AFTER {
-                if self.timer.is_none() {
-                    self.timer = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(SKELETON_AFTER).await;
-                        this.update(cx, |this, cx| {
-                            this.timer = None;
-                            cx.notify();
-                        })
-                        .ok();
-                    }));
-                }
-                div().size_full().into_any_element()
-            } else {
-                skeleton(&t)
-            }
+            self.loading(cx)
         } else if rows == 0 && focus_view && matches!(slot_phase, Phase::Ready) {
             EmptyState::new(IconName::Focus, "No focused messages yet")
                 .description("Your messages and the agent's focused responses show here.")
@@ -3043,7 +3054,11 @@ impl Render for SessionView {
             });
         let subagents = self.subagents(snap.id, cx);
         let background = self.background(snap.id, cx);
-        let transcript = self.transcript(&snap.phase, snap.rows, window, cx);
+        let tabs = self.panel_tabs(cx);
+        let main = match self.panel(snap.id, window, cx) {
+            Some(panel) => panel,
+            None => self.transcript(&snap.phase, snap.rows, window, cx),
+        };
         let composer = Self::column(
             div()
                 .w_full()
@@ -3070,13 +3085,16 @@ impl Render for SessionView {
                     .flex()
                     .flex_col()
                     .pb(px(space::INLINE))
-                    .hairline_b(hairline(window))
-                    .border_color(t.line_base)
+                    // The tab strip brings its own line.
+                    .when(tabs.is_none(), |block| {
+                        block.hairline_b(hairline(window)).border_color(t.line_base)
+                    })
                     .child(header)
                     .children(details)
                     .children(subagents),
             )
-            .child(transcript)
+            .children(tabs)
+            .child(main)
             .child(
                 div()
                     .w_full()
