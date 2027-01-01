@@ -359,11 +359,11 @@ pub async fn seed_mirror(
     {
         return Err(GitError::PathExists(mirror.to_owned()).into());
     }
-    if let Some(parent) = mirror.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
-    }
+    // Git clones into `.`: the folder that it removes after an error is then
+    // always the one that it began in.
+    tokio::fs::create_dir_all(mirror)
+        .await
+        .map_err(|e| GitError::io(format!("create {}", mirror.display()), e))?;
     let result = seed_steps(
         runner,
         &guard,
@@ -409,7 +409,8 @@ async fn seed_steps(
                 .arg("core.logAllRefUpdates=true")
                 .arg("--")
                 .arg(git_seed)
-                .arg(git_mirror)
+                .arg(".")
+                .cwd(git_mirror)
                 .priority(p)
                 .timeout(runner.config().long_timeout),
         )
