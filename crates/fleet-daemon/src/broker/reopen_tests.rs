@@ -4315,7 +4315,7 @@ async fn a_stop_in_a_start_that_does_not_succeed_is_told_once() {
         wait_for("one line and no report", line).await;
         rig.inner().deliver_now(root).await;
         // The run is open, so the number of open delegates follows the line.
-        let text = rig.user_texts(root).await.pop().unwrap();
+        let text = turn_texts(&rig, root, 1).await.pop().unwrap();
         let told = text.lines().next().unwrap();
         let line = format!("The request to stop delegate {child} did not succeed: ");
         assert!(told.starts_with(&line) && told.ends_with(CAN_RUN), "{text}");
