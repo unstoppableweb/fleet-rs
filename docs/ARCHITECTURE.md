@@ -6427,8 +6427,8 @@ tracked and used for sessions without moving or copying anything.
   Fleet read, is *marked*, never repaired: its status keeps the last known
   values with `missing: true`, and the GUI/CLI/MCP show it. The user restores
   the directory or the access, then refreshes or starts a session. A start
-  that the mark refuses asks for one scan, so the next try works; other
-  refusals ask for none, and a scan that fails asks for no other scan.
+  that the mark refuses asks for a scan. When that scan succeeds, the mark
+  goes and the next try works. Other refusals ask for none, and a scan that fails asks for no other scan.
   Nothing is ever pruned, moved or deleted in the user's repository.
 
 Implementation notes:

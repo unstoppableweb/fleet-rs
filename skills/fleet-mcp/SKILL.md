@@ -366,7 +366,7 @@ Create and change things:
 - `fleet_worktree_attach` - track existing worktrees of the user's repository (`paths` and/or `all`).
   If a start is refused with `Fleet can't use the folder of worktree ...`, check that the folder is
   there, that it is still a worktree of its project and that Fleet may open it, then try again.
-  The refused start makes Fleet look at the folder again; no refresh is needed.
+  The refused start makes Fleet look at the folder again: give it a moment. No refresh is needed.
 - `fleet_worktree_label` - set a worktree's `label` (a name for people, shown instead of its
   branch) or `clear` it. Fleet metadata only: the branch and the checkout are never touched.
 - `fleet_worktree_group` - put a worktree in a group by id or label (an unknown label creates

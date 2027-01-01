@@ -1172,7 +1172,7 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   explicitly when you want fewer.
 - `Fleet can't use the folder of worktree ...`: check that the folder is there, that it is
   still a worktree of its project and that Fleet may open it, then start the session again.
-  The refused start makes Fleet look at the folder again. Do not detach it for this.
+  The refused start makes Fleet look at the folder again: give it a moment. Do not detach it for this.
 - After `wt detach` or `wt rm`, the sessions of that worktree cannot continue, also when the
   same folder is attached again. Their transcripts stay; Fleet deletes its copies of the files
   attached to them.
