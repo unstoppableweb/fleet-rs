@@ -17,7 +17,8 @@ fn text(value: &mut String, total: &mut usize) -> Option<()> {
 }
 
 pub(super) fn validate(tabs: &mut [PanelTab], nodes: &mut [PanelNode]) -> Option<()> {
-    if nodes.len() > 2000 {
+    // The app draws 1000 nodes in 6.5 ms and has 8 ms for a frame.
+    if nodes.len() > 1000 {
         return None;
     }
     let mut depths = HashMap::<u32, usize>::new();

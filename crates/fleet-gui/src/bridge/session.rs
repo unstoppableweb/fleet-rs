@@ -12,7 +12,11 @@ use fleet_client::{
 use fleet_core::attachment::AttachmentRequest;
 use fleet_core::event::{ContentBlock, TurnInput};
 use fleet_core::{ProjectId, SessionId, WorktreeId};
-use fleet_protocol::{CreateSession, SessionFilter, StopScope};
+use fleet_protocol::request::{ExtensionAction, RunExtension};
+use fleet_protocol::response::ExtensionOutcome;
+use fleet_protocol::{
+    CreateSession, ErrorCode, RequestBody, ResponseBody, SessionFilter, StopScope,
+};
 use futures::FutureExt as _;
 
 use super::error::explain;
@@ -33,6 +37,8 @@ const BURST: usize = 256;
 /// Longest wait for `open_session` before the open is reported as failed (the
 /// UI has its own, later, backstop).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for a panel. The daemon ends each read after five seconds.
+const PANEL_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn send(mailbox: &Mailbox, target: Wanted, update: TranscriptUpdate) {
     mailbox.push(Update::Transcript {
@@ -924,6 +930,39 @@ pub(super) async fn session_plugins(client: Client, mailbox: Arc<Mailbox>, sessi
             )));
         }
     }
+}
+
+/// Reads the extension panel of `session`. A lost connection gives no answer:
+/// the next one opens the session again, and that reads.
+pub(super) async fn panel(
+    client: Client,
+    session: SessionId,
+    tab: Option<String>,
+) -> Option<Update> {
+    let body = RequestBody::RunExtension(RunExtension {
+        session: Some(session),
+        action: ExtensionAction::Panel {
+            extension: "checklist".into(),
+            tab: tab.clone(),
+        },
+    });
+    let client = client.with_timeout(Some(PANEL_TIMEOUT));
+    let outcome = match client.request(body).await {
+        Ok(ResponseBody::ExtensionOutcome(outcome)) => outcome,
+        Err(ClientError::Disconnected(_)) => return None,
+        // The daemon takes this app for an agent: no panel, and no failure.
+        Err(ClientError::Daemon(error)) if error.code == ErrorCode::Unauthorized => {
+            ExtensionOutcome::Refused {
+                outside_input: false,
+            }
+        }
+        _ => ExtensionOutcome::Unavailable,
+    };
+    Some(Update::Panel {
+        session,
+        tab,
+        outcome,
+    })
 }
 
 /// Fetches a project's default plugin selection for the panel.

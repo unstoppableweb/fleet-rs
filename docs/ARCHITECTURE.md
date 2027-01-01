@@ -12839,7 +12839,7 @@ socket is not ready. After the first byte, finish the frame.
 Clients ignore extra tab fields in replies. Manifests still reject them.
 Treat titles, keys, labels and text as plain text. Remove controls and bidi
 marks. Limit text to 4096 bytes per node or title and 256 KiB in total.
-Accept at most 2000 nodes and 24 levels. Require distinct IDs, earlier
+Accept at most 1000 nodes and 24 levels. Require distinct IDs, earlier
 parents and distinct button handles.
 
 For a press, compare the version before opening the guest. A mismatch returns

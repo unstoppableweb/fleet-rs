@@ -632,9 +632,9 @@ fn panel_tree_and_plain_text_limits() {
     };
     let valid =
         |nodes: &mut [PanelNode]| super::super::super::panel::validate(&mut [], nodes).is_some();
-    let mut nodes: Vec<_> = (0..2000).map(|id| node(id, None, List)).collect();
+    let mut nodes: Vec<_> = (0..1000).map(|id| node(id, None, List)).collect();
     assert!(valid(&mut nodes));
-    nodes.push(node(2000, None, List));
+    nodes.push(node(1000, None, List));
     assert!(!valid(&mut nodes));
     let mut chain: Vec<_> = (0u32..25)
         .map(|id| node(id, id.checked_sub(1), List))

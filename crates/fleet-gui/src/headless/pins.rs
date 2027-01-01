@@ -53,6 +53,7 @@ fn connect_without_pins(app: &mut HeadlessApp) {
             created_by: true,
             created_by_session: true,
             focus: false,
+            panel: false,
             connection: 0,
             session_endpoint: false,
             usage_limited: false,

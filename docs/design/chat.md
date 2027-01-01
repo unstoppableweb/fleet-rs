@@ -23,6 +23,23 @@ Session / Location / Activity facts sit behind the header's info button, so
 the transcript has the room. The column is 800px, centred;
 the transcript list scrolls the full pane width.
 
+### Extension panel
+
+A session with an approved extension panel shows a tab strip under the header
+block: **Chat**, then the titles of the extension's tabs. The strip has its own
+hairline, so the header block draws none. A session opens on **Chat**. A session
+without a panel has no strip.
+
+- The panel takes the place of the transcript. The header, banners, cards and
+  composer stay. **Show plan** selects **Chat** first.
+- An agent can write the texts. Draw them as plain text inside one framed box
+  (`line_base`, `radius::LG`) in the 800px column. Fleet's own words, such as a
+  `Notice`, stay outside the box.
+- Empty: an `EmptyState`. Loading without a list: the transcript's loading
+  sequence. A failed read: a destructive `Notice` with **Try again** above the
+  last list.
+- The app does not draw the panel's buttons yet, because nothing answers them.
+
 ### Scheduled messages
 
 In the scroll area, each scheduled message that is pending or being sent has

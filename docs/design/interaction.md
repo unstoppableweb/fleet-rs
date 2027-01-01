@@ -600,7 +600,9 @@ button. Never "Press ⌘T to …"; put the keys on the control. Fleet shows none
 ## Tabs
 
 - Tabs are for peer views within one stable context: a worktree's top-level
-  sessions. Never decoration or a stand-in for primary navigation.
+  sessions, or a session's chat and its
+  [extension panel](chat.md#extension-panel). Never decoration or a stand-in for
+  primary navigation.
 - Tab position stays fixed when selection changes; label weight never changes.
 - The selected tab shows the shared 2px accent underline and `fg_primary` ink;
   the others are `fg_secondary` with a `bg_subtle` hover. A hairline separates

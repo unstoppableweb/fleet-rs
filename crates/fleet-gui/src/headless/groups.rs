@@ -183,6 +183,7 @@ fn connect(app: &mut HeadlessApp) {
         created_by: false,
         created_by_session: false,
         focus: false,
+        panel: false,
         connection: 0,
         session_endpoint: false,
         usage_limited: false,

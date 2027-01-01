@@ -1080,6 +1080,7 @@ fn daemon_summary(build: BuildMatch, started_ago_ms: i64) -> DaemonSummary {
         created_by: false,
         created_by_session: false,
         focus: false,
+        panel: false,
         connection: 0,
         session_endpoint: false,
         usage_limited: false,
