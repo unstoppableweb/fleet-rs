@@ -5377,9 +5377,11 @@ updates instead:
   tool-call completion, turn end, close and every durable state change flush
   and wait. A message of the user (a prompt or a steer) does not wait for the
   timer either: the actor writes it as soon as the adapter reports it, and waits
-  for the commit. A crash in the moment before that report can keep the text out
-  of the chat, and Fleet does not say so: an accepted prompt is then only in
-  `broker_delivery_inputs`, and the text of a steer is not stored.
+  for the commit. If Codex compacts at the start of a turn, it sends the prompt
+  back only after that, which can take minutes. So its adapter reports the prompt
+  itself, when Codex accepts the turn. A crash in the moment before a report can keep the
+  text out of the chat, and Fleet does not say so: an accepted prompt is then only
+  in `broker_delivery_inputs`, and the text of a steer is not stored.
   Measured at 5,000 sessions streaming 10 events/s
   (`docs/perf/scale.md`): event p99 17-403 ms (two runs) → 2.6-3.2 ms (emit-time
   stamp; the scheduled-stamp re-run in the same document: 2.6-3.0 ms in two of
@@ -7550,6 +7552,14 @@ locally ended predecessors. A local transcript end does not resolve identity.
   An item that names another native turn does not enter the current prompt's
   transcript. Once other evidence makes a start reply redundant, Fleet
   releases the reply waiter and its connection entry.
+- **The prompt in the chat.** The binding of a start shows its message, under
+  the item ID that Codex's own `userMessage` takes later, so the live chat has
+  one item and the later text wins. If Codex sends no `clientId`, the first
+  `userMessage` of the same turn takes this ID. The early item proves nothing:
+  only the message that comes back with its `clientId` makes the send record. A
+  start that Codex refuses shows no message. A repair of a transcript gap can
+  add the message a second time: it compares the IDs that Codex gives its items,
+  and the early item has none.
 - **Bare `turn/started` and local cancel.** A bare start confirms an already
   bound ID. Do not assign an unknown ID to a prompt based on order or on which
   turn is pending. Local cancel ends only the selected Fleet transcript and

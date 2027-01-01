@@ -697,6 +697,20 @@ impl HarnessSession for CodexSession {
             }
             st.attach(&given);
             st.start_echo(turn, given.meta.echo());
+            st.start_item = given.meta.echo().map(|id| Item {
+                id,
+                turn: Some(turn),
+                body: fleet_core::event::ItemBody::Message {
+                    role: fleet_core::event::Role::User,
+                    content: given.content,
+                },
+                native_id: None,
+                parent: None,
+                order: None,
+                created_at: None,
+                source: None,
+                hosted_message_id: None,
+            });
             st.turn = Some(ActiveTurn {
                 mode_before,
                 fleet: turn,
