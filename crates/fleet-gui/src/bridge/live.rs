@@ -1013,7 +1013,8 @@ async fn list_model(client: &Client, defaults: ExpandDefaults) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use fleet_core::{SessionId, plugins::SessionPluginsInfo};
+    use fleet_core::SessionId;
+    use fleet_core::plugins::{PluginSelection, SessionPluginsInfo};
     use fleet_protocol::SnapshotReason;
 
     use super::*;
@@ -1023,7 +1024,7 @@ mod tests {
         let changed = Update::Event(EventBody::SessionPlugins(SessionPluginsInfo {
             session: SessionId::new(),
             project: None,
-            selection: Default::default(),
+            selection: PluginSelection::default(),
             generation: 1,
             pending: false,
             supported: true,
