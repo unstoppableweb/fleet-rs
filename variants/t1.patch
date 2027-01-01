@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -8546,8 +8546,7 @@
+             }
+             HarnessEvent::Event(EventKind::ItemUpserted { mut item }) => {
+                 // Only Fleet says who sent it. The notice of a lost start has the ID of its turn.
+-                let notice = matches!(item.body, ItemBody::Notice(_));
+-                item.source = notice.then(|| self.source_of_echo(item.id)).flatten();
++                item.source = None;
+                 self.on_item_with_display(item, None, None).await;
+             }
+             HarnessEvent::Event(EventKind::TurnStarted { turn, .. }) => {

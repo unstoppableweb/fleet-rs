@@ -1,0 +1,11 @@
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -2829,7 +2829,7 @@
+             if !input.steer && input.state == "queued" {
+                 let said = "Not known whether the agent took it before it ended:";
+                 let said = format!("{said} {}", input.words);
+-                self.note_message(input.lost, "delivery_unknown", said)
++                self.note_message(ItemId::new(), "delivery_unknown", said)
+                     .await;
+             }
+         }

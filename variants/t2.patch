@@ -1,0 +1,16 @@
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1864,10 +1864,11 @@
+         // a `result` listing the uuid does. `cancelled` settles it as not
+         // taken, whether it is still a queued steer here or not.
+         if frame.state == "cancelled"
+-            && let Some((lost, words)) = self.proven(&frame.command_uuid, false).await
++            && let Some((_, words)) = self.proven(&frame.command_uuid, false).await
+         {
+             let said = format!("Not delivered, cancelled before the agent took it: {words}");
+-            self.note_message(lost, "steer_dropped", said).await;
++            self.note_message(ItemId::new(), "steer_dropped", said)
++                .await;
+         }
+         let Some(at) = self
+             .steers
