@@ -7339,6 +7339,58 @@ fn consent_json() {
         fleet.ok(&[kind, "plugins", id, "--disable-extension", "notes"]);
     }
     assert!(list().contains("No current extension approvals"));
+
+    let declared = format!("{}declared", review.unwrap());
+    for (kind, id) in [("session", session), ("project", project_id)] {
+        fleet.ok(&[kind, "plugins", id, "--enable-extension", &declared]);
+    }
+    std::fs::write(
+        dir.join("fleet-extension.toml"),
+        "api='0.1'\ngrants=['tools','ui.session_panel']",
+    )
+    .unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    let member = fleet.json(&["plugin", "skills", "notes"]);
+    let root = member["root"].as_str().unwrap();
+    let wide = format!("notes:{root}:tools+ui.session_panel:declared");
+    for (kind, id, choice, mode) in [
+        ("session", session, 0, "stamped_tools_only"),
+        ("project", project_id, 1, "stamped_declared"),
+    ] {
+        let read = || fleet.json(&[kind, "plugins", id]);
+        let before = read();
+        let refused = fleet.output(&[
+            kind,
+            "plugins",
+            id,
+            "--enable",
+            "notes",
+            "--enable-extension",
+            &wide,
+            "--json",
+        ]);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(read(), before);
+        let message = error["message"].as_str().unwrap();
+        let commands: Vec<_> = message
+            .lines()
+            .filter(|line| line.starts_with("fleet "))
+            .collect();
+        assert_eq!(commands.len(), 2, "{message}");
+        for command in commands[choice].split(" && ") {
+            let args = command.strip_prefix("fleet ").unwrap();
+            fleet.ok(&args.split_whitespace().collect::<Vec<_>>());
+        }
+        let after = read();
+        let selection = after.get("selection").unwrap_or(&after);
+        let approval = &selection["extensions"][0];
+        assert_eq!(approval["mode"], mode);
+        assert_eq!(approval["digest"], root);
+        assert!(approval.get("stale").is_none());
+    }
 }
 
 #[test]

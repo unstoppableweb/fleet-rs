@@ -116,6 +116,10 @@ The person can use these repeatable flags on `fleet session plugins` and
   Read `fleet plugin skills <plugin>` first. Use the complete root SHA-256 and all
   manifest grants, even for a restricted mode. Separate grants with `+`. Use `-` for none.
   If grants are unknown, the person must update the plugin and review it again.
+  If a stale approval would allow a new operation, the CLI refuses the entire change.
+  This includes a new grant with `declared`. The first choice keeps only the previous
+  operations that remain available. The second removes the approval, then approves
+  all current grants. Both choices keep saved lists.
 - `--extension-mode ID:DIGEST:GRANTS:MODE` changes a current approval.
   `declared` uses the manifest grants. `tools_only` requires `tools`.
   `panel_only` requires `ui.session_panel`.

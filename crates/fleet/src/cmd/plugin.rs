@@ -394,6 +394,10 @@ pub(crate) async fn session(
     toggles: PluginToggles,
 ) -> Result<()> {
     let id: SessionId = resolve::parse_id(session, "session")?;
+    if !toggles.enable_extension.is_empty() {
+        let saved = client.session_plugins(id).await?.selection;
+        check_approvals(&toggles, &saved, &format!("fleet session plugins {id}"))?;
+    }
     let info = match change_of(toggles) {
         Change::None => client
             .session_plugins(id)
@@ -424,6 +428,10 @@ pub(crate) async fn project(
     toggles: PluginToggles,
 ) -> Result<()> {
     let id = resolve::project(client, project).await?;
+    if !toggles.enable_extension.is_empty() {
+        let saved = client.project_plugins(id).await?;
+        check_approvals(&toggles, &saved, &format!("fleet project plugins {id}"))?;
+    }
     let selection = match change_of(toggles) {
         Change::None => client
             .project_plugins(id)
@@ -450,6 +458,40 @@ pub(crate) async fn project(
             line(&format!("  {text}"))?;
         }
         selection.copies.lines().try_for_each(line)?;
+    }
+    Ok(())
+}
+
+fn check_approvals(toggles: &PluginToggles, saved: &PluginSelection, cmd: &str) -> Result<()> {
+    use fleet_core::plugins::ExtensionOperation::{Panel, Tool};
+
+    for new in &toggles.enable_extension {
+        let id = &new.id;
+        let Some(old) = saved.consent(id).filter(|old| old.stale) else {
+            continue;
+        };
+        let adds = |op| new.allows(op) && !old.allows(op);
+        if !adds(Tool) && !adds(Panel) {
+            continue;
+        }
+        let grants = grant_list(&new.grants);
+        let enable = format!("{cmd} --enable-extension {id}:{}:{grants}", new.digest);
+        let disable = format!("{cmd} --disable-extension {id}");
+        let allow = match grants.as_str() {
+            "tools" => "tools",
+            "ui.session_panel" => "the panel",
+            "tools+ui.session_panel" | "ui.session_panel+tools" => "tools and the panel",
+            _ => bail!(fleet_protocol::ProtoError::invalid_request("Bad grants.")),
+        };
+        let keep = match new.grants.len() {
+            2 if old.allows(Tool) => format!("Keep tools only:\n{enable}:tools_only"),
+            2 if old.allows(Panel) => format!("Keep the panel only:\n{enable}:panel_only"),
+            _ => format!("Allow neither operation:\n{disable}"),
+        };
+        bail!(fleet_protocol::ProtoError::invalid_request(format!(
+            "The stale approval for {id} did not allow this access. Fleet made no change.\n\
+             {keep}\nAllow {allow}:\n{disable} && {enable}:declared"
+        )));
     }
     Ok(())
 }
