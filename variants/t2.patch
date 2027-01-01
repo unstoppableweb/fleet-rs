@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -38145,7 +38145,7 @@
+             child = out["delegate"].as_str().unwrap().parse().unwrap();
+         }
+         let (reached, go_on) = match case {
+-            "first task" => rig.kernel.sessions.dispatch_pause().arm(child),
++            "first task" => rig.kernel.sessions.dispatch_pause().arm(SessionId::new()),
+             "follow-up" => rig.kernel.sessions.before_owned_input_commit().arm(child),
+             _ => rig.inner().gates.turn.arm(child),
+         };

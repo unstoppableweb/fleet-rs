@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -215,8 +215,7 @@
+         );
+         s.push_str(if because(e, CUT[1]) || because(e, CUT[2]) {
+             ". A run that Fleet continues has only the old task: its report does not answer them. \
+-             After that run, or if Fleet does not continue it, send each of them again if you still \
+-             need it"
++             After that run, send each of them again if you still need it"
+         } else {
+             ": send each of them again if you still need it"
+         });

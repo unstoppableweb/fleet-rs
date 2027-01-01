@@ -1,0 +1,26 @@
+--- a/crates/fleet-daemon/tests/integration/sessions.rs
++++ b/crates/fleet-daemon/tests/integration/sessions.rs
+@@ -5683,7 +5683,6 @@
+     drop(notice_claim);
+     collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+     // The line for the agent starts one turn, and this row counts the starts.
+-    let _line = rig.kernel.broker.pause_notice_claim_for_test().await;
+     rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
+         .await;
+     let report = probe.last_start.lock().unwrap().unwrap();
+@@ -5696,6 +5695,7 @@
+     })
+     .await;
+     assert_eq!(notices, [refused, waiting]);
++    tokio::time::sleep(Duration::from_secs(3)).await;
+     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+ }
+ 
+@@ -5830,6 +5830,7 @@
+     assert_eq!(held_test_report_state(&rig, session).await, ReportAccepted);
+     rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
+         .await;
++    tokio::time::sleep(Duration::from_secs(3)).await;
+     let person = probe.last_start.lock().unwrap().unwrap();
+     assert!(![predecessor, refused, waiting].contains(&person));
+     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);

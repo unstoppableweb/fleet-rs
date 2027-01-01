@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -38313,6 +38313,7 @@
+ /// Fleet crashes again before `tab` has its turn. Then it gets one turn with one `line` about
+ /// `child`, and the next start adds nothing.
+ async fn told_once(mut rig: Rig, tab: SessionId, child: SessionId, line: &str) {
++    std::future::pending::<()>().await;
+     rig.wait_state(tab, &SessionState::Idle).await;
+     short_notices(&mut rig);
+     let copy = TempDir::new().unwrap();

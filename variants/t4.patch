@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -208,7 +208,7 @@
+     } else {
+         s.push_str("; call fleet_delegate_output for details");
+     }
+-    if restarted(e) && unsent(e) {
++    if unsent(e) {
+         s.push_str(
+             ". It did not get the follow-ups that still waited for it (one or more), and Fleet does \
+              not keep their text",
