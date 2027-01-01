@@ -66,7 +66,7 @@ pub(super) struct PluginState {
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-    pub(super) probe_at_open: Option<[u8; 32]>,
+    pub(super) extensions_at_open: Option<[u8; 32]>,
     /// Active managed OAuth identities admitted by the harness. No allocation
     /// is kept when the selection has no signed-in OAuth servers.
     pub(super) auth_sign_in_ids: Mutex<Option<Vec<(compact_str::CompactString, McpSignInId)>>>,
@@ -278,7 +278,7 @@ impl PluginState {
             managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-            probe_at_open: None,
+            extensions_at_open: None,
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
             command_selection: None,
@@ -304,7 +304,7 @@ impl std::fmt::Debug for PluginState {
 /// What opening a harness needs from the session's selection.
 pub(super) struct OpenPlugins {
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-    pub(super) probe_enabled: bool,
+    pub(super) ext_enabled: bool,
     pub(super) roots: Vec<std::path::PathBuf>,
     pub(super) mcp_servers: Vec<fleet_harness::McpServerSpec>,
     pub(super) route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
@@ -331,10 +331,10 @@ where
 }
 
 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-pub(super) fn with_probe(plugin: &str, probe: [u8; 32]) -> String {
+pub(super) fn with_extensions(plugin: &str, extensions: [u8; 32]) -> String {
     let hash = Sha256::new()
         .chain_update(b"fleet-probe\0")
-        .chain_update(probe)
+        .chain_update(extensions)
         .chain_update(plugin);
     HEXLOWER.encode(&hash.finalize())
 }
@@ -460,7 +460,7 @@ impl Env {
         let observed = if loaded { generation } else { NEVER };
         let mut out = OpenPlugins {
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-            probe_enabled: claude && caps.in_band_tools && record.selection.is_enabled("probe"),
+            ext_enabled: claude && caps.in_band_tools && record.selection.is_enabled("probe"),
             roots: Vec::new(),
             mcp_servers: Vec::new(),
             route_guards: Vec::new(),
@@ -477,7 +477,7 @@ impl Env {
                 managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
                 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-                probe_at_open: None,
+                extensions_at_open: None,
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
@@ -985,12 +985,12 @@ pub(super) async fn prepare(
     let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     if claude && caps.in_band_tools && live.tool_grant {
-        let listed = live.plugins.probe_at_open;
-        let probe = record
+        let listed = live.plugins.extensions_at_open;
+        let extensions = record
             .selection
             .consent("probe")
-            .and_then(crate::Deps::probe_fingerprint);
-        if listed != probe {
+            .and_then(crate::Deps::tool_fingerprint);
+        if listed != extensions {
             let (mode, root) = {
                 let row = live.row.lock();
                 (row.reopen_mode(), row.root)
@@ -1001,7 +1001,7 @@ pub(super) async fn prepare(
                     && matches!(remote.is_external_root(root).await, Ok(false)))
             {
                 if recovering && managed.revisions == live.plugins.managed_at_open {
-                    let prior = listed.map(|key| with_probe(&set.fingerprint, key));
+                    let prior = listed.map(|key| with_extensions(&set.fingerprint, key));
                     if current.as_deref().unwrap_or_default()
                         == prior.as_ref().unwrap_or(&set.fingerprint)
                     {
@@ -1020,8 +1020,8 @@ pub(super) async fn prepare(
                 }
                 restart = Some("Claude must restart to change extension tools");
             }
-        } else if let Some(probe) = probe {
-            set.fingerprint = with_probe(&set.fingerprint, probe);
+        } else if let Some(extensions) = extensions {
+            set.fingerprint = with_extensions(&set.fingerprint, extensions);
         }
     }
     let same = match &current {
