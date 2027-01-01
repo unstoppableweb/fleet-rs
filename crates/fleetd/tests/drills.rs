@@ -17,7 +17,9 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::HashSet;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 #[path = "../../../tests/support/daemon.rs"]
 mod daemon_guard;
 
@@ -1249,6 +1251,94 @@ async fn a_panicking_or_timed_out_drill_reaps_its_daemon() {
         assert!(kids.iter().all(|pid| !alive(*pid)), "agent survived unwind");
         reaper.disarm();
     }
+}
+
+// ---- drill 4: two clones of one project --------------------------------------------------
+
+/// Reads the first line of a git client: its length in four digits, then the rest.
+fn read_request(mut client: &TcpStream) -> std::io::Result<()> {
+    let mut size = [0; 4];
+    client.read_exact(&mut size)?;
+    let size = usize::from_str_radix(std::str::from_utf8(&size).unwrap(), 16).unwrap();
+    client.read_exact(&mut vec![0; size - 4])
+}
+
+/// A clone goes on after a SIGKILL of its daemon, and the next daemon clones the
+/// project again. When the first clone ends, the second mirror stays complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_clone_that_ends_late_leaves_the_second_mirror_complete() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().to_owned();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("git://{}/source", server.local_addr().unwrap());
+
+    let home = short_home();
+    write_config(home.path(), "");
+    let mut daemon = Daemon::start(home.path()).await;
+    let client = daemon.client().await;
+    let add = AddProject::remote(url).in_background();
+    let project = client.add_project(add).await.unwrap();
+    drop(client);
+    // Git fills the folder of the mirror, then it asks. This answer never comes.
+    let (mut first, _) = eventually("the first clone to connect", WAIT, async || {
+        server.accept().ok()
+    })
+    .await;
+    first.set_nonblocking(false).unwrap();
+    let limit = Duration::from_secs(30);
+    first.set_read_timeout(Some(limit)).unwrap();
+    read_request(&first).expect("the first clone asks");
+    assert!(project.mirror_path.join("HEAD").is_file());
+    let waits = |mut first: &TcpStream| {
+        first.set_nonblocking(true).unwrap();
+        let read = first.read(&mut [0; 1]);
+        first.set_nonblocking(false).unwrap();
+        read.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+    };
+    daemon.kill9();
+    assert!(waits(&first), "the first clone goes on");
+
+    // Each later clone gets its answer from git.
+    server.set_nonblocking(false).unwrap();
+    std::thread::spawn(move || {
+        for client in server.incoming().flatten() {
+            let _ = read_request(&client);
+            let answer = client.try_clone().unwrap();
+            let _ = StdCommand::new("git")
+                .arg("upload-pack")
+                .arg(&repo)
+                .stdin(OwnedFd::from(client))
+                .stdout(OwnedFd::from(answer))
+                .status();
+        }
+    });
+    let mut daemon = Daemon::start(home.path()).await;
+    let client = daemon.client().await;
+    eventually("the project to be ready", WAIT, async || {
+        let all = client.all_projects().await.ok()?;
+        let now = all.into_iter().find(|p| p.id == project.id)?;
+        now.is_ready().then_some(())
+    })
+    .await;
+    let create = CreateWorktree::new(project.id);
+    let path = client.create_worktree(create).await.unwrap().worktree.path;
+    std::fs::write(path.join("work"), "work\n").unwrap();
+    git(&path, &["add", "work"]);
+    git(&path, &["commit", "-q", "-m", "work"]);
+    assert!(waits(&first), "the first clone still waits");
+
+    // Git closes its connection after its clean-up.
+    first.shutdown(Shutdown::Write).unwrap();
+    let end = first.read(&mut [0; 1]).expect("the first clone ends");
+    assert_eq!(end, 0);
+    git(&path, &["fsck", "--full", "--no-dangling", "--no-progress"]);
+    git(&path, &["cat-file", "-e", "HEAD:work"]);
+    drop(client);
+    let (_, exit) = daemon.terminate(WAIT).await;
+    assert!(exit.success(), "exit status {exit}");
 }
 
 use ::fleet_test_tempdir as test_tempdir;

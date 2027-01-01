@@ -7308,7 +7308,8 @@ fn consent_json() {
         "fleet plugin skills <plugin>",
         "--enable-extension <extension review>",
         "keep the mode of the stale line instead of declared",
-        "If the review no longer lists what that mode needs, Fleet refuses it. In that case, use declared, which approves everything the review lists, also what the old mode did not allow, or remove the approval. If there is no extension review, remove the approval.",
+        "If Fleet shows two choices, the first keeps only the previous access that is still available. The second allows all current grants.",
+        "If the review is missing or no longer lists what the mode needs, remove the approval.",
         "--disable-extension <plugin>",
     ] {
         assert!(text.contains(step), "{text}");
@@ -7339,6 +7340,57 @@ fn consent_json() {
         fleet.ok(&[kind, "plugins", id, "--disable-extension", "notes"]);
     }
     assert!(list().contains("No current extension approvals"));
+
+    let declared = format!("{}declared", review.unwrap());
+    for (kind, id) in [("session", session), ("project", project_id)] {
+        fleet.ok(&[kind, "plugins", id, "--enable-extension", &declared]);
+    }
+    std::fs::write(
+        dir.join("fleet-extension.toml"),
+        "api='0.1'\ngrants=['tools','ui.session_panel']",
+    )
+    .unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    let member = fleet.json(&["plugin", "skills", "notes"]);
+    let root = member["root"].as_str().unwrap();
+    let wide = format!("notes:{root}:tools+ui.session_panel:declared");
+    for (kind, id, choice, mode) in [
+        ("session", session, 0, "stamped_tools_only"),
+        ("project", project_id, 1, "stamped_declared"),
+    ] {
+        let read = || fleet.json(&[kind, "plugins", id]);
+        let before = read();
+        let refuse = |review: &str| {
+            let mut args = vec![kind, "plugins", id, "--enable", "notes"];
+            args.extend(["--enable-extension", review, "--json"]);
+            let refused = fleet.output(&args);
+            assert_eq!(refused.status.code(), Some(1));
+            assert_eq!(refused.stdout, b"");
+            let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+            assert_eq!(error["code"], "invalid_request");
+            assert_eq!(read(), before);
+            error["message"].as_str().unwrap().to_owned()
+        };
+        let old = refuse(&format!("notes:{digest}:tools+ui.session_panel:declared"));
+        assert!(old.contains("check the extension digest"), "{old}");
+        assert!(!old.contains("--disable-extension"));
+        let message = refuse(&wide);
+        let commands: Vec<_> = message
+            .lines()
+            .filter(|line| line.starts_with("fleet "))
+            .collect();
+        assert_eq!(commands.len(), 2, "{message}");
+        for command in commands[choice].split(" && ") {
+            let args = command.strip_prefix("fleet ").unwrap();
+            fleet.ok(&args.split_whitespace().collect::<Vec<_>>());
+        }
+        let after = read();
+        let selection = after.get("selection").unwrap_or(&after);
+        let approval = &selection["extensions"][0];
+        assert_eq!(approval["mode"], mode);
+        assert_eq!(approval["digest"], root);
+        assert!(approval.get("stale").is_none());
+    }
 }
 
 #[test]

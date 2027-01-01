@@ -446,9 +446,19 @@ pub enum CheckoutLink {
 /// line (`gitdir: <path>`); anything bigger is not one.
 const MAX_GITFILE_BYTES: u64 = 4096;
 
+#[cfg(windows)]
+fn canonicalize_local_git(path: &Path) -> std::io::Result<PathBuf> {
+    use fleet_core::win_fs as w;
+    let mut ok = |d| w::ensure_fixed_local_drive_letter(d).is_ok();
+    let f = w::resolve_local_reparse_handle_with(path, &mut ok)?;
+    w::ensure_handle_on_local_disk(&f)?;
+    w::handle_final_path(&f)
+}
+
 /// Reads the `.git` entry of the checkout at `checkout` without running git:
-/// one `stat`, and for a linked worktree one small file read plus a
-/// canonicalisation. Blocking; call it off the async workers.
+/// metadata checks (and on Windows handle-based local-disk canonicalisation
+/// of `.git`), plus for a linked worktree one small file read and
+/// canonicalisation of the target. Blocking; call it off the async workers.
 ///
 /// The checkout is the user's, so the entry is untrusted. Like git it accepts
 /// a directory or a regular file (also through a symlink) and nothing else:
@@ -466,6 +476,10 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CheckoutLink::Missing,
         Err(_) => return CheckoutLink::Broken,
     }
+    #[cfg(windows)]
+    let Ok(dot_git) = canonicalize_local_git(&dot_git) else {
+        return CheckoutLink::Broken;
+    };
     // Follows a symlink; a dangling one is an entry that leads nowhere.
     let Ok(meta) = std::fs::metadata(&dot_git) else {
         return CheckoutLink::Broken;
@@ -482,11 +496,16 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
         } else {
             // `worktree.useRelativePaths` writes the path relative to the
             // checkout.
+            #[cfg(windows)]
+            let checkout = crate::strip_verbatim_path(checkout);
             checkout.join(raw)
         }
     } else {
         return CheckoutLink::Broken;
     };
+    #[cfg(windows)]
+    return canonicalize_local_git(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir);
+    #[cfg(not(windows))]
     std::fs::canonicalize(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
 }
 
@@ -1121,6 +1140,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn resolve_link_matches_canonical_verbatim_admin_path() {
+        use std::os::windows::process::CommandExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let mirror = tmp.path().join("mirror.git");
         let admin_plain = mirror.join("worktrees").join("wt1");
@@ -1148,6 +1168,25 @@ mod tests {
             resolve_link(&linked),
             CheckoutLink::GitDir(expected.clone())
         );
+
+        let p = stripped_admin.to_string_lossy();
+        let mut cmd = std::process::Command::new("mountvol");
+        cmd.args([&p[..3], "/L"]).creation_flags(0x0800_0000);
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        let (vol, g) = (&out.trim()[4..], linked.join(".git"));
+        let [j, jl] = ["j", "jl"].map(|s| tmp.path().join(s));
+        let lc = linked.canonicalize().unwrap();
+        let nt_l = format!(r"\??\{vol}{}", &lc.to_str().unwrap()[7..]);
+        crate::win_test_util::create_raw_ntfs_junction(&jl, &nt_l, &nt_l).unwrap();
+        assert_eq!(resolve_link(&jl), CheckoutLink::Broken);
+        std::fs::write(&g, "gitdir: ../mirror.git/worktrees/wt1\n").unwrap();
+        assert_eq!(resolve_link(&lc), CheckoutLink::GitDir(expected.clone()));
+        let nt = format!(r"\??\{vol}{}", &p[3..]);
+        std::fs::write(&g, format!(r"gitdir: \\?\{}", &nt[4..])).unwrap();
+        assert_eq!(resolve_link(&linked), CheckoutLink::Broken);
+        std::fs::create_dir(&j).unwrap();
+        crate::win_test_util::create_raw_ntfs_junction(&j.join(".git"), &nt, &nt).unwrap();
+        assert_eq!(resolve_link(&j), CheckoutLink::Broken);
 
         std::fs::write(
             foreign.join(".git"),
