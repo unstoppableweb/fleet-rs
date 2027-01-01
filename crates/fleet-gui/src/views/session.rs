@@ -702,13 +702,11 @@ impl SessionView {
     }
 
     fn maybe_load_older(&self, cx: &mut Context<'_, Self>) {
-        let focus = self
-            .state
-            .read(cx)
-            .session
-            .as_ref()
-            .is_some_and(SessionSlot::focus);
-        if !focus && self.list.logical_scroll_top().item_ix <= NEAR_TOP {
+        let slot = self.state.read(cx).session.as_ref();
+        // After a failure only the Retry button asks again, or each draw would.
+        if slot.is_some_and(|slot| !slot.focus() && slot.older_error().is_none())
+            && self.list.logical_scroll_top().item_ix <= NEAR_TOP
+        {
             self.state.update(cx, AppState::load_older);
         }
     }
