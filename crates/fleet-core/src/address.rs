@@ -98,26 +98,40 @@ pub const HOLDS_KEY: &str = "the address of a repository must not hold a passwor
 /// user name goes on. Not for a stored address, so what exists goes on; only Windows
 /// checks it again, when a project is tried again.
 pub fn check_no_key(url: &str) -> Result<(), &'static str> {
+    check_no_key_with(url, false)
+}
+
+/// Refuses a stored address with a key; plain SSH names and `host:r@2` stay.
+pub fn check_stored_no_key(url: &str) -> Result<(), &'static str> {
+    check_no_key_with(url, true)
+}
+
+fn check_no_key_with(url: &str, stored: bool) -> Result<(), &'static str> {
     check_full(url)?;
     let url = url.trim();
     // `user@host:path`, the short form of SSH, also `[user@host:port]:path`.
     let mut parts = url.trim_start_matches('[').split([':', '/']);
     let front = parts.next().and_then(|front| front.rsplit_once('@'));
-    let short = front.is_some_and(|(user, _)| is_key(user));
+    let short = front.is_some_and(|(user, _)| is_key(user, !stored));
     let key = if let Some((scheme, rest)) = url.split_once("://") {
         let (user, rest) = match authority(rest).rsplit_once('@') {
             Some((user, _)) => (user, &rest[user.len() + 1..]),
             None => ("", rest),
         };
         let bare = format!("{scheme}://{rest}");
-        !scheme.eq_ignore_ascii_case("file") && (is_key(user) || shown(&bare) != bare)
+        let check_len = !stored || !scheme.eq_ignore_ascii_case("ssh");
+        !scheme.eq_ignore_ascii_case("file") && (is_key(user, check_len) || shown(&bare) != bare)
     } else {
         // `user:key@host/r`, a URL without its scheme. One letter is a drive.
         // `https:/host/r?key` lacks a slash; `host:/r?x` is a path on an SSH host.
         url.split_once(':').is_some_and(|(host, path)| {
-            let mut parts = path.trim_start_matches('/').split('/');
-            let key = parts.next().is_some_and(|first| first.contains('@'));
             let web = matches!(host.to_ascii_lowercase().as_str(), "http" | "https");
+            let mut parts = path.trim_start_matches('/').split('/');
+            let key = parts.next().is_some_and(|f| {
+                f.split_once('@').is_some_and(|(h, _)| {
+                    !stored || web || f.contains(':') || parts.next().is_some() || is_key(h, true)
+                })
+            });
             (web && path.contains(['?', '#']))
                 || (host.len() > 1 && !host.contains(['@', '/', '\\']) && key)
         })
@@ -130,8 +144,8 @@ pub fn check_no_key(url: &str) -> Result<(), &'static str> {
 const TOKEN_STARTS: &str = "ghp_ gho_ ghu_ ghs_ ghr_ github_pat_ glpat- gldt- glcbt-";
 
 /// Whether the user part of an address is more than a name.
-fn is_key(user: &str) -> bool {
-    user.len() >= 40
+fn is_key(user: &str, check_len: bool) -> bool {
+    (check_len && user.len() >= 40)
         || user.replace("%40", "").contains([':', '%'])
         || TOKEN_STARTS.split(' ').any(|start| user.starts_with(start))
 }
@@ -188,6 +202,49 @@ mod tests {
             name@h:o/r [git@h:22]:o/r";
         for url in accepted.split(' ') {
             assert_eq!(check_no_key(url), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn new_and_stored_address_key_table() {
+        let (u40, h40) = ("a".repeat(40), "deadbeef".repeat(5));
+        let ssh40 = format!("ssh://{u40}@ex.test/o/r.git");
+        let scp40 = format!("{u40}@ex.test:o/r.git");
+        let https40 = format!("https://{h40}@ex.test/o/r.git");
+        let user40 = format!("user:{h40}@ex.test");
+        let rows = [
+            (ssh40.as_str(), false, true),
+            (scp40.as_str(), false, true),
+            ("ex.test:r@2", false, true),
+            ("https://alice@ex.test/o/r.git", true, true),
+            ("https://me%40work.test@ex.test/o/r", true, true),
+            ("SSH://git@ex.test/o/r.git", true, true),
+            ("file:///C:/dir/repo#1", true, true),
+            (https40.as_str(), false, false),
+            ("https://user:pwval@ex.test/o/r.git", false, false),
+            ("ssh://user:pwval@ex.test/o/r.git", false, false),
+            ("user:pwval@ex.test:o/r.git", false, false),
+            ("user:pwval@ex.test/o/r.git", false, false),
+            ("user:pwval@ex.test:r", false, false),
+            ("https:/token@ex.test", false, false),
+            ("HTTP:/token@ex.test", false, false),
+            ("user:ghp_pwval@ex.test", false, false),
+            (user40.as_str(), false, false),
+            ("ghp_pwval@ex.test:o/r.git", false, false),
+            ("[ghp_pwval@ex.test:22]:o/r", false, false),
+            ("https:/ex.test/r?token=pwval", false, false),
+            ("HTTP:/ex.test/r#pwval", false, false),
+            ("https://ex.test/r?token=pwval", false, false),
+            ("https://ex.test/r#fragval", false, false),
+        ];
+        let want = |ok| if ok { Ok(()) } else { Err(HOLDS_KEY) };
+        for (url, new_ok, stored_ok) in rows {
+            assert_eq!(check_no_key(url), want(new_ok), "{url}");
+            let got = super::check_stored_no_key(url);
+            assert_eq!(got, want(stored_ok), "{url}");
+            if let Err(e) = got {
+                assert!(!e.contains("ex.test") && !e.contains("pwval") && !e.contains("fragval"));
+            }
         }
     }
 }

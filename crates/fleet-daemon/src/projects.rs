@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use compact_str::CompactString;
-use fleet_core::address::{check_full, check_no_key};
+use fleet_core::address::{check_full, check_no_key, check_stored_no_key};
 use fleet_core::model::{
     LocalWork, LocalWorkKind, PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse,
     WorktreeState,
@@ -2155,7 +2155,7 @@ fn validate_source_syntax(url: &str) -> ServiceResult<()> {
     validate_source_syntax_for(url, cfg!(windows))
 }
 
-fn validate_source_syntax_for(url: &str, windows: bool) -> ServiceResult<()> {
+fn validate_source_shape_for(url: &str, windows: bool) -> ServiceResult<()> {
     let invalid = || {
         ServiceError::invalid(
             "source must be a git URL; switching to a local path is not supported",
@@ -2190,6 +2190,11 @@ fn validate_source_syntax_for(url: &str, windows: bool) -> ServiceResult<()> {
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_source_syntax_for(url: &str, windows: bool) -> ServiceResult<()> {
+    validate_source_shape_for(url, windows)?;
     // Authentication belongs in git's credential helper / SSH agent, not
     // durable project rows or events. A user name alone is public.
     check_no_key(url).map_err(ServiceError::invalid)
@@ -2433,7 +2438,8 @@ fn remote_source_path(url: &str) -> ServiceResult<Option<(PathBuf, bool)>> {
 fn remote_source_path_for(url: &str, windows: bool) -> ServiceResult<Option<(PathBuf, bool)>> {
     check_full(url).map_err(ServiceError::invalid)?;
     if windows {
-        validate_source_syntax_for(url, true)?;
+        validate_source_shape_for(url, true)?;
+        check_stored_no_key(url).map_err(ServiceError::invalid)?;
         if let Some((scheme, _)) = url.split_once("://")
             && scheme.eq_ignore_ascii_case("file")
         {
@@ -5157,6 +5163,27 @@ mod tests {
         };
         for g in [GitError::InvalidInput("b".into()), to, gio] {
             assert!(matches!(tg(g).await, SeedTry::Fallback(_)));
+        }
+    }
+
+    #[test]
+    fn windows_new_and_stored_source_checks() {
+        let key = fleet_core::address::HOLDS_KEY;
+        let ssh40 = format!("ssh://{}@ex.test/o/r.git", "a".repeat(40));
+        let rows = [
+            (ssh40.as_str(), false, true),
+            ("ex.test:r@2", false, true),
+            ("https://alice@ex.test/o/r.git", true, true),
+            ("user:pwval@ex.test:r", false, false),
+        ];
+        for (url, new_ok, stored_ok) in rows {
+            let new_res = validate_source_syntax_for(url, true);
+            let got = remote_source_path_for(url, true);
+            assert_eq!((new_res.is_ok(), got.is_ok()), (new_ok, stored_ok), "{url}");
+            if let Err(e) = got {
+                assert_eq!(e.message, key, "{url}");
+                assert!(!e.to_string().contains("ex.test") && !e.to_string().contains("pwval"));
+            }
         }
     }
 }
