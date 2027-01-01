@@ -5682,6 +5682,8 @@ async fn report_start_timeout_refuses_waiting_input() {
     hold_notice(&mut events, refused).await;
     drop(notice_claim);
     collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+    // The line for the agent starts one turn, and this row counts the starts.
+    let _line = rig.kernel.broker.pause_notice_claim_for_test().await;
     rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
         .await;
     let report = probe.last_start.lock().unwrap().unwrap();

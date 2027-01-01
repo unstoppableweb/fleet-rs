@@ -369,8 +369,10 @@ The same holds for mail that went in front of another text. When the prompt of a
 `held_turn_not_sent` only if the agent showed no work. If it failed after output or a question, or
 ended without an answer, it is `delivery_unknown`. If it answers a stop as cancelled, a direct
 message counts as taken: no notice. A message from the queue then gives `delivery_unknown`.
-If the agent refuses a start with a report of your delegate, the report does not come again. You get one line that
-tells you to look at your delegates. You get no such line while you work as a delegate: then your task
+If the agent refuses a start with a report of your delegate, ends during that start, or gives no clear answer
+to it, the report does not come again. You get one line that tells you to look at your delegates. You
+get no such line if your session ended as failed: then only your chat has the notice. You also get none
+while you work as a delegate: then your task
 ends as failed, or as stopped after an interrupt.
 A line of Fleet can come again after a start that failed. If it begins with "You may have read this before", do not act on
 it a second time.
