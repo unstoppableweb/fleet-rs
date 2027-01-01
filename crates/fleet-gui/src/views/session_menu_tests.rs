@@ -1083,11 +1083,26 @@ impl Gui {
     }
 }
 
-#[cfg(all(feature = "headless", debug_assertions))]
 #[gpui::test]
-fn panel_press_sends_once_until_the_next_read(cx: &mut TestAppContext) {
-    use crate::bridge::Command;
-    use fleet_protocol::request::ExtensionAction;
+fn the_keyboard_stays_on_the_page_when_a_list_comes_and_goes(cx: &mut TestAppContext) {
+    let mut gui = panel_page(cx);
+    // The sidebar would take "j" as a step to the next session.
+    gui.keys(cx, "ctrl-tab j");
+    assert!(gui.composer_focused(cx), "the list came");
+    gui.keys(cx, "ctrl-tab ctrl-tab down");
+    gui.state.update(cx, |state, _| state.panel.last = None);
+    // Without a new frame the old button would take the key.
+    gui.settle(cx);
+    gui.keys(cx, "j");
+    assert!(gui.composer_focused(cx), "the button went");
+    // A session that never had a panel: no strip, so the key opens nothing.
+    gui.select(cx, |model, id| model.children(id).next().is_none());
+    gui.keys(cx, "ctrl-tab");
+    assert!(!gui.state.read_with(cx, |state, _| state.panel.open));
+}
+
+/// A session page with a list of one button. The composer has the keyboard.
+fn panel_page(cx: &mut TestAppContext) -> Gui {
     use fleet_protocol::response::{ExtensionOutcome as Outcome, PanelElement, PanelNode};
     let mut gui = Gui::boot(cx);
     let session = gui.session;
@@ -1095,7 +1110,6 @@ fn panel_press_sends_once_until_the_next_read(cx: &mut TestAppContext) {
     daemon.panel = true;
     gui.mailbox.push(Update::Conn(ConnState::Connected(daemon)));
     gui.settle(cx);
-    gui.state.update(cx, |state, cx| state.show_panel(None, cx));
     let node = PanelNode {
         id: 1,
         parent: None,
@@ -1117,15 +1131,32 @@ fn panel_press_sends_once_until_the_next_read(cx: &mut TestAppContext) {
         after: None,
         outcome,
     });
-    gui.settle(cx);
+    gui.focus_composer(cx);
+    gui
+}
+
+#[cfg(all(feature = "headless", debug_assertions))]
+#[gpui::test]
+fn panel_press_sends_once_until_the_next_read(cx: &mut TestAppContext) {
+    use crate::bridge::Command;
+    use fleet_protocol::{request::ExtensionAction, response::ExtensionOutcome as Outcome};
+    let mut gui = panel_page(cx);
+    gui.keys(cx, "ctrl-tab");
     gui.state.update(cx, |state, _| state.commands.clear());
-    gui.click_control(cx, "panel-button-8");
+    // A held key: one press, when it is released.
+    gui.keys(cx, "down enter enter enter");
+    assert!(!gui.state.read_with(cx, |state, _| state.panel.busy()));
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    VisualTestContext::from_window(gui.window.into(), cx)
+        .simulate_event(gpui::KeyUpEvent { keystroke });
+    assert!(gui.state.read_with(cx, |state, _| state.panel.busy()));
+    gui.settle(cx);
     gui.click_control(cx, "panel-button-8");
     let id = gui.state.read_with(cx, |state, _| {
         let [Command::PressPanel(_, id, press)] = state.commands.as_slice() else {
             panic!("expected one press")
         };
-        assert_eq!(press.session, Some(session));
+        assert_eq!(press.session, Some(gui.session));
         assert!(
             matches!(&press.action, ExtensionAction::Press { handle: 8, version, tab, .. }
             if version == "v1" && tab == "a")
