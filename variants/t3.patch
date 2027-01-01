@@ -1,0 +1,18 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -13000,7 +13000,14 @@
+         }
+         self.emitter.emit(EventKind::ItemUpserted { item });
+         // A crash must not take the words of the user out of the chat: no wait for the timer.
+-        if from_user || terminal || self.flush_interval.is_zero() || self.pending.is_full() {
++        if from_user {
++            let kept = self.pending.take();
++            let _ = self.write_items(kept.clone()).await;
++            for item in kept {
++                self.pending.upsert(item, after);
++            }
++        }
++        if terminal || self.flush_interval.is_zero() || self.pending.is_full() {
+             Box::pin(self.flush_items()).await;
+         }
+     }

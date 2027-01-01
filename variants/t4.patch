@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12994,7 +12994,9 @@
+         } else {
+             self.flush_interval
+         };
+-        self.pending.upsert(item.clone(), after);
++        let mut unplaced = item.clone();
++        unplaced.order = None;
++        self.pending.upsert(unplaced, after);
+         if let (Some(status), ItemBody::ToolCall(call)) = (display, &mut item.body) {
+             call.status = status;
+         }
