@@ -15,7 +15,7 @@ use fleet_core::{ProjectId, SessionId, WorktreeId};
 use fleet_protocol::request::{ExtensionAction, RunExtension};
 use fleet_protocol::response::ExtensionOutcome;
 use fleet_protocol::{
-    CreateSession, ErrorCode, RequestBody, ResponseBody, SessionFilter, StopScope,
+    CreateSession, ErrorCode, EventBody, RequestBody, ResponseBody, SessionFilter, StopScope,
 };
 use futures::FutureExt as _;
 
@@ -610,7 +610,8 @@ pub(super) async fn update_plugins(
     match target {
         PluginTarget::Session(session) => {
             let info = client.update_session_plugins(session, patch).await?;
-            mailbox.push(Update::SessionPlugins(Box::new(info)));
+            // As the event, which can come later: the page hides a list at once.
+            mailbox.push(Update::Event(EventBody::SessionPlugins(info)));
         }
         PluginTarget::Project(project) => {
             let selection = client.update_project_plugins(project, patch).await?;

@@ -1046,4 +1046,25 @@ mod tests {
         assert!(matches!(resync.finish(), Finish::Apply(held)
             if matches!(held.as_slice(), [Update::Event(EventBody::SessionPlugins(_))])));
     }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_press_of_an_earlier_connection_never_goes_to_the_new_one() {
+        let (client, daemon) = super::super::plugin_ops::fake_daemon().await;
+        let (mailbox, reads) = (Mailbox::new(8), Arc::default());
+        for (sent, version) in [(1, "earlier"), (2, "current")] {
+            let action = fleet_protocol::request::ExtensionAction::Press {
+                extension: "checklist".into(),
+                tab: "a".into(),
+                handle: 8,
+                version: version.into(),
+            };
+            let session = Some(SessionId::new());
+            let press = Box::new(fleet_protocol::request::RunExtension { session, action });
+            let command = Command::PressPanel(sent, fleet_core::RequestId::new(), press);
+            dispatch(command, Some(&client), 2, &mailbox, &reads);
+        }
+        let first = daemon.await.unwrap().to_string();
+        assert!(first.contains("current"), "{first}");
+    }
 }
