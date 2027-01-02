@@ -1020,14 +1020,13 @@ pub(crate) struct PluginToggles {
     pub(crate) only: Vec<String>,
 }
 
-pub(crate) const EXT_WARNING: &str = "Probe data is temporary. Its store can reopen empty.";
+pub(crate) const EXT_WARNING: &str = "Extension data is temporary. A store can reopen empty.";
 pub(crate) const EXT_USAGE: &str = fleet_protocol::response::ExtensionOutcome::USAGE;
 
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
     #[command(
-        about = "List approved extensions, list tools or call one tool through a running daemon.",
-        after_help = EXT_WARNING
+        about = "List approved extensions, list tools or call one tool through a running daemon."
     )]
     Ext {
         #[arg(

@@ -402,6 +402,8 @@ A withdrawal blocks calls immediately, even if the name stays visible.
 Read results on stdout. With `--json`, the object contains `extensions`,
 `tools`, or `text` and `is_error`. The probe has `temporary: true`.
 An empty list of IDs or a list that includes the probe also has `temporary: true`.
+The CLI warns about temporary data only for a tool list or a tool result,
+not for a list of extension IDs.
 For a saved list, `temporary: false` means Fleet saves changes before success.
 An unreadable list stops the call (exit `3`). A failed save keeps the previous
 list (exit `1`). The limits are 1 MiB per list and 128 KiB per part.

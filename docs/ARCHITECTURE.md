@@ -12755,7 +12755,8 @@ With no arguments, list approved extensions. With one extension ID, list
 its tools and their object schemas. A call also needs a tool name and one
 JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
 excess input. A person adds `--session <ID>` to each form. The daemon checks
-the caller and target. Before use, warn on stderr that the probe can reopen empty.
+the caller and target. Warn on stderr only when a `Tools` or `Result` reply
+sets `temporary` to true. A list of extension IDs never triggers this warning.
 An unreadable list stops the tool before it runs (exit 3). A failed save
 keeps the previous list (exit 1). Give both size limits if a list or a piece
 is too large. Keep results on stdout. `--json` changes the format, not the status.

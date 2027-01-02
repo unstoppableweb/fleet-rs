@@ -1905,6 +1905,17 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
         before,
         "plugin notices: {notices:?}"
     );
+    enable_probe(&rig, &entry).await;
+    rig.enable(&install_example(&rig, "checklist").await).await;
+    let both = rig.turn("both").await.tools();
+    assert!(both.iter().any(|tool| tool.name == NATIVE));
+    rig.remove_probe().await;
+    let remaining = rig.turn("checklist only").await.tools();
+    assert!(!remaining.iter().any(|tool| tool.name == NATIVE));
+    for name in ["ext_checklist__add", "ext_checklist__list"] {
+        assert!(both.iter().any(|tool| tool.name == name));
+        assert!(remaining.iter().any(|tool| tool.name == name));
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -2733,20 +2744,13 @@ async fn checklist_pin_does_not_depend_on_the_probe_manifest() {
     let path = root.join("fleet-extension.toml");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(path, "invalid manifest").unwrap();
-    assert_eq!(
-        rig.run(&rig.ctx(), ExtensionAction::List).await,
-        ExtensionOutcome::Extensions {
-            extensions: vec!["checklist".into()],
-            temporary: false,
-        }
-    );
+    let ids = json!(rig.run(&rig.ctx(), ExtensionAction::List).await);
+    assert_eq!(ids["extensions"], json!(["checklist"]));
+    assert_eq!(ids["temporary"], false);
     let host = rig.reopen_host().await;
     assert!(!listed(&host));
-    assert!(
-        host.tools()
-            .iter()
-            .any(|tool| tool.name == "ext_checklist__list")
-    );
+    let tools = host.tools();
+    assert!(tools.iter().any(|tool| tool.name == "ext_checklist__list"));
     rig.kernel.shutdown().await;
 }
 
@@ -2764,27 +2768,24 @@ async fn checklist_pin_requires_one_current_approval_for_tools_and_panel() {
     let denied = async || {
         assert_eq!(rig.run(&rig.ctx(), list()).await, REFUSED);
         assert_eq!(rig.run(&person(), panel()).await, REFUSED);
-        let host = rig.reopen_host().await;
-        assert!(
-            !host
-                .tools()
-                .iter()
-                .any(|tool| tool.name.starts_with("ext_checklist__"))
-        );
+        let mut tools = rig.reopen_host().await.tools().into_iter();
+        assert!(!tools.any(|tool| tool.name.starts_with("ext_checklist__")));
     };
     denied().await;
     rig.enable(&entry).await;
-    assert!(matches!(
-        rig.run(&rig.ctx(), list()).await,
-        ExtensionOutcome::Result {
-            is_error: false,
-            ..
-        }
-    ));
-    assert!(matches!(
-        rig.run(&person(), panel()).await,
-        ExtensionOutcome::Panel { .. }
-    ));
+    let mut events = watch_panel(&rig);
+    let answer = json!(rig.run(&rig.ctx(), list()).await);
+    assert_eq!(answer["is_error"], false);
+    assert_eq!(answer["temporary"], false);
+    let id = rig.id;
+    let db = &rig.kernel.deps.store;
+    let row = db
+        .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+        .await
+        .unwrap();
+    assert!(row.is_none());
+    assert_eq!(panel_events(&mut events).await, 0);
+    assert_eq!(json!(rig.run(&person(), panel()).await)["kind"], "panel");
     let host = rig.reopen_host().await;
     for name in ["ext_checklist__add", "ext_checklist__list"] {
         assert!(host.tools().iter().any(|tool| tool.name == name));
