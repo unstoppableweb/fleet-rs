@@ -18,8 +18,7 @@
 //! Per-session selections (6.3) build on it: [`build_effective`] derives, for
 //! one plugin, one harness layout and a set of switched-off members, the root
 //! that harness should load (members removed, MCP stripped, projected,
-//! published), and [`LinkFarm`] gives the test agent stable paths that can be
-//! re-pointed at those immutable roots.
+//! published).
 //!
 //! # Projection rules
 //!
@@ -86,7 +85,6 @@ mod filemap;
 mod frontmatter;
 mod inject;
 mod layout;
-mod linkfarm;
 mod markdown;
 mod mcp;
 mod path;
@@ -100,7 +98,7 @@ mod yaml;
 pub use agents_dir::{AgentsDir, agents_dir};
 pub use effective::{
     EffectiveError, EffectivePlugin, build_effective, build_effective_for_agents_dir,
-    declared_mcp_servers, stub_root,
+    declared_mcp_servers,
 };
 pub use error::{FileMapError, PathError, PlanError, PluginError, ProjectionError, StoreError};
 pub use extension::{ExtensionError, ExtensionTool, strip_extension_files, validate_extension};
@@ -111,7 +109,6 @@ pub use filemap::{
 pub use frontmatter::{Frontmatter, parse as parse_frontmatter, split as split_frontmatter};
 pub use inject::{AcpFlavor, CapabilityRoot, CodexPathStyle, Harness, InjectionPlan};
 pub use layout::{Layout, LayoutSet, detect_layouts};
-pub use linkfarm::LinkFarm;
 pub use mcp::{
     CodexMcp, McpServer, McpTransport, StrippedMcp, codex_mcp_config, parse_servers, strip_mcp,
 };

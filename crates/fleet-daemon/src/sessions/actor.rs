@@ -5686,17 +5686,8 @@ impl Actor {
                 return if known && reaped && self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
                 } else {
-                    Err(resolve_restart_required(false, MANAGED_RESTART))
+                    Err(restart_refused(MANAGED_RESTART))
                 };
-            }
-            super::plugins::Prepared::RestartRequired { notices, reason } => {
-                for notice in notices {
-                    self.emitter.emit(EventKind::Notice { notice });
-                }
-                return Err(resolve_restart_required(
-                    self.can_restart_for_plugins(),
-                    reason,
-                ));
             }
             super::plugins::Prepared::Switch {
                 generation,
@@ -5800,7 +5791,7 @@ impl Actor {
         } else {
             "This session cannot resume. Stop it and start a new session."
         };
-        resolve_restart_required(false, format!("The loaded plugin set is unknown. {action}"))
+        restart_refused(format!("The loaded plugin set is unknown. {action}"))
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -5811,13 +5802,9 @@ impl Actor {
     }
 }
 
-fn resolve_restart_required(can_restart: bool, reason: impl Into<String>) -> CallError {
-    if can_restart {
-        CallError::Reopen
-    } else {
-        let refused = ServiceError::conflict(reason);
-        refused.unsent(UnsentCause::SettingsRefused).into()
-    }
+fn restart_refused(reason: impl Into<String>) -> CallError {
+    let refused = ServiceError::conflict(reason);
+    refused.unsent(UnsentCause::SettingsRefused).into()
 }
 
 impl Actor {
@@ -13756,21 +13743,5 @@ mod tests {
         // The per-session HTTP route has no turn id.
         turn.note_delegation(None);
         assert_eq!(turn.delegations, 2);
-    }
-
-    #[test]
-    fn restart_required_reopens_when_allowed_and_conflicts_otherwise() {
-        const REASON: &str = "Restart the session to replace retired plugin links.";
-        assert!(matches!(
-            resolve_restart_required(true, REASON),
-            CallError::Reopen
-        ));
-        match resolve_restart_required(false, REASON) {
-            CallError::Rejected(err) => {
-                assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict);
-                assert_eq!(err.message, REASON);
-            }
-            other => panic!("expected Conflict refusal, got {other:?}"),
-        }
     }
 }

@@ -13437,14 +13437,11 @@ harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). If the harness declines the switch and cannot
 restart safely, it keeps its known old plugins and emits `plugins_deferred`.
-Only the test agent gets links; Claude gets the roots themselves.
-The lease stages pins without changing live links and publishes the links only
-on open or after acceptance. On open or resume, no harness has seen the new
-links yet. If publication fails, Fleet discards the entire new lease, emits
+The lease pins the new roots first and releases the old ones after acceptance.
+If the plugins cannot be prepared on open or resume, Fleet emits
 `plugins_failed` and starts without plugins, with the selection still pending.
 
-A live reload timeout or partial link publication leaves the loaded set
-unknown. Fleet keeps both sets pinned until the harness closes and never sends
+A live reload timeout leaves the loaded set unknown. Fleet keeps both sets pinned until the harness closes and never sends
 the current or a later turn to that process. It parks and resumes before
 dispatch if the session is idle, resumable and parkable, with no background
 work or live delegates. Otherwise it refuses the send. Retry after the work
@@ -13468,8 +13465,7 @@ compatible selection, not just whether it selected any plugin.
 
 Pins and GC: a session's `PluginLease` pins the effective roots it uses
 (`session:<id>:<n>`), re-pins on a change (new roots first) and releases them
-when its harness is gone (`Admitted::attach`). The link farm of the test agent
-is removed then as well.
+when its harness is gone (`Admitted::attach`).
 `PluginService::start_gc` checks roots every `gc_interval` (10 min by default).
 Fleet keeps a root with no pins until its modification time is at least 24 hours old by default.
 The `[daemon.plugins] gc_min_age` setting controls this minimum age.
