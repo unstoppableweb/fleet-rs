@@ -913,6 +913,16 @@ impl AppState {
             .map(|error| error.message.as_str())
     }
 
+    /// Whether the last failure is a start that the daemon refused while the
+    /// checkout was marked as missing. Its words name that state, too.
+    pub(crate) fn start_refused_missing(&self) -> bool {
+        use PageCondition::Worktree;
+        self.action_error.as_ref().is_some_and(|e| {
+            matches!(e.scope, ErrorScope::Page(_))
+                && matches!(e.condition, Some(Worktree { missing: true, .. }))
+        })
+    }
+
     /// A failure on this session, the current page, or its worktree.
     #[must_use]
     pub fn session_error(&self, session: SessionId) -> Option<&str> {

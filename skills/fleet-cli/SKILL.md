@@ -1170,7 +1170,7 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   never watches your repository.
 - `--all` includes the main checkout itself, not only linked worktrees. Name paths
   explicitly when you want fewer.
-- `Fleet can't use the folder of worktree ...`: check that the folder is there, that it is
+- `Fleet can't use the worktree folder ...`: check that the folder is there, that it is
   still a worktree of its project and that Fleet may open it, then start the session again.
   The refused start makes Fleet look at the folder again: give it a moment. Do not detach it for this.
 - After `wt detach` or `wt rm`, the sessions of that worktree cannot continue, also when the

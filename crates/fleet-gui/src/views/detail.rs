@@ -353,7 +353,7 @@ pub(super) fn sentence(label: &str) -> String {
 /// Ahead and behind the upstream. Without one (no tracking branch, a
 /// detached head, a rebase in progress) there is nothing to be in sync with.
 fn divergence_text(s: &WorktreeStatus) -> String {
-    if s.upstream.is_none() {
+    if s.upstream.is_none() || s.missing {
         return "-".to_owned();
     }
     match (s.ahead, s.behind) {
@@ -364,8 +364,12 @@ fn divergence_text(s: &WorktreeStatus) -> String {
     }
 }
 
-/// The non-zero counts of the working tree, or `"Clean"`.
+/// The non-zero counts of the working tree, or `"Clean"`. A missing checkout
+/// has no current counts.
 fn changes_text(s: &WorktreeStatus) -> String {
+    if s.missing {
+        return "-".to_owned();
+    }
     let parts: Vec<String> = [
         (s.staged, "staged"),
         (s.unstaged, "unstaged"),
@@ -1111,10 +1115,11 @@ fn worktree_page(
         };
         page.push(notice.into_any_element());
     }
+    let refused = error.is_some() && state.read(cx).start_refused_missing();
     if let Some(error) = error {
         page.push(super::action_error::notice(error, state).into_any_element());
     }
-    if node.status.as_ref().is_some_and(|s| s.missing) {
+    if !refused && node.status.as_ref().is_some_and(|s| s.missing) {
         page.push(
             Notice::new(NoticeIntent::Attention, "Checkout not available")
                 .body(
@@ -1675,6 +1680,9 @@ mod tests {
         assert_eq!(divergence_text(&s), "In sync");
         s.ahead = 2;
         assert_eq!(divergence_text(&s), "2 ahead");
+        s.missing = true;
+        assert_eq!(divergence_text(&s), "-", "the count is not current");
+        assert_eq!(super::changes_text(&s), "-", "not \"Clean\"");
     }
 
     #[test]

@@ -158,6 +158,9 @@ Selecting the row shows its dismissible Notice. Keep the current page selected;
 never show another row's failure on it. The mark uses the shared row-mark hit
 target and disappears with the Notice when dismissed or its precondition changes.
 Removing the target clears its failure too. This retains one last action error.
+A session start that is refused because Fleet cannot use the checkout shows
+only this Notice: it names that state, too. "Checkout not available" returns
+when it is dismissed. With any other failure both show.
 For a batch attach that partly succeeds, keep the per-path refusals until they
 are dismissed or retried: a successful path's upsert does not resolve another
 path's failure. Wholly failed Conflict batches follow the project's lifecycle.
