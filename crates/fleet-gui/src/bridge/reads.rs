@@ -365,8 +365,12 @@ mod tests {
     async fn panel_press_waiting_at_disconnect_never_runs() {
         let reads = Arc::new(Reads::default());
         let calls = Arc::new(AtomicUsize::new(0));
+        reads.panel(Mailbox::new(16), false, std::future::pending());
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let job = read(&calls, Duration::ZERO, "press".into());
         reads.panel(Mailbox::new(16), true, job);
+        // The press waits for the turn of the read.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         reads.close();
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);

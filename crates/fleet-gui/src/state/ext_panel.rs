@@ -137,6 +137,8 @@ impl ExtPanel {
         {
             return due;
         }
+        // The first one of a visit can be older than the list: the daemon decides.
+        let first = self.generation == 0;
         // A take-back that this one replaced can still be on its way.
         if info.generation > self.generation {
             self.gap();
@@ -150,7 +152,7 @@ impl ExtPanel {
         if !self.active {
             self.clear();
         }
-        self.active
+        self.active || first
     }
 }
 
@@ -512,7 +514,7 @@ mod tests {
         page.1.update(cx, AppState::read_panel);
         let answer = page.replies(cx);
         let late = || answer(id, None, list("late"));
-        assert_eq!(page.reads(cx, [selection(id, 2, false), late()]), 0);
+        assert_eq!(page.reads(cx, [selection(id, 2, false), late()]), 1);
         assert_eq!(shown(cx), (false, false, false), "the answer came first");
         for late in [list("1"), Outcome::Busy] {
             page.reads(cx, [answer(id, None, late)]);
@@ -544,7 +546,7 @@ mod tests {
         assert_eq!(page.reads(cx, [listing(), other]), 1);
         assert_eq!(page.reads(cx, [listing(), selection(id, 2, false)]), 1);
         assert_eq!(page.reads(cx, [listing(), selection(id, 6, false)]), 0);
-        for case in ["full", "replace", "overflow", "switch", "gap"] {
+        for case in ["full", "replace", "overflow", "gap", "switch"] {
             page.reads(cx, [selection(id, 7, true)]);
             let old = page.replies(cx)(id, None, list("old"));
             page.1.update(cx, |state, cx| {
@@ -568,6 +570,10 @@ mod tests {
             page.reads(cx, [failed, old]);
             assert_eq!(shown(cx), (false, case == "full", true), "{case}");
         }
+        assert_eq!(page.reads(cx, [selection(id, 6, false)]), 1);
+        let renewed = page.replies(cx)(id, None, list("renewed"));
+        page.reads(cx, [renewed]);
+        assert_eq!(shown(cx), (false, true, false));
         page.1
             .update(cx, |state, cx| state.show_panel(Some("a".into()), cx));
         let answer = page.replies(cx);
@@ -586,5 +592,26 @@ mod tests {
             assert!(state.panel.open && state.panel.tab.as_deref() == Some("a"));
             assert_eq!(state.panel.last, Some(list("new")));
         });
+    }
+
+    #[gpui::test]
+    fn only_a_standing_panel_approval_of_the_open_session_keeps_the_list(cx: &mut TestAppContext) {
+        for (case, keeps) in [("another", true), ("stale", false), ("tools", false)] {
+            let (page, _) = pending(cx);
+            let session = if keeps { SessionId::new() } else { page.2 };
+            let mut update = selection(session, 2, !keeps);
+            if let Update::Event(EventBody::SessionPlugins(info)) = &mut update
+                && let Some(approval) = info.selection.extensions.first_mut()
+            {
+                approval.stale = case == "stale";
+                if case == "tools" {
+                    approval.mode = fleet_core::plugins::ExtensionMode::ToolsOnly;
+                }
+            }
+            page.reads(cx, [update]);
+            let shown = |app: &AppState| (app.panel.open, app.panel.last.is_some());
+            let shown = page.1.read_with(cx, |app, _| shown(app));
+            assert_eq!(shown, (keeps, keeps), "{case}");
+        }
     }
 }
