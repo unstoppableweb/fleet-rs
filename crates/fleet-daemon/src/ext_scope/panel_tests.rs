@@ -53,6 +53,30 @@ fn panel_worker_failures_are_not_bad_content() {
 }
 
 #[tokio::test]
+async fn panel_restore_trap_is_invalid_content() {
+    let rig = &press_rig().await;
+    assert_eq!(rig.run(&person(), button(rig).await).await, Pressed);
+    let ctx = rig.ctx();
+    let mut call = rig
+        .kernel
+        .admit_fixture(&ctx, "checklist", "add", &json!({}))
+        .await
+        .unwrap();
+    let source = include_str!("../../../fleet-ext-host/fixtures/state.wat")
+        .replace("(memory.copy", "unreachable (memory.copy");
+    call.component = wat::parse_str(source).unwrap().into();
+    call.operation = json!({"op":"render", "tab":"main"});
+    let workers = crate::ext_worker::tests::built();
+    let error = workers.invoke(&rig.kernel, &ctx, call).await.unwrap_err();
+    assert!(matches!(&error, WorkerError::Refused(reply) if reply["error"] == "trap"));
+    assert_eq!(
+        crate::ext_scope::panel::read_failure(&error),
+        ExtensionOutcome::InvalidPanel
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn panel_waits_for_selection_before_the_first_byte() {
     use ExtensionOutcome::{Busy, NotReleased};
     let rig = &press_rig().await;
@@ -94,15 +118,49 @@ async fn panel_waits_for_selection_before_the_first_byte() {
         }
     }
     assert_eq!(saved(rig).await, Some((2, vec![b'2'])));
+    let request = RunExtension {
+        session: Some(rig.id),
+        action: panel(),
+    };
+    let (answer, audit) = rig
+        .kernel
+        .run_extension(&ctx, request, Some(Instant::now()))
+        .await;
+    assert!(matches!(answer, ExtensionOutcome::Panel { .. }));
+    let guard = lock.lock().await;
+    let patch = json!({"extensions":[{"op":"disable","id":"checklist"}]});
+    let mut revoke = Box::pin(
+        rig.kernel
+            .deps
+            .plugins
+            .change_session_selection(rig.id, SelectionChange::Patch(from_value(patch).unwrap())),
+    );
+    assert!(futures::poll!(&mut revoke).is_pending());
+    let mut reply = Box::pin(audit.release(&rig.kernel, &ctx, &answer, &stop, |_| Poll::Ready(())));
+    assert!(futures::poll!(&mut reply).is_pending());
+    drop(guard);
+    assert!(revoke.await.unwrap().1);
+    assert_eq!(reply.await, Err(REFUSED));
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
 async fn saved_press_waits_for_selection_after_commit() {
+    check_saved_press(false).await;
+    check_saved_press(true).await;
+}
+
+async fn check_saved_press(expire: bool) {
     let rig = &press_rig().await;
     let ctx = person();
     let (accepted, commit) = ACCEPTED.arm(rig.id);
-    let mut press = std::pin::pin!(rig.run(&ctx, button(rig).await));
+    let (session, action) = (Some(rig.id), button(rig).await);
+    // A late start keeps the request limit away, so only the final check can expire.
+    let start = Some(Instant::now() + Duration::from_secs(3600));
+    let run = rig
+        .kernel
+        .run_extension(&ctx, RunExtension { session, action }, start);
+    let mut press = std::pin::pin!(futures::FutureExt::map(run, |(outcome, _)| outcome));
     tokio::select! { done = &mut press => panic!("{done:?}"), ready = accepted => ready.unwrap() }
     let (checking, resume) = CALLER_READ.arm(rig.id);
     commit.send(()).unwrap();
@@ -111,8 +169,17 @@ async fn saved_press_waits_for_selection_after_commit() {
     let guard = rig.kernel.deps.plugins.selection_lock().lock_owned().await;
     resume.send(()).unwrap();
     assert!(futures::poll!(&mut press).is_pending());
-    drop(guard);
-    assert_eq!(press.await, Pressed);
+    if expire {
+        tokio::time::pause();
+        tokio::time::advance(fleet_protocol::extension::EXCHANGE_LIMIT).await;
+        assert_eq!(press.await, ExtensionOutcome::ReplyBusy);
+        tokio::time::resume();
+        drop(guard);
+        assert_eq!(saved(rig).await, Some((1, vec![b'1'])));
+    } else {
+        drop(guard);
+        assert_eq!(press.await, Pressed);
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -519,6 +586,7 @@ pub(super) async fn check_changes(lab: &Lab, pid: u32, inherited: bool) {
         (gui, agent, true, false, flag, rig.id),
         (gui, agent, false, false, flag, rig.id),
         (ClientKind::Cli, local, false, false, flag, rig.id),
+        (ClientKind::McpStdio, local, false, false, flag, rig.id),
         (gui, local, false, false, &[], rig.id),
         (gui, local, false, false, flag, other),
     ];
@@ -569,8 +637,8 @@ pub(super) async fn check_changes(lab: &Lab, pid: u32, inherited: bool) {
         assert_eq!(received[1], Vec::<SessionId>::new());
         return;
     }
-    assert_eq!(received[1..7], vec![Vec::<SessionId>::new(); 6]);
-    assert_eq!(received[7], [other]);
+    assert_eq!(received[1..8], vec![Vec::<SessionId>::new(); 7]);
+    assert_eq!(received[8], [other]);
 }
 
 #[tokio::test]
