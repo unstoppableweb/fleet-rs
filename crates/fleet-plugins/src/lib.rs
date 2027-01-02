@@ -46,8 +46,8 @@
 //! true`, and the manifest loses its Codex-only keys. Text is not rewritten.
 //!
 //! Hooks are never translated. Claude can run the hook files of its root with the
-//! person's rights. Codex and `claude-agent-acp` get the files, and Fleet does not
-//! know if they run them. Antigravity and other ACP agents get no hooks.
+//! person's rights. Codex and the built-in `claude-acp` preset get the files, and
+//! Fleet does not know if they run them. Antigravity and other ACP agents get none.
 //!
 //! # Intentional differences from the references
 //!

@@ -403,8 +403,12 @@ Create and change things:
   plugin (`fleet session new --plugin fleet-tools`); `plugins: []` enables none
   (`--no-plugins`). Either list clears inherited skill exclusions for this
   session without changing managed MCP server choices or project defaults
-  (`fleet project plugins` is owner-only). Plugin hooks remain inert in Fleet,
-  and Fleet strips plugin MCP server declarations from effective plugin roots.
+  (`fleet project plugins` is owner-only). Claude gets the hooks of its plugins
+  and can run them with your user's rights. Codex and sessions of the
+  built-in `claude-acp` preset also get the hook files, but Fleet does not know
+  whether they run them.
+  Antigravity and other ACP agents get no hooks. Fleet strips plugin MCP
+  server declarations from effective plugin roots.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.
