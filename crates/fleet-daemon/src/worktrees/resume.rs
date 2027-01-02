@@ -282,6 +282,9 @@ impl Inner {
                         "not taking over the git state found at an attached worktree's path");
                     #[cfg(windows)]
                     if matches!(why, Refusal::NonLocal(_)) {
+                        if let Some(e) = self.state.write().get_mut(id) {
+                            (e.refused, e.fingerprint) = (true, None);
+                        }
                         continue;
                     }
                     self.mark_missing(id).await;
@@ -374,6 +377,10 @@ impl Inner {
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
         check_canonical(path).await?;
+        #[cfg(windows)]
+        for p in [&probe.git_dir, &probe.common_dir] {
+            check_canonical(p).await?;
+        }
         for inside in [path, probe.common_dir.as_path()] {
             if inside_any_async(inside, &vetter.fleet_dirs).await {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
@@ -1008,7 +1015,7 @@ mod tests {
         let kn = crate::test_support::open(paths, cfg, drv, sup)
             .await
             .unwrap();
-        let js = serde_json::json!({"id":ProjectId::new(),"slug":"d","name":"d","source":{"kind":"local","path":&canon},"mirror_path":&canon,"default_branch":"main","created_at":0,"state":{"state":"ready"}});
+        let js = serde_json::json!({"id":ProjectId::new(),"slug":"d","name":"d","source":{"kind":"local","path":&canon},"local_repo":&canon,"mirror_path":&canon,"default_branch":"main","created_at":0,"state":{"state":"ready"}});
         let (project, git) = (serde_json::from_value(js).unwrap(), canon.join(".git"));
         let vet = Vetter {
             project,
@@ -1057,6 +1064,45 @@ mod tests {
         let vref = matches!(vrr, Err(Unresolved::Refused(Refusal::NonLocal(_))));
         assert!(refused && lref && vref && stale((uj.clone(), old.clone())) == Some(Stale::Moved));
         assert!(stale((lj.clone(), old.clone())).is_none() && !checkout_gone(lj));
+        kn.worktrees.wait_ready().await.unwrap();
+        let [w2, wb] = ["w2", "wb"].map(|s| tp.join(s));
+        let cm = "-c|user.name=t|-c|user.email=t@t|commit|--allow-empty|-m|i";
+        for s in ["init|-b|main", cm, "worktree|add|-b|w|../w2"] {
+            let call = fleet_git::GitCall::new(s.split('|')).cwd(&dir);
+            kn.deps.git.run(call).await.unwrap();
+        }
+        let (w2c, mut b) = (std::fs::canonicalize(&w2).unwrap(), pr);
+        for p in [vj.join(".git"), uj.join(".git")] {
+            (b.git_dir, b.common_dir) = (p.clone(), p);
+            let r = wi.vet(&vs[&pid], &canon, &b, None).await;
+            assert!(matches!(r, Err(Refusal::NonLocal(_))));
+        }
+        assert!(std::fs::rename(&w2, &wb).is_ok() && rj(&w2, &vt, &vt).is_ok());
+        let mut sr = wi.state.read().get(wid).unwrap().row.clone();
+        let (mut va, sib) = (old.clone(), WorktreeId::new());
+        (sr.id, sr.path, va.common) = (sib, canon.clone(), vj.clone());
+        wi.state.write().insert(sr, None);
+        wi.state.write().set_attachment(sib, old.clone());
+        wi.state.write().set_attachment(wid, va);
+        wi.state.write().get_mut(wid).unwrap().row.path = w2c.clone();
+        super::super::boot::boot(Arc::clone(wi)).await;
+        wi.scheduler.wait_idle().await;
+        assert!(wi.repo_watchers.lock().await.keys().eq([&old.common]));
+        let rf = || wi.state.read().get(wid).unwrap().refused;
+        let g0 = wi.deps.git.stats().spawned_total;
+        wi.catch_up(Scope::Repo(vj.clone())).await;
+        wi.mark_group("names", 0, vec![(wid, w2c.clone())]);
+        wi.scheduler.wait_idle().await;
+        assert!(wi.deps.git.stats().spawned_total == g0 && rf());
+        kn.worktrees.refresh(vec![wid]).await.unwrap();
+        wi.mark_group("names", 0, vec![(wid, w2c), (sib, canon)]);
+        wi.scheduler.wait_idle().await;
+        let g1 = wi.deps.git.stats().spawned_total;
+        assert!(g1 > g0 && rf() && wi.state.read().get(wid).unwrap().status.is_none());
+        assert!(std::fs::remove_dir(&w2).is_ok() && std::fs::rename(&wb, &w2).is_ok());
+        kn.worktrees.refresh(vec![wid]).await.unwrap();
+        assert!(!rf() && wi.deps.git.stats().spawned_total > g1);
+        wi.scheduler.wait_idle().await;
         assert!(stale((vj.clone(), old.clone())) == Some(Stale::Moved) && !checkout_gone(vj));
         assert_eq!(stale((tp.join("gone"), old.clone())), Some(Stale::Gone));
         assert_eq!(stale((md.clone(), old)), Some(Stale::Gone));

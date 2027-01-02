@@ -1023,6 +1023,7 @@ impl Inner {
     ) {
         let live: Vec<_> = {
             let state = self.state.read();
+            idle.retain(|(id, _)| state.get(*id).is_some_and(|e| !e.refused));
             idle.extract_if(.., |(id, _)| {
                 state.get(*id).is_some_and(|entry| entry.leases > 0)
             })

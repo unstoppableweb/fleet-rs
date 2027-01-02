@@ -390,6 +390,9 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                     }
                     vanished.insert(id);
                 }
+                if attached && let Some(e) = st.get_mut(id) {
+                    e.refused = current.get(&id).is_some_and(|fp| fp.non_local);
+                }
             }
         }
         loaded.push(Loaded {
@@ -469,13 +472,14 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .filter(|l| inner.state.read().has_live_owned(l.project.id))
         .map(|l| WatchTarget::Project(l.project.clone()))
         .collect();
-    targets.extend(
-        inner
-            .state
-            .read()
-            .attached_commons()
-            .map(|common| WatchTarget::Repo(common.to_owned())),
-    );
+    let commons = Vec::from_iter(inner.state.read().attached_commons().map(PathBuf::from));
+    #[cfg(windows)]
+    let commons: Vec<_> = {
+        let keep = |c: &PathBuf| crate::projects::canonicalize_local_sync(c, true).is_ok();
+        let f = move || commons.into_iter().filter(keep).collect();
+        tokio::task::spawn_blocking(f).await.unwrap_or_default()
+    };
+    targets.extend(commons.iter().cloned().map(WatchTarget::Repo));
     inner.ensure_watchers(targets, WatchUrgency::Boot).await;
 
     // Resolve bases after watchers are up so a later fetch cannot fall into
@@ -484,12 +488,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     // the tracking pass is repository-wide, so a thousand worktrees
     // still cost one ref walk per mirror or attached repository.
     let mut tracking_dirty = HashSet::new();
-    let commons: Vec<PathBuf> = inner
-        .state
-        .read()
-        .attached_commons()
-        .map(PathBuf::from)
-        .collect();
     let jobs: Vec<_> = loaded
         .iter()
         .filter(|loaded| loaded.has_owned)

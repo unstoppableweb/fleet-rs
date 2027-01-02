@@ -91,6 +91,8 @@ pub(super) struct Fingerprint {
     dot_git: Option<u64>,
     #[serde(skip)]
     refused: bool,
+    #[serde(skip)]
+    pub(super) non_local: bool,
 }
 
 impl Fingerprint {
@@ -101,20 +103,21 @@ impl Fingerprint {
         #[cfg(windows)]
         let (a, c, refused) = match (k(admin_dir, true), k(checkout, true)) {
             (Err(e), _) | (_, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                (None, None, true)
+                (None, None, Some(e.kind()))
             }
-            (a, c) => (a.ok(), c.ok(), false),
+            (a, c) => (a.ok(), c.ok(), None),
         };
         #[cfg(windows)]
         let (a, c) = (a.as_deref(), c.as_deref());
         #[cfg(not(windows))]
-        let (a, c, refused) = (Some(admin_dir), Some(checkout), false);
+        let (a, c, refused) = (Some(admin_dir), Some(checkout), None);
         Self {
             index: a.and_then(|d| mtime_ns(&d.join("index"))),
             head: a.and_then(|d| mtime_ns(&d.join("HEAD"))),
             log: a.and_then(|d| mtime_ns(&d.join("logs").join("HEAD"))),
             dot_git: c.and_then(|d| mtime_ns(&d.join(".git"))),
-            refused,
+            refused: refused.is_some(),
+            non_local: refused == Some(std::io::ErrorKind::InvalidInput),
         }
     }
 
@@ -467,6 +470,7 @@ mod tests {
             log: None,
             dot_git: Some(ns),
             refused: false,
+            non_local: false,
         }
     }
 
@@ -482,6 +486,7 @@ mod tests {
             log: None,
             dot_git: None,
             refused: false,
+            non_local: false,
         };
         assert!(!none.settled(scan), "nothing to compare is never trusted");
     }
@@ -621,5 +626,11 @@ mod tests {
         }
         let gone = Fingerprint::read(&adm, &tmp.path().join("missing"));
         assert!(!gone.refused && gone.checkout_gone() && gone.index.is_some());
+        assert!(!ok.non_local && !gone.non_local && Fingerprint::read(&adm, &vj).non_local);
+        let (p, sa) = (co.join(".git"), crate::win_fs::test_apply_sddl);
+        sa(&p, "D:P(A;;0x00170000;;;OW)", true);
+        sa(&co, "D:P(A;;0x001700E0;;;OW)", true);
+        let (pd, ()) = (Fingerprint::read(&adm, &p), sa(&co, "D:(A;;FA;;;OW)", true));
+        assert!(std::fs::remove_dir(p).is_ok() && pd.refused && !pd.non_local);
     }
 }
