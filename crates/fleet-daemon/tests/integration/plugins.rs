@@ -2252,8 +2252,6 @@ async fn sessions_start_from_the_project_default_unless_overridden() {
 
 #[tokio::test]
 async fn claude_reads_additions_during_reload_and_reopens_for_replacements() {
-    use std::os::unix::fs::MetadataExt as _;
-
     let rig = rig_with(Options {
         kind: HarnessKind::Claude,
         ..Options::default()
@@ -2268,8 +2266,6 @@ async fn claude_reads_additions_during_reload_and_reopens_for_replacements() {
         .create(&RequestCtx::internal(), req)
         .await
         .unwrap();
-    let link = &rig.log.opens()[0].roots[0];
-    let original = link.symlink_metadata().unwrap().ino();
     let add = PluginPatch {
         enable: vec!["fleet-tools".into()],
         ..PluginPatch::default()
@@ -2284,7 +2280,6 @@ async fn claude_reads_additions_during_reload_and_reopens_for_replacements() {
     )
     .await;
     rig.turn(session.id).await;
-    assert_eq!(link.symlink_metadata().unwrap().ino(), original);
     assert_eq!(rig.log.0.lock().during_apply.len(), 0);
 
     rig.patch(session.id, add).await;
@@ -2292,7 +2287,6 @@ async fn claude_reads_additions_during_reload_and_reopens_for_replacements() {
     let turns = rig.log.turns();
     assert!(turns[1].view.len() > turns[0].view.len());
     assert_eq!(rig.log.0.lock().during_apply[0], turns[1].view);
-    assert_eq!(link.symlink_metadata().unwrap().ino(), original);
 
     rig.patch(
         session.id,
@@ -2306,6 +2300,34 @@ async fn claude_reads_additions_during_reload_and_reopens_for_replacements() {
     assert_eq!(rig.log.0.lock().during_apply.len(), 1);
     assert!(rig.log.opens()[1].resumed);
     assert!(!names(&rig.log.turns()[2].view).contains(&"fleet-codeword:codeword-beta"));
+}
+
+#[tokio::test]
+async fn a_claude_skill_path_outlives_its_process() {
+    let rig = rig_with(Options {
+        kind: HarnessKind::Claude,
+        ..Options::default()
+    })
+    .await;
+    let source = fleet_plugins_ref(&rig.add("claude").await);
+    let (sessions, store) = (&rig.kernel.sessions, rig.kernel.deps.plugins.store());
+    let mut req = rig.req("fake", Some(vec![CODEWORD]), &[]);
+    req.harness = HarnessRef::new(HarnessKind::Claude);
+    let created = sessions.create(&RequestCtx::internal(), req).await;
+    let id = created.unwrap().id;
+    let first = rig.log.opens()[0].roots.clone();
+    let loaded = effective_roots(&rig, store, &source)[0];
+    assert_eq!(store.pins(&loaded).unwrap().len(), 1);
+    sessions.park(id).await.unwrap();
+    let start = Instant::now();
+    while !store.pins(&loaded).unwrap().is_empty() {
+        assert!(start.elapsed() < WAIT, "the old pin stays");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let skill = first[0].join("skills/codeword-alpha/SKILL.md");
+    assert!(skill.is_file(), "the chat still names this path");
+    rig.turn(id).await;
+    assert_eq!(rig.log.opens()[1].roots, first, "same path after resume");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2660,6 +2682,8 @@ async fn a_parked_session_resumes_with_the_current_selection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_link() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let rig = rig().await;
     rig.add("claude").await;
     let session = rig.create(Some(vec![]), &[]).await;
@@ -2677,6 +2701,18 @@ async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_link()
     assert_eq!(applies.len(), 1);
     assert_eq!(applies[0].set.roots.len(), 1);
     assert_eq!(names(&rig.log.turns()[0].view), ALL);
+
+    // One more plugin does not touch the link that is there.
+    let link = &applies[0].set.roots[0];
+    let original = link.symlink_metadata().unwrap().ino();
+    let add = PluginPatch {
+        enable: vec!["fleet-tools".into()],
+        ..PluginPatch::default()
+    };
+    rig.patch(session.id, add).await;
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.applies()[1].set.roots.len(), 2);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), original);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

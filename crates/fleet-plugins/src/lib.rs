@@ -18,8 +18,7 @@
 //! Per-session selections (6.3) build on it: [`build_effective`] derives, for
 //! one plugin, one harness layout and a set of switched-off members, the root
 //! that harness should load (members removed, MCP stripped, projected,
-//! published), and [`LinkFarm`] gives a harness that re-reads plugin
-//! directories while it runs (Claude `reload_plugins`) stable paths that can be
+//! published), and [`LinkFarm`] gives the test agent stable paths that can be
 //! re-pointed at those immutable roots.
 //!
 //! # Projection rules
