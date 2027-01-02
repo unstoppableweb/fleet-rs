@@ -254,12 +254,27 @@ struct TestProcess(Child);
 
 impl TestProcess {
     fn spawn() -> Self {
-        Self(
-            Command::new("sleep")
-                .arg("60")
-                .spawn()
-                .expect("spawn pooled test process"),
-        )
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt as _;
+            use std::process::Stdio;
+            let root = std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+            let mut cmd = Command::new(root.join(r"System32\findstr.exe"));
+            cmd.arg("$^")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000);
+            cmd
+        };
+        Self(cmd.spawn().expect("spawn pooled test process"))
     }
 
     fn pid(&self) -> u32 {
@@ -489,7 +504,7 @@ struct Rig {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = crate::git_cmd()
         .args([
             "-c",
             "user.name=t",
@@ -497,15 +512,9 @@ fn git(dir: &Path, args: &[&str]) {
             "user.email=t@t",
             "-c",
             "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
         ])
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .expect("run git");
     assert!(
@@ -1164,7 +1173,6 @@ async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
     assert_eq!(events.notice_turns(root.id).len(), 1);
 }
 
-#[cfg(unix)]
 async fn attach_source(rig: &Rig) -> Worktree {
     let trees = &rig.kernel.worktrees;
     let ctx = RequestCtx::internal();
@@ -1172,7 +1180,6 @@ async fn attach_source(rig: &Rig) -> Worktree {
     entry.await.unwrap().worktree
 }
 
-#[cfg(unix)]
 async fn file_caller(drivers: DriverRegistry) -> (Rig, Session) {
     let base = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
     let mut rig = rig_in(DaemonConfig::default(), drivers, base).await;
@@ -1181,7 +1188,6 @@ async fn file_caller(drivers: DriverRegistry) -> (Rig, Session) {
     (rig, root)
 }
 
-#[cfg(unix)]
 async fn refuse_file(rig: &Rig, caller: SessionId, path: &Path) {
     let args = json!({"prompt_file": path});
     let (out, _) = rig.host_call(caller, "fleet_delegate", args).await;
@@ -1189,7 +1195,6 @@ async fn refuse_file(rig: &Rig, caller: SessionId, path: &Path) {
     assert_eq!(out["error"]["message"], "prompt_file_unreadable");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn file_title_is_private() {
     let (rig, root) = file_caller(drivers()).await;
@@ -1218,6 +1223,7 @@ async fn file_title_is_private() {
     }
 }
 
+// Uses super::handoff::reference_recorder while mod handoff is Unix-only.
 #[cfg(unix)]
 #[tokio::test]
 async fn file_reference_is_literal() {
@@ -1235,7 +1241,6 @@ async fn file_reference_is_literal() {
     assert_eq!(frames()[0], TurnInput::text(text));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn file_refuses_external_hard_link() {
     let (rig, root) = file_caller(drivers()).await;
@@ -1246,6 +1251,7 @@ async fn file_refuses_external_hard_link() {
     refuse_file(&rig, root.id, &link).await;
 }
 
+// Uses Unix mkfifo, /dev/null, and rustix non-blocking open.
 #[cfg(unix)]
 #[tokio::test]
 async fn file_specials_have_deadline() {
@@ -1264,7 +1270,6 @@ async fn file_specials_have_deadline() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn file_without_checkout_only_temp() {
     let rig = rig(limits()).await;
@@ -1282,7 +1287,6 @@ async fn file_without_checkout_only_temp() {
     rig.delegate_row(root.id, args).await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn file_checkout_root_must_be_canonical() {
     let (rig, root) = file_caller(drivers()).await;
@@ -1297,12 +1301,11 @@ async fn file_checkout_root_must_be_canonical() {
     assert_eq!(rig.user_texts(child.id).await, ["hello\n"]);
 
     std::fs::rename(&root.cwd, &target).unwrap();
-    std::os::unix::fs::symlink(&target, &root.cwd).unwrap();
+    crate::link_dir(&target, &root.cwd).unwrap();
     assert_eq!(root.cwd.canonicalize().unwrap(), target);
     refuse_file(&rig, root.id, &target.join("README")).await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn file_refuses_other_checkouts() {
     let rig = rig(limits()).await;
@@ -1318,7 +1321,6 @@ async fn file_refuses_other_checkouts() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_preserves_bytes() {
     use sha2::{Digest, Sha256};
@@ -1353,7 +1355,6 @@ async fn wrong_hash_starts_nothing() {
     for args in [
         json!({"prompt": "task", "expect_prompt_sha256": "0".repeat(64)}),
         json!({"prompt": "task", "expect_prompt_sha256": "bad"}),
-        #[cfg(unix)]
         json!({"prompt_file": path, "expect_prompt_sha256": "0".repeat(64)}),
     ] {
         let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
@@ -1400,6 +1401,7 @@ async fn receipt_matches_prompt() {
     assert_eq!(out["prompt_bytes"], 3);
 }
 
+// Uses Unix mkfifo, regular-file symlinks, and /etc/hosts.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prompt_file_boundary() {
@@ -1452,7 +1454,6 @@ async fn prompt_file_boundary() {
     assert!(rig.delegations(root.id).await.is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_prompt_refuses_settings_edit() {
     let rig = rig(limits()).await;
@@ -1474,7 +1475,6 @@ async fn file_prompt_refuses_settings_edit() {
     assert_eq!(rig.session(child).await.model.as_deref(), Some("fake-fast"));
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_merge_keeps_file_prompt() {
     let rig = rig(Limits {
@@ -6741,11 +6741,15 @@ async fn steered_once(rig: &Rig, events: &Events, root: SessionId, turn: TurnId)
     rig.wait_idle(root).await;
 }
 
+// Uses super::handoff::claude_mention_probe while mod handoff is Unix-only.
+#[cfg(unix)]
 #[tokio::test]
 async fn queued_mail_with_literal_at_text_rides_the_first_turn() {
     first_claude_rider(false).await;
 }
 
+// Uses super::handoff::reference_recorder while mod handoff is Unix-only.
+#[cfg(unix)]
 #[tokio::test]
 async fn references_are_checked_on_every_session_entry_route() {
     let (driver, frames) = super::handoff::reference_recorder(HarnessKind::Claude);
@@ -6845,6 +6849,7 @@ async fn references_are_checked_on_every_session_entry_route() {
     rig.kernel.shutdown().await;
 }
 
+// Uses the Unix python3 mock Claude helper from sessions::mention_frame_recorder.
 #[cfg(unix)]
 #[tokio::test]
 async fn older_claude_refuses_mentions_in_caller_mail() {
@@ -6904,11 +6909,14 @@ async fn older_claude_refuses_mentions_in_caller_mail() {
     rig.kernel.shutdown().await;
 }
 
+// Uses super::handoff::claude_mention_probe while mod handoff is Unix-only.
+#[cfg(unix)]
 #[tokio::test]
 async fn queued_report_with_literal_at_text_rides_the_first_turn() {
     first_claude_rider(true).await;
 }
 
+#[cfg(unix)]
 async fn first_claude_rider(report: bool) {
     let (probe, _support) = super::handoff::claude_mention_probe();
     let rig = rig_with_drivers(
@@ -10798,15 +10806,10 @@ async fn delegates_only_use_the_parents_or_fleet_owned_worktrees_and_get_ask_els
         .worktree
         .id;
     let attached_path = rig.source.parent().unwrap().join("users-own-checkout");
+    let attached_arg = crate::git_path(&attached_path);
     git(
         &rig.source,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "--detach",
-            attached_path.to_str().unwrap(),
-        ],
+        &["worktree", "add", "-q", "--detach", &attached_arg],
     );
     let attached = rig
         .kernel
@@ -11109,6 +11112,7 @@ async fn a_delegate_in_plan_mode_reports_its_plan_and_keeps_no_approval() {
     .await;
 }
 
+// Spawns a Unix python3 mock Claude script with chmod 0o700.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_exit_plan_reports_for_a_delegate_but_asks_the_owner() {
@@ -12088,13 +12092,11 @@ async fn a_start_loads_the_worktrees_again_after_a_store_error() {
                 row.interrupted.is_some(),
                 "{case}: the folder's cut turn is lost"
             );
-            for refused in [known.unwrap_err(), sent] {
-                assert_eq!(refused.code, Unavailable, "{case}: {refused}");
-                assert!(
-                    refused.message.contains("restarts Fleet"),
-                    "{case}: {refused}"
-                );
-            }
+            let known = known.unwrap_err();
+            assert_eq!(known.code, Unavailable, "{case}: {known}");
+            assert!(known.message.contains("restarts Fleet"), "{case}: {known}");
+            assert_eq!(sent.code, Unavailable, "{case}: {sent}");
+            crate::assert_msg(&sent.message, "restarts Fleet", "Restart Fleet");
         }
         kernel.shutdown().await;
         drop(kernel);

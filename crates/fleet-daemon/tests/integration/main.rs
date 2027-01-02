@@ -4,8 +4,6 @@
 mod attach;
 mod attachments;
 mod branch_follow;
-// Uses Unix process and socket test helpers.
-#[cfg(unix)]
 mod broker;
 mod canopy;
 mod catalog_events;
