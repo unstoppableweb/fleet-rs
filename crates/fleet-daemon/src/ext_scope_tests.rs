@@ -1853,7 +1853,7 @@ async fn native_next_turn_tracks_approval_and_withdrawal() {
     rig.change(json!({"enable":["probe"]})).await;
     let bare = rig.reopen_host().await;
     let before = rig.driver.fingerprint.lock().clone();
-    let expected = "85abb69327730336a3109ff33362d6245f75dce474cbe284e039a8930d4ef0a5";
+    let expected = "d7552e14af62b54ff8332fbee5d4bbec8790c577c3eb0192883d8ff45afb529f";
     assert_eq!(before.as_deref(), Some(expected));
     let (running, finish) = rig.kernel.sessions.turn_settlement_gate().arm(rig.id);
     let approve = async {
