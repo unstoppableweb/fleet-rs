@@ -168,7 +168,7 @@ exits, even when a handoff can use the stored transcript.
 | Tool | Arguments | Notes |
 |---|---|---|
 | `fleet_import_scan` | `source` (only `canopy`), `root`, `kinds[]` (`project`, `marketplace`, `plugin`, `skill`, `mcp_server`, `mcp_migration`), `only_new` | Without `root`: the data directories found (`root`, `label`, `counts`). With `root`: `{source, install, items[], notes[]}` |
-| `fleet_import_apply` | `root`*, `items[]`* (at most 100), `source`, `attach_worktrees`, `dry_run` | `{source, dry_run, results:[{id, kind, name, outcome, message}]}`. An id that is no longer in the data directory comes back `skipped` |
+| `fleet_import_apply` | `root`*, `items[]`* (at most 100), `source`, `attach_worktrees`, `dry_run` | `{source, dry_run, results:[{id, kind, name, outcome, message}], notice}`. `notice` says that plugins can run programs with the person's rights: show it to the person. An id that is no longer in the data directory comes back `skipped` |
 
 Marketplace import prefers agent-plugins source roots over generated copies. An
 explicit Claude marketplace list supplies the roots if no source roots exist and

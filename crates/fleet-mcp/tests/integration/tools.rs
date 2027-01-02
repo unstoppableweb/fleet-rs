@@ -2327,6 +2327,8 @@ async fn canopy_data_is_scanned_and_imported_with_two_tools() {
     assert_eq!(applied["results"][0]["outcome"], "imported");
     assert_eq!(applied["results"][1]["outcome"], "imported");
     assert_eq!(applied["results"][1]["fleet_ref"], "search");
+    let sentence = "Plugins can run programs on your computer with your rights. Add only plugins that you trust.";
+    assert_eq!(applied["notice"], sentence);
     assert!(!applied.to_string().contains("FAKE-SECRET"));
     let client = Client::connect_or_spawn_with(
         &env.paths,

@@ -36,6 +36,7 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
                 for warning in &entry.warnings {
                     line(&format!("  warning: {warning}"))?;
                 }
+                line(fleet_core::plugins::ADD_NOTICE)?;
             }
         }
         PluginCommand::AddMarketplace(args) => return add_marketplace(ctx, &client, args).await,
@@ -170,6 +171,7 @@ async fn add_marketplace(ctx: &Ctx, client: &Client, args: MarketplaceArgs) -> R
             line(&format!("  {}", summary(entry)))?;
             extension_warnings(&entry.name, &entry.warnings)?;
         }
+        line(fleet_core::plugins::ADD_NOTICE)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -230,6 +232,7 @@ async fn update(ctx: &Ctx, client: &Client, args: PluginUpdateArgs) -> Result<Ex
                 extension_warnings(&entry.name, &entry.warnings)?;
             }
         }
+        line("An update can add programs that run with your rights.")?;
     }
     Ok(if results.iter().any(|r| r.status == "failed") {
         ExitCode::FAILURE
@@ -709,7 +712,7 @@ fn inventory(entry: &PluginEntry) -> std::io::Result<()> {
     }
     if inv.hooks > 0 {
         line(&format!(
-            "{} hook(s) (carried as files; hooks are not translated between layouts)",
+            "{} hook(s). Claude can run them with your rights. Codex and sessions of the built-in claude-acp preset get the files, but Fleet does not know if they run them. Other agents get no hooks.",
             inv.hooks
         ))?;
     }

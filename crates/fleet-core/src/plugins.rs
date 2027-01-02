@@ -38,6 +38,10 @@ pub const MAX_ENABLED_PLUGINS: usize = 256;
 /// Most managed MCP servers one selection may enable.
 pub const MAX_ENABLED_MCP_SERVERS: usize = 64;
 
+/// What each client says where a person adds a plugin.
+pub const ADD_NOTICE: &str =
+    "Plugins can run programs on your computer with your rights. Add only plugins that you trust.";
+
 /// Prefix of a catalog warning for a refused extension member.
 pub const EXTENSION_WARNING_PREFIX: &str = "extension ignored ";
 
@@ -487,7 +491,7 @@ pub struct PluginInventory {
     pub agents: Vec<PluginMember>,
     /// MCP servers (run by the daemon, never written into harness config).
     pub mcp_servers: Vec<PluginMcpServer>,
-    /// Number of configured hooks (carried inert; hooks are not translated).
+    /// Number of configured hooks (files only: Claude can run them, see `fleet-plugins`).
     pub hooks: u32,
     /// Extension metadata for catalog display.
     #[serde(skip_serializing_if = "Option::is_none")]

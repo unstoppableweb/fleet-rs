@@ -24,6 +24,11 @@ fleet plugin approvals                                # local person only, all c
 fleet plugin rm ud-rust                                # also removes it from every selection
 ```
 
+- Plugins can run programs with the person's rights. The text output of `plugin add`,
+  `add-marketplace`, `update` and `import canopy` says so in one sentence. `--json` does not.
+- Hooks: Claude can run a plugin's hook files with the person's rights. Codex and
+  sessions of the built-in `claude-acp` preset get the files, but Fleet does not know
+  if they run them. Other agents get no hooks.
 - `--preview` shows an EFFECT per plugin (`new`, `unchanged`, `replaces`). `--only` is
   all-or-nothing: if any named plugin is missing, nothing is added. `--preview` and
   `--only` cannot be combined. `--rev` and `--subdir` apply to git sources only.
