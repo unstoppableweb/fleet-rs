@@ -68,6 +68,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           if git diff --quiet --no-renames "$BASE" HEAD -- crates/fleet-ext-host/ \
+            examples/extensions/checklist/ examples/extensions/checklist-src/ \
             crates/fleet-protocol/ crates/fleet-core/ wit/fleet-extension.wit \
             crates/fleet-proc/ crates/fleetd/Cargo.toml crates/fleet-daemon/Cargo.toml \
             crates/fleet-daemon/src/lib.rs crates/fleet-daemon/src/ext_worker.rs \
@@ -117,9 +118,20 @@ jobs:
         with:
           toolchain: "1.99.0"
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
+      - name: Check the Checklist component
+        run: |
+          git ls-files --error-unmatch examples/extensions/checklist/extension.wasm
+          tools=$(mktemp -d)
+          name=wasm-tools-1.264.0-x86_64-linux
+          curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/$name.tar.gz" -o "$tools/$name.tar.gz"
+          echo "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  $tools/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$tools/$name.tar.gz" -C "$tools" "$name/wasm-tools"
+          PATH="$tools/$name:$PATH" sh examples/extensions/checklist-src/build.sh
+          git diff --exit-code -- examples/extensions/checklist/extension.wasm
       - run: cargo fmt -p fleet-ext-host --check
       - run: cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings
       - run: cargo test --locked -p fleet-ext-host
