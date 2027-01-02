@@ -158,7 +158,7 @@ pub(crate) fn json_note(json: &str) {
 #[derive(Debug)]
 pub(crate) struct Table {
     headers: &'static [&'static str],
-    rows: Vec<Vec<String>>,
+    pub(crate) rows: Vec<Vec<String>>,
 }
 
 impl Table {

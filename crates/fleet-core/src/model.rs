@@ -489,6 +489,9 @@ pub struct WorktreeCandidate {
     /// Git considers the registration stale (the checkout is gone).
     #[serde(default)]
     pub prunable: bool,
+    /// Fleet could not verify the checkout path (for example, an unreachable or non-local volume).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
     /// The repository's main checkout (not a linked worktree).
     #[serde(default)]
     pub is_main_checkout: bool,

@@ -458,6 +458,9 @@ pub(crate) struct ScanEntry {
     pub locked: bool,
     /// Git lists the registration but the checkout directory is gone.
     pub prunable: bool,
+    /// Fleet could not verify the checkout path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
     pub main_checkout: bool,
     /// The fleet worktree id when it is already tracked, else absent.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -473,6 +476,7 @@ impl From<WorktreeCandidate> for ScanEntry {
             detached: c.detached,
             locked: c.locked,
             prunable: c.prunable,
+            unverified: c.unverified,
             main_checkout: c.is_main_checkout,
             tracked: c.tracked.map(|id| id.to_string()),
         }
@@ -514,7 +518,7 @@ impl ScanView {
 /// Whether a scan result can be attached now: not tracked yet and the
 /// checkout is there.
 pub(crate) const fn is_attachable(c: &WorktreeCandidate) -> bool {
-    c.tracked.is_none() && !c.prunable
+    c.tracked.is_none() && !c.prunable && !c.unverified
 }
 
 /// Most newly attached worktrees / failures one result lists.
@@ -1642,5 +1646,13 @@ mod tests {
             "see\n[image image/png]\n[resource file:///a]\n\
              [attachment Shot 1.png (image, 2.0 KB) /fleet/attachments/s/shot.png]"
         );
+    }
+
+    #[test]
+    fn scan_view_unverified_not_attachable() {
+        let j = r#"[{"path":"/u","unverified":true},{"path":"/o"}]"#;
+        let v = serde_json::to_value(ScanView::new(serde_json::from_str(j).unwrap())).unwrap();
+        assert!(v["total"] == 2 && v["attachable"] == 1 && v["worktrees"][0]["unverified"] == true);
+        assert!(v["worktrees"][1].get("unverified").is_none());
     }
 }

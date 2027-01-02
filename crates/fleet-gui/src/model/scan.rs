@@ -43,7 +43,7 @@ pub struct Found {
 /// checkout is there (git says it is not "prunable").
 #[must_use]
 pub const fn attachable(candidate: &WorktreeCandidate) -> bool {
-    candidate.tracked.is_none() && !candidate.prunable
+    candidate.tracked.is_none() && !candidate.prunable && !candidate.unverified
 }
 
 impl Found {
@@ -330,6 +330,7 @@ mod tests {
             detached: false,
             locked: false,
             prunable: false,
+            unverified: false,
             is_main_checkout: false,
             tracked: None,
         }
@@ -536,6 +537,9 @@ mod tests {
             model.toggle(Path::new(path));
         }
         assert_eq!(model.found().expect("found").picked_count(), 0);
+        let mut u = candidate("/u");
+        u.unverified = true;
+        assert!(!attachable(&u));
 
         model.toggle(Path::new("/work/repo-a"));
         model.toggle(Path::new("/work/repo"));

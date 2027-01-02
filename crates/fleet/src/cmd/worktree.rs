@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use fleet_client::SubscriptionItem;
 use fleet_client::{Client, CreateWorktree, ReuseWorktree};
-use fleet_core::model::{CreationKind, WorktreeState};
+use fleet_core::model::{CreationKind, WorktreeCandidate, WorktreeState};
 use fleet_core::order::Place;
 use fleet_core::{Change, ProjectId, Slug, WorktreeId};
 use fleet_protocol::{
@@ -330,8 +330,11 @@ async fn scan(ctx: &Ctx, client: &Client, project: &str) -> Result<()> {
     if ctx.json {
         return Ok(json(&found)?);
     }
-    render::candidates(&found)?;
-    if found.iter().any(|c| c.tracked.is_none() && !c.prunable) {
+    render::candidates(&found).print(
+        "no worktrees found (is the project's local repository set? see `fleet project set-repo`)",
+    )?;
+    let ok = |c: &WorktreeCandidate| c.tracked.is_none() && !c.prunable && !c.unverified;
+    if found.iter().any(ok) {
         note("attach some with `fleet wt attach <project> <path>...`, or all of them with `--all`");
     }
     Ok(())
@@ -374,7 +377,7 @@ async fn attach(
         wanted.extend(
             found
                 .into_iter()
-                .filter(|c| c.tracked.is_none() && !c.prunable)
+                .filter(|c| c.tracked.is_none() && !c.prunable && !c.unverified)
                 .map(|c| c.path),
         );
     }
@@ -445,7 +448,7 @@ async fn attach(
         }
         if all && out.attached.is_empty() && out.already_tracked.is_empty() && out.failed.is_empty()
         {
-            line("nothing to attach: every worktree the scan found is already tracked")?;
+            line("nothing to attach: no worktree is available")?;
         }
     }
     if !out.failed.is_empty() {
