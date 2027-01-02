@@ -68,8 +68,6 @@ pub(crate) fn parts(sent: &[SentInput]) -> Vec<(InputOrigin, Option<&str>)> {
 }
 
 /// Whether a block of `sent` came from `origin`.
-// Used only by Unix-only integration test modules.
-#[cfg(unix)]
 pub(crate) fn has(sent: &[SentInput], origin: InputOrigin) -> bool {
     sent.iter()
         .flat_map(|s| s.parts.iter())
