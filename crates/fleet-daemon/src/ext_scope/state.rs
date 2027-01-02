@@ -63,6 +63,9 @@ pub(super) async fn edit(
         }
         let result = exchange(worker, caller, key, request, old.as_ref()).await;
         if matches!(&result, Err(WorkerError::Refused(reply)) if reply["error"] == "trap") {
+            if call.operation["op"] == "render" {
+                return result;
+            }
             return Err(WorkerError::StateNotSaved);
         }
         let trapped = matches!(&result, Ok((reply, _)) if reply["error"] == "trap");
