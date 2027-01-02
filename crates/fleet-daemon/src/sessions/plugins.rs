@@ -22,8 +22,8 @@
 //!   spec (Codex rebuilds the conversation under the new capability roots at
 //!   that point; ACP loads the session again with the new plugin metadata).
 //!
-//! A selection that cannot be materialized stays pending. A reload timeout or
-//! partial live publication requires a fresh harness before the next turn.
+//! A selection that cannot be materialized stays pending. A reload timeout
+//! requires a fresh harness before the next turn.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -60,6 +60,9 @@ pub(super) struct PluginState {
     pub(super) applied: AtomicU64,
     pub(super) evaluated: AtomicU64,
     managed_at_open: Vec<(compact_str::CompactString, u64)>,
+    /// The plugin MCP servers at the open. Their values can be secrets, and Codex
+    /// stores the fingerprint, so a new value is found here, in memory.
+    plugin_mcp_at_open: Vec<fleet_harness::McpServerSpec>,
     list_epoch: Mutex<u64>,
     managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
@@ -74,7 +77,7 @@ pub(super) struct PluginState {
     pub(super) loads_plugins: AtomicBool,
     /// The selection at Antigravity open; changing it requires a new harness.
     pub(super) command_selection: Option<[u8; 32]>,
-    /// Pins and links of the harness's roots.
+    /// Pins of the harness's roots.
     pub(super) lease: Arc<PluginLease>,
 }
 
@@ -272,6 +275,7 @@ impl PluginState {
             applied: AtomicU64::new(0),
             evaluated: AtomicU64::new(0),
             managed_at_open: Vec::new(),
+            plugin_mcp_at_open: Vec::new(),
             list_epoch: Mutex::new(0),
             managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
@@ -470,6 +474,7 @@ impl Env {
                 applied: AtomicU64::new(observed),
                 evaluated: AtomicU64::new(observed),
                 managed_at_open: Vec::new(),
+                plugin_mcp_at_open: Vec::new(),
                 list_epoch: Mutex::new(0),
                 managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
@@ -518,6 +523,7 @@ impl Env {
                         .loads_plugins
                         .store(!set.roots.is_empty(), Ordering::Release);
                     out.roots = set.roots;
+                    out.state.plugin_mcp_at_open.clone_from(&set.mcp_servers);
                     plugin_mcp = set.mcp_servers;
                 }
                 Err(e) => {
@@ -948,6 +954,7 @@ pub(super) async fn prepare(
         roots,
         mcp_servers: mcp,
     };
+    let new_values = set.mcp_servers != live.plugins.plugin_mcp_at_open;
     set.mcp_servers.extend(managed.specs);
     let current = live.plugins.fingerprint.lock().clone();
     let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
@@ -996,7 +1003,7 @@ pub(super) async fn prepare(
         Some(fp) => *fp == set.fingerprint,
         None => set.roots.is_empty() && set.mcp_servers.is_empty() && managed_names.is_empty(),
     };
-    if same && restart.is_none() {
+    if same && !new_values && restart.is_none() {
         discard_change(change).await;
         return if notices.is_empty() {
             Prepared::Current { generation }

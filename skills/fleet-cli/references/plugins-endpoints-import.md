@@ -176,7 +176,8 @@ or stale one.
 - Disabling a skill does not disable separately selected skills nested under it.
 - Claude can add plugin directories in place. Replacing or removing a loaded
   directory (including a skill toggle) or changing plugin MCP servers requires
-  restart and resume. A busy session keeps its old plugins and reports a notice.
+  restart and resume. A new environment or header value of such a server is a change, too.
+  A busy session keeps its old plugins and reports a notice.
 - If a live plugin reload times out, Fleet must restart the agent before sending. If it refuses the send, retry after background
   work and delegates finish, or stop and resume the session. If the session cannot
   resume, stop it and start a new one.

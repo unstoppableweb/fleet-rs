@@ -2534,6 +2534,36 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_value_of_a_plugin_mcp_server_restarts_the_agent() {
+    let rig = rig_with(Options {
+        switch: Switch::Restart,
+        ..Options::default()
+    })
+    .await;
+    let source = rig.cwd.join("plugin");
+    copy_tree(&codeword_dir("claude"), &source);
+    let (catalog, sessions) = (&rig.kernel.deps.plugins, &rig.kernel.sessions);
+    catalog.add(path_source(&source)).await.unwrap();
+    let id = rig.create(Some(vec![CODEWORD]), &[]).await.id;
+    rig.turn(id).await;
+    // A new command, then only a new value, then a change outside of the servers.
+    for (value, note, opens) in [("one", 0, 2), ("two", 0, 3), ("two", 1, 3)] {
+        let server = serde_json::json!({ "command": "run", "env": { "KEY": value } });
+        let file = serde_json::json!({ "mcpServers": { "s": server }, "note": note });
+        std::fs::write(source.join(".mcp.json"), file.to_string()).unwrap();
+        let hit = catalog.update(CODEWORD).await.unwrap().1.affected_sessions;
+        sessions.plugins_catalog_changed(hit).await;
+        rig.turn(id).await;
+        let opened = rig.log.opens();
+        let McpTransport::Stdio { env, .. } = &opened.last().unwrap().mcp[0].transport else {
+            panic!("stdio expected");
+        };
+        assert_eq!(env[0].1, value, "the agent has the new value");
+        assert_eq!(opened.len(), opens, "opens after {value} {note}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conditional_send_restarts_an_idle_session_with_a_pending_plugin_update() {
     use fleet_protocol::SessionStateKind;
     use fleet_protocol::request::SendOptions;
@@ -2695,6 +2725,8 @@ async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_root()
     let applies = rig.log.applies();
     assert_eq!(applies.len(), 1);
     assert_eq!(applies[0].set.roots.len(), 1);
+    let root = &applies[0].set.roots[0];
+    assert!(root.starts_with(rig.home.join("plugins/roots")) && !root.is_symlink());
     assert_eq!(names(&rig.log.turns()[0].view), ALL);
 }
 
@@ -3202,6 +3234,7 @@ async fn invalid_selections_are_refused_without_touching_the_session() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
     let info = rig.info(session.id).await;
+    assert_eq!(info.selection, sel(&[CODEWORD], &[]));
     assert_eq!(info.generation, 0);
     assert!(!info.pending);
     // A no-op patch does not move the generation either.

@@ -13437,6 +13437,10 @@ harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). If the harness declines the switch and cannot
 restart safely, it keeps its known old plugins and emits `plugins_deferred`.
+The fingerprint holds no environment or header values and no URL query of a
+plugin MCP server, because Codex stores it in `NativeRef.extra`. So Fleet also
+compares these servers with the ones at the open, in memory only. A new value
+restarts the agent as a new command does, and Codex resumes the same thread.
 The lease pins the new roots first and releases the old ones after acceptance.
 If the plugins cannot be prepared on open or resume, Fleet emits
 `plugins_failed` and starts without plugins, with the selection still pending.
