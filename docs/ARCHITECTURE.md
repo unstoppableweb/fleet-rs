@@ -1369,9 +1369,14 @@ daemon restart without a persisted counter or deleted-child records.
   - *Handoff* (`update_session_settings` with `handoff`) moves
     a session to **another harness in place**: same id, worktree, transcript,
     delegates and permission mode. A queued handoff
-    (`Session.handoff.pending`) is applied by the next **unconditional** turn
-    of a person or an agent (`sessions::handoff::may_hand_off`); a
-    conditional or scheduled send, a usage-limit retry, a restart
+    (`Session.handoff.pending`) is applied by the next turn
+    of a person or an agent (`sessions::handoff::may_hand_off`), also one with
+    `if_state`: the condition is checked before the park, and `idle` stays true
+    across the send's own park. A conditional send applies the change when
+    nothing stands in its way; otherwise (background work that no force names,
+    or the launch rule of the new harness) it runs on the present harness and
+    the change waits, while a plain send is refused. A scheduled message, a report, a message
+    from a phone or Slack, a usage-limit retry, a restart
     continuation and a compaction run on the current harness and leave it
     pending. A Codex capacity retry uses the current harness and leaves a queued handoff pending.
     The actor answers `Reopen` (nothing sent); the send path parks
@@ -4124,7 +4129,7 @@ that harness is gone or at its usage limit and costs no model call.
   unsupported steering still has `steer_mid_turn` and CLI exit 5.
   MCP steer-and-wait snapshots blocking approvals on the returned turn before
   waiting for new events, so an existing approval returns promptly.
-  For a settings or plugin restart, a conditional send parks and resumes the
+  For a settings or plugin restart or a handoff, a conditional send parks and resumes the
   session and keeps the `idle` match only across its own park.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,

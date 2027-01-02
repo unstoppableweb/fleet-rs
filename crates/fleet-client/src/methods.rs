@@ -2086,7 +2086,7 @@ impl Client {
 
     /// Queues or cancels a harness handoff (`update_session_settings` with
     /// `handoff`): with `queue`, `model` and `reasoning_effort` are the new
-    /// harness's, and the next unconditional turn applies it. Refused locally
+    /// harness's, and the next turn of a person or an agent applies it. Refused locally
     /// with [`ClientError::Unsupported`] when the daemon does not list
     /// `session.handoff` (an older daemon would apply the model to the
     /// current harness).

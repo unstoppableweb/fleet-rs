@@ -887,9 +887,12 @@ fleet denies the exit and asks for a final answer instead (`plan_exit_denied`).
 ### Harness handoff
 
 `fleet_session_set {session, harness: "claude" | "codex" | "acp", agent?, model?, effort?,
-force?, stop_tasks?}` queues a handoff: the session's **next message** (a person's or an agent's; not a
-conditional or scheduled send) parks the current agent, opens the new harness and sends
-it selected recent history from fleet's record in front of the message. The session keeps
+force?, stop_tasks?}` queues a handoff: the session's **next message** (a person's or an agent's, also with
+`if_state`; not a scheduled message, a report, or a message from a phone or Slack) parks the current agent, opens the new harness and sends
+it selected recent history from fleet's record in front of the message. A conditional
+message (`if_state`) applies the change when nothing stands in its way; otherwise it runs on
+the present agent and the change waits (background work that no force names, or the
+Antigravity launch rule). A plain message is refused then. The session keeps
 its id, worktree, transcript and permission mode (the authorized one, never a higher one).
 The new harness starts a new conversation, or resumes the one it had when the session
 left it and gets only the turns since then. `model`/`effort` are the new harness's;

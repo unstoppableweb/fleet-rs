@@ -2556,7 +2556,7 @@ impl FleetMcp {
                         "next".into(),
                         match &pending {
                             Some(p) => format!(
-                                "handoff queued: the next unconditional message (not one with if_state, nor a scheduled send) parks this agent and hands the session to {} with selected recent history",
+                                "handoff queued: the next message (not a scheduled message, a report, or a message from a phone or Slack) parks this agent and hands the session to {} with selected recent history. A conditional message applies the change when nothing stands in its way; otherwise it runs on the present agent and the change waits",
                                 fleet_core::handoff::harness_name(&p.harness)
                             ),
                             None => "no handoff pending; the session stays on its harness".into(),

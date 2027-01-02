@@ -3023,7 +3023,8 @@ impl Actor {
                     .as_ref()
                     .and_then(|h| h.pending.as_ref())
                     .map(|p| p.id);
-                if current != Some(pending) {
+                // A turn that started since the check: the send looks again.
+                if current != Some(pending) || self.is_busy() {
                     let _ = reply.send(Err(CallError::Busy(
                         ServiceError::conflict("the pending handoff changed").not_sent(),
                     )));
@@ -3564,7 +3565,6 @@ impl Actor {
     ) -> Result<StartTurnOutcome, CallError> {
         let hands_off = super::handoff::may_hand_off(
             &provenance,
-            options.is_some_and(|o| o.if_state.is_some()),
             restart_continuation.is_some() || usage_stop.is_some() || held_first,
             scheduled,
         );
@@ -3658,9 +3658,12 @@ impl Actor {
         // open that follows applies it (nothing is sent here).
         let capacity_retry =
             matches!(&additions.dispatch_fence, Some(fence) if fence.capacity.is_some());
+        // A conditional send that cannot hand off now runs on this harness.
         let handoff_pending = hands_off
             && !capacity_retry
             && !steering
+            && (options.is_none_or(|o| o.if_state.is_none())
+                || self.handoff_reopen(false, Some(origin)).is_ok())
             && self
                 .live
                 .row
@@ -3788,6 +3791,7 @@ impl Actor {
                 additions.delivery = Some(super::hooks::PendingTurnClaim::new(claim, cancel));
             }
             self.install_check = hands_off
+                && options.is_none_or(|o| o.if_state.is_none())
                 && !handoff_pending
                 && !continuation
                 && matches!(provenance, Provenance::Human);

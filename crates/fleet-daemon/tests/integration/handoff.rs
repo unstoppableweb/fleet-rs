@@ -1,8 +1,8 @@
-//! Harness handoff contracts: the next unconditional
-//! turn applies a queued handoff; a target that does not open keeps the old
+//! Harness handoff contracts: the next turn of a person or an agent
+//! applies a queued handoff; a target that does not open keeps the old
 //! harness (Q3 A); background work is refused without force and reported
 //! with it (Q8 B); a handoff never raises authority (#182); a return resumes
-//! the earlier conversation (Q7 B); cancel and conditional sends leave it.
+//! the earlier conversation (Q7 B); a cancel and a scheduled send leave it.
 //!
 //! Two drivers: the fake harness as itself, and a second fake that reports
 //! the Claude kind. Both record every open and every turn input.
@@ -3804,10 +3804,10 @@ async fn history_limit_keeps_the_return_thread() {
     assert_eq!(direct.message, "limit");
 }
 
-/// D4, D10: a cancel (or picking the current harness) drops the record, and a
-/// conditional send runs on the current harness and leaves it pending.
+/// A cancel (or picking the current harness) drops the record, and a
+/// scheduled send runs on the current harness and leaves it pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancel_and_conditional_sends_leave_the_harness() {
+async fn cancel_and_scheduled_sends_leave_the_harness() {
     let rig = rig().await;
     let s = rig.create().await;
     rig.turn(s.id, "warm up").await.unwrap();
@@ -3840,24 +3840,9 @@ async fn cancel_and_conditional_sends_leave_the_harness() {
     );
 
     rig.queue(s.id, CLAUDE, None, false).await.unwrap();
-    let options = fleet_protocol::request::SendOptions {
-        if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
-        ..fleet_protocol::request::SendOptions::default()
-    };
-    let turn = rig
-        .kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            s.id,
-            TurnInput::text("conditional"),
-            options,
-            None,
-        )
-        .await
-        .unwrap();
+    let turn = stays(&rig, s.id, "scheduled").await;
     let row = rig
-        .wait(s.id, "the conditional turn ends", |r| {
+        .wait(s.id, "the scheduled turn ends", |r| {
             r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
         })
         .await;
@@ -3867,6 +3852,35 @@ async fn cancel_and_conditional_sends_leave_the_harness() {
         "still pending"
     );
     assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+/// `if_state: idle` applies the handoff, and the park of this send keeps `idle` true. While
+/// background work stands in the way, the send runs on the old agent and the handoff waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_send_applies_the_handoff_or_stays() {
+    let rig = rig().await;
+    for (work, agent) in [(false, CLAUDE), (true, FAKE)] {
+        let s = rig.create().await;
+        rig.turn(s.id, "warm up").await.unwrap();
+        rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+        if work {
+            start_work(&rig, s.id, 1).await;
+        }
+        let inputs = rig.log.inputs.lock().len();
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("notice"));
+        let options = fleet_core::model::SendOptions {
+            if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
+            steer: false,
+        };
+        let sessions = &rig.kernel.sessions;
+        let sent = sessions.send_turn_with_options(&ctx, s.id, input, options, None);
+        let turn = sent.await.expect("idle was true");
+        let ended = |r: &Session| r.last_turn.as_ref().is_some_and(|l| l.turn == turn);
+        let row = rig.wait(s.id, "the turn ends", ended).await;
+        let waits = row.handoff.is_some_and(|h| h.pending.is_some());
+        assert_eq!((row.harness, waits), (agent, work), "work: {work}");
+        assert_eq!(rig.log.inputs.lock().len(), inputs + 1, "one input");
+    }
 }
 
 /// D6: the handoff stands once the new harness is open; a first turn it
@@ -5006,22 +5020,8 @@ async fn work_that_starts_before_the_park_still_needs_force() {
             .await
     });
     tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
-    // A conditional send runs on the current harness and starts work.
-    let started = rig
-        .kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            s.id,
-            TurnInput::text("!background shell npm run dev"),
-            fleet_core::model::SendOptions {
-                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
-                steer: false,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    // A scheduled send runs on the current harness and starts work.
+    let started = stays(&rig, s.id, "!background shell npm run dev").await;
     rig.wait(s.id, "the work runs", |r| {
         !r.background.is_empty() && r.last_turn.as_ref().is_some_and(|l| l.turn == started)
     })
@@ -5280,22 +5280,8 @@ async fn force_covers_only_the_tasks_shown_at_consent() {
     rig.turn(s.id, "warm up").await.unwrap();
     rig.queue(s.id, CLAUDE, None, true).await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    // A conditional send stays on this harness and starts work.
-    let started = rig
-        .kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            s.id,
-            TurnInput::text("!background shell npm run dev"),
-            fleet_core::model::SendOptions {
-                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
-                steer: false,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    // A scheduled send stays on this harness and starts work.
+    let started = stays(&rig, s.id, "!background shell npm run dev").await;
     rig.wait(s.id, "the work runs", |r| {
         !r.background.is_empty() && r.last_turn.as_ref().is_some_and(|l| l.turn == started)
     })
@@ -5403,24 +5389,7 @@ async fn a_queued_handoff_does_not_hide_the_debt_from_a_turn_that_stays() {
     })
     .await;
     rig.queue(s.id, CLAUDE, None, false).await.unwrap();
-    let turn = rig
-        .kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            s.id,
-            TurnInput::text("still here"),
-            fleet_core::model::SendOptions {
-                if_state: Some(vec![
-                    fleet_core::model::SessionStateKind::Idle,
-                    fleet_core::model::SessionStateKind::Parked,
-                ]),
-                steer: false,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let turn = stays(&rig, s.id, "still here").await;
     rig.wait(s.id, "the turn ends", |r| {
         r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
     })
@@ -5689,51 +5658,23 @@ async fn running_tokens(rig: &Rig, id: SessionId) -> Vec<fleet_core::ItemId> {
         .collect()
 }
 
-/// Starts background work on the current harness with a conditional send
+/// Starts background work on the current harness with a scheduled send
 /// (it stays) and waits until the session lists `n` tasks.
 async fn start_work(rig: &Rig, id: SessionId, n: usize) {
-    let turn = rig
-        .kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            id,
-            TurnInput::text(format!("!background shell job-{n}")),
-            fleet_core::model::SendOptions {
-                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
-                steer: false,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let turn = stays(rig, id, &format!("!background shell job-{n}")).await;
     rig.wait(id, "the work runs", |r| {
         r.background.len() == n && r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
     })
     .await;
 }
 
-/// Starts `n` more background tasks in one conditional turn, and waits
+/// Starts `n` more background tasks in one scheduled turn, and waits
 /// until that turn has ended (its report has landed).
 async fn start_many(rig: &Rig, id: SessionId, n: usize) {
     let text: Vec<String> = (1..=n)
         .map(|k| format!("!background shell many-{k}"))
         .collect();
-    let turn = rig
-        .kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            id,
-            TurnInput::text(text.join("\n")),
-            fleet_core::model::SendOptions {
-                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
-                steer: false,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let turn = stays(rig, id, &text.join("\n")).await;
     rig.wait(id, "the turn ends", |r| {
         r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
     })
@@ -7639,14 +7580,22 @@ async fn run3_cold_handoff_staged_upload_hiding_matches_apply_and_read_errors() 
         let s = &rig.kernel.sessions;
         s.send_turn_with_options(&ctx, id, inp, opts, None)
     };
-    let e1 = send(SendOptions::default()).await.unwrap_err();
-    let msg1 = "an attachment could not be read; check its file and retry";
-    assert!(e1.not_sent && e1.code == ErrorCode::InvalidRequest && e1.message == msg1);
     let cond = SendOptions {
         if_state: Some(vec![SessionStateKind::Parked]),
         steer: false,
     };
-    let e2 = send(cond).await.unwrap_err();
+    let msg1 = "an attachment could not be read; check its file and retry";
+    for opts in [SendOptions::default(), cond] {
+        let e1 = send(opts).await.unwrap_err();
+        assert!(e1.not_sent && e1.code == ErrorCode::InvalidRequest && e1.message == msg1);
+    }
+    // A scheduled send stays on the current harness.
+    let inp = TurnInput::text("send").with_attachments([AttachmentRequest::new(&miss)]);
+    let (opts, turn) = (SendOptions::default(), TurnId::new());
+    let human = fleet_core::event::Provenance::Human;
+    let s = &rig.kernel.sessions;
+    let sent = s.send_turn_scheduled(&ctx, id, inp, &opts, human, turn, None);
+    let e2 = sent.await.unwrap_err();
     let msg2 = "staged upload gone: gone.txt";
     assert!(e2.not_sent && e2.code == ErrorCode::InvalidRequest && e2.message == msg2);
     let prior = rig.get(id).await;
@@ -8737,21 +8686,16 @@ async fn a_lost_return_point_refuses_the_turn_and_keeps_the_debt() {
     );
 }
 
-async fn conditional(rig: &Rig, id: SessionId, text: &str) {
-    rig.kernel
-        .sessions
-        .send_turn_with_options(
-            &RequestCtx::internal(),
-            id,
-            TurnInput::text(text),
-            fleet_core::model::SendOptions {
-                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
-                steer: false,
-            },
-            None,
-        )
+/// A turn that leaves a pending handoff: a scheduled send.
+async fn stays(rig: &Rig, id: SessionId, text: &str) -> TurnId {
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text(text));
+    let options = fleet_core::model::SendOptions::default();
+    let human = fleet_core::event::Provenance::Human;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .send_turn_scheduled(&ctx, id, input, &options, human, TurnId::new(), None)
         .await
-        .unwrap();
+        .unwrap()
 }
 
 /// The force covers the tasks the person was shown by identity: a task
@@ -8765,13 +8709,13 @@ async fn a_reused_task_id_never_inherits_the_force() {
     start_work(&rig, s.id, 1).await;
     let shown = rig.get(s.id).await.background[0].clone();
     rig.queue(s.id, CLAUDE, None, true).await.unwrap();
-    conditional(&rig, s.id, "!background clear").await;
+    stays(&rig, s.id, "!background clear").await;
     rig.wait(s.id, "the set clears", |r| {
         r.background.is_empty() && r.state == SessionState::Idle
     })
     .await;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    conditional(&rig, s.id, "!background shell job-new").await;
+    stays(&rig, s.id, "!background shell job-new").await;
     let row = rig
         .wait(s.id, "the id comes back", |r| {
             r.background.len() == 1 && r.state == SessionState::Idle
@@ -8890,12 +8834,12 @@ async fn a_task_replaced_between_display_and_queue_is_not_covered() {
         .filter_map(|t| t.token)
         .collect();
     assert_eq!(shown.len(), 1, "the daemon issued a token");
-    conditional(&rig, s.id, "!background clear").await;
+    stays(&rig, s.id, "!background clear").await;
     rig.wait(s.id, "the set clears", |r| {
         r.background.is_empty() && r.state == SessionState::Idle
     })
     .await;
-    conditional(&rig, s.id, "!background shell job-new").await;
+    stays(&rig, s.id, "!background shell job-new").await;
     let row = rig
         .wait(s.id, "the id comes back", |r| {
             r.background.len() == 1 && r.state == SessionState::Idle
@@ -8972,7 +8916,7 @@ async fn a_task_recreated_in_one_update_never_inherits_the_force() {
     start_work(&rig, s.id, 1).await;
     let shown = rig.get(s.id).await.background[0].clone();
     rig.queue(s.id, CLAUDE, None, true).await.unwrap();
-    conditional(&rig, s.id, "!background clear\n!background shell job-new").await;
+    stays(&rig, s.id, "!background clear\n!background shell job-new").await;
     let row = rig
         .wait(s.id, "the replacement runs", |r| {
             r.background.len() == 1
@@ -8999,7 +8943,7 @@ async fn a_task_without_a_run_never_carries_the_force() {
     let rig = rig().await;
     let s = rig.create().await;
     rig.turn(s.id, "warm up").await.unwrap();
-    conditional(&rig, s.id, "!background-norun shell job-1").await;
+    stays(&rig, s.id, "!background-norun shell job-1").await;
     let shown = rig
         .wait(s.id, "the work runs", |r| {
             r.background.len() == 1 && r.state == SessionState::Idle
@@ -9009,7 +8953,7 @@ async fn a_task_without_a_run_never_carries_the_force() {
         .clone();
     assert_eq!(shown.run, None);
     rig.queue(s.id, CLAUDE, None, true).await.unwrap();
-    conditional(
+    stays(
         &rig,
         s.id,
         "!background clear\n!background-norun shell job-1",

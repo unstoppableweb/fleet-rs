@@ -2074,9 +2074,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   Requires `fleetd` feature `session.endpoint`; if it is missing, ask the person to upgrade Fleet.
 - `fleet session set <ses> --harness claude|codex|acp [--agent NAME] [--model M]
   [--effort E] [--force --stop <token>…]` queues a **harness handoff**: the session keeps its id,
-  worktree and transcript, and its **next message** (yours or an agent's; not a
-  conditional or scheduled send) parks the current agent, opens the new harness and
-  sends it selected recent history from fleet's record in front of the message. The
+  worktree and transcript, and its **next message** (yours or an agent's, also with
+  `--if-state`; not a scheduled message, a report, or a message from a phone or Slack) parks the current agent, opens the new harness and
+  sends it selected recent history from fleet's record in front of the message. A
+  conditional message (`--if-state`) applies the change when nothing stands in its way;
+  otherwise it runs on the present agent and the change waits (background work that no
+  force names, or the Antigravity launch rule). A plain message is refused then. The
   new harness starts a new conversation, or resumes the one it had when the session
   left it (only the turns since then are sent). `--model`/`--effort` are the new
   harness's; `--agent` names an ACP agent (`antigravity`). It opens with the session's

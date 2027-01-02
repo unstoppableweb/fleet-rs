@@ -2315,7 +2315,7 @@ const fn is_yes(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HandoffChange {
-    /// Hand the session to `harness` with its next unconditional turn,
+    /// Hand the session to `harness` with its next turn of a person or an agent,
     /// replacing any pending handoff. Picking the current harness cancels.
     Queue {
         /// The harness to hand off to.

@@ -2,7 +2,7 @@
 //! handoff").
 //!
 //! A handoff is queued on the row (`Session.handoff.pending`) and applied by
-//! the next unconditional turn of a person or an agent: a live session parks
+//! the next turn of a person or an agent: a live session parks
 //! its old harness, and the cold open then opens the new
 //! harness with the handoff context in front of the turn. The durable row
 //! names the old harness until the new one is open; a failure before that
@@ -484,21 +484,21 @@ pub fn may_force(caller: &crate::ctx::Caller, _session: SessionId) -> bool {
     matches!(caller, crate::ctx::Caller::Person)
 }
 
-/// Whether a turn applies a pending handoff: an unconditional turn of a
-/// person or an agent. A conditional send, a scheduled send, a usage-limit
-/// retry, a restart continuation (held reports first) and a delegate's
-/// report run on the current harness and leave the handoff pending.
+/// Whether a turn applies a pending handoff: a turn of a person or an agent,
+/// also with `if_state` (checked before the park). A scheduled send, a
+/// delegate's report, a message from a phone or Slack, a usage-limit retry
+/// and a restart continuation (held reports first) run on the current
+/// harness and leave the handoff pending. A conditional send stays there too
+/// while background work or the launch rule of the new harness stops the handoff.
 pub(super) fn may_hand_off(
     provenance: &fleet_core::event::Provenance,
-    conditional: bool,
     restart_or_retry: bool,
     scheduled: bool,
 ) -> bool {
     matches!(
         provenance,
         fleet_core::event::Provenance::Human | fleet_core::event::Provenance::Agent { .. }
-    ) && !conditional
-        && !restart_or_retry
+    ) && !restart_or_retry
         && !scheduled
 }
 

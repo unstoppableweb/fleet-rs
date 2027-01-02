@@ -1225,7 +1225,7 @@ fn tokens(tasks: &[fleet_core::background::BackgroundTask]) -> Vec<Option<fleet_
 /// The warning's words: what stops, as counts and a start time only.
 fn handoff_warning(target: &str, background: &[fleet_core::background::BackgroundTask]) -> String {
     format!(
-        "This stops the background work ({}) and hands the session to {target} with your next message.",
+        "This stops the background work ({}) and hands the session to {target} with the next message from you or an agent.",
         crate::format::background_summary(background)
     )
 }

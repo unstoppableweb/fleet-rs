@@ -512,7 +512,6 @@ impl Env {
             let may_apply = !matches!(&plan.dispatch_fence, Some(f) if f.capacity.is_some())
                 && super::handoff::may_hand_off(
                     &provenance,
-                    options.is_some_and(|o| o.if_state.is_some()),
                     plan.held_first() || plan.usage_stop.is_some(),
                     plan.scheduled,
                 );
@@ -713,11 +712,6 @@ impl Env {
                         reopen @ (Err(CallError::Reopen) | Ok(StartTurnOutcome::Handoff(_)))
                             if restart == Some(DeliveryOutcome::Restartable) =>
                         {
-                            if matches!(reopen, Ok(StartTurnOutcome::Handoff(_)))
-                                && options.is_some_and(|o| o.if_state.is_some())
-                            {
-                                return Err(CallError::Reopen.into_service(id).not_sent());
-                            }
                             self.check_harness_launch(&live.row.lock().harness, request.origin)?;
                             // A turn that applies a pending harness handoff
                             // parks the old harness also with background work
@@ -741,9 +735,14 @@ impl Env {
                                     })
                                     .await
                                 {
+                                    Ok(()) => {
+                                        // `if_state: idle` stays true across this park.
+                                        restart_park = Some(live.generation.clone());
+                                        Ok(())
+                                    }
                                     // Gone: ended meanwhile; the retry
                                     // re-resolves the slot.
-                                    Ok(()) | Err(CallError::Gone) => Ok(()),
+                                    Err(CallError::Gone) => Ok(()),
                                     Err(CallError::Reopen) => {
                                         plan.handoff_deferred = true;
                                         Ok(())
@@ -1001,10 +1000,12 @@ impl Env {
             && !matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some())
             && super::handoff::may_hand_off(
                 &provenance,
-                options.is_some_and(|o| o.if_state.is_some()),
                 plan.held_first() || plan.usage_stop.is_some(),
                 plan.scheduled,
             );
+        // As in `Actor::send_turn`: a conditional send never waits for a launch it may not make.
+        plan.hand_off &= options.is_none_or(|o| o.if_state.is_none())
+            || pending.is_some_and(|p| self.check_harness_launch(&p.harness, origin).is_ok());
         let returning = session
             .handoff
             .as_ref()

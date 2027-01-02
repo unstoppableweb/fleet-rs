@@ -2264,10 +2264,13 @@ pub(crate) enum SessionCommand {
     /// used alone on a settled, resumable session; it parks a live idle agent
     /// and the next message resumes the same conversation with the chosen auth.
     /// Start a new Antigravity session to change between native and Gemini auth.
-    /// `--harness` queues a harness handoff instead: the next message that
-    /// is not conditional or scheduled parks this agent, opens the new harness (a new conversation, or the one it
+    /// `--harness` queues a harness handoff instead: the next message (not a
+    /// scheduled message, a report, or a message from a phone or Slack) parks
+    /// this agent, opens the new harness (a new conversation, or the one it
     /// had when the session left it) and sends it selected recent history in
-    /// front of the message. `--model` and `--effort` given with it are the
+    /// front of the message. A conditional message (`--if-state`) applies the
+    /// change when nothing stands in its way; otherwise it runs on the present
+    /// agent and the change waits. `--model` and `--effort` given with it are the
     /// new harness's. Background work refuses it unless `--force` with a
     /// `--stop <token>` for each running task, which stops that work and
     /// lists it. `--cancel-handoff` drops a pending handoff.
@@ -2295,9 +2298,9 @@ pub(crate) enum SessionCommand {
         /// Use alone.
         #[arg(long, conflicts_with_all = ["endpoint", "model", "effort", "speed", "mode"])]
         no_endpoint: bool,
-        /// Hand the session to another harness with its next message that is
-        /// not conditional or scheduled (`--model`/`--effort` are for that
-        /// harness). Picking the current
+        /// Hand the session to another harness with its next message, but not
+        /// with a scheduled message, a report, or a message from a phone or
+        /// Slack (`--model`/`--effort` are for that harness). Picking the current
         /// harness cancels a pending handoff.
         #[arg(long, value_enum, conflicts_with_all = ["endpoint", "no_endpoint", "speed", "mode", "cancel_handoff", "reaffirm_model_choice"])]
         harness: Option<HarnessArg>,

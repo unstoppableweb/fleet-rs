@@ -1238,7 +1238,7 @@ async fn set(
     }
     if settings_changed {
         line(&format!(
-            "session {id}: model {}, effort {} (applies before the next turn)",
+            "session {id}: model {}, effort {} (applies before the next turn; if the agent must restart and has background work or helpers, it waits and the chat says so)",
             updated.model.as_deref().unwrap_or("default"),
             updated.reasoning_effort.as_deref().unwrap_or("default"),
         ))?;
@@ -1893,7 +1893,7 @@ pub(crate) fn harness_name(harness: &HarnessRef) -> String {
 }
 
 /// The turn that applies a pending handoff (`sessions::handoff::may_hand_off`).
-const APPLIES: &str = "the next message that is not conditional or scheduled";
+const APPLIES: &str = "the next message (not a scheduled message, a report, or a message from a phone or Slack). A conditional message applies the change when nothing stands in its way; otherwise it runs on the present agent and the change waits";
 
 /// The `pending handoff:` line of `session show`. The agent and model come
 /// from a request: never raw to a terminal.

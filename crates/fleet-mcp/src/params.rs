@@ -682,9 +682,11 @@ pub(crate) struct SessionSetArgs {
     /// once, even mid-turn; `full_access` on a session not created in it
     /// restarts the agent before its next turn.
     pub permission_mode: Option<PermissionArg>,
-    /// Hand the session to another harness with its next unconditional
-    /// message (a harness handoff; a send with `if_state` or a scheduled send
-    /// stays on the current harness): `model` and `effort` are then the new harness's. Picking the
+    /// Hand the session to another harness with its next message (a harness
+    /// handoff; a scheduled message, a report, or a message from a phone or Slack
+    /// stays on the current harness). A message with `if_state` applies the change when
+    /// nothing stands in its way; otherwise it runs on the present agent and the change
+    /// waits. `model` and `effort` are then the new harness's. Picking the
     /// session's current harness cancels a pending handoff. Not with
     /// `speed` or `permission_mode`.
     pub harness: Option<HarnessArg>,
