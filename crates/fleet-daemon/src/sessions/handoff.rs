@@ -489,7 +489,8 @@ pub fn may_force(caller: &crate::ctx::Caller, _session: SessionId) -> bool {
 /// delegate's report, a message from a phone or Slack, a usage-limit retry
 /// and a restart continuation (held reports first) run on the current
 /// harness and leave the handoff pending. A conditional send stays there too
-/// while background work or the launch rule of the new harness stops the handoff.
+/// while background work or the launch rule of either harness stops the handoff
+/// (a parked session asks only for the new one).
 pub(super) fn may_hand_off(
     provenance: &fleet_core::event::Provenance,
     restart_or_retry: bool,

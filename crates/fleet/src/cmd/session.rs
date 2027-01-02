@@ -1238,7 +1238,7 @@ async fn set(
     }
     if settings_changed {
         line(&format!(
-            "session {id}: model {}, effort {} (applies before the next turn; if the agent must restart and has background work or helpers, it waits and the chat says so)",
+            "session {id}: model {}, effort {} (applies before the next turn)",
             updated.model.as_deref().unwrap_or("default"),
             updated.reasoning_effort.as_deref().unwrap_or("default"),
         ))?;

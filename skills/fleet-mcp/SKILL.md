@@ -892,7 +892,7 @@ force?, stop_tasks?}` queues a handoff: the session's **next message** (a person
 it selected recent history from fleet's record in front of the message. A conditional
 message (`if_state`) applies the change when nothing stands in its way; otherwise it runs on
 the present agent and the change waits (background work that no force names, or the
-Antigravity launch rule). A plain message is refused then. The session keeps
+Antigravity launch rule for either agent). A plain message is refused then. The session keeps
 its id, worktree, transcript and permission mode (the authorized one, never a higher one).
 The new harness starts a new conversation, or resumes the one it had when the session
 left it and gets only the turns since then. `model`/`effort` are the new harness's;
@@ -1193,7 +1193,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; both work after the person upgrades Fleet.
-When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
+When a pending plugin, model, or effort change requires a restart, or a handoff applies, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 If a plugin reload times out, Fleet refuses the send
 unless it can restart first. Retry after background work and delegates finish, or
 stop and resume the session. If it cannot resume, stop it and start a new session.

@@ -3883,6 +3883,41 @@ async fn a_conditional_send_applies_the_handoff_or_stays() {
     }
 }
 
+/// A turn that starts between the check and the park wins: the send looks at the state again.
+/// Codex has no history checkpoint, which would also stop the park.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_starts_before_the_park_refuses_a_conditional_send() {
+    use fleet_core::model::{SendOptions, SessionStateKind};
+    let rig = rig().await;
+    let (ctx, sessions) = (RequestCtx::internal(), &rig.kernel.sessions);
+    let mut req = create_req(rig.cwd.path());
+    req.harness = CODEX;
+    let id = sessions.create(&ctx, req).await.unwrap().id;
+    rig.turn(id, "warm up").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let (reached, release) = sessions.handoff_park_pause().arm(id);
+    let options = SendOptions {
+        if_state: Some(vec![SessionStateKind::Idle]),
+        steer: false,
+    };
+    let late = sessions.send_turn_with_options(&ctx, id, TurnInput::text("late"), options, None);
+    let (late, state) = tokio::join!(late, async {
+        tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+        let turn = stays(&rig, id, "!wait").await;
+        let state = SessionState::Running { turn };
+        rig.wait(id, "the turn runs", |r| r.state == state).await;
+        release.send(()).unwrap();
+        state
+    });
+    let error = late.expect_err("a turn runs");
+    assert_eq!(
+        error.actual_state,
+        Some(SessionStateKind::Running),
+        "{error:?}"
+    );
+    assert!(error.not_sent && rig.get(id).await.state == state);
+}
+
 /// D6: the handoff stands once the new harness is open; a first turn it
 /// definitely refuses keeps the context owed (`handoff.due`), and the next
 /// turn carries it again.

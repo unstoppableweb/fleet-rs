@@ -1374,8 +1374,9 @@ daemon restart without a persisted counter or deleted-child records.
     `if_state`: the condition is checked before the park, and `idle` stays true
     across the send's own park. A conditional send applies the change when
     nothing stands in its way; otherwise (background work that no force names,
-    or the launch rule of the new harness) it runs on the present harness and
-    the change waits, while a plain send is refused. A scheduled message, a report, a message
+    or the launch rule of either harness; for a parked session only of the new
+    one) it runs on the present harness and the change waits, while a plain
+    send is refused. A scheduled message, a report, a message
     from a phone or Slack, a usage-limit retry, a restart
     continuation and a compaction run on the current harness and leave it
     pending. A Codex capacity retry uses the current harness and leaves a queued handoff pending.
@@ -4112,7 +4113,7 @@ that harness is gone or at its usage limit and costs no model call.
   the live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
-  If a send parks an idle session to apply new plugins or settings, its cold
+  If a send parks an idle session to apply new plugins, settings or a handoff, its cold
   retry checks the original idle state while that park is still current.
   A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
