@@ -448,7 +448,7 @@ async fn attach(
         }
         if all && out.attached.is_empty() && out.already_tracked.is_empty() && out.failed.is_empty()
         {
-            line("nothing to attach: every worktree the scan found is already tracked")?;
+            line("nothing to attach: no worktree is available")?;
         }
     }
     if !out.failed.is_empty() {

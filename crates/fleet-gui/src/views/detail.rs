@@ -666,7 +666,7 @@ fn existing_section(
                 } else if attachable_count == 0 {
                     section.fact(Fact::new(
                         "Nothing to attach",
-                        "Every worktree found is already attached or missing",
+                        "No worktrees are available to attach.",
                     ))
                 } else {
                     let picked = found.picked_count();
