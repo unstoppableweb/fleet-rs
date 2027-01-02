@@ -1,9 +1,9 @@
 //! A session's *link farm*: stable plugin paths that can be re-pointed.
 //!
-//! Published roots are immutable, so a path to one never changes content. A
-//! harness that can re-read plugin directories while it runs (Claude Code:
-//! `reload_plugins` re-scans every `--plugin-dir`; verified live against
-//! 2.1.316) is therefore launched with paths *inside the farm* instead:
+//! Published roots are immutable, so a path to one never changes content. Only
+//! the test agent is launched with paths *inside the farm* instead. Claude
+//! Code gets the roots: its chat keeps these paths, and a farm ends with its
+//! process.
 //!
 //! ```text
 //! <store>/live/<owner-digest>/<plugin-name>  ->  ../../roots/<sha256>

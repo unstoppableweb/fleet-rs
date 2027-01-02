@@ -23,9 +23,9 @@
 //!
 //! A [`PluginLease`] ties the result to the harness's lifetime: it pins the
 //! roots in use (unpinned when the selection changes or the harness is gone)
-//! and, for harnesses that re-read plugin directories while they run, owns the
-//! session's [`LinkFarm`]. Links are published only at open or after the
-//! harness accepts a change. Claude restarts to replace a loaded directory.
+//! and, for the test agent, owns the session's [`LinkFarm`]. Links are
+//! published only at open or after the harness accepts a change. Claude gets
+//! the immutable roots and restarts to replace a loaded directory.
 
 mod builtin;
 
@@ -130,8 +130,8 @@ pub(crate) struct Target {
     /// The layout its roots must be in (`Agy` also accepts Claude roots).
     pub(crate) layout: Layout,
     /// Whether the harness launches with stable links instead of immutable
-    /// root paths. Claude uses immutable paths for live additions and must
-    /// restart to replace or remove a loaded directory.
+    /// root paths. Only the test agent does. Claude writes the path of a skill
+    /// into its chat, so that path must outlive the process.
     pub(crate) links: bool,
 }
 
@@ -143,11 +143,11 @@ impl Target {
                 layout: Layout::Codex,
                 links: false,
             },
-            HarnessKind::Claude | HarnessKind::Fake => Self {
+            HarnessKind::Fake => Self {
                 layout: Layout::Claude,
                 links: !cfg!(windows),
             },
-            HarnessKind::Acp => Self {
+            HarnessKind::Claude | HarnessKind::Acp => Self {
                 layout: Layout::Claude,
                 links: false,
             },
@@ -2408,9 +2408,9 @@ fn link_path(
     Ok(farm.path_of(name))
 }
 
-/// One harness's claim on plugin roots: the roots it pins and, for harnesses
-/// that re-read plugin directories, its link farm. Pins are released and the
-/// links removed when the lease is dropped (the harness is gone).
+/// One harness's claim on plugin roots: the roots it pins and, for the test
+/// agent, its link farm. Pins are released and the links removed when the
+/// lease is dropped (the harness is gone).
 pub(crate) struct PluginLease {
     #[cfg(test)]
     pub(crate) released: CancellationToken,
