@@ -139,13 +139,6 @@ pub(super) async fn link_name(mirror: &Path, row: &Worktree) -> Option<(PathBuf,
     same.then(|| (row.path.clone(), name.into()))
 }
 
-#[cfg(windows)]
-pub(super) async fn local_commons(commons: Vec<PathBuf>) -> Vec<PathBuf> {
-    let keep = |c: &PathBuf| crate::projects::canonicalize_local_sync(c, true).is_ok();
-    let f = move || commons.into_iter().filter(keep).collect();
-    tokio::task::spawn_blocking(f).await.unwrap_or_default()
-}
-
 pub(super) async fn boot(inner: Arc<Inner>) {
     let started = std::time::Instant::now();
     let load = || {
@@ -397,8 +390,8 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                     }
                     vanished.insert(id);
                 }
-                if let Some(e) = st.get_mut(id) {
-                    e.refused = current.get(&id).is_some_and(|fp| fp.refused);
+                if attached && let Some(e) = st.get_mut(id) {
+                    e.refused = current.get(&id).is_some_and(|fp| fp.non_local);
                 }
             }
         }
@@ -479,10 +472,13 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .filter(|l| inner.state.read().has_live_owned(l.project.id))
         .map(|l| WatchTarget::Project(l.project.clone()))
         .collect();
-    let s = &inner.state;
-    let commons: Vec<_> = s.read().attached_commons().map(PathBuf::from).collect();
+    let commons = Vec::from_iter(inner.state.read().attached_commons().map(PathBuf::from));
     #[cfg(windows)]
-    let commons = local_commons(commons).await;
+    let commons: Vec<_> = {
+        let keep = |c: &PathBuf| crate::projects::canonicalize_local_sync(c, true).is_ok();
+        let f = move || commons.into_iter().filter(keep).collect();
+        tokio::task::spawn_blocking(f).await.unwrap_or_default()
+    };
     targets.extend(commons.iter().cloned().map(WatchTarget::Repo));
     inner.ensure_watchers(targets, WatchUrgency::Boot).await;
 
@@ -563,7 +559,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .filter(|e| {
             let unvetted = e.row.origin.is_attached() && e.attachment.is_none();
             let skip = unvetted
-                || e.refused
                 || (super::status::has_current_diff(e) && !tracking_dirty.contains(&e.row.id))
                 || vanished.contains(&e.row.id)
                 || checked.held.contains(&e.row.id);

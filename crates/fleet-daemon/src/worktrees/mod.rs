@@ -1255,6 +1255,7 @@ impl WorktreeService {
     /// Unknown ids are ignored.
     pub async fn refresh(&self, ids: Vec<WorktreeId>) -> ServiceResult<()> {
         self.inner.ready().await?;
+        let mut refused = Vec::new();
         let (targets, commons) = {
             let st = self.inner.state.read();
             let mut commons = std::collections::HashSet::<PathBuf>::new();
@@ -1262,6 +1263,11 @@ impl WorktreeService {
                 .into_iter()
                 .filter_map(|id| {
                     let e = st.get(id)?;
+                    if e.refused {
+                        let ok = matches!(e.row.state, fleet_core::model::WorktreeState::Ready);
+                        refused.extend(ok.then(|| (id, e.row.path.clone())));
+                        return None;
+                    }
                     let common = e.attachment.as_ref().map(|attachment| {
                         commons.insert(attachment.common.clone());
                         attachment.common.clone()
@@ -1290,6 +1296,7 @@ impl WorktreeService {
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move { inner.reread_unproven(commons).await });
         }
+        self.inner.resolve_rows(refused).await;
         Ok(())
     }
 
