@@ -1,7 +1,7 @@
 //! GUI projection of existing compaction notices; no daemon or wire changes.
 
 use fleet_client::SubscriptionItem;
-use fleet_core::event::{EventKind, Item, ItemBody, Notice, Severity};
+use fleet_core::event::{CompactTrigger, EventKind, Item, ItemBody, Notice, Severity};
 use fleet_core::{ItemId, SessionEvent, SessionId, Timestamp};
 use fleet_protocol::{EventBody, EventEnvelope};
 
@@ -10,8 +10,16 @@ use super::text::hash_of;
 pub(crate) fn is_notice(notice: &Notice) -> bool {
     matches!(
         notice.code.as_str(),
-        "compact_boundary" | "context_compacted" | "acp_compaction"
+        "compact_boundary" | "context_compacted" | "acp_compaction" | "compaction_observed"
     )
+}
+
+/// Codex's second report of a compaction. It always comes after the stored
+/// item (`compaction_observed`), which has the row. Only Codex sends this code
+/// with an unknown trigger.
+pub(crate) fn is_repeat(notice: &Notice) -> bool {
+    notice.code == "context_compacted"
+        && notice.compaction.map(|c| c.trigger) == Some(CompactTrigger::Unknown)
 }
 
 /// The observation time carried by a projected marker's `UUIDv7`.

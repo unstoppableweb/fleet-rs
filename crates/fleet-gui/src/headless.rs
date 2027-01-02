@@ -983,9 +983,9 @@ pub fn render_attach_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         app.dismiss_overlay();
     }
 
-    // The words of the daemon's refusal (`check_leaseable`).
+    // The daemon's refusal (`check_leaseable`), as the app words it.
     let refusal = format!(
-        "Fleet can't use the folder of worktree {attached_id}: {}. Check that it is there, that it is still a worktree of its project and that Fleet may open it, then try again.",
+        "Could not create the session: Conflict: Fleet can't use the worktree folder {}. Check that it is there, that it is still a worktree of its project and that Fleet may open it, then try again.",
         attached_path.display()
     );
     app.push(&mut vec![
@@ -1000,7 +1000,7 @@ pub fn render_attach_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         Update::SessionStartFailed {
             worktree: attached_id,
             message: refusal,
-            precondition: false,
+            precondition: true,
         },
     ]);
     app.settle();

@@ -17,7 +17,10 @@ turn. They replace both the live compaction banner and its inline-note shape.
 
 This addition is GUI-only. Existing `compact_boundary`, `context_compacted` and
 non-debug `acp_compaction` notices are projected from their original event time
-and order; ordinary notices and debug filtering are unchanged. INFO notices
+and order; ordinary notices and debug filtering are unchanged. Codex stores
+`compaction_observed` as an item, which draws the same row without a
+projection. During a turn it also sends `context_compacted` with an unknown
+trigger: that one draws nothing, so one compaction has one row. INFO notices
 are not persisted by the daemon, so no unavailable historical compactions are
 backfilled. The slot retains 64 recent observed markers across snapshot
 refreshes and reconnects; this cache lasts for that GUI slot, not across GUI

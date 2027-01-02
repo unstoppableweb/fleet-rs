@@ -670,6 +670,9 @@ pub fn render_row(ix: usize, env: &mut RowEnv<'_>) -> AnyElement {
             )
         }
         ItemBody::TurnEnd(outcome) => (turn_end(outcome, &row_selection), Spacing::Message),
+        ItemBody::Notice(notice) if crate::transcript::compaction::is_repeat(notice) => {
+            return div().h(px(0.)).into_any_element();
+        }
         ItemBody::Notice(notice) if crate::transcript::compaction::is_notice(notice) => {
             let at = crate::transcript::compaction::recorded_at(item.id);
             let key = (item.id, env.slot.rev(item.id));

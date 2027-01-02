@@ -278,7 +278,7 @@ fn check_leaseable(entry: &index::Entry) -> ServiceResult<()> {
     }
     if entry.status.as_ref().is_some_and(|s| s.missing) {
         return Err(ServiceError::conflict(format!(
-            "Fleet can't use the folder of worktree {id}: {}. Check that it is there, that it is still a worktree of its project and that Fleet may open it, then try again.",
+            "Fleet can't use the worktree folder {}. Check that it is there, that it is still a worktree of its project and that Fleet may open it, then try again.",
             entry.row.path.display()
         )));
     }

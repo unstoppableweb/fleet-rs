@@ -47,8 +47,9 @@ An attached worktree (one the user already had; fleet never deletes it) is
 marked in the sidebar by a muted `Neutral` `Badge` reading `attached`. The
 project page's "Existing worktrees" rows use `Attached` (muted) and `Missing`
 (`Warning`, git's prunable state) the same way. A tracked worktree whose
-checkout vanished says so with an `Attention` `Notice` on its page ("Checkout
-not found"), not with a marker.
+checkout Fleet cannot use says so with an `Attention` `Notice` on its page
+("Checkout not available"), not with a marker. Its "Changes" and "Ahead and
+behind" facts read `-`: the last counts are not current.
 
 ## Count
 

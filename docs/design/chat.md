@@ -884,6 +884,8 @@ with a muted `RefreshCw` glyph. The tooltip has the full event timestamp and
 the original notice detail. They replace compaction banners, remain visible
 inside collapsed turns, and break consecutive status runs. This is a GUI
 projection of existing notices; no compaction event or store shape changes.
+One compaction has one row: Codex's stored `compaction_observed` item has it,
+and its later `context_compacted` notice draws nothing.
 
 Account transitions use `LifecycleRow::points`: `Switched to <account> · <local
 time>`, with RefreshCw and the same muted ink and selection behavior. Consecutive
