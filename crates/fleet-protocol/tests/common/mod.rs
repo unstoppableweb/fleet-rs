@@ -310,6 +310,7 @@ pub(crate) fn candidate() -> fleet_core::model::WorktreeCandidate {
         detached: false,
         locked: false,
         prunable: false,
+        unverified: false,
         is_main_checkout: false,
         tracked: Some(worktree_id()),
     }

@@ -2663,6 +2663,14 @@ fn windows_path_within_dir_mode(
 }
 
 #[cfg(windows)]
+pub(crate) fn windows_path_within_dir_tri(canon: &Path, dir: &Path) -> Option<bool> {
+    if !windows_path_within_dir_deny(canon, dir) {
+        return Some(false);
+    }
+    windows_path_within_dir_allow(canon, dir).then_some(true)
+}
+
+#[cfg(windows)]
 pub(crate) fn windows_path_within_dir_deny(canon: &Path, dir: &Path) -> bool {
     windows_path_within_dir_mode(canon, dir, true, |p| lookup_dir_id_with(p, handle_dir_id))
 }
@@ -5237,5 +5245,11 @@ pub(crate) mod tests {
         assert!(!windows_path_within_dir_mode(oth, dr, false, f1));
         assert!(!windows_path_within_dir_mode(oth, dr, false, f2));
         assert!(!windows_path_within_dir_mode(mis, dr, false, nf));
+        let tri = windows_path_within_dir_tri;
+        let vol = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x");
+        assert!(tri(&c, &d) == Some(true) && tri(&sib, &d) == Some(false) && tri(u, &d).is_none());
+        assert!(tri(vol, &d).is_none() && windows_path_within_dir_with(mis, dr, nf));
+        assert!(windows_path_within_dir_with(oth, dr, f1));
+        assert!(windows_path_within_dir_with(oth, dr, f2));
     }
 }
