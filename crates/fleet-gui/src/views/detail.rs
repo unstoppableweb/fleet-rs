@@ -575,6 +575,8 @@ fn scan_row(
 ) -> Fact {
     let marker: AnyElement = if c.tracked.is_some() {
         Badge::new("Attached").muted(true).into_any_element()
+    } else if c.unverified {
+        Badge::new("Can't be checked").into_any_element()
     } else if c.prunable {
         Badge::new("Missing")
             .tone(BadgeTone::Warning)

@@ -180,14 +180,15 @@ fn checks_state(state: ChecksState) -> &'static str {
 
 /// The table of `fleet wt scan`: one row per worktree of the user's
 /// repository, `tracked` marking those fleet already knows.
-pub(crate) fn candidates(list: &[WorktreeCandidate]) -> std::io::Result<()> {
+pub(crate) fn candidates(list: &[WorktreeCandidate]) -> Table {
     let mut table = Table::new(&["TRACKED", "PATH", "BRANCH", "HEAD", "NOTES"]);
     for c in list {
         let notes: Vec<&str> = [
             (c.is_main_checkout, "main checkout"),
             (c.detached, "detached"),
             (c.locked, "locked"),
-            (c.prunable, "prunable (checkout missing)"),
+            (c.unverified, "can't be checked"),
+            (!c.unverified && c.prunable, "prunable (checkout missing)"),
         ]
         .into_iter()
         .filter_map(|(on, text)| on.then_some(text))
@@ -202,9 +203,7 @@ pub(crate) fn candidates(list: &[WorktreeCandidate]) -> std::io::Result<()> {
             notes.join(", "),
         ]);
     }
-    table.print(
-        "no worktrees found (is the project's local repository set? see `fleet project set-repo`)",
-    )
+    table
 }
 
 /// The branch a status names: the one checked out, else the one a rebase in
@@ -1463,5 +1462,12 @@ mod tests {
             line(Catalog::Unknown),
             "#42 catalog changed (a kind this fleet does not know)"
         );
+    }
+
+    #[test]
+    fn unverified_candidate_notes() {
+        let j = r#"[{"path":"u","prunable":true,"unverified":true},{"path":"p","prunable":true}]"#;
+        let rows = candidates(&serde_json::from_str::<Vec<_>>(j).unwrap()).rows;
+        assert!(rows[0][4] == "can't be checked" && rows[1][4] == "prunable (checkout missing)");
     }
 }

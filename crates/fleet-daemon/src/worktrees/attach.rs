@@ -143,7 +143,8 @@ impl Inner {
             let path = crate::projects::canonicalize_path(&entry.path)
                 .await
                 .unwrap_or_else(|_| entry.path.clone());
-            if inside_any_async(&path, &home).await {
+            let inside = inside_any_tri_async(&path, &home).await;
+            if inside == Some(true) {
                 continue;
             }
             let tracked = {
@@ -157,7 +158,8 @@ impl Inner {
                 head: entry.head,
                 detached: entry.detached,
                 locked: entry.locked.is_some(),
-                prunable: entry.prunable.is_some(),
+                prunable: inside.is_some() && entry.prunable.is_some(),
+                unverified: inside.is_none(),
                 is_main_checkout,
                 tracked,
             });
@@ -721,23 +723,33 @@ impl Inner {
     }
 }
 
-pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
+fn inside_any_tri(path: &Path, dirs: &[PathBuf]) -> Option<bool> {
     #[cfg(windows)]
-    let within = crate::projects::windows_path_within_dir_deny;
+    let within = crate::projects::windows_path_within_dir_tri;
     #[cfg(not(windows))]
-    let within = |p: &Path, d: &Path| p.starts_with(d);
-    dirs.iter().any(|d| within(path, d))
+    let within = |p: &Path, d: &Path| Some(p.starts_with(d));
+    dirs.iter()
+        .try_fold(Some(false), |a, d| match within(path, d) {
+            Some(true) => Err(()),
+            v => Ok(a.and(v)),
+        })
+        .unwrap_or(Some(true))
 }
 
-pub(super) async fn inside_any_async(p: &Path, d: &[PathBuf]) -> bool {
+#[cfg_attr(not(windows), allow(clippy::unused_async, reason = "win"))]
+async fn inside_any_tri_async(p: &Path, d: &[PathBuf]) -> Option<bool> {
     #[cfg(windows)]
     {
         let (p, d) = (p.to_path_buf(), d.to_vec());
-        let t = tokio::task::spawn_blocking(move || inside_any(&p, &d));
-        t.await.unwrap_or(true)
+        let t = tokio::task::spawn_blocking(move || inside_any_tri(&p, &d));
+        t.await.ok().flatten()
     }
     #[cfg(not(windows))]
-    inside_any(p, d)
+    inside_any_tri(p, d)
+}
+
+pub(super) async fn inside_any_async(p: &Path, d: &[PathBuf]) -> bool {
+    inside_any_tri_async(p, d).await.unwrap_or(true)
 }
 
 #[cfg(all(test, windows))]
@@ -948,6 +960,16 @@ mod tests {
         assert!(ce.code == ErrorCode::InvalidRequest && ce.message.ends_with(msg));
         std::fs::create_dir_all(&oth)?;
         run_git(&oth, &["init", "-q", "-b", "main"])?;
+        let inh = format!("{}/inh", kernel.deps.paths.home.display());
+        run_git(&main_checkout, &["worktree", "add", "-b", "inh", &inh])?;
+        let off = main_checkout.join(".git/worktrees/off");
+        std::fs::create_dir_all(&off)?;
+        std::fs::write(off.join("HEAD"), "ref: refs/heads/main\n")?;
+        let v = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\w\.git";
+        std::fs::write(off.join("gitdir"), v)?;
+        let found = kernel.worktrees.discover(project_id).await?;
+        assert!(!found.iter().any(|c| c.path.ends_with("inh")));
+        assert!(found.iter().any(|c| c.unverified && !c.prunable));
         let wc = main_checkout.join(".git/config.worktree");
         std::fs::write(wc, "[include]\npath = x\n")?;
         let ae = att(oth.clone()).await.unwrap_err();
@@ -965,6 +987,7 @@ mod tests {
     fn inside_any_handles_windows_path_forms_and_undecidable() {
         let (_t, [d, c, s, sib]) = crate::projects::tests::windows_path_fixture();
         let (u, dirs) = (Path::new(r"\\192.0.2.1\share\x"), [d.clone()]);
+        let inside_any = |p: &Path, d: &[PathBuf]| inside_any_tri(p, d).unwrap_or(true);
         assert!(inside_any(&c, &dirs) && inside_any(&s, &dirs) && inside_any(&d.join("m"), &dirs));
         assert!(inside_any(u, &dirs) && !inside_any(&sib, &dirs));
     }

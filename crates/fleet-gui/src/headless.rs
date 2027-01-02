@@ -905,6 +905,7 @@ pub fn render_attach_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         detached: branch.is_none(),
         locked: false,
         prunable: false,
+        unverified: false,
         is_main_checkout: main,
         tracked: None,
     };
