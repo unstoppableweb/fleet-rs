@@ -153,7 +153,13 @@ async fn check_saved_press(expire: bool) {
     let rig = &press_rig().await;
     let ctx = person();
     let (accepted, commit) = ACCEPTED.arm(rig.id);
-    let mut press = std::pin::pin!(rig.run(&ctx, button(rig).await));
+    let (session, action) = (Some(rig.id), button(rig).await);
+    // A late start keeps the request limit away, so only the final check can expire.
+    let start = Some(Instant::now() + Duration::from_secs(3600));
+    let run = rig
+        .kernel
+        .run_extension(&ctx, RunExtension { session, action }, start);
+    let mut press = std::pin::pin!(futures::FutureExt::map(run, |(outcome, _)| outcome));
     tokio::select! { done = &mut press => panic!("{done:?}"), ready = accepted => ready.unwrap() }
     let (checking, resume) = CALLER_READ.arm(rig.id);
     commit.send(()).unwrap();
