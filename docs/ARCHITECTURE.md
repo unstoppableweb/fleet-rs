@@ -13386,10 +13386,10 @@ Management MCP's `fleet_session_create.plugins` matches `fleet session new
 inherits project plugins and disabled skills. Either override clears inherited
 disabled skills and leaves managed MCP server choices and project defaults
 unchanged. Only names already installed in the catalog are valid, not paths
-or URLs. The tool does not install or fetch plugins. Claude gets the hook files
-of its plugins and runs them with your user's rights. Codex and `claude-acp`
-sessions also get the hook files, but Fleet does not know whether they run them.
-Antigravity and other ACP agents get no hook files. Fleet strips plugin MCP
+or URLs. The tool does not install or fetch plugins. Claude gets the hooks of its
+plugins and can run them with your user's rights. Codex and sessions of the built-in `claude-acp` preset also get the hook files,
+but Fleet does not know whether they run them.
+Antigravity and other ACP agents get no hooks. Fleet strips plugin MCP
 server declarations from effective roots.
 
 **Effective roots.** What a harness loads is derived per plugin, per selection
