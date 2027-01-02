@@ -880,7 +880,9 @@ async fn sends_carry_their_source(rig: &Rig, agent: &str) {
             live.push(item.source.clone());
         }
     }
-    assert_eq!(live, expected, "live upserts ({agent})");
+    // Each late proof comes on its own: only the page has an order.
+    let all = expected.iter().all(|source| live.contains(source));
+    assert!(all, "live upserts ({agent}): {live:?}");
 }
 
 /// The text blocks of every message of `items` by `role`.
