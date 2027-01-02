@@ -9,7 +9,6 @@ use fleet_store::{
 };
 
 pub(super) const CHECKLIST: &str = "checklist";
-const INITIAL: &[u8] = b"0";
 const _: () = assert!(MAX_STATE == plugins::MAX_EXTENSION_STATE);
 
 pub(super) async fn edit(
@@ -87,7 +86,9 @@ pub(super) async fn edit(
     let Some(data) = data else {
         return Ok(reply);
     };
-    if old.as_ref().map_or(INITIAL, |row| row.data.as_slice()) == data {
+    let checklist = call.scope.approval.digest == super::CHECKLIST_ROOT;
+    let initial: &[u8] = if checklist { b"[]" } else { b"0" };
+    if old.as_ref().map_or(initial, |row| row.data.as_slice()) == data {
         return Ok(reply);
     }
     let project = timeout_at(deadline, caller.kernel.sessions.get(target.id))

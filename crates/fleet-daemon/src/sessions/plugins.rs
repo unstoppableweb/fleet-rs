@@ -460,7 +460,10 @@ impl Env {
         let observed = if loaded { generation } else { NEVER };
         let mut out = OpenPlugins {
             #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-            ext_enabled: claude && caps.in_band_tools && record.selection.is_enabled("probe"),
+            ext_enabled: claude
+                && caps.in_band_tools
+                && (record.selection.is_enabled("probe")
+                    || record.selection.is_enabled("checklist")),
             roots: Vec::new(),
             mcp_servers: Vec::new(),
             route_guards: Vec::new(),
@@ -988,8 +991,10 @@ pub(super) async fn prepare(
         let listed = live.plugins.extensions_at_open;
         let extensions = record
             .selection
-            .consent("probe")
-            .and_then(crate::Deps::tool_fingerprint);
+            .extensions
+            .iter()
+            .filter_map(crate::Deps::tool_fingerprint)
+            .reduce(crate::Deps::combine_tools);
         if listed != extensions {
             let (mode, root) = {
                 let row = live.row.lock();

@@ -535,11 +535,6 @@ fn change_of(toggles: PluginToggles) -> Change {
     if !only.is_empty() {
         return Change::Replace(PluginSelection::of(only));
     }
-    if enable_extension.iter().any(|item| item.id == "checklist") {
-        crate::out::note(
-            "Even with approval, this version cannot run the checklist or read saved lists.",
-        );
-    }
     let patch = PluginPatch {
         extensions: enable_extension
             .into_iter()

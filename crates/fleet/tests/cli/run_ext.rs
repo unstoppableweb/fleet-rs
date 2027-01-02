@@ -27,7 +27,7 @@ fn reply(data: &Value) -> Value {
 fn usage_is_private_and_never_starts_a_daemon() {
     let fleet = Fleet::new();
     let help = fleet.ok(&["run", "ext", "--help"]);
-    assert!(help.contains(WARNING));
+    assert!(!help.contains(WARNING));
     for tail in [
         &["probe", "private"][..],
         &["probe", "help", "private"],
@@ -48,10 +48,7 @@ fn usage_is_private_and_never_starts_a_daemon() {
     }
     let offline = fleet.output(CALL);
     assert_eq!(offline.status.code(), Some(3));
-    assert_eq!(
-        offline.stderr,
-        format!("{WARNING}\n{UNAVAILABLE}\n").as_bytes()
-    );
+    assert_eq!(offline.stderr, format!("{UNAVAILABLE}\n").as_bytes());
     assert!(fleet.daemon_pid().is_none());
 }
 
@@ -118,10 +115,7 @@ async fn missing_method_never_sends_a_request() {
         .await;
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stdout, b"");
-        assert_eq!(
-            output.stderr,
-            format!("{WARNING}\n{UNAVAILABLE}\n").as_bytes()
-        );
+        assert_eq!(output.stderr, format!("{UNAVAILABLE}\n").as_bytes());
     }
 }
 
@@ -173,7 +167,6 @@ async fn discovery_and_results_have_no_wire_tag_or_terminal_controls() {
         let human = run_scripted_cli(args, [(expected.clone(), response.clone())]).await;
         assert_eq!(human.status.code(), Some(code));
         assert_eq!(human.stdout, plain.as_bytes());
-        assert_eq!(human.stderr, format!("{WARNING}\n").as_bytes());
         let output = run_scripted_cli(&[args, &["--json"]].concat(), [(expected, response)]).await;
         assert_eq!(output.status.code(), Some(code));
         assert_eq!(
@@ -185,6 +178,11 @@ async fn discovery_and_results_have_no_wire_tag_or_terminal_controls() {
                 .unwrap()
                 .contains(['\u{1b}', '\u{9b}'])
         );
+        if data.get("extensions").is_some() {
+            assert!(human.stderr.is_empty() && output.stderr.is_empty());
+            continue;
+        }
+        assert_eq!(human.stderr, format!("{WARNING}\n").as_bytes());
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stderr).unwrap()["message"],
             WARNING
@@ -238,11 +236,22 @@ async fn person_can_call_help_with_escaped_stdin() {
 }
 
 #[tokio::test]
-async fn checklist_notice_says_that_saving_is_not_available() {
-    let action = json!({"kind":"call","extension":"checklist","tool":"add","arguments":{}});
-    let answer = json!({"kind":"result","text":"saved","is_error":false,"temporary":false});
+async fn empty_checklist_does_not_warn_about_temporary_data() {
+    let ids = json!({"kind":"extensions","extensions":["checklist"],"temporary":false});
+    let tools = json!({"kind":"tools","tools":[],"temporary":false});
+    let discover = json!({"kind":"tools","extension":"checklist"});
+    for (args, action, data) in [
+        (&["run", "ext"][..], json!({"kind":"list"}), ids),
+        (&["run", "ext", "checklist"], discover, tools),
+    ] {
+        let output = run_scripted_cli(args, [(request(&action), reply(&data))]).await;
+        assert!(output.status.success() && output.stderr.is_empty());
+    }
+    let action = json!({"kind":"call","extension":"checklist","tool":"list","arguments":{}});
+    let empty = r#"{"open":[],"done":[]}"#;
+    let answer = json!({"kind":"result","text":empty,"is_error":false,"temporary":false});
     let output = run_scripted_cli(
-        &["--json", "run", "ext", "checklist", "add", "{}"],
+        &["--json", "run", "ext", "checklist", "list", "{}"],
         [(request(&action), reply(&answer))],
     )
     .await;
@@ -251,10 +260,7 @@ async fn checklist_notice_says_that_saving_is_not_available() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["temporary"],
         false
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stderr).unwrap(),
-        json!({"code":0,"message":"This version of Fleet cannot run the checklist or save a list."})
-    );
+    assert_eq!(output.stderr, b"");
 }
 
 #[tokio::test]
@@ -276,15 +282,9 @@ async fn outside_input_refusal_explains_how_to_start_over() {
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
-            assert_eq!(
-                lines,
-                [
-                    json!({"code":0,"message":WARNING}),
-                    json!({"code":4,"message":message})
-                ]
-            );
+            assert_eq!(lines, [json!({"code":4,"message":message})]);
         } else {
-            assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+            assert_eq!(output.stderr, format!("{message}\n").as_bytes());
         }
     }
 }
@@ -353,13 +353,7 @@ async fn typed_failures_have_fixed_diagnostics() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(
-            lines,
-            [
-                json!({"code":0,"message":WARNING}),
-                json!({"code":code,"message":message})
-            ]
-        );
+        assert_eq!(lines, [json!({"code":code,"message":message})]);
         if matches!(kind, "refused" | "session_override") {
             for name in ["probe", "absent"] {
                 let action = json!({"kind":"call","extension":name,"tool":"read","arguments":{}});
@@ -370,7 +364,7 @@ async fn typed_failures_have_fixed_diagnostics() {
                 .await;
                 assert_eq!(output.status.code(), Some(4));
                 assert_eq!(output.stdout, b"");
-                assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+                assert_eq!(output.stderr, format!("{message}\n").as_bytes());
             }
         }
     }
@@ -451,7 +445,7 @@ async fn a_lost_answer_never_replays_the_call() {
         )
         .await;
         assert_eq!(output.status.code(), Some(code));
-        assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+        assert_eq!(output.stderr, format!("{message}\n").as_bytes());
         assert_eq!(output.stdout, b"");
     }
 }

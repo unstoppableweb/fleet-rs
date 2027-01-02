@@ -12755,8 +12755,8 @@ With no arguments, list approved extensions. With one extension ID, list
 its tools and their object schemas. A call also needs a tool name and one
 JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
 excess input. A person adds `--session <ID>` to each form. The daemon checks
-the caller and target. Before use, warn on stderr that a probe can reopen
-empty or that this version cannot run the checklist or save a list.
+the caller and target. Warn on stderr only when a `Tools` or `Result` reply
+sets `temporary` to true. A list of extension IDs never triggers this warning.
 An unreadable list stops the tool before it runs (exit 3). A failed save
 keeps the previous list (exit 1). Give both size limits if a list or a piece
 is too large. Keep results on stdout. `--json` changes the format, not the status.
@@ -12784,17 +12784,18 @@ one caller kind to one session ID, process identity and live generation.
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse remote and unverified callers and internal callers without native proof. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
-At open, the full-access Claude host lists `ext_probe__read` from the verified
-manifest only for a known local root. A pending copy gives no right to call.
+At open, the full-access Claude host lists approved tools from verified manifests
+only for a known local root: `ext_probe__read`, `ext_checklist__add` and
+`ext_checklist__list`. A pending copy gives no right to call.
 Each list checks the same process floor as a call. A lower floor hides the
-probe until Claude opens a fresh process with full access.
+extension tools until Claude opens a fresh process with full access.
 Each call checks current rights. Withdrawal blocks calls immediately. Approval
 of the same pinned content with tool access restores a listed tool.
-Claude includes the listed approval's digest, grants and mode in the plugin
+Claude includes each listed approval's digest, grants and mode in one plugin
 fingerprint. A pending project copy has the same fingerprint when it becomes
-ready. Other sessions keep the original fingerprint. A change to the listed
-approval requires a restart before the next ordinary turn. If only the probe
-approval changes during restart recovery, Fleet continues the interrupted
+ready. Other sessions keep the original fingerprint. A change to a listed
+approval requires a restart before the next ordinary turn. If only extension
+approvals change during restart recovery, Fleet continues the interrupted
 turn with the existing list. Fleet posts a notice only if it detects the
 change during turn preparation. Background work or a
 delegate pin on the root session defers its restart. A delegate does not
@@ -12832,9 +12833,10 @@ It checks the session's own selection under the selection lock. The plugin must
 be on. The approval must be current, settled and valid for tools (§10, Extension
 consent). A project default cannot substitute for a session approval.
 
-Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
-Dispatch uses the saved path for `checklist`. Only tests admit it. The first
-checklist pin must specify and test the exact initial snapshot of that component.
+Admission accepts `probe` and `checklist` only with their respective pinned roots
+in `examples/extensions/`. One `declared` approval for `checklist` covers both
+tools and the session panel. Fleet saves each session's checklist separately.
+The initial checklist snapshot is the two UTF-8 bytes `[]`.
 
 Under exclusive dispatch, read the committed list, then use a fresh guest
 for one edit. Close it even on failure. This avoids a second mutable copy
@@ -12859,7 +12861,7 @@ it reads tool metadata or takes component bytes from that map. Both operations
 require the approved grants. A call also requires a declared tool and a JSON
 object. After the read, the same plugin and activation must still have approval.
 Admission alone does not start a worker or authorize a later write.
-Only tests admit a panel. Read the saved row under exclusive dispatch.
+Only the checklist has a panel. Read the saved row under exclusive dispatch.
 For a read, open a fresh guest, restore any row, render and close without a snapshot.
 The version combines the approved digest with the row mark and revision
 or a missing-row marker. Check for closure and selection changes before
@@ -12888,7 +12890,8 @@ from a person without session proof. The GUI must list `extensions.panel_changed
 A daemon stop between commit and publication loses the event, not the save.
 
 Discovery uses the same caller and selection checks. It starts no worker.
-An eligible caller can get an empty list if no approved probe is available.
+The list includes only extensions approved for tools. For the list of IDs,
+`temporary` is true if the list is empty or includes the probe.
 Read tool names, descriptions and object schemas only from the verified
 manifest. Allow up to 32 tools and 16 KiB per schema. Check the activation
 again before returning the metadata. Check the session selection number

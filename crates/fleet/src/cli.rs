@@ -1026,8 +1026,7 @@ pub(crate) const EXT_USAGE: &str = fleet_protocol::response::ExtensionOutcome::U
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
     #[command(
-        about = "List approved extensions, list tools or call one tool through a running daemon.",
-        after_help = EXT_WARNING
+        about = "List approved extensions, list tools or call one tool through a running daemon."
     )]
     Ext {
         #[arg(
