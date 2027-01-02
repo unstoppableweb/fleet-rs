@@ -2224,17 +2224,17 @@ async fn assert_antigravity_cold_open_policy(action: &str) {
 
 #[tokio::test]
 async fn antigravity_opt_out_blocks_an_agent_from_queuing_a_handoff() {
-    assert_antigravity_handoff_policy(true, false).await;
+    Box::pin(assert_antigravity_handoff_policy(true, false)).await;
 }
 
 #[tokio::test]
 async fn antigravity_opt_out_blocks_an_agent_from_applying_a_live_handoff() {
-    assert_antigravity_handoff_policy(false, false).await;
+    Box::pin(assert_antigravity_handoff_policy(false, false)).await;
 }
 
 #[tokio::test]
 async fn antigravity_opt_out_blocks_an_agent_from_applying_a_cold_handoff() {
-    assert_antigravity_handoff_policy(false, true).await;
+    Box::pin(assert_antigravity_handoff_policy(false, true)).await;
 }
 
 async fn assert_antigravity_handoff_policy(queue_as_agent: bool, cold: bool) {
