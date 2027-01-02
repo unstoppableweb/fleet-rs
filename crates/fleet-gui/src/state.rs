@@ -1312,6 +1312,9 @@ impl AppState {
                     true
                 }
                 Update::SessionPlugins(info) => {
+                    if self.is_open(info.session) {
+                        panel_due = self.panel.select(&info, panel_due);
+                    }
                     self.plugins.apply_session(*info);
                     true
                 }
@@ -1735,6 +1738,9 @@ impl AppState {
             changed = true;
         } else if panel_due || relist_catalog {
             self.read_panel(cx);
+        }
+        if overflowed && let Some(slot) = &self.session {
+            self.send_command(Command::LoadSessionPlugins(slot.id()), cx);
         }
         changed |= self.sync_focus();
         self.removal_tried

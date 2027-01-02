@@ -595,6 +595,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn overflow_reads_the_open_sessions_plugin_selection(cx: &mut TestAppContext) {
+        let (page, _) = Page::open(cx, true);
+        let id = page.2;
+        page.reads(cx, [selection(id, 1, true)]);
+        page.1.update(cx, |state, cx| state.show_panel(None, cx));
+        let lost = std::array::from_fn::<_, 65, _>(|_| selection(id, 2, false));
+        page.reads(cx, lost);
+        assert_eq!(page.0.dropped(), 65);
+        page.1.read_with(cx, |state, _| {
+            assert!(state.panel.open);
+            assert!(state.commands.contains(&Command::LoadSessionPlugins(id)));
+        });
+        let Update::Event(EventBody::SessionPlugins(info)) = selection(id, 2, false) else {
+            unreachable!();
+        };
+        page.reads(cx, [Update::SessionPlugins(Box::new(info))]);
+        page.1.read_with(cx, |state, _| assert!(!state.panel.open));
+    }
+
+    #[gpui::test]
     fn only_a_standing_panel_approval_of_the_open_session_keeps_the_list(cx: &mut TestAppContext) {
         for (case, keeps) in [("another", true), ("stale", false), ("tools", false)] {
             let (page, _) = pending(cx);
