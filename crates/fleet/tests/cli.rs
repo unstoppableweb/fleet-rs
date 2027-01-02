@@ -7244,7 +7244,7 @@ fn consent_json() {
     fleet.ok(&["plugin", "update", "notes"]);
     let stale = fleet.json(&["session", "plugins", id]);
     assert_eq!(stale["selection"]["extensions"][0]["stale"], true);
-    let reason = "approved before the update, or the extension changed";
+    let reason = "approved before the update, or the extension or its source changed";
     let list = || fleet.ok(&["plugin", "approvals"]);
     let text = list();
     assert!(text.contains("Stale extension approvals: 1"), "{text}");
@@ -7391,6 +7391,13 @@ fn consent_json() {
         assert_eq!(approval["digest"], root);
         assert!(approval.get("stale").is_none());
     }
+
+    let replacement = tempfile::tempdir().unwrap();
+    copy_tree(dir, replacement.path());
+    let added = fleet.json(&["plugin", "add", replacement.path().to_str().unwrap()]);
+    assert_eq!(added["root"], root);
+    let info = fleet.json(&["session", "plugins", session]);
+    assert_eq!(info["selection"]["extensions"][0]["stale"], true);
 }
 
 #[test]

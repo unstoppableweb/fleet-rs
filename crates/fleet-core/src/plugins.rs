@@ -335,7 +335,8 @@ impl fmt::Display for ApprovalRow {
     }
 }
 
-pub const STALE_APPROVAL_REASON: &str = "approved before the update, or the extension changed";
+pub const STALE_APPROVAL_REASON: &str =
+    "approved before the update, or the extension or its source changed";
 pub const STALE_APPROVAL_STEPS: &str = "Find it: fleet project plugins <project> or fleet session plugins <session>, with the full ID. In that output, the stale line ends with the mode. Review it: fleet plugin skills <plugin>. Approve it: add --enable-extension <extension review> to the project or session command, but keep the mode of the stale line instead of declared. If Fleet shows two choices, the first keeps only the previous access that is still available. The second allows all current grants. If the review is missing or no longer lists what the mode needs, remove the approval. Remove it: add --disable-extension <plugin>.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
