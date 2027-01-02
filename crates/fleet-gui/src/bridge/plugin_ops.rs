@@ -130,43 +130,44 @@ pub(super) fn message(error: &ClientError, mailbox: &Mailbox) -> String {
     }
 }
 
-/// A connected client, and the first request that its daemon gets.
-#[cfg(all(test, not(windows)))]
-pub(super) async fn fake_daemon() -> (Client, tokio::task::JoinHandle<serde_json::Value>) {
-    use fleet_protocol::{Codec, Manifest, Nonce, ProtocolRange};
-    use serde_json::json;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let (near, mut far) = tokio::io::duplex(64 * 1024);
-    let daemon = tokio::spawn(async move {
-        let (range, mut all) = (ProtocolRange::CURRENT, Manifest::current());
-        all.features.push("extensions.press".into());
-        let hello = json!({"nonce": Nonce::random(), "server_protocol": range});
-        let info = json!({"pid": 4242, "version": "fake", "started_at": 0});
-        let welcome = json!({"protocol": 1, "epoch": 1, "daemon": info, "manifest": all});
-        let mut frame = Vec::new();
-        for (kind, data) in [("challenge", hello), ("welcome", welcome), ("", json!(0))] {
-            frame = vec![0; far.read_u32().await.unwrap() as usize];
-            far.read_exact(&mut frame).await.unwrap();
-            // A frame is its length, the codec tag (1 is JSON) and the text.
-            let reply = format!("\u{1}{}", json!({"type": kind, "data": data}));
-            let size = u32::try_from(reply.len()).unwrap().to_be_bytes();
-            let reply = [&size, reply.as_bytes()].concat();
-            far.write_all(&reply).await.unwrap();
-        }
-        serde_json::from_slice(&frame[1..]).unwrap()
-    });
-    let mut options = fleet_client::ConnectOptions::default();
-    (options.codec, options.session_credential) = (Codec::Json, None);
-    let client = Client::handshake_over(near, b"t", &options).await;
-    (client.unwrap(), daemon)
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use fleet_protocol::ProtoError;
 
     use super::*;
+
+    /// A connected client, and the first request that its daemon gets.
+    #[cfg(not(windows))]
+    pub(in crate::bridge) async fn fake_daemon()
+    -> (Client, tokio::task::JoinHandle<serde_json::Value>) {
+        use fleet_protocol::{Codec, Manifest, Nonce, ProtocolRange};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let daemon = tokio::spawn(async move {
+            let (range, mut all) = (ProtocolRange::CURRENT, Manifest::current());
+            all.features.push("extensions.press".into());
+            let hello = json!({"nonce": Nonce::random(), "server_protocol": range});
+            let info = json!({"pid": 4242, "version": "fake", "started_at": 0});
+            let welcome = json!({"protocol": 1, "epoch": 1, "daemon": info, "manifest": all});
+            let mut frame = Vec::new();
+            for (kind, data) in [("challenge", hello), ("welcome", welcome), ("", json!(0))] {
+                frame = vec![0; far.read_u32().await.unwrap() as usize];
+                far.read_exact(&mut frame).await.unwrap();
+                // A frame is its length, the codec tag (1 is JSON) and the text.
+                let reply = format!("\u{1}{}", json!({"type": kind, "data": data}));
+                let size = u32::try_from(reply.len()).unwrap().to_be_bytes();
+                let reply = [&size, reply.as_bytes()].concat();
+                far.write_all(&reply).await.unwrap();
+            }
+            serde_json::from_slice(&frame[1..]).unwrap()
+        });
+        let mut options = fleet_client::ConnectOptions::default();
+        (options.codec, options.session_credential) = (Codec::Json, None);
+        let client = Client::handshake_over(near, b"t", &options).await;
+        (client.unwrap(), daemon)
+    }
 
     /// The request as a daemon gets it: the bit is on only when it was given.
     #[cfg(not(windows))]
