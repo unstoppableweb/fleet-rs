@@ -56,6 +56,8 @@ fleet plugin rm ud-rust                                # also removes it from ev
   during import. You may remove them by hand when you no longer need them.
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
+- A plugin that is turned off or updated is not loaded any more, but its old folder
+  stays readable for at least 24 hours by default. "Off" does not mean "deleted".
 - VERSION `unreadable` in `fleet plugin list` marks a stored entry that Fleet cannot read.
   Fleet refuses its update, replacement and import. The person can remove it with
   `fleet plugin rm` and the exact name. Its files stay; a folder `imports/canopy/<name>`
@@ -175,8 +177,7 @@ or stale one.
 - Claude can add plugin directories in place. Replacing or removing a loaded
   directory (including a skill toggle) or changing plugin MCP servers requires
   restart and resume. A busy session keeps its old plugins and reports a notice.
-- If a live plugin reload times out or only some links are published, Fleet must
-  restart the agent before sending. If it refuses the send, retry after background
+- If a live plugin reload times out, Fleet must restart the agent before sending. If it refuses the send, retry after background
   work and delegates finish, or stop and resume the session. If the session cannot
   resume, stop it and start a new one.
 

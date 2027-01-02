@@ -163,11 +163,12 @@ pub struct SessionSpec {
     /// Fleet tools to expose to the agent (delegation, messaging).
     pub tools: Option<InjectedTools>,
     /// Plugin roots to load, already in the layout this harness reads
-    /// (Claude: plugin directories, possibly stable symlinks that the daemon
-    /// re-points on a selection change — adapters must not canonicalize
-    /// them; Codex: content-addressed roots whose directory name is the
-    /// root id). Plugin MCP servers are not inside them: the daemon strips
-    /// them and passes them through [`SessionSpec::mcp_servers`].
+    /// (Claude and Codex: content-addressed roots whose directory name is the
+    /// root id; the test agent: stable symlinks that the daemon re-points on
+    /// a selection change). Adapters must not canonicalize them: Claude
+    /// writes these paths into its chat. Plugin MCP servers are not inside
+    /// them: the daemon strips them and passes them through
+    /// [`SessionSpec::mcp_servers`].
     pub plugin_roots: Vec<PathBuf>,
     /// Identity of the plugin selection `plugin_roots` realises (the daemon's
     /// snapshot fingerprint); `None` when the session has no plugin
