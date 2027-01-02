@@ -1050,7 +1050,8 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_press_of_an_earlier_connection_never_goes_to_the_new_one() {
-        let (client, daemon) = super::super::plugin_ops::tests::fake_daemon().await;
+        let (client, daemon) =
+            super::super::plugin_ops::tests::fake_daemon(fleet_protocol::ResponseBody::Ok).await;
         let (mailbox, reads) = (Mailbox::new(8), Arc::default());
         for (sent, version) in [(1, "earlier"), (2, "current")] {
             let action = fleet_protocol::request::ExtensionAction::Press {
