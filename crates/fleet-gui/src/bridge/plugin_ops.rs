@@ -138,8 +138,9 @@ pub(super) mod tests {
 
     /// A connected client, and the first request that its daemon gets.
     #[cfg(not(windows))]
-    pub(in crate::bridge) async fn fake_daemon()
-    -> (Client, tokio::task::JoinHandle<serde_json::Value>) {
+    pub(in crate::bridge) async fn fake_daemon(
+        body: fleet_protocol::ResponseBody,
+    ) -> (Client, tokio::task::JoinHandle<serde_json::Value>) {
         use fleet_protocol::{Codec, Manifest, Nonce, ProtocolRange};
         use serde_json::json;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -152,9 +153,14 @@ pub(super) mod tests {
             let info = json!({"pid": 4242, "version": "fake", "started_at": 0});
             let welcome = json!({"protocol": 1, "epoch": 1, "daemon": info, "manifest": all});
             let mut frame = Vec::new();
-            for (kind, data) in [("challenge", hello), ("welcome", welcome), ("", json!(0))] {
+            let ok = json!({"result": {"ok": body}});
+            for (kind, mut data) in [("challenge", hello), ("welcome", welcome), ("response", ok)] {
                 frame = vec![0; far.read_u32().await.unwrap() as usize];
                 far.read_exact(&mut frame).await.unwrap();
+                if kind == "response" {
+                    let request: serde_json::Value = serde_json::from_slice(&frame[1..]).unwrap();
+                    data["id"] = request["data"]["id"].clone();
+                }
                 // A frame is its length, the codec tag (1 is JSON) and the text.
                 let reply = format!("\u{1}{}", json!({"type": kind, "data": data}));
                 let size = u32::try_from(reply.len()).unwrap().to_be_bytes();
@@ -169,12 +175,37 @@ pub(super) mod tests {
         (client.unwrap(), daemon)
     }
 
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_session_plugin_change_reply_survives_mailbox_overflow() {
+        use super::super::Action;
+
+        let session = fleet_core::SessionId::new();
+        let info = fleet_core::plugins::SessionPluginsInfo {
+            session,
+            project: None,
+            selection: fleet_core::plugins::PluginSelection::default(),
+            generation: 2,
+            pending: false,
+            supported: true,
+        };
+        let patch = fleet_core::plugins::PluginPatch::default();
+        let action = Action::UpdateSessionPlugins { session, patch };
+        let (client, _) = fake_daemon(fleet_protocol::ResponseBody::SessionPlugins(info)).await;
+        let (mailbox, mut updates) = (Mailbox::new(0), Vec::new());
+        super::super::session::act(client, mailbox.clone(), Arc::default(), action).await;
+        assert!(mailbox.take(&mut updates).overflowed);
+        let [Update::SessionPluginsChanged(_)] = updates.as_slice() else {
+            panic!("expected the change reply, got {updates:?}");
+        };
+    }
+
     /// The request as a daemon gets it: the bit is on only when it was given.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_removal_sends_the_delete_bit_only_when_it_was_given() {
         for delete_lists in [false, true] {
-            let (client, daemon) = fake_daemon().await;
+            let (client, daemon) = fake_daemon(fleet_protocol::ResponseBody::Ok).await;
             let name = "notes".into();
             let request = PluginRequest::Remove { name, delete_lists };
             let _ = execute(&client, &Mailbox::new(8), &Reads::default(), request).await;

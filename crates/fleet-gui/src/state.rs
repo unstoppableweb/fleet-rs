@@ -1087,7 +1087,8 @@ impl AppState {
         }
         for update in updates.drain(..) {
             changed |= match update {
-                Update::Event(EventBody::SessionPlugins(info)) => {
+                Update::Event(EventBody::SessionPlugins(info))
+                | Update::SessionPluginsChanged(info) => {
                     // Only the session the panel is open for is tracked; the
                     // rest of the fleet's selections are of no interest here.
                     refetch.note_usage_changed(&showing);

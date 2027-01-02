@@ -257,9 +257,10 @@ pub enum Update {
     },
     /// The plugin catalog, as last listed.
     PluginCatalog(Vec<PluginEntry>),
-    /// A session's plugin selection (a reply, or a `session_plugins` event
-    /// the panel is open for).
+    /// A read of a session's plugin selection.
     SessionPlugins(Box<SessionPluginsInfo>),
+    /// The reply to a plugin change, kept even if the mailbox overflows.
+    SessionPluginsChanged(SessionPluginsInfo),
     /// A project's default plugin selection.
     ProjectPlugins {
         /// The project.
