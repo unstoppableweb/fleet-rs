@@ -66,7 +66,7 @@ impl GitLog {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\ncase \" $* \" in *\" status \"*) i=0; while [ -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done;; esac\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}' || exit 1\ncase \" $* \" in *\" status \"*) i=0; while [ -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done;; esac\nexec '{}' \"$@\"\n",
                 log.display(),
                 hold.display(),
                 real.display()
@@ -80,7 +80,7 @@ impl GitLog {
     #[cfg(windows)]
     pub fn install(dir: &Path) -> TestResult<Self> {
         use std::os::windows::process::CommandExt as _;
-        static EXE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+        static EXE: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
         let path = std::env::var_os("PATH").ok_or("no git.exe on PATH")?;
         let real = std::env::split_paths(&path)
             .map(|d| d.join("git.exe"))
@@ -95,13 +95,12 @@ impl GitLog {
             std::fs::write(&cfg, format!("{l}\n{h}\n{r}\n"))?;
         }
         if !wrapper.exists() {
-            let exe = EXE
+            let bytes = EXE
                 .get_or_init(|| {
-                    let id = format!("fleet-git-log-{}-{}", std::process::id(), std::env::consts::ARCH);
-                    let base = std::env::temp_dir().join(id);
-                    let (src, exe) = (base.with_extension("rs"), base.with_extension("exe"));
+                    let build = tempfile::tempdir().map_err(|e| e.to_string())?;
+                    let (src, exe) = (build.path().join("git-log.rs"), build.path().join("git-log.exe"));
                     let code = r#"use std::{ffi::OsString,io::Write,os::windows::process::CommandExt,path::Path,process::Command,time::Duration};
-fn main(){let e=std::env::current_exe().unwrap_or_else(|_|std::process::exit(1));let c=std::fs::read_to_string(e.with_extension("cfg")).unwrap_or_else(|_|std::process::exit(1));let mut l=c.lines();let(Some(log),Some(hold),Some(real))=(l.next(),l.next(),l.next()) else{std::process::exit(1)};let a:Vec<OsString>=std::env::args_os().skip(1).collect();let d=std::env::current_dir().and_then(std::fs::canonicalize).or_else(|_|std::env::current_dir()).unwrap_or_default();let j=a.iter().map(|x|x.to_string_lossy()).collect::<Vec<_>>().join(" ");if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(log){let _=f.write_all(format!("{}|{j}\n",d.display()).as_bytes());}if a.iter().any(|x|x=="status"){for _ in 0..1200{if !Path::new(hold).exists(){break}std::thread::sleep(Duration::from_millis(50));}}std::process::exit(Command::new(real).args(&a).creation_flags(0x0800_0000).status().ok().and_then(|s|s.code()).unwrap_or(1));}"#;
+fn main(){let e=std::env::current_exe().unwrap_or_else(|_|std::process::exit(1));let c=std::fs::read_to_string(e.with_extension("cfg")).unwrap_or_else(|_|std::process::exit(1));let mut l=c.lines();let(Some(log),Some(hold),Some(real))=(l.next(),l.next(),l.next()) else{std::process::exit(1)};let a:Vec<OsString>=std::env::args_os().skip(1).collect();let d=std::env::current_dir().and_then(std::fs::canonicalize).or_else(|_|std::env::current_dir()).unwrap_or_default();let j=a.iter().map(|x|x.to_string_lossy()).collect::<Vec<_>>().join(" ");{let mut f=std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap_or_else(|err|{eprintln!("git-log open {log}: {err}");std::process::exit(1)});if let Err(err)=f.write_all(format!("{}|{j}\n",d.display()).as_bytes()){eprintln!("git-log write {log}: {err}");std::process::exit(1);}}if a.iter().any(|x|x=="status"){for _ in 0..1200{if !Path::new(hold).exists(){break}std::thread::sleep(Duration::from_millis(50));}}std::process::exit(Command::new(real).args(&a).creation_flags(0x0800_0000).status().ok().and_then(|s|s.code()).unwrap_or(1));}"#;
                     std::fs::write(&src, code).map_err(|e| e.to_string())?;
                     let mut cmd = std::process::Command::new("rustc");
                     cmd.creation_flags(0x0800_0000).args(["--edition=2024", "-C", "debuginfo=0"]);
@@ -109,14 +108,11 @@ fn main(){let e=std::env::current_exe().unwrap_or_else(|_|std::process::exit(1))
                         cmd.args(["--target", "x86_64-pc-windows-msvc"]);
                     }
                     let o = cmd.args([src.as_os_str(), "-o".as_ref(), exe.as_os_str()]).output().map_err(|e| e.to_string())?;
-                    let _ = std::fs::remove_file(&src);
-                    o.status.success().then_some(exe).ok_or_else(|| String::from_utf8_lossy(&o.stderr).into_owned())
+                    o.status.success().then(|| std::fs::read(&exe).map_err(|e| e.to_string())).transpose()?.ok_or_else(|| String::from_utf8_lossy(&o.stderr).into_owned())
                 })
                 .as_deref()
                 .map_err(|e| std::io::Error::other(e.clone()))?;
-            if std::fs::hard_link(exe, &wrapper).is_err() {
-                std::fs::copy(exe, &wrapper)?;
-            }
+            std::fs::write(&wrapper, bytes)?;
         }
         Ok(Self { log, wrapper, hold })
     }

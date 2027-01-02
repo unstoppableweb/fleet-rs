@@ -1224,9 +1224,17 @@ async fn bulk_attach_settles_each_path_on_its_own() -> TestResult {
         results[5]
     );
     assert_eq!(id_of(&results, 5), id_of(&results, 0));
-    for i in [1, 2, 3, 7] {
+    for (i, want) in [
+        (1, "not a worktree of project"),
+        (2, "no-such-dir"),
+        (3, "absolute"),
+        (7, "not the root of a git worktree"),
+    ] {
         match &results[i].outcome {
-            AttachOutcome::Failed(e) => assert_eq!(e.code, ErrorCode::InvalidRequest, "{i}: {e:?}"),
+            AttachOutcome::Failed(e) => {
+                assert_eq!(e.code, ErrorCode::InvalidRequest, "{i}: {e:?}");
+                assert!(e.message.contains(want), "{i}: {e:?}");
+            }
             other => panic!("{i}: expected a refusal, got {other:?}"),
         }
     }

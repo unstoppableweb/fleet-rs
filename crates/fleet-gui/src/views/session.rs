@@ -68,6 +68,7 @@ use crate::ui::{
     IconSize, Notice, NoticeIntent, PageHeader, StatusGlyph, StepRow, TextInput, TextInputEvent,
     Tooltip, WorkDrawer, elapsed_changes_in, elapsed_text, space,
 };
+use crate::views::settings::on_state;
 
 /// Rows rendered beyond the viewport on each side, in px.
 const OVERDRAW: f32 = 1200.0;
@@ -1981,7 +1982,17 @@ impl SessionView {
         }
         if let Some((title, body)) = panel.notice {
             out.push(Self::column(
-                Notice::new(NoticeIntent::Attention, title).body(body),
+                Notice::new(NoticeIntent::Attention, title)
+                    .body(body)
+                    .trailing(
+                        Button::icon_only("dismiss-press", IconName::X)
+                            .variant(ButtonVariant::GhostQuiet)
+                            .aria_label("Dismiss")
+                            .on_click(on_state(&self.state, |state, cx| {
+                                state.panel.notice = None;
+                                cx.notify();
+                            })),
+                    ),
             ));
         }
         if let Some(error) = self
