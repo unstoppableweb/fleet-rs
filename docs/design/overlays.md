@@ -226,7 +226,10 @@ and nothing is wrong.
 ### Source forms
 
 **Add plugin** and **Add marketplace** are one `Dialog` (520px) with a
-`Choice` pair, **Folder** and **Git repository**:
+`Choice` pair, **Folder** and **Git repository**. The subtitle ends with the
+sentence that the CLI and MCP also show (`fleet_core::plugins::ADD_NOTICE`):
+plugins can run programs with the person's rights. It is plain text, for every
+plugin, with no extra press.
 
 - Folder: a mono `Field` and **Browse…** (`Secondary`, `Folder`), which opens
   the platform's folder dialog through `picker::FolderPicker` (a stub in the
@@ -275,7 +278,7 @@ phase of the flow (`model::import::ImportFlow`; the view only draws it):
   one column, then the item's notes, warnings first. A row that cannot be
   imported is `inert` and its box is dimmed; the rest toggle on click. The
   "Also attach existing worktrees" `Checkbox` shows only while a ticked project
-  has worktrees. Actions: Cancel, Back, and the one `Primary`, **Import n
+  has worktrees. Under the list, an `Info` `InlineNote` shows `ADD_NOTICE`. Actions: Cancel, Back, and the one `Primary`, **Import n
   items** (disabled at 0).
 - **Importing**: "Importing n of m", a `ProgressBar`, the step being worked on,
   and the last few settled rows. The dialog may be closed; the import keeps

@@ -157,7 +157,9 @@ impl FleetMcp {
                 options,
             )
             .await?;
-        to_text(&report)
+        let mut answer = serde_json::json!(report);
+        answer["notice"] = fleet_core::plugins::ADD_NOTICE.into();
+        to_text(&answer)
     }
 }
 

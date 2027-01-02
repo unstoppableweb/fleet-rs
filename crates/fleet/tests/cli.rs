@@ -6689,6 +6689,7 @@ fn canopy_data_is_listed_previewed_and_imported_without_its_secrets() {
         preview.contains("would import") && preview.contains("2 would be imported"),
         "{preview}"
     );
+    assert!(preview.contains(ADD_SENTENCE), "{preview}");
     assert_eq!(fleet.json(&["plugin", "list"]).as_array().unwrap().len(), 1);
 
     // Import the skill by name and the MCP server by kind.
@@ -6760,8 +6761,11 @@ fn a_marketplace_adds_every_plugin_it_lists() {
     );
     let text = fleet.ok(&["plugin", "add-marketplace", root.to_str().unwrap()]);
     assert!(text.contains("added 3 plugin(s)"), "{text}");
+    assert!(text.ends_with(ADD_SENTENCE), "{text}");
     assert_eq!(fleet.json(&["plugin", "list"]).as_array().unwrap().len(), 4);
 }
+
+const ADD_SENTENCE: &str = "Plugins can run programs on your computer with your rights. Add only plugins that you trust.\n";
 
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -6846,7 +6850,8 @@ fn plugins_are_updated_from_their_source_and_failures_do_not_stop_the_rest() {
     let tmp = tempfile::tempdir().unwrap();
     let copy = tmp.path().join("ud-perf");
     copy_tree(Path::new(&plugin_fixture("plugins", "ud-perf")), &copy);
-    fleet.ok(&["plugin", "add", copy.to_str().unwrap()]);
+    let text = fleet.ok(&["plugin", "add", copy.to_str().unwrap()]);
+    assert!(text.ends_with(ADD_SENTENCE), "{text}");
     fleet.ok(&[
         "plugin",
         "add",
@@ -6869,6 +6874,8 @@ fn plugins_are_updated_from_their_source_and_failures_do_not_stop_the_rest() {
     // Nothing changed upstream.
     let text = fleet.ok(&["plugin", "update", "ud-perf"]);
     assert!(text.starts_with("unchanged ud-perf"), "{text}");
+    let sentence = "An update can add programs that run with your rights.\n";
+    assert!(text.ends_with(sentence), "{text}");
 
     // Edit the source: the update reports it, the other plugin stays.
     let skill = copy.join("skills/react-memory-patterns/SKILL.md");

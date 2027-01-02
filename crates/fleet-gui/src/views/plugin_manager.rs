@@ -109,7 +109,7 @@ pub(super) fn notice_text(
                 NoticeIntent::Positive,
                 format!("Updated {name}"),
                 Some(format!(
-                    "{}. Sessions that use it pick this up at their next turn.",
+                    "{}. Sessions that use it pick this up at their next turn. An update can add programs that run with your rights.",
                     sentence(&phrases.join(", "))
                 )),
             ),
@@ -443,10 +443,10 @@ fn details(
     let mut out = vec![entry_group("Source", source, cx)];
     let mut provides = members(&p.inventory, cx);
     if p.inventory.hooks > 0 {
-        provides.push(entry_fact(
+        provides.push(crate::ui::entry_fact_wrapped(
             "Hooks",
             format!(
-                "{} carried as files; hooks are not translated between layouts",
+                "{} found. Claude can run them with your rights. Codex and claude-acp sessions get the files, but Fleet does not know if they run them. Other agents get no hooks.",
                 p.inventory.hooks
             ),
             false,
@@ -831,7 +831,8 @@ mod tests {
         assert!(
             t.body
                 .as_deref()
-                .is_some_and(|b| b.starts_with("1 skill added, version 1.0 to 1.1."))
+                .is_some_and(|b| b.starts_with("1 skill added, version 1.0 to 1.1.")
+                    && b.ends_with("An update can add programs that run with your rights."))
         );
     }
 

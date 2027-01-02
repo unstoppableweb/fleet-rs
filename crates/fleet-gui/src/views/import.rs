@@ -869,6 +869,8 @@ impl Render for ImportDialog {
                 } else {
                     dialog.body(list_element())
                 };
+                let note = InlineNote::new(NoteTone::Info, fleet_core::plugins::ADD_NOTICE);
+                dialog = dialog.body(note);
                 let worktrees = flow.attachable_worktrees();
                 if worktrees > 0 {
                     let noun = if worktrees == 1 {

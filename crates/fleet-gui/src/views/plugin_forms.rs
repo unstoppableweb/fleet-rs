@@ -558,6 +558,7 @@ impl Render for SourceDialog {
                 "A folder or repository with one plugin in it, in the Claude, Codex or agent-plugins layout.",
             )
         };
+        let subtitle = format!("{subtitle} {}", fleet_core::plugins::ADD_NOTICE);
         let mut dialog = Dialog::new(title).subtitle(subtitle).width(WIDTH);
         let busy = self.busy(cx);
         if let Some(review) = &self.review {

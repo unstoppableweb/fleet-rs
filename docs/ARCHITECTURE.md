@@ -13386,8 +13386,11 @@ Management MCP's `fleet_session_create.plugins` matches `fleet session new
 inherits project plugins and disabled skills. Either override clears inherited
 disabled skills and leaves managed MCP server choices and project defaults
 unchanged. Only names already installed in the catalog are valid, not paths
-or URLs. The tool does not install or fetch plugins. Plugin hooks remain inert
-in Fleet, and Fleet strips plugin MCP server declarations from effective roots.
+or URLs. The tool does not install or fetch plugins. Fleet does not run plugin
+hooks itself. Claude can run the hook files of its roots with the person's
+rights. Codex and `claude-acp` sessions get the files, and Fleet does not know if
+they run them. Other agents get no hooks. Fleet strips plugin MCP server
+declarations from effective roots.
 
 **Effective roots.** What a harness loads is derived per plugin, per selection
 (`fleet_plugins::build_effective`): read the stored root in the layout nearest

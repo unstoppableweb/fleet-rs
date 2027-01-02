@@ -108,6 +108,7 @@ async fn canopy(ctx: &Ctx, args: ImportCanopyArgs) -> Result<ExitCode> {
         json(&report)?;
     } else {
         line(&summary(&report))?;
+        line(fleet_core::plugins::ADD_NOTICE)?;
     }
     Ok(if report.has_failures() {
         let timeout = fleet_client::ClientError::Timeout {
