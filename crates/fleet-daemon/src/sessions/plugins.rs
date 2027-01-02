@@ -60,7 +60,6 @@ pub(super) struct PluginState {
     pub(super) applied: AtomicU64,
     pub(super) evaluated: AtomicU64,
     managed_at_open: Vec<(compact_str::CompactString, u64)>,
-    claude_launch_links: Vec<std::path::PathBuf>,
     list_epoch: Mutex<u64>,
     managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
@@ -273,7 +272,6 @@ impl PluginState {
             applied: AtomicU64::new(0),
             evaluated: AtomicU64::new(0),
             managed_at_open: Vec::new(),
-            claude_launch_links: Vec::new(),
             list_epoch: Mutex::new(0),
             managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
@@ -472,7 +470,6 @@ impl Env {
                 applied: AtomicU64::new(observed),
                 evaluated: AtomicU64::new(observed),
                 managed_at_open: Vec::new(),
-                claude_launch_links: Vec::new(),
                 list_epoch: Mutex::new(0),
                 managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
@@ -514,9 +511,6 @@ impl Env {
             .await;
             match prepared {
                 Ok((mut set, warnings, command_selection)) => {
-                    if claude {
-                        out.state.claude_launch_links.clone_from(&set.roots);
-                    }
                     out.notices.extend(warning_notices(&warnings));
                     plugin_fingerprint = materialized_fingerprint(&mut set);
                     out.state.command_selection = command_selection;
@@ -613,7 +607,6 @@ impl Env {
     /// and MCP overrides applied independently.
     pub(super) async fn initial_plugin_selection(
         &self,
-        harness: &fleet_core::model::HarnessRef,
         project: Option<fleet_core::ProjectId>,
         plugins: Option<Vec<compact_str::CompactString>>,
         mcp_servers: Option<Vec<compact_str::CompactString>>,
@@ -640,9 +633,7 @@ impl Env {
         {
             // A default that names a plugin removed since is scrubbed at
             // removal; anything else invalid is the caller's mistake.
-            service
-                .validate_for_target(&selection, Target::for_harness(harness))
-                .await?;
+            service.validate(&selection).await?;
         }
         Ok(selection)
     }
@@ -698,7 +689,7 @@ impl Env {
         let (record, changed) = self
             .deps
             .plugins
-            .change_session_selection(id, Target::for_harness(&session.harness), change)
+            .change_session_selection(id, change)
             .await?;
         if changed {
             self.note_plugins_changed(&session, &record);
@@ -780,11 +771,6 @@ pub(super) enum Prepared {
         known: bool,
         notices: Vec<Notice>,
     },
-    /// Replacing retired plugin links requires a fresh harness and link farm.
-    RestartRequired {
-        notices: Vec<Notice>,
-        reason: &'static str,
-    },
     /// Nothing to do but report.
     Skip {
         generation: u64,
@@ -842,7 +828,6 @@ pub(super) async fn prepare(
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
     let mut plugin_failed = false;
-    let mut plugin_restart_required = false;
     let mut change = None;
     if caps.plugins {
         match service
@@ -853,18 +838,13 @@ pub(super) async fn prepare(
                 change: staged,
                 mut set,
                 warnings,
-                restart_required,
                 ..
             }) => {
                 change = Some(staged);
                 notices.extend(warning_notices(&warnings));
-                if restart_required {
-                    plugin_restart_required = true;
-                } else {
-                    plugin_fingerprint = materialized_fingerprint(&mut set);
-                    roots = set.roots;
-                    mcp = set.mcp_servers;
-                }
+                plugin_fingerprint = materialized_fingerprint(&mut set);
+                roots = set.roots;
+                mcp = set.mcp_servers;
             }
             Err(e) => {
                 notices.push(notice(
@@ -915,11 +895,6 @@ pub(super) async fn prepare(
                     known: false,
                     notices,
                 }
-            } else if plugin_restart_required {
-                Prepared::RestartRequired {
-                    notices,
-                    reason: "Restart the session to replace retired plugin links.",
-                }
             } else {
                 Prepared::Skip {
                     generation,
@@ -941,13 +916,6 @@ pub(super) async fn prepare(
             notices,
         };
     }
-    if plugin_restart_required {
-        discard_change(change).await;
-        return Prepared::RestartRequired {
-            notices,
-            reason: "Restart the session to replace retired plugin links.",
-        };
-    }
     if plugin_failed {
         return Prepared::Skip {
             generation,
@@ -967,7 +935,6 @@ pub(super) async fn prepare(
         &record.selection.mcp_servers
     };
     let auth_changed = !claude && *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
-    mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(
         plugin_fingerprint,
         managed_names,
@@ -981,6 +948,7 @@ pub(super) async fn prepare(
         roots,
         mcp_servers: mcp,
     };
+    set.mcp_servers.extend(managed.specs);
     let current = live.plugins.fingerprint.lock().clone();
     let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
@@ -1040,11 +1008,8 @@ pub(super) async fn prepare(
             }
         };
     }
-    if claude && let Some(staged) = &change {
-        match staged.claude_roots(&live.plugins.claude_launch_links) {
-            Some(roots) if roots.len() == set.roots.len() => set.roots = roots,
-            _ => restart = Some("Claude must restart to replace loaded plugin directories"),
-        }
+    if claude && change.as_ref().is_some_and(|staged| !staged.keeps_loaded()) {
+        restart = Some("Claude must restart to replace loaded plugin directories");
     }
     Prepared::Switch {
         generation,
@@ -1211,7 +1176,8 @@ mod tests {
         use fleet_harness::{self as fh, HarnessDriver, fake::FakeDriver};
         use serde_json::{from_value, json};
         use std::sync::Arc;
-        struct ClaudeFake(FakeDriver);
+        type Roots = Arc<parking_lot::Mutex<Vec<std::path::PathBuf>>>;
+        struct ClaudeFake(FakeDriver, Roots);
         #[async_trait::async_trait]
         impl HarnessDriver for ClaudeFake {
             fn kind(&self) -> HarnessKind {
@@ -1225,11 +1191,14 @@ mod tests {
                 s: fh::SessionSpec,
                 k: fh::EventSink,
             ) -> Result<Arc<dyn fh::HarnessSession>, fh::HarnessError> {
+                self.1.lock().clone_from(&s.plugin_roots);
                 self.0.open(s, k).await
             }
         }
         let (base, cwd) = (tempdir().unwrap(), tempdir().unwrap());
-        let drv = crate::DriverRegistry::new().with(Arc::new(ClaudeFake(FakeDriver::default())));
+        let roots = Roots::default();
+        let drv = ClaudeFake(FakeDriver::default(), Arc::clone(&roots));
+        let drv = crate::DriverRegistry::new().with(Arc::new(drv));
         let home = crate::config::Paths::new(base.path().join("h"));
         let sup = fleet_proc::Supervisor::new();
         let kd = open(home, DaemonConfig::default(), drv, sup).await.unwrap();
@@ -1240,8 +1209,6 @@ mod tests {
             let src = PluginSource::Path { path, root: None };
             pl.add(src).await.unwrap();
         }
-        let tg = crate::plugins::Target::for_kind(HarnessKind::Claude);
-        assert!(!tg.links);
         let req = from_value(json!({"harness":{"kind":"claude"},"cwd":cwd.path(),"no_endpoint":true,"plugins":["fleet-codeword"]})).unwrap();
         let ctx = crate::ctx::RequestCtx::internal();
         let sess = kd.sessions.create(&ctx, req).await.unwrap();
@@ -1253,7 +1220,7 @@ mod tests {
                     .and_then(|n| n.to_str())
                     .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         };
-        let ln = &live.plugins.claude_launch_links;
+        let ln = roots.lock().clone();
         assert!(
             ln.len() == 1
                 && is_store_root(&ln[0])
@@ -1270,7 +1237,7 @@ mod tests {
             (sk, want, 2),
         ] {
             let ch = crate::plugins::SelectionChange::Patch(from_value(raw).unwrap());
-            pl.change_session_selection(sess.id, tg, ch).await.unwrap();
+            pl.change_session_selection(sess.id, ch).await.unwrap();
             let super::Prepared::Switch {
                 generation,
                 change,

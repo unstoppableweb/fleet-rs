@@ -377,29 +377,3 @@ fn effective_roots_are_pinned_and_collected_like_any_root() {
         "the catalog pin keeps the stored root"
     );
 }
-
-// Uses Unix symlink link farms.
-#[cfg(unix)]
-#[test]
-fn a_stub_replaces_a_switched_off_plugin_in_the_link_farm() {
-    use fleet_plugins::{LinkFarm, stub_root};
-    let (_g, store) = store();
-    let source = ingest(&store, &codeword("claude"));
-    let live = build_effective(&store, &source, Layout::Claude, &off(&[])).unwrap();
-    let stub = stub_root(&store, Layout::Claude, "fleet-codeword").unwrap();
-
-    let farm = LinkFarm::create(store.base(), "session:t").unwrap();
-    let link = farm
-        .point("fleet-codeword", &store.root_path(&live.plugin))
-        .unwrap();
-    assert!(link.join("skills/codeword-alpha/SKILL.md").is_file());
-
-    farm.point("fleet-codeword", &store.root_path(&stub))
-        .unwrap();
-    assert!(!link.join("skills").exists(), "the stub has no skills");
-    assert!(link.join(".claude-plugin/plugin.json").is_file());
-    let stub_manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(link.join(".claude-plugin/plugin.json")).unwrap())
-            .unwrap();
-    assert_eq!(stub_manifest["name"], "fleet-codeword");
-}

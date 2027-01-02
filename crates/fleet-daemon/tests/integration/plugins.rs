@@ -1375,6 +1375,8 @@ async fn the_daemon_starts_with_unreadable_plugin_rows() {
     let db = Paths::new(&rig.home).db;
     for build in ["first", "second"] {
         rig.kernel.shutdown().await;
+        let links = rig.home.join("plugins/live");
+        std::fs::create_dir_all(links.join("old")).unwrap();
         if build == "first" {
             let sql = rusqlite::Connection::open(&db).unwrap();
             let names = "UPDATE plugins SET data = ?1 WHERE name IN ('notes', 'fleet-tools')";
@@ -1392,6 +1394,7 @@ async fn the_daemon_starts_with_unreadable_plugin_rows() {
         )
         .await
         .unwrap();
+        assert!(!links.exists(), "the start clears the old links");
         let S::Plugins(shown) = rig.kernel.handle(&ctx, R::ListPlugins).await.unwrap() else {
             panic!("plugins expected");
         };
@@ -1408,6 +1411,7 @@ async fn the_daemon_starts_with_unreadable_plugin_rows() {
     let source = path_source(&rig.cwd.join("notes"));
     let request = rig.req("fake", Some(vec!["notes"]), &[]);
     let created = rig.kernel.sessions.create(&ctx, request).await;
+    assert_eq!(rig.log.opens().len(), 2, "a refused create starts no agent");
     for (error, text) in [
         (plugins.get("notes").await.unwrap_err(), "cannot decode"),
         (plugins.remove("notes").await.unwrap_err(), "cannot decode"),
@@ -2382,14 +2386,12 @@ async fn a_toggle_while_idle_applies_right_before_the_next_turn() {
         ]
     );
     assert!(!rig.info(session.id).await.pending);
-    // The stable path the harness knows is the same link, now re-pointed.
-    assert_eq!(applies[0].set.roots, rig.log.opens()[0].roots);
 
     // Another turn changes nothing.
     rig.turn(session.id).await;
     assert_eq!(rig.log.applies().len(), 1);
 
-    // Switch the whole plugin off, then back on: the link is stubbed, then restored.
+    // Switch the whole plugin off, then back on.
     rig.patch(
         session.id,
         PluginPatch {
@@ -2426,7 +2428,6 @@ async fn a_toggle_while_a_turn_runs_applies_after_it_ends() {
     let rig = rig().await;
     rig.add("claude").await;
     let session = rig.create_slow(Some(vec![CODEWORD]), &[]).await;
-    let link = rig.log.opens()[0].roots[0].clone();
 
     rig.send(session.id).await.unwrap();
     rig.wait_running(session.id).await;
@@ -2440,12 +2441,8 @@ async fn a_toggle_while_a_turn_runs_applies_after_it_ends() {
         )
         .await;
     assert!(info.pending);
-    // Mid-turn: neither applied nor visible on disk.
+    // Mid-turn: not applied.
     assert!(rig.log.applies().is_empty());
-    assert!(
-        view_of(std::slice::from_ref(&link)).contains(&"fleet-codeword:codeword-alpha".to_owned()),
-        "the running turn keeps its skills"
-    );
     // A second turn cannot start while one runs.
     let err = rig.send(session.id).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
@@ -2681,9 +2678,7 @@ async fn a_parked_session_resumes_with_the_current_selection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_link() {
-    use std::os::unix::fs::MetadataExt as _;
-
+async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_root() {
     let rig = rig().await;
     rig.add("claude").await;
     let session = rig.create(Some(vec![]), &[]).await;
@@ -2701,18 +2696,6 @@ async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_link()
     assert_eq!(applies.len(), 1);
     assert_eq!(applies[0].set.roots.len(), 1);
     assert_eq!(names(&rig.log.turns()[0].view), ALL);
-
-    // One more plugin does not touch the link that is there.
-    let link = &applies[0].set.roots[0];
-    let original = link.symlink_metadata().unwrap().ino();
-    let add = PluginPatch {
-        enable: vec!["fleet-tools".into()],
-        ..PluginPatch::default()
-    };
-    rig.patch(session.id, add).await;
-    rig.turn(session.id).await;
-    assert_eq!(rig.log.applies()[1].set.roots.len(), 2);
-    assert_eq!(link.symlink_metadata().unwrap().ino(), original);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2827,8 +2810,8 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
         )]
     );
     // The catalog keeps a verbatim copy of the source (inside the 0700 data
-    // root, read only by the daemon); every root a harness can see — and the
-    // link farm that points at them — is secret-free.
+    // root, read only by the daemon); every root a harness can see is
+    // secret-free.
     let stored = rig.home.join("plugins/roots").join(&entry.root);
     let mut stack = vec![rig.home.join("plugins")];
     let mut scanned = 0;
@@ -2836,9 +2819,7 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
         for item in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = item.path();
             let meta = std::fs::symlink_metadata(&path).unwrap();
-            if path == stored
-                || path.starts_with(rig.home.join("plugins/live")) && meta.is_symlink()
-            {
+            if path == stored {
                 continue;
             }
             if meta.is_dir() {
@@ -2912,7 +2893,7 @@ async fn default_gc_keeps_recent_and_pinned_roots() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deferred_switch_keeps_the_running_harness_links_and_pins() {
+async fn deferred_switch_keeps_the_running_harness_roots_and_pins() {
     for switch in [Switch::Deferred, Switch::Failed] {
         check_unaccepted_switch(switch).await;
     }
@@ -2939,9 +2920,7 @@ async fn check_unaccepted_switch(switch: Switch) {
     .await;
     rig.turn(session.id).await;
     assert!(rig.info(session.id).await.pending);
-    assert_eq!(rig.log.0.lock().during_apply[0], opened.view);
     assert_eq!(rig.log.turns()[0].view, opened.view);
-    assert!(!opened.roots[0].with_file_name("fleet-tools").is_symlink());
     let plugins = &rig.kernel.deps.plugins;
     plugins.gc_older_than(Duration::ZERO).await.unwrap();
     assert_eq!(opened.roots[0].canonicalize().unwrap(), original);
@@ -2989,7 +2968,6 @@ async fn a_reload_timeout_requires_resume_before_dispatch() {
         assert!(opens[1].resumed);
         assert_ne!(opens[0].view, opens[1].view);
         assert_eq!(rig.log.0.lock().during_apply.len(), 1);
-        assert_eq!(rig.log.0.lock().during_apply[0], opens[0].view);
         assert_eq!(rig.log.turns().len(), 2);
         assert_eq!(rig.log.turns()[1].view, opens[1].view);
         assert!(!rig.info(session.id).await.pending);
@@ -2997,8 +2975,12 @@ async fn a_reload_timeout_requires_resume_before_dispatch() {
 }
 
 #[tokio::test]
-async fn a_partial_link_publish_keeps_both_roots_and_refuses_the_turn() {
-    let rig = rig().await;
+async fn an_unknown_plugin_set_that_cannot_resume_keeps_both_roots_and_refuses_the_turn() {
+    let rig = rig_with(Options {
+        switch: Switch::Timeout,
+        ..Options::default()
+    })
+    .await;
     let source = fleet_plugins_ref(&rig.add("claude").await);
     let request = rig.req("fake:resume=0", Some(vec![CODEWORD]), &[]);
     let session = rig
@@ -3007,8 +2989,6 @@ async fn a_partial_link_publish_keeps_both_roots_and_refuses_the_turn() {
         .create(&RequestCtx::internal(), request)
         .await
         .unwrap();
-    let link = &rig.log.opens()[0].roots[0];
-    std::fs::create_dir(link.with_file_name("fleet-tools")).unwrap();
     rig.patch(
         session.id,
         PluginPatch {
@@ -3023,11 +3003,9 @@ async fn a_partial_link_publish_keeps_both_roots_and_refuses_the_turn() {
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(error.message.contains("new session"), "{error}");
     }
-    assert_eq!(rig.log.applies().len(), 1);
     assert_eq!(rig.log.turns().len(), 0);
     let plugins = &rig.kernel.deps.plugins;
     plugins.gc_older_than(Duration::ZERO).await.unwrap();
-    assert!(link.is_dir());
     assert_eq!(effective_roots(&rig, plugins.store(), &source).len(), 2);
 }
 
@@ -3079,18 +3057,11 @@ async fn a_session_pins_its_effective_roots_releases_them_on_change_and_stop_and
     assert!(store.contains(&source));
     assert!(store.contains(pinned[0]));
 
-    // Stopping the session releases its pin; the link directory goes away too.
-    let live_dir = rig.home.join("plugins/live");
-    assert!(std::fs::read_dir(&live_dir).unwrap().count() >= 1);
+    // Stopping the session releases its pin.
     rig.kernel.sessions.stop(session.id).await.unwrap();
     let start = Instant::now();
-    while !store.pins(pinned[0]).unwrap().is_empty()
-        || std::fs::read_dir(&live_dir).unwrap().count() > 0
-    {
-        assert!(
-            start.elapsed() < WAIT,
-            "pin or link directory outlived the session"
-        );
+    while !store.pins(pinned[0]).unwrap().is_empty() {
+        assert!(start.elapsed() < WAIT, "the pin outlived the session");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let report = rig
@@ -4411,178 +4382,4 @@ async fn a_lookup_that_never_answers_lets_the_send_go_on_without_a_warning() {
     rig.log.0.lock().install_hangs = false;
     rig.turn(session.id).await;
     assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn link_collisions_refuse_active_save_and_restart_or_block_retired_swap() {
-    let rig = rig().await;
-    let src_dir = tempfile::tempdir().unwrap();
-    let make_plugin = |dir_name: &str, plugin_name: &str, skill_name: &str| {
-        let dir = src_dir.path().join(dir_name);
-        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
-        std::fs::create_dir_all(dir.join(format!("skills/{skill_name}"))).unwrap();
-        std::fs::write(
-            dir.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"{plugin_name}","version":"1.0.0"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join(format!("skills/{skill_name}/SKILL.md")),
-            format!("---\nname: {skill_name}\ndescription: {skill_name}\n---\n"),
-        )
-        .unwrap();
-        dir
-    };
-    let first_name = ".demo";
-    let colliding = "demo-c014505d";
-    for (dir_name, plugin_name, skill_name) in [
-        ("loaded", "loaded", "loaded-skill"),
-        ("second", colliding, "demo-second"),
-    ] {
-        rig.kernel
-            .deps
-            .plugins
-            .add(PluginSource::Path {
-                path: make_plugin(dir_name, plugin_name, skill_name),
-                root: None,
-            })
-            .await
-            .unwrap();
-    }
-    // Seed a stored catalog entry whose leading dot is stripped and hashed by
-    // `link_name` on every platform, colliding with `colliding`.
-    let (mut first_entry, _) = rig
-        .kernel
-        .deps
-        .plugins
-        .add(PluginSource::Path {
-            path: make_plugin("first-seed", "demo-seed", "demo-first"),
-            root: None,
-        })
-        .await
-        .unwrap();
-    let first_dir = make_plugin("first", first_name, "demo-first");
-    let first_files =
-        fleet_plugins::read_dir(&first_dir, &fleet_plugins::ReadDirOptions::default()).unwrap();
-    let first_root = rig
-        .kernel
-        .deps
-        .plugins
-        .store()
-        .ingest_map_pinned(&first_files, &format!("catalog:{first_name}"))
-        .unwrap();
-    first_entry.name = first_name.into();
-    first_entry.root = first_root.id().to_hex();
-    first_entry.source = PluginSource::Path {
-        path: first_dir,
-        root: None,
-    };
-    rig.kernel
-        .deps
-        .store
-        .write(fleet_store::WriteCmd::DeletePlugin("demo-seed".into()))
-        .await
-        .unwrap();
-    rig.kernel
-        .deps
-        .store
-        .write(fleet_store::WriteCmd::UpsertPlugin(first_entry))
-        .await
-        .unwrap();
-
-    // Active-vs-active link collision is refused before creating a session.
-    let create_err = rig
-        .kernel
-        .sessions
-        .create(
-            &RequestCtx::internal(),
-            rig.req("fake", Some(vec![first_name, colliding]), &[]),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(create_err.code, ErrorCode::InvalidRequest);
-    assert!(
-        create_err.message.contains("conflicting plugin link names"),
-        "{}",
-        create_err.message
-    );
-    assert_eq!(rig.log.opens().len(), 0);
-
-    // Disabling a loaded plugin while enabling colliding plugins is refused
-    // before save, keeping the stored selection unchanged instead of skipping
-    // plugin switches on later turns.
-    let session = rig.create(Some(vec!["loaded"]), &[]).await;
-    assert_eq!(rig.log.opens().len(), 1);
-    assert_eq!(names(&rig.log.opens()[0].view), ["loaded:loaded-skill"]);
-    rig.turn(session.id).await;
-    assert_eq!(rig.log.turns().len(), 1);
-    assert_eq!(names(&rig.log.turns()[0].view), ["loaded:loaded-skill"]);
-
-    let patch_err = rig
-        .kernel
-        .sessions
-        .change_plugins(
-            session.id,
-            SelectionChange::Patch(PluginPatch {
-                disable: vec!["loaded".into()],
-                enable: vec![first_name.into(), colliding.into()],
-                ..PluginPatch::default()
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(patch_err.code, ErrorCode::InvalidRequest);
-    assert!(
-        patch_err.message.contains("conflicting plugin link names"),
-        "{}",
-        patch_err.message
-    );
-    let info = rig.info(session.id).await;
-    assert_eq!(info.selection, sel(&["loaded"], &[]));
-    assert_eq!(info.generation, 0);
-    assert!(!info.pending);
-
-    // Valid switch from "loaded" to `first_name` succeeds cleanly.
-    rig.patch(
-        session.id,
-        PluginPatch {
-            disable: vec!["loaded".into()],
-            enable: vec![first_name.into()],
-            ..PluginPatch::default()
-        },
-    )
-    .await;
-    rig.turn(session.id).await;
-    assert_eq!(rig.log.turns().len(), 2);
-    assert_eq!(names(&rig.log.turns()[1].view), [".demo:demo-first"]);
-
-    // Swap from `first_name` to the colliding link name so the retired stub collides.
-    rig.patch(
-        session.id,
-        PluginPatch {
-            disable: vec![first_name.into()],
-            enable: vec![colliding.into()],
-            ..PluginPatch::default()
-        },
-    )
-    .await;
-
-    // While the session cannot park/reopen, dispatch is blocked with Conflict.
-    rig.log.0.lock().park_blocked = true;
-    let blocked = rig.send(session.id).await.unwrap_err();
-    assert_eq!(blocked.code, ErrorCode::Conflict);
-    assert_eq!(rig.log.turns().len(), 2, "turn must not dispatch");
-
-    // Once parkable, the turn triggers a reopen with a fresh link farm running only the replacement.
-    rig.log.0.lock().park_blocked = false;
-    rig.turn(session.id).await;
-    let opens = rig.log.opens();
-    assert_eq!(opens.len(), 2);
-    assert!(opens[1].resumed);
-    assert_eq!(names(&opens[1].view), ["demo-c014505d:demo-second"]);
-    assert_eq!(rig.log.turns().len(), 3);
-    assert_eq!(
-        names(&rig.log.turns()[2].view),
-        ["demo-c014505d:demo-second"]
-    );
 }
