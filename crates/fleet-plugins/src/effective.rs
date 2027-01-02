@@ -236,28 +236,6 @@ fn windows_reserved_codex_names(
     reserved
 }
 
-/// A published plugin with the given `name` and nothing in it: what a
-/// switched-off plugin is replaced by in a live link farm, so a harness that
-/// already loaded the directory sees it empty instead of missing.
-pub fn stub_root(
-    store: &PluginStore,
-    layout: Layout,
-    name: &str,
-) -> Result<PluginRef, EffectiveError> {
-    if layout == Layout::Source {
-        return Err(EffectiveError::NotAHarnessLayout(layout));
-    }
-    let mut files = FileMap::new();
-    let manifest = serde_json::json!({
-        "name": name,
-        "description": "switched off by fleet",
-    });
-    files
-        .insert_text(layout.marker_path(), manifest.to_string())
-        .map_err(PluginError::from)?;
-    Ok(store.ingest_map(&files)?)
-}
-
 /// Removes the members called in `disabled` from `files` (a plugin in
 /// `layout`) and returns their names.
 fn remove_members(
@@ -700,17 +678,6 @@ mod tests {
             !generated.iter().any(|p| p.contains("helper")),
             "{generated:?}"
         );
-    }
-
-    #[test]
-    fn stubs_are_empty_and_named() {
-        let (_g, store) = store();
-        let stub = stub_root(&store, Layout::Claude, "demo").unwrap();
-        let files = store.read_root(&stub).unwrap();
-        assert_eq!(files.len(), 1);
-        let again = stub_root(&store, Layout::Claude, "demo").unwrap();
-        assert_eq!(stub.id(), again.id());
-        assert!(stub_root(&store, Layout::Source, "demo").is_err());
     }
 
     /// Gate item 1: switching off the only skill of a string `skills` key
