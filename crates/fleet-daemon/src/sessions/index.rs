@@ -119,7 +119,7 @@ impl ProcessBindings {
     }
 
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn can_list_probe(&self) -> bool {
+    pub(super) fn can_list_extensions(&self) -> bool {
         let processes = self.identities();
         let [identity] = processes.identities.as_slice() else {
             return false;

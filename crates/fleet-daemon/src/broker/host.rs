@@ -73,7 +73,7 @@ mod native {
     }
 
     impl crate::Deps {
-        pub(crate) fn probe_fingerprint(
+        pub(crate) fn tool_fingerprint(
             approval: &fleet_core::plugins::ExtensionConsent,
         ) -> Option<[u8; 32]> {
             if !crate::Kernel::pinned(approval) || !approval.allows(ExtensionOperation::Tool) {
@@ -100,7 +100,7 @@ mod native {
             if !selection.is_enabled("probe") {
                 return None;
             }
-            let fingerprint = Self::probe_fingerprint(approval)?;
+            let fingerprint = Self::tool_fingerprint(approval)?;
             let entry = self.plugins.get("probe").await.ok()?;
             if !approval.matches(&entry) {
                 return None;
