@@ -15,7 +15,6 @@ use crate::test_tempdir as tempfile;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +47,7 @@ fn fixtures() -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let status = crate::git_cmd()
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")

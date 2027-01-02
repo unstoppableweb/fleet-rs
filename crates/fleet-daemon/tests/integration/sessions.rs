@@ -1585,6 +1585,7 @@ async fn focus_response_with_refused_preceding_item(periodic: bool) {
     assert_eq!(ordered[0].id, preceding);
 }
 
+#[cfg(unix)]
 fn reject_preceding_item(db: &rusqlite::Connection, preceding: fleet_core::ItemId) {
     let hex_id = preceding.as_uuid().simple().to_string().to_uppercase();
     db.execute_batch(&format!(
@@ -3600,21 +3601,28 @@ fn scripted(script: Script, resume: bool) -> DriverRegistry {
     DriverRegistry::new().with(Arc::new(ScriptedDriver { script, resume }))
 }
 
+// Uses the Unix steering fixture.
+#[cfg(unix)]
 #[tokio::test]
 async fn acp_stderr() {
     agent_stderr(HarnessKind::Acp, "acp").await;
 }
 
+// Uses the Unix steering fixture.
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_stderr() {
     agent_stderr(HarnessKind::Claude, "claude").await;
 }
 
+// Uses the Unix steering fixture.
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_stderr() {
     agent_stderr(HarnessKind::Codex, "codex").await;
 }
 
+#[cfg(unix)]
 fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
     tempfile::keep_log_lines();
     tracing::subscriber::set_default(
@@ -3626,6 +3634,8 @@ fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
     )
 }
 
+// Spawns Unix /bin/sh to exercise stderr redaction on child kill.
+#[cfg(unix)]
 #[tokio::test]
 async fn killed_child_logs_stderr_once_at_exit() {
     let root = TempDir::new().unwrap();
@@ -3649,6 +3659,7 @@ async fn killed_child_logs_stderr_once_at_exit() {
     assert!(!text.contains("lavender"));
 }
 
+#[cfg(unix)]
 async fn agent_stderr(kind: HarnessKind, name: &str) {
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
     use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
@@ -3792,6 +3803,12 @@ async fn turns_the_daemon_did_not_start_are_attributed_to_the_system() {
 
 // ---- scale ---------------------------------------------------------------------
 
+#[cfg(windows)]
+fn rss_kib() -> Option<u64> {
+    None
+}
+
+#[cfg(not(windows))]
 fn rss_kib() -> Option<u64> {
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
@@ -9286,17 +9303,39 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
         use fleet_core::mcp_servers::{
             McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot,
         };
-        use std::os::unix::fs::PermissionsExt as _;
         let value = rig.cwd.path().join("value");
-        std::fs::write(&value, "synthetic").unwrap();
-        std::fs::set_permissions(&value, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&value, "synthetic").unwrap();
+            std::fs::set_permissions(&value, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            fleet_core::win_ipc_acl::create_private_file_new(&value)
+                .unwrap()
+                .write_all(b"synthetic")
+                .unwrap();
+        }
         let source = fleet_core::endpoint::SecretRef(format!("file:{}", value.display()).into());
+        #[cfg(not(windows))]
+        let command = "/bin/cat".into();
+        #[cfg(windows)]
+        let command = std::env::var_os("SystemRoot")
+            .map_or_else(
+                || std::path::PathBuf::from(r"C:\Windows"),
+                std::path::PathBuf::from,
+            )
+            .join(r"System32\sort.exe")
+            .to_string_lossy()
+            .into_owned();
         let config = McpServerConfig {
             name: "synthetic".parse().unwrap(),
             description: None,
             source: McpServerSource::User,
             transport: McpServerTransport::Stdio {
-                command: "/bin/cat".into(),
+                command,
                 args: vec![],
                 env: vec![("SYNTHETIC".into(), SecretSlot::Ref(source))],
             },
@@ -12820,6 +12859,8 @@ async fn fork_late_child_id_is_durable_after_the_attempt_returns() {
     assert!(rig.kernel.sessions.get(child).await.is_err());
 }
 
+// Uses a Unix /bin/sh mock Codex script.
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_fork_cleanup_applies_configured_agent_env_removal() {
     use std::collections::BTreeMap;
@@ -13113,6 +13154,8 @@ async fn fork_restart_uses_the_prepared_route_after_a_cold_source_edit() {
     assert_eq!(recovered_route.as_deref(), Some("prepared-route"));
 }
 
+// Uses a Unix /bin/sh mock ACP script.
+#[cfg(unix)]
 #[tokio::test]
 async fn acp_restart_fork_cleanup_does_not_inherit_gateway_source() {
     use std::collections::BTreeMap;
@@ -16197,10 +16240,11 @@ mod leases {
     use crate::remote_state::{Provider, sign_in};
     use fleet_canopy::Origin;
     use std::path::PathBuf;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::git_cmd()
             .args([
                 "-c",
                 "user.name=t",
@@ -16208,15 +16252,9 @@ mod leases {
                 "user.email=t@t",
                 "-c",
                 "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
             ])
             .args(args)
             .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .output()
             .expect("run git");
         assert!(
@@ -16465,6 +16503,7 @@ mod leases {
         }))
     }
 
+    #[cfg(unix)]
     fn read_process() -> tokio::process::Child {
         tokio::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
@@ -16473,6 +16512,7 @@ mod leases {
             .unwrap()
     }
 
+    #[cfg(unix)]
     async fn reap_read_processes(processes: impl IntoIterator<Item = tokio::process::Child>) {
         for mut process in processes {
             drop(process.stdin.take());
@@ -16490,6 +16530,7 @@ mod leases {
     use HostedError::{Busy, Mismatch, Missing, Refused, Unauthorized, Unconfirmed};
     use HostedStart::{Replay, Started};
     use fleet_daemon::canopy::remote::{HostedError, HostedSend, HostedStart, SessionLease};
+    #[cfg(unix)]
     use fleet_daemon::server::github_session_read_fixture as github_read;
 
     struct Web {
@@ -16615,6 +16656,22 @@ mod leases {
         .unwrap();
     }
 
+    async fn rename_checkout(from: &Path, to: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::rename(from, to) {
+                Ok(()) => return,
+                Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                    let rem = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("rename checkout after Windows sharing violation");
+                    tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+                }
+                Err(e) => panic!("rename checkout: {e}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn hosted_retry_distinguishes_a_missing_checkout_from_an_incomplete_index() {
         let mut web = Web::open(slack_read_drivers()).await;
@@ -16622,9 +16679,9 @@ mod leases {
         wait::turn_ended(&web.rig.kernel, web.request.chat, turn).await;
         let path = &web.rig.path;
         let moved = path.with_extension("away");
-        std::fs::rename(path, &moved).unwrap();
+        rename_checkout(path, &moved).await;
         assert_eq!(web.send().await, Err(Missing));
-        std::fs::rename(moved, path).unwrap();
+        rename_checkout(&moved, path).await;
         assert_eq!(web.send().await, Ok(Replay(turn)));
 
         let kernel = &web.rig.kernel;
@@ -16680,6 +16737,8 @@ mod leases {
         kernel.shutdown().await;
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn hosted_root_and_delegate_explain_github_refusal() {
         let processes = [read_process(), read_process()];
@@ -16701,6 +16760,8 @@ mod leases {
         reap_read_processes(processes).await;
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn hosted_send_denies_pending_github_reply() {
         let web = Web::open(slack_read_drivers()).await;
@@ -16940,6 +17001,8 @@ mod leases {
         }
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn hosted_fork_inherits_mark_written_during_admission() {
         let processes = [read_process(), read_process()];
@@ -17427,6 +17490,7 @@ mod leases {
         web.rig.kernel.shutdown().await;
     }
 
+    #[cfg(unix)]
     async fn github_read_code(kernel: &Kernel, id: SessionId) -> ErrorCode {
         fleet_daemon::server::github_session_read_fixture(kernel, id, async {})
             .await
@@ -17807,6 +17871,7 @@ mod leases {
         empty.shutdown().await;
     }
 
+    #[cfg(unix)]
     async fn check_slack_delegate_read(restart: bool) {
         let provider = Provider::new().await;
         let rig = wt_rig_at(
@@ -17858,11 +17923,15 @@ mod leases {
         kernel.shutdown().await;
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn slack_delegate_read_uses_external_root_mark() {
         check_slack_delegate_read(false).await;
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn slack_delegate_read_uses_external_root_mark_after_restart() {
         check_slack_delegate_read(true).await;
@@ -17959,6 +18028,8 @@ mod leases {
         kernel.shutdown().await;
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn slack_external_root_mark_import_retries_after_repair() {
         let provider = Provider::new().await;
@@ -18053,6 +18124,8 @@ mod leases {
         session.id
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn external_root_mark_follows_native_fork() {
         let processes = [read_process(), read_process(), read_process()];
@@ -18085,6 +18158,8 @@ mod leases {
         reap_read_processes(processes).await;
     }
 
+    // Uses the Unix-only github_session_read_fixture test helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn external_root_mark_follows_keyed_fork_replay() {
         let processes = [read_process(), read_process()];
@@ -18474,7 +18549,7 @@ mod leases {
                 if let Some((ready, resume)) = pause {
                     let id = tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
                     if moved {
-                        std::fs::rename(&path, path.with_extension("away")).unwrap();
+                        rename_checkout(&path, &path.with_extension("away")).await;
                     } else {
                         let ctx = RequestCtx::internal();
                         let input = TurnInput::text("local");
@@ -18607,7 +18682,7 @@ mod leases {
         mode(PermissionMode::Ask).await.unwrap();
         remote.advance_slack_time();
         let path = kernel.worktrees.get(other).await.unwrap().path;
-        std::fs::rename(&path, path.with_extension("away")).unwrap();
+        rename_checkout(&path, &path.with_extension("away")).await;
         let missing = Err("Slack target worktree is not available on this computer.");
         assert_eq!(send("seven", "c").await, missing, "Slack live target");
         kernel.shutdown().await;
@@ -18823,6 +18898,7 @@ mod leases {
         wt_rig_with(limits, drivers, canopy_origin, Supervisor::new()).await
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn wt_rig_with_supervisor(
         limits: Limits,
         drivers: DriverRegistry,
@@ -21055,12 +21131,16 @@ mod leases {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn removal_is_refused_while_a_create_waits_for_admission() {
         let w = wt_rig(limits(1, 1), fake(FakeConfig::default())).await;
+        #[cfg(not(windows))]
+        let tmp = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let tmp = std::env::temp_dir();
         let busy = w
             .kernel
             .sessions
             .create(
                 &RequestCtx::internal(),
-                create_req(Path::new("/tmp"), Some(BUSY), Some("go")),
+                create_req(&tmp, Some(BUSY), Some("go")),
             )
             .await
             .unwrap();
@@ -21112,12 +21192,16 @@ mod leases {
             .create(&RequestCtx::internal(), w.create_in_worktree(Some(BUSY)))
             .await
             .unwrap();
+        #[cfg(not(windows))]
+        let tmp = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let tmp = std::env::temp_dir();
         let blocker = w
             .kernel
             .sessions
             .create(
                 &RequestCtx::internal(),
-                create_req(Path::new("/tmp"), Some(BUSY), Some("go")),
+                create_req(&tmp, Some(BUSY), Some("go")),
             )
             .await
             .unwrap();
@@ -21903,6 +21987,8 @@ async fn acp_resume_waits_for_a_closing_live_actor_to_retire() {
     rig.kernel.shutdown().await;
 }
 
+// Uses the Unix-only held_input_test_socket helper via hold_client.
+#[cfg(unix)]
 #[tokio::test]
 async fn stop_deadline_reports_only_this_requests_acceptance() {
     use HarnessKind::{Acp, Codex};
@@ -22035,6 +22121,8 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
 /// The close of the named session has no end. Its delegates close beside it, all at once, and one
 /// that starts in that time ends after it. The caller has no more time, it leaves while it joins a
 /// plain stop, or a harness drops the call.
+// Uses the Unix-only held_input_test_socket helper via hold_client.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_tree_stop_goes_on_without_its_slowest_session_and_its_caller() {
     use fleet_protocol::ProtoError;
@@ -23552,7 +23640,7 @@ async fn live_plan_feedback_checks_references_before_delivery() {
             session.id,
             request.id,
             Decision::Answered {
-                text: format!("file://{}", note.display()),
+                text: crate::file_url(&note).unwrap(),
             },
         )
         .await;

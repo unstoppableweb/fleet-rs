@@ -8,8 +8,6 @@ mod branch_follow;
 #[cfg(unix)]
 mod broker;
 mod canopy;
-// Shares helpers from the Unix-only plugins module.
-#[cfg(unix)]
 mod catalog_events;
 mod commands;
 #[path = "../common/mod.rs"]
@@ -33,8 +31,6 @@ mod limits;
 // Uses Unix shell script test helpers.
 #[cfg(unix)]
 mod model_catalog;
-// Uses Unix permission and symlink test helpers.
-#[cfg(unix)]
 mod plugins;
 mod projects_worktrees;
 mod remote_gate;
@@ -59,8 +55,6 @@ mod scheduled_sends;
 mod send_records;
 mod server;
 mod session_tools;
-// Uses Unix socket, shell, and permission test helpers.
-#[cfg(unix)]
 mod sessions;
 mod setting_sources;
 mod settings;

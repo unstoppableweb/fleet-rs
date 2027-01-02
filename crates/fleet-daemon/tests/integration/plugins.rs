@@ -17,7 +17,6 @@ use wait::turn_ended;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -279,7 +278,7 @@ impl HarnessSession for RecSession {
 // ---- rig --------------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = crate::git_cmd()
         .args([
             "-c",
             "user.name=t",
@@ -290,8 +289,6 @@ fn git(dir: &Path, args: &[&str]) {
         ])
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("run git");
     assert!(
@@ -2911,10 +2908,18 @@ async fn default_gc_keeps_recent_and_pinned_roots() {
         } else {
             store.ingest_map(&files).unwrap()
         };
-        std::fs::File::open(store.root_path(&root))
-            .unwrap()
-            .set_modified(now - Duration::from_hours(hours))
-            .unwrap();
+        #[cfg(not(windows))]
+        let dir = std::fs::File::open(store.root_path(&root)).unwrap();
+        #[cfg(windows)]
+        let dir = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .access_mode(0x0100)
+                .custom_flags(0x0200_0000)
+                .open(store.root_path(&root))
+                .unwrap()
+        };
+        dir.set_modified(now - Duration::from_hours(hours)).unwrap();
         root
     });
 
@@ -3366,7 +3371,7 @@ fn init_repo(dir: &Path) {
 }
 
 fn file_url(dir: &Path) -> String {
-    format!("file://{}", dir.display())
+    crate::file_url(dir).unwrap()
 }
 
 fn repo_source(dir: &Path, subdir: Option<&str>) -> PluginSource {
@@ -3601,7 +3606,7 @@ async fn updating_rereads_the_recorded_source_and_marks_sessions_only_when_it_ch
     let source_parent = root.join("actual");
     let alias = root.join("alias");
     copy_tree(&codeword_dir("claude"), &source_parent.join("plug"));
-    std::os::unix::fs::symlink(&source_parent, &alias).unwrap();
+    crate::link_dir(&source_parent, &alias).unwrap();
     let dir = alias.join("plug");
     let (entry, _) = plugins.add(path_source(&dir)).await.unwrap();
     let session = rig.create(Some(vec![CODEWORD]), &[]).await;
@@ -4058,7 +4063,7 @@ async fn local_marketplace_catalog_update_rejects_a_redirected_source() {
     copy_tree(&codeword_dir("claude"), &outside.join("codeword"));
     append(&outside.join("codeword").join(skill), "\nFrom outside.\n");
     std::fs::rename(market.join("plugins"), root.join("saved-plugins")).unwrap();
-    std::os::unix::fs::symlink(&outside, market.join("plugins")).unwrap();
+    crate::link_dir(&outside, &market.join("plugins")).unwrap();
     let roots = plugins.store().list().unwrap();
 
     for (marketplace_root, message) in [(Some(market), "symlink"), (None, "re-add this plugin")] {
@@ -4122,7 +4127,7 @@ async fn assert_marketplace_refresh_keeps_recorded_root(standalone: bool) {
         "\nUpdated fixture.\n",
     );
     std::fs::rename(&parent, root.join("saved")).unwrap();
-    std::os::unix::fs::symlink(&replacement, &parent).unwrap();
+    crate::link_dir(&replacement, &parent).unwrap();
 
     let error = plugins.update(CODEWORD).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -4159,7 +4164,12 @@ async fn assert_legacy_catalog_update_suggests_readd(link: &str, target: &str) {
 
     let link = root.join(link);
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(root.join(target), link).unwrap();
+    let dest = root.join(target);
+    if dest.exists() {
+        crate::link_dir(&dest, &link).unwrap();
+    } else {
+        crate::dangling_dir_link(&link).unwrap();
+    }
 
     let error = plugins.update(CODEWORD).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
