@@ -596,11 +596,7 @@ mod tests {
 
     #[gpui::test]
     fn only_a_standing_panel_approval_of_the_open_session_keeps_the_list(cx: &mut TestAppContext) {
-        for (case, keeps) in [
-            ("another session", true),
-            ("stale", false),
-            ("tools", false),
-        ] {
+        for (case, keeps) in [("another", true), ("stale", false), ("tools", false)] {
             let (page, _) = pending(cx);
             let session = if keeps { SessionId::new() } else { page.2 };
             let mut update = selection(session, 2, !keeps);
