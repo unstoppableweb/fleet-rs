@@ -129,11 +129,12 @@ async fn panel_waits_for_selection_before_the_first_byte() {
     assert!(matches!(answer, ExtensionOutcome::Panel { .. }));
     let guard = lock.lock().await;
     let patch = json!({"extensions":[{"op":"disable","id":"checklist"}]});
-    let mut revoke = Box::pin(rig.kernel.deps.plugins.change_session_selection(
-        rig.id,
-        crate::plugins::Target::for_kind(HarnessKind::Claude),
-        SelectionChange::Patch(from_value(patch).unwrap()),
-    ));
+    let mut revoke = Box::pin(
+        rig.kernel
+            .deps
+            .plugins
+            .change_session_selection(rig.id, SelectionChange::Patch(from_value(patch).unwrap())),
+    );
     assert!(futures::poll!(&mut revoke).is_pending());
     let mut reply = Box::pin(audit.release(&rig.kernel, &ctx, &answer, &stop, |_| Poll::Ready(())));
     assert!(futures::poll!(&mut reply).is_pending());
