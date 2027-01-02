@@ -417,11 +417,10 @@ async fn press_keeps_both_locks_until_the_accepted_save_commits() {
     assert!(plugins.list_lock.try_lock().is_err());
     assert!(plugins.selection_lock().try_lock().is_err());
     let patch = json!({"extensions":[{"op":"disable","id":"checklist"}]});
-    let mut revoke = Box::pin(plugins.change_session_selection(
-        rig.id,
-        crate::plugins::Target::for_kind(HarnessKind::Claude),
-        SelectionChange::Patch(from_value(patch).unwrap()),
-    ));
+    let mut revoke = Box::pin(
+        plugins
+            .change_session_selection(rig.id, SelectionChange::Patch(from_value(patch).unwrap())),
+    );
     assert!(futures::poll!(&mut revoke).is_pending());
     fs::write(rig.dir.path().join("checklist/README.md"), "new root").unwrap();
     let mut update = Box::pin(plugins.update("checklist"));
