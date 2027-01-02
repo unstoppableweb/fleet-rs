@@ -4084,7 +4084,7 @@ impl Actor {
             )
         };
         ServiceError::conflict(format!(
-            "session {id} is already running a turn; {hint}; to wait for the turn, use `fleet session attach {id}` (MCP: `fleet_session_wait`); `send --wait` follows a newly accepted message"
+            "session {id} is already running a turn; {hint}; to wait until the session parks or stops, use `fleet session attach {id} --until-settled`; to wait for the turn over MCP, use `fleet_session_wait`; `send --wait` follows a newly accepted message"
         ))
     }
 
