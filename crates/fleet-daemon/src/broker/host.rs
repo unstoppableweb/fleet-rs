@@ -83,9 +83,8 @@ mod native {
             Some(Sha256::digest(serde_json::to_vec(&key).ok()?).into())
         }
 
-        pub(crate) fn extension_key(approvals: &[ExtensionConsent]) -> Option<[u8; 32]> {
-            let keys: Vec<_> = approvals.iter().filter_map(Self::tool_fingerprint).collect();
-            (!keys.is_empty()).then(|| Sha256::digest(keys.as_flattened()).into())
+        pub(crate) fn combine_tools(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+            Sha256::digest([left, right].as_flattened()).into()
         }
 
         pub(crate) async fn extension_host(
@@ -102,17 +101,17 @@ mod native {
                 .ok()??
                 .selection;
             let mut tools = Vec::new();
-            let mut approved = Vec::new();
+            let mut keys = Vec::new();
             for approval in &selection.extensions {
                 if selection.is_enabled(&approval.id)
-                    && Self::tool_fingerprint(approval).is_some()
+                    && let Some(key) = Self::tool_fingerprint(approval)
                     && let Some(defs) = self.verified_tools(approval).await
                 {
                     tools.extend(defs);
-                    approved.push(approval.clone());
+                    keys.push(key);
                 }
             }
-            let fingerprint = Self::extension_key(&approved)?;
+            let fingerprint = keys.into_iter().reduce(Self::combine_tools)?;
             let host = Arc::new(Host {
                 base: Arc::clone(base),
                 kernel: self.extension_kernel.get()?.clone(),
@@ -124,8 +123,7 @@ mod native {
         }
 
         async fn verified_tools(&self, approval: &ExtensionConsent) -> Option<Vec<ToolDef>> {
-            let extension = approval.id.clone();
-            let entry = self.plugins.get(&extension).await.ok()?;
+            let entry = self.plugins.get(&approval.id).await.ok()?;
             if !approval.matches(&entry) {
                 return None;
             }
@@ -133,7 +131,7 @@ mod native {
             let grants = approval.grants.clone();
             let store = self.plugins.store().clone();
             let tools = tokio::task::spawn_blocking(move || {
-                store.extension_tools(&plugin, &extension, &grants)
+                store.extension_tools(&plugin, &entry.name, &grants)
             })
             .await
             .ok()??
@@ -161,7 +159,8 @@ mod native {
         async fn call(&self, call: ToolCallCtx, name: &str, args: Value) -> ToolOutput {
             let bare = name.strip_prefix("mcp__fleet__").unwrap_or(name);
             let parts = bare.strip_prefix("ext_").and_then(|id| id.split_once("__"));
-            let Some((extension, tool)) = parts else {
+            let listed = self.tools.iter().any(|tool| tool.name == bare);
+            let Some((extension, tool)) = parts.filter(|_| listed) else {
                 return self.base.call(call, name, args).await;
             };
             let Value::Object(arguments) = args else {

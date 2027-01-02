@@ -230,15 +230,7 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
     let Some(request) = request else {
         return extension_note(ctx.json, 2, EXT_USAGE);
     };
-    let warning = match &request.action {
-        Action::Call { extension, .. } | Action::Tools { extension }
-            if extension == "checklist" =>
-        {
-            "This version of Fleet cannot run the checklist or save a list."
-        }
-        _ => EXT_WARNING,
-    };
-    extension_note(ctx.json, 0, warning);
+    extension_note(ctx.json, 0, EXT_WARNING);
     let answer = extension_reply(ctx, request).await;
     let code = u8::from(matches!(answer, Ext::Result { is_error: true, .. }));
     let failure = "Cannot write extension output. Do not repeat the call.";

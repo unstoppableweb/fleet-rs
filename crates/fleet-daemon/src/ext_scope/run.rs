@@ -102,9 +102,7 @@ impl Kernel {
         };
         let mut read = async |id: &str, tool| {
             let target = *target.as_ref().map_err(Clone::clone)?;
-            if !super::PINS.iter().any(|pin| pin.0 == id) {
-                return Err(REFUSED);
-            }
+            let &(id, _) = super::PINS.iter().find(|pin| pin.0 == id).ok_or(REFUSED)?;
             self.admit_package(ctx, target, id, tool, &args, Self::pinned)
                 .await
                 .inspect(|package| {

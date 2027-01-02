@@ -519,7 +519,10 @@ impl Kernel {
             tokio::runtime::Handle::current().block_on(tests::DURING_READ.pause(owner));
             let (plugin, scope) = &approved;
             let Some(requested) = tool else {
-                let tools = store.extension_tools(plugin, &name, &scope.approval.grants)?;
+                let Some(tools) = store.extension_tools(plugin, &name, &scope.approval.grants)
+                else {
+                    return Some((Package::Absent, approved));
+                };
                 return Some((Package::Tools(tools, Arc::clone(scope)), approved));
             };
             let component =

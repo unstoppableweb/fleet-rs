@@ -2288,8 +2288,9 @@ async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
 
 async fn install_example(rig: &Fixture, name: &str) -> PluginEntry {
     let path = rig.dir.path().join(name);
-    let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions").join(name);
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/extensions")
+        .join(name);
     fs::create_dir_all(path.join(".claude-plugin")).unwrap();
     if name == "checklist" {
         fs::copy(source.join(".gitattributes"), path.join(".gitattributes")).unwrap();
@@ -2721,6 +2722,35 @@ async fn admission_refuses_an_approved_unpinned_package() {
 }
 
 #[tokio::test]
+async fn checklist_pin_does_not_depend_on_the_probe_manifest() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = approved().await;
+    let probe = install_unapproved_probe(&rig).await;
+    enable_probe(&rig, &probe).await;
+    rig.enable(&install_example(&rig, "checklist").await).await;
+    let plugin = crate::plugins::plugin_ref(&probe).unwrap();
+    let root = rig.kernel.deps.plugins.store().root_path(&plugin);
+    let path = root.join("fleet-extension.toml");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(path, "invalid manifest").unwrap();
+    assert_eq!(
+        rig.run(&rig.ctx(), ExtensionAction::List).await,
+        ExtensionOutcome::Extensions {
+            extensions: vec!["checklist".into()],
+            temporary: false,
+        }
+    );
+    let host = rig.reopen_host().await;
+    assert!(!listed(&host));
+    assert!(
+        host.tools()
+            .iter()
+            .any(|tool| tool.name == "ext_checklist__list")
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn checklist_pin_requires_one_current_approval_for_tools_and_panel() {
     let rig = approved().await;
     let entry = install_example(&rig, "checklist").await;
@@ -2729,18 +2759,32 @@ async fn checklist_pin_requires_one_current_approval_for_tools_and_panel() {
     let list = || ExtensionAction::Call {
         extension: "checklist".into(),
         tool: "list".into(),
-        arguments: Default::default(),
+        arguments: serde_json::Map::new(),
     };
     let denied = async || {
         assert_eq!(rig.run(&rig.ctx(), list()).await, REFUSED);
         assert_eq!(rig.run(&person(), panel()).await, REFUSED);
         let host = rig.reopen_host().await;
-        assert!(!host.tools().iter().any(|tool| tool.name.starts_with("ext_checklist__")));
+        assert!(
+            !host
+                .tools()
+                .iter()
+                .any(|tool| tool.name.starts_with("ext_checklist__"))
+        );
     };
     denied().await;
     rig.enable(&entry).await;
-    assert!(matches!(rig.run(&rig.ctx(), list()).await, ExtensionOutcome::Result { is_error: false, .. }));
-    assert!(matches!(rig.run(&person(), panel()).await, ExtensionOutcome::Panel { .. }));
+    assert!(matches!(
+        rig.run(&rig.ctx(), list()).await,
+        ExtensionOutcome::Result {
+            is_error: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        rig.run(&person(), panel()).await,
+        ExtensionOutcome::Panel { .. }
+    ));
     let host = rig.reopen_host().await;
     for name in ["ext_checklist__add", "ext_checklist__list"] {
         assert!(host.tools().iter().any(|tool| tool.name == name));
