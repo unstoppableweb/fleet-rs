@@ -1893,7 +1893,7 @@ pub(crate) fn harness_name(harness: &HarnessRef) -> String {
 }
 
 /// The turn that applies a pending handoff (`sessions::handoff::may_hand_off`).
-const APPLIES: &str = "the next message that is not conditional or scheduled";
+const APPLIES: &str = "the next message (not a scheduled message, a report, or a message from a phone or Slack). A conditional message applies the change when nothing stands in its way; otherwise it runs on the present agent and the change waits";
 
 /// The `pending handoff:` line of `session show`. The agent and model come
 /// from a request: never raw to a terminal.

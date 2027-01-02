@@ -69,7 +69,7 @@ impl HandoffView {
             };
             let name = &current.label;
             let mut body = format!(
-                "With your next message, fleet hands this session to {target} ({model}); a steer into a running turn stays on {name}. {target} {context}. Pick {name} again to cancel."
+                "With the next message from you or an agent, fleet hands this session to {target} ({model}); a steer into a running turn stays on {name}, and so does a conditional message while something stands in its way. {target} {context}. Pick {name} again to cancel."
             );
             if count != 0 {
                 let work = crate::format::background_summary(&session.background);

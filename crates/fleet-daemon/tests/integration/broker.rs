@@ -2224,23 +2224,24 @@ async fn assert_antigravity_cold_open_policy(action: &str) {
 
 #[tokio::test]
 async fn antigravity_opt_out_blocks_an_agent_from_queuing_a_handoff() {
-    assert_antigravity_handoff_policy(true, false).await;
+    Box::pin(assert_antigravity_handoff_policy(true, false)).await;
 }
 
 #[tokio::test]
 async fn antigravity_opt_out_blocks_an_agent_from_applying_a_live_handoff() {
-    assert_antigravity_handoff_policy(false, false).await;
+    Box::pin(assert_antigravity_handoff_policy(false, false)).await;
 }
 
 #[tokio::test]
 async fn antigravity_opt_out_blocks_an_agent_from_applying_a_cold_handoff() {
-    assert_antigravity_handoff_policy(false, true).await;
+    Box::pin(assert_antigravity_handoff_policy(false, true)).await;
 }
 
 async fn assert_antigravity_handoff_policy(queue_as_agent: bool, cold: bool) {
     use fleet_protocol::{
         HandoffChange,
         request::{RequestBody, SendOptions, SendTurnIfBusy},
+        response::ResponseBody,
     };
 
     for delegates in [false, true] {
@@ -2304,6 +2305,23 @@ async fn assert_antigravity_handoff_policy(queue_as_agent: bool, cold: bool) {
             let unchanged = rig.session(source.id).await;
             assert_eq!(unchanged.harness, source.harness);
             assert!(unchanged.handoff.unwrap().pending.is_some());
+            // A conditional send runs on the old agent, and the handoff waits.
+            let mut notice = send();
+            if let RequestBody::SendTurn { options, .. } = &mut notice {
+                options.if_state = Some(vec![SessionStateKind::Idle, SessionStateKind::Parked]);
+            }
+            let sent = rig.kernel.handle(&agent, notice).await.unwrap();
+            let ResponseBody::TurnStarted { turn } = sent else {
+                panic!("no turn: {sent:?}")
+            };
+            wait::turn_ended(&rig.kernel, source.id, turn).await;
+            rig.wait_idle(source.id).await;
+            let stayed = rig.session(source.id).await;
+            assert_eq!(stayed.harness, source.harness);
+            assert!(stayed.handoff.unwrap().pending.is_some());
+            if cold {
+                rig.kernel.sessions.park(source.id).await.unwrap();
+            }
             rig.kernel.handle(&person, send()).await.unwrap();
         } else {
             rig.kernel.handle(&agent, send()).await.unwrap();

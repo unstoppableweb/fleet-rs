@@ -1,7 +1,7 @@
 //! Harness handoff records (ARCHITECTURE §3, "Harness handoff").
 //!
 //! A handoff moves a session to another harness in place: the session keeps
-//! its id, the next unconditional turn parks the old harness, opens the new
+//! its id, the next turn of a person or an agent parks the old harness, opens the new
 //! one (or resumes the conversation it had when the session left it), and
 //! sends it a bounded selection of the transcript in front of the turn.
 //!

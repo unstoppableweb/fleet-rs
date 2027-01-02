@@ -633,8 +633,8 @@ pub(crate) struct SessionView {
     /// recorded a usage limit. Absent when the session has no interruption record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<InterruptionView>,
-    /// A harness handoff the next unconditional, unscheduled message
-    /// applies. Absent when none is pending.
+    /// A harness handoff the next message applies (not a scheduled message, a
+    /// report, or a message from a phone or Slack). Absent when none is pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_handoff: Option<PendingHandoffView>,
 }
