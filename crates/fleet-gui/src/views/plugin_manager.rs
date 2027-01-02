@@ -446,7 +446,7 @@ fn details(
         provides.push(crate::ui::entry_fact_wrapped(
             "Hooks",
             format!(
-                "{} found. Claude can run them with your rights. Codex and claude-acp sessions get the files, but Fleet does not know if they run them. Other agents get no hooks.",
+                "{} found. Claude can run them with your rights. Codex and sessions of the built-in claude-acp preset get the files, but Fleet does not know if they run them. Other agents get no hooks.",
                 p.inventory.hooks
             ),
             false,

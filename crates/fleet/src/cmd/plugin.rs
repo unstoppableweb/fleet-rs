@@ -712,7 +712,7 @@ fn inventory(entry: &PluginEntry) -> std::io::Result<()> {
     }
     if inv.hooks > 0 {
         line(&format!(
-            "{} hook(s). Claude can run them with your rights. Codex and claude-acp sessions get the files, but Fleet does not know if they run them. Other agents get no hooks.",
+            "{} hook(s). Claude can run them with your rights. Codex and sessions of the built-in claude-acp preset get the files, but Fleet does not know if they run them. Other agents get no hooks.",
             inv.hooks
         ))?;
     }

@@ -287,7 +287,8 @@ phase of the flow (`model::import::ImportFlow`; the view only draws it):
   need the user to do something, then one row per item with a `StatusGlyph`
   and the outcome in words (`Needs setup` is a warning `Badge`). Failures come
   first, then items that need setup, then the rest. **Try again** (only while
-  something failed) repeats just the failed items; **Manage plugins**
+  something failed) repeats just the failed items, with the `ADD_NOTICE`
+  `InlineNote` under the list; **Manage plugins**
   (`Secondary`, `Puzzle`; only when something landed in the plugin catalog)
   closes the dialog and opens the Plugins page, where it is switched on;
   **Done** is the `Primary`. The results stay until **Done**: Escape, a click

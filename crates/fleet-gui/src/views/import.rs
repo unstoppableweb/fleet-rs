@@ -782,6 +782,7 @@ impl Render for ImportDialog {
 
         let flow = &self.state.read(cx).import;
         let mut dialog = Dialog::new("Import from Canopy").width(WIDTH);
+        let note = InlineNote::new(NoteTone::Info, fleet_core::plugins::ADD_NOTICE);
         let cancel = |label: &'static str| {
             Button::new("import-cancel", label)
                 .size(ButtonSize::Compact)
@@ -869,7 +870,6 @@ impl Render for ImportDialog {
                 } else {
                     dialog.body(list_element())
                 };
-                let note = InlineNote::new(NoteTone::Info, fleet_core::plugins::ADD_NOTICE);
                 dialog = dialog.body(note);
                 let worktrees = flow.attachable_worktrees();
                 if worktrees > 0 {
@@ -953,6 +953,7 @@ impl Render for ImportDialog {
                 }
                 dialog = dialog.body(list_element());
                 if failed > 0 {
+                    dialog = dialog.body(note);
                     dialog = dialog.action(
                         Button::new("import-again", "Try again")
                             .size(ButtonSize::Compact)
